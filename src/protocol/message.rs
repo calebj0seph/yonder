@@ -2,7 +2,7 @@
 //!
 //! Each side chooses the IDs of the requests that it sends. A reply repeats the ID of its request,
 //! so several requests can be in progress at once. Replies can arrive in another order than their
-//! requests.
+//! requests. Only [`Request::CompareIndex`] can have several replies.
 //!
 //! Raise [`PROTOCOL_VERSION`](super::hello::PROTOCOL_VERSION) with every change here. A side that
 //! receives a message that it does not know ends the connection.
@@ -10,7 +10,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    sync::{id::Id, name::SyncName},
+    sync::{
+        id::Id,
+        index::{Digest, Entry},
+        name::SyncName,
+        path::WirePath,
+    },
     transport::escape_controls,
 };
 
@@ -49,6 +54,14 @@ pub enum Request {
     /// Deletes a sync's directory with everything in it, and then its record. It succeeds when there
     /// is no such sync, so repeating the request finishes an attempt that was interrupted.
     DeleteSync(SyncKey),
+    /// Asks for the server's index of a sync, unless it is equal to the client's. The server answers
+    /// with [`Reply::IndexEqual`], or with a [`Reply::IndexPart`] for each part and then
+    /// [`Reply::IndexEnd`].
+    CompareIndex {
+        key: SyncKey,
+        /// The digest of the client's index.
+        digest: Digest,
+    },
 }
 
 /// Identifies a sync. The server never touches the directory of a sync that has the same name and
@@ -81,6 +94,13 @@ pub enum Reply {
         /// Whether this request deleted a directory. An earlier one can have done it already.
         had_directory: bool,
     },
+    IndexEqual,
+    /// Some entries of the server's index, and at least one. More replies to the same request follow.
+    IndexPart(Vec<(WirePath, Entry)>),
+    IndexEnd,
+    /// The server's index of a sync is missing or damaged, although the sync has had one since its
+    /// creation. This can also follow an [`IndexPart`](Self::IndexPart).
+    IndexLost(Failure),
     /// The server could not do what the request asks, for a reason that only a person can use.
     Failed(Failure),
 }

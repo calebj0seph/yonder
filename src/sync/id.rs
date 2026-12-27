@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 pub struct Id(String);
 
 impl Id {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn random() -> Self {
         Self(crate::ipc::random_hex().expect("the operating system provides random bytes"))
     }

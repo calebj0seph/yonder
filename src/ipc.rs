@@ -38,7 +38,8 @@ mod tests;
 
 pub use platform::ClientStream;
 
-/// Bounds the memory that a program which only pretends to be the daemon can make a command use.
+/// Bounds the memory that a program which only pretends to be the daemon can make a command use, and
+/// the length of a request. The real daemon can send longer lines, such as the paths of many files.
 const MAX_LINE_LENGTH: usize = 1024 * 1024;
 
 /// Where the daemon listens, and how it proves that it is the daemon.
@@ -117,6 +118,7 @@ impl Endpoint {
             .await?
             .ok_or(io::ErrorKind::UnexpectedEof)?;
         if greeting.secret == self.secret {
+            *connection.0.codec_mut() = LinesCodec::new();
             Ok((connection, greeting.build))
         } else {
             Err(io::Error::other("another program answered"))
@@ -139,7 +141,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     pub async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
-        let line = serde_json::to_string(message)?;
+        self.send_line(serde_json::to_string(message)?).await
+    }
+
+    /// Sends a message that is JSON already.
+    pub async fn send_line(&mut self, line: String) -> io::Result<()> {
         self.0.send(line).await.map_err(io::Error::other)
     }
 

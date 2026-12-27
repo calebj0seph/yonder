@@ -28,6 +28,7 @@ Examples:
   yonder server check devbox
   yonder sync create ./my-project --server devbox
   yonder sync list --json
+  yonder sync status my-project
   yonder path my-project
 
 Exit codes:
@@ -92,10 +93,10 @@ enum Command {
     /// Add, check, list and remove servers
     #[command(subcommand, after_help = CONFIGURATION_HELP)]
     Server(ServerCommand),
-    /// Create, list, stop, start and delete syncs
+    /// Create, compare, list, stop, start and delete syncs
     ///
     /// A sync joins a directory on this machine to a directory on one or more servers. This version
-    /// manages syncs and does not copy files yet.
+    /// shows which files differ and does not copy them yet.
     #[command(subcommand)]
     Sync(SyncCommand),
     /// Print a sync's directory on a server

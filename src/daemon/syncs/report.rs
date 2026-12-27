@@ -16,13 +16,24 @@ use crate::{
 mod tests;
 
 /// What a server that answered has.
-struct Holdings {
+pub(super) struct Holdings {
     root: String,
     syncs: Vec<ServerSync>,
 }
 
+impl Holdings {
+    /// Returns the directory of a sync, if the server has it. Something else can have the name when the
+    /// server refused the sync or its directory is gone.
+    fn path(&self, key: &SyncKey) -> Option<String> {
+        let mut syncs = self.syncs.iter();
+        let has_directory =
+            syncs.any(|sync| sync.key == *key && sync.state == RecordState::Created);
+        has_directory.then(|| remote_path(&self.root, &key.name))
+    }
+}
+
 /// What each server answered.
-type Answers = BTreeMap<ServerName, Result<Holdings, CliError>>;
+pub(super) type Answers = BTreeMap<ServerName, Result<Holdings, CliError>>;
 
 impl Syncs {
     pub(super) async fn list(&self) -> Result<Reports, CliError> {
@@ -43,14 +54,6 @@ impl Syncs {
         Ok(with_errors(reports, answers))
     }
 
-    pub(super) async fn status(&self, name: SyncName) -> Result<Reports, CliError> {
-        let config = self.config()?;
-        let sync = self.sync(&name).await?;
-        let answers = self.holdings(&config, &sync.servers).await;
-        let reports = vec![report(&name, &sync, &answers).await];
-        Ok(with_errors(reports, answers))
-    }
-
     pub(super) async fn report(
         &self,
         config: &Config,
@@ -61,7 +64,7 @@ impl Syncs {
         Ok(report(name, sync, &answers).await)
     }
 
-    async fn holdings(
+    pub(super) async fn holdings(
         &self,
         config: &Config,
         servers: impl IntoIterator<Item = &ServerName>,
@@ -79,23 +82,27 @@ impl Syncs {
 async fn report(name: &SyncName, sync: &Sync, answers: &Answers) -> SyncReport {
     let directory = sync.directory.clone();
     let is_in_place = blocking(move || directory.is_in_place()).await;
+    report_with(name, sync, answers, is_in_place)
+}
+
+/// Reports a sync. `is_in_place` says whether its directory on this machine is still there.
+pub(super) fn report_with(
+    name: &SyncName,
+    sync: &Sync,
+    answers: &Answers,
+    is_in_place: bool,
+) -> SyncReport {
     let key = SyncKey {
         name: name.clone(),
         id: sync.id.clone(),
-    };
-    // Something else can have the name when the server refused the sync or its directory is gone.
-    let created = ServerSync {
-        key: key.clone(),
-        state: RecordState::Created,
     };
     let servers = sync.servers.iter().map(|server| {
         let holdings = answers.get(server).and_then(|answer| answer.as_ref().ok());
         ServerReport {
             server: server.clone(),
             state: state(&key, sync.state, is_in_place, holdings),
-            path: holdings
-                .filter(|holdings| holdings.syncs.contains(&created))
-                .map(|holdings| remote_path(&holdings.root, name)),
+            path: holdings.and_then(|holdings| holdings.path(&key)),
+            differences: None,
         }
     });
     SyncReport {
@@ -103,6 +110,7 @@ async fn report(name: &SyncName, sync: &Sync, answers: &Answers) -> SyncReport {
         id: sync.id.clone(),
         directory: Some(sync.directory.display_path()),
         direction: Some(sync.direction),
+        local_files: None,
         servers: servers.collect(),
     }
 }
@@ -149,10 +157,12 @@ fn orphans(answers: &Answers, known: [&registry::Syncs; 2]) -> Vec<SyncReport> {
                 id: key.id.clone(),
                 directory: None,
                 direction: None,
+                local_files: None,
                 servers: vec![ServerReport {
                     server: server.clone(),
                     state: State::Orphan,
-                    path: Some(remote_path(&holdings.root, &key.name)),
+                    path: holdings.path(key),
+                    differences: None,
                 }],
             });
         }
@@ -160,7 +170,7 @@ fn orphans(answers: &Answers, known: [&registry::Syncs; 2]) -> Vec<SyncReport> {
     orphans
 }
 
-fn with_errors(syncs: Vec<SyncReport>, answers: Answers) -> Reports {
+pub(super) fn with_errors(syncs: Vec<SyncReport>, answers: Answers) -> Reports {
     let unavailable = answers.into_iter().filter_map(|(server, answer)| {
         Some(UnavailableServer {
             server,

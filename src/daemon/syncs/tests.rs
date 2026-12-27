@@ -7,13 +7,13 @@ use crate::{
 };
 
 /// A network with a directory called `my-project` on the client.
-fn network(servers: &[&str]) -> Network {
+pub fn network(servers: &[&str]) -> Network {
     let network = Network::new(servers);
     fs::create_dir(network.path("my-project")).unwrap();
     network
 }
 
-fn name(name: &str) -> SyncName {
+pub fn name(name: &str) -> SyncName {
     name.to_owned().try_into().unwrap()
 }
 
@@ -22,7 +22,7 @@ fn server(name: &str) -> ServerName {
 }
 
 /// Creates a sync that has the name of its directory.
-async fn create(
+pub async fn create(
     network: &Network,
     syncs: &Syncs,
     directory: &str,
@@ -34,7 +34,7 @@ async fn create(
 }
 
 /// Returns each sync's name, server and state.
-fn states(reports: &Reports) -> Vec<(&str, &str, State)> {
+pub fn states(reports: &Reports) -> Vec<(&str, &str, State)> {
     let syncs = reports.syncs.iter();
     syncs
         .flat_map(|sync| {
@@ -45,7 +45,7 @@ fn states(reports: &Reports) -> Vec<(&str, &str, State)> {
 }
 
 #[track_caller]
-fn expect_error<T>(result: Result<T, CliError>, code: &str) -> CliError {
+pub fn expect_error<T>(result: Result<T, CliError>, code: &str) -> CliError {
     let error = result.err().expect("the command succeeded");
     assert_eq!(error.code, code, "{error:?}");
     error
@@ -296,6 +296,16 @@ mod list {
         make_orphan(&network).await;
         let reports = network.syncs().list().await.unwrap();
         assert_eq!(states(&reports), [("my-project", "devbox", State::Orphan)]);
+    }
+
+    #[tokio::test]
+    async fn has_no_path_for_an_orphan_without_a_directory() {
+        let network = network(&["devbox"]);
+        make_orphan(&network).await;
+        fs::remove_dir(network.path("devbox/my-project")).unwrap();
+        let reports = network.syncs().list().await.unwrap();
+        assert_eq!(states(&reports), [("my-project", "devbox", State::Orphan)]);
+        assert_eq!(reports.syncs[0].servers[0].path, None);
     }
 
     #[tokio::test]
@@ -638,7 +648,7 @@ mod server_change {
         network.configure(&["buildbox"]);
         let server = server("devbox");
         let answer = syncs.answer(SyncRequest::ServerChanged { server }).await;
-        assert_eq!(answer, json!({ "Ok": ["my-project"] }));
+        assert_eq!(answer, r#"{"Ok":["my-project"]}"#);
     }
 }
 
@@ -695,7 +705,7 @@ async fn make_orphan(network: &Network) {
 }
 
 /// Puts a new directory in the place of the synced one.
-fn replace_directory(network: &Network) {
+pub fn replace_directory(network: &Network) {
     let directory = network.path("my-project");
     fs::rename(&directory, network.path("moved")).unwrap();
     fs::create_dir(&directory).unwrap();

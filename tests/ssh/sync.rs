@@ -96,6 +96,47 @@ fn go_from_creation_to_deletion_over_one_connection() {
     assert_eq!(client.connection_count(), 2);
 }
 
+/// The server reads and writes its index inside the sandbox.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn report_the_files_that_differ_until_the_index_is_lost() {
+    let client = Client::with_data_root("compared");
+    let directory = client.directory.path().join("my-project");
+    fs::create_dir(directory.join("source")).unwrap();
+    fs::write(directory.join("source/main.rs"), "content").unwrap();
+    fs::write(directory.join("ignored"), "content").unwrap();
+    assert_eq!(client.create().0, 0);
+    let status = || {
+        let document = client.succeed(&["sync", "status", "my-project"]);
+        let differences = document["syncs"][0]["servers"][0]["differences"].clone();
+        (document, differences)
+    };
+    let (document, differences) = status();
+    let created = serde_json::json!(["ignored", "source/", "source/main.rs"]);
+    assert_eq!(differences["create"], created, "{document:#}");
+
+    fs::write(directory.join(".yonderignore"), "*\n").unwrap();
+    let (document, differences) = status();
+    // Both sides have no files now, so the server answers without its index.
+    assert_eq!(differences["create"], serde_json::json!([]), "{document:#}");
+
+    let index = format!("~/compared-{OS}/.yonder/indexes/*.redb");
+    for damage in [format!("truncate -s 5000 {index}"), format!("rm {index}")] {
+        client.on_server(&damage);
+        let (document, differences) = status();
+        let state = &document["syncs"][0]["servers"][0]["state"];
+        assert_eq!(state, "index-lost", "{document:#}");
+        assert_eq!(differences, Value::Null);
+        let code = &document["unavailable_servers"][0]["code"];
+        assert_eq!(code, "index-lost", "{document:#}");
+    }
+    client.succeed(&["sync", "delete", "my-project", "--yes"]);
+    assert_eq!(
+        client.on_server(&format!("ls ~/compared-{OS}/.yonder/indexes")),
+        ""
+    );
+}
+
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
 fn belong_to_the_client_that_created_them() {

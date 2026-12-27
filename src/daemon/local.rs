@@ -48,6 +48,11 @@ impl LocalDirectory {
             .is_ok_and(|now| (now.file_id, now.created) == (self.file_id, self.created))
     }
 
+    /// Returns the path in the form that this program should open.
+    pub fn path(&self) -> &Path {
+        self.path.as_ref()
+    }
+
     /// Whether the two are one directory, or one is inside the other. At most one of them can be
     /// missing now.
     pub fn overlaps(&self, other: &Self) -> bool {

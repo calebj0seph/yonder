@@ -1,5 +1,9 @@
 //! The parts that keep a directory on the client and its copy on a server equal.
 
+pub mod compare;
 pub mod id;
+pub mod ignore;
+pub mod index;
 pub mod name;
 pub mod path;
+pub mod scan;

@@ -2,6 +2,9 @@
 //!
 //! A record is written before its directory is created and removed after its directory is deleted.
 //! An interruption therefore never leaves a directory that Yonder created and does not know.
+//!
+//! The index of a sync is created before the record says [`RecordState::Created`]. When it is missing
+//! after that, it is lost.
 
 use std::{
     io::{self, Write},
@@ -15,7 +18,10 @@ use cap_std::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::tree;
+use super::{
+    index::{self, IndexError, ServerIndex},
+    tree,
+};
 use crate::{
     protocol::message::{CreationRefusal, RecordState, ServerSync, SyncKey},
     sync::{id::Id, name::SyncName},
@@ -163,6 +169,7 @@ impl Records {
             self.root.create_dir(name)?;
         }
         flush_directory(&self.root)?;
+        index::create(&self.private, &key.id)?;
         self.write(key, RecordState::Created)?;
         Ok(Ok(()))
     }
@@ -179,8 +186,18 @@ impl Records {
         // Without its record, a directory that came back after a power cut would look like someone
         // else's.
         flush_directory(&self.root)?;
+        index::remove(&self.private, &key.id)?;
         self.remove(&key.name)?;
         Ok(had_directory)
+    }
+
+    pub fn index(&self, key: &SyncKey) -> Result<ServerIndex, IndexError> {
+        match self.read(&key.name)? {
+            Some(record) if record.id == key.id && record.state == RecordState::Created => {
+                ServerIndex::open(&self.private, &key.id)
+            }
+            _ => Err(io::Error::other("the server does not have the sync").into()),
+        }
     }
 
     /// Makes the data root belong to the client, unless it does already.
@@ -256,7 +273,7 @@ fn write(directory: &Dir, file: &str, value: &impl Serialize) -> io::Result<()> 
 }
 
 /// Writes the names in a directory to the disk. Windows, where only tests use this, cannot do it.
-fn flush_directory(directory: &Dir) -> io::Result<()> {
+pub(super) fn flush_directory(directory: &Dir) -> io::Result<()> {
     if cfg!(unix) {
         directory.open(".")?.sync_all()?;
     }

@@ -97,7 +97,12 @@ impl Network {
     /// Starts a daemon's part that manages syncs, with the registry that the last one left.
     pub fn syncs(&self) -> Syncs {
         let registry = Registry::open(self.path("syncs.json")).unwrap();
-        Syncs::new(registry, self.config_path(), self.dial())
+        Syncs::new(
+            registry,
+            self.config_path(),
+            self.path("indexes"),
+            self.dial(),
+        )
     }
 
     pub fn set(&self, name: &str, condition: Condition) {

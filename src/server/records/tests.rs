@@ -40,6 +40,11 @@ impl Root {
             .map(|sync| sync.state)
     }
 
+    /// Whether the sync has an index that can be used.
+    fn has_index(&self, key: &SyncKey) -> bool {
+        self.records.index(key).is_ok()
+    }
+
     fn path(&self, path: &str) -> std::path::PathBuf {
         self.directory.path().join(path)
     }
@@ -61,6 +66,17 @@ mod create {
         assert_eq!(root.create(&key), Ok(()));
         assert!(root.path("my-project").is_dir());
         assert_eq!(root.state(&key), Some(RecordState::Created));
+        assert!(root.has_index(&key));
+    }
+
+    /// Nobody would find out that the index was lost.
+    #[test]
+    fn does_not_replace_a_lost_index() {
+        let (root, key) = (Root::new(), key("my-project"));
+        root.create(&key).unwrap();
+        fs::remove_dir_all(root.path(".yonder/indexes")).unwrap();
+        assert_eq!(root.create(&key), Ok(()));
+        assert!(!root.has_index(&key));
     }
 
     #[test]
@@ -149,6 +165,7 @@ mod interrupted_creation {
         assert_eq!(root.create(&key), Ok(()));
         assert!(root.path("my-project").is_dir());
         assert_eq!(root.state(&key), Some(RecordState::Created));
+        assert!(root.has_index(&key));
     }
 
     #[test]
@@ -178,6 +195,19 @@ mod interrupted_creation {
         fs::write(root.path(".yonder/syncs/my.project.json.new"), "{").unwrap();
         assert_eq!(root.records.list().unwrap().len(), 1);
         assert_eq!(root.create(&key), Ok(()));
+    }
+}
+
+mod index {
+    use super::*;
+
+    #[test]
+    fn belongs_to_one_sync_only() {
+        let (root, first) = (Root::new(), key("my-project"));
+        root.create(&first).unwrap();
+        let other = root.records.index(&key("my-project"));
+        // The other sync has not lost an index, because it does not exist.
+        assert!(matches!(other, Err(IndexError::Io(_))));
     }
 }
 

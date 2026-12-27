@@ -183,12 +183,17 @@ impl Syncs {
         .await
     }
 
+    /// Removes a sync from the registry, with what this machine keeps for it.
     pub(super) async fn forget(&self, name: &SyncName) -> Result<(), CliError> {
+        let cache = self.cache(&self.sync(name).await?);
         let name = name.clone();
         self.change(move |syncs| {
             syncs.remove(&name);
         })
-        .await
+        .await?;
+        // A sync that was never scanned has no cache. A cache that stays only takes some space.
+        let _ = blocking(move || std::fs::remove_file(cache)).await;
+        Ok(())
     }
 }
 

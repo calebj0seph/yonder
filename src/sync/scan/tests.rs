@@ -1,0 +1,371 @@
+use std::path::PathBuf;
+
+use tempfile::TempDir;
+
+use super::*;
+
+/// A synced directory with a cache next to it.
+struct Place(TempDir);
+
+impl Place {
+    /// Creates the directory with these files, whose content is their own path.
+    fn new(files: &[&str]) -> Self {
+        let place = Self(tempfile::tempdir().unwrap());
+        fs::create_dir(place.root()).unwrap();
+        for file in files {
+            place.write(file, file);
+        }
+        place
+    }
+
+    fn root(&self) -> PathBuf {
+        self.0.path().join("my-project")
+    }
+
+    fn write(&self, file: &str, content: &str) {
+        let path = self.root().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn try_scan(&self) -> Result<Scan, ScanError> {
+        Scan::run(&self.root(), &self.cache())
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.0.path().join("indexes/cache")
+    }
+
+    fn scan(&self) -> Scan {
+        self.try_scan().unwrap()
+    }
+}
+
+/// Returns the paths in the index, except those of directories.
+fn files(scan: &Scan) -> Vec<&str> {
+    let files = scan
+        .index
+        .iter()
+        .filter(|(_, entry)| **entry != Entry::Directory);
+    files.map(|(path, _)| path.as_str()).collect()
+}
+
+/// Returns the paths of the directories in the index.
+fn directories(scan: &Scan) -> Vec<&str> {
+    let directories = scan
+        .index
+        .iter()
+        .filter(|(_, entry)| **entry == Entry::Directory);
+    directories.map(|(path, _)| path.as_str()).collect()
+}
+
+/// Whether the scan explains why a file is not in the index.
+fn leaves_out_file(scan: &Scan, file: &str) -> bool {
+    scan.leaves_out(&path(file), &Entry::File(ContentId([0; 32])))
+}
+
+/// Returns each path that the scan left out, with the reason.
+fn left_out(scan: &Scan) -> Vec<(&str, Reason)> {
+    let left_out = scan.left_out.iter();
+    left_out
+        .map(|one| (one.path.as_str(), one.reason))
+        .collect()
+}
+
+fn path(path: &str) -> WirePath {
+    path.to_owned().try_into().unwrap()
+}
+
+mod index {
+    use super::*;
+
+    #[test]
+    fn has_every_file_and_directory() {
+        let place = Place::new(&["file", "nested/directory/file"]);
+        let scan = place.scan();
+        let file = |file: &str| {
+            let content = ContentId(blake3::hash(file.as_bytes()).into());
+            (path(file), Entry::File(content))
+        };
+        let expected = [
+            file("file"),
+            (path("nested"), Entry::Directory),
+            (path("nested/directory"), Entry::Directory),
+            file("nested/directory/file"),
+        ];
+        assert_eq!(scan.index, Index::from(expected));
+        assert_eq!(scan.size, 25);
+        assert_eq!(scan.left_out, []);
+    }
+
+    #[test]
+    fn has_only_what_the_patterns_leave() {
+        let place = Place::new(&[".git/config", "main.rs", "target/debug/program"]);
+        place.write(".yonderignore", ".git\ntarget/\n");
+        let scan = place.scan();
+        assert_eq!(files(&scan), [".yonderignore", "main.rs"]);
+        assert_eq!(scan.left_out, []);
+    }
+
+    #[test]
+    fn has_a_directory_unless_a_pattern_names_it() {
+        let place = Place::new(&["cache/ignored", "target/ignored"]);
+        place.write(".yonderignore", "ignored\ntarget/\n");
+        fs::create_dir(place.root().join("empty")).unwrap();
+        let scan = place.scan();
+        assert_eq!(directories(&scan), ["cache", "empty"]);
+        assert_eq!(scan.left_out, []);
+    }
+
+    /// Only `.yonderignore` at the root counts.
+    #[test]
+    fn has_files_that_other_tools_would_leave_out() {
+        let files = [".hidden", "ignored", "nested/ignored"];
+        let place = Place::new(&files);
+        for file in [
+            ".git/config",
+            ".gitignore",
+            ".ignore",
+            "nested/.yonderignore",
+        ] {
+            place.write(file, "ignored\n");
+        }
+        let scan = place.scan();
+        for file in files {
+            assert!(scan.index.contains_key(&path(file)), "{file}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_a_symlink_as_a_symlink() {
+        let place = Place::new(&["directory/file"]);
+        std::os::unix::fs::symlink("directory", place.root().join("link")).unwrap();
+        let scan = place.scan();
+        assert_eq!(files(&scan), ["directory/file", "link"]);
+        let target = ContentId(blake3::hash(b"directory").into());
+        assert_eq!(scan.index[&path("link")], Entry::Symlink(target));
+    }
+}
+
+mod repeated {
+    use super::*;
+
+    /// Writes a file that was last modified long ago.
+    fn write_old(place: &Place, content: &str) {
+        place.write("file", content);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(place.root().join("file"));
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        file.unwrap().set_modified(long_ago).unwrap();
+    }
+
+    /// A file that keeps its size and time shows whether the scan read it.
+    #[test]
+    fn does_not_read_a_file_that_looks_the_same() {
+        let place = Place::new(&[]);
+        write_old(&place, "old");
+        let first = place.scan();
+        write_old(&place, "new");
+        assert_eq!(place.scan().index, first.index);
+    }
+
+    #[test]
+    fn reads_a_file_with_another_size() {
+        let place = Place::new(&[]);
+        write_old(&place, "old");
+        let first = place.scan();
+        write_old(&place, "newer");
+        assert_ne!(place.scan().index, first.index);
+    }
+
+    /// A second write can leave the same time when it follows quickly.
+    #[test]
+    fn reads_a_file_again_that_was_new() {
+        let place = Place::new(&["file"]);
+        let file = place.root().join("file");
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let first = place.scan();
+        place.write("file", "elif");
+        let file = fs::OpenOptions::new().write(true).open(file).unwrap();
+        file.set_modified(modified).unwrap();
+        assert_ne!(place.scan().index, first.index);
+    }
+
+    #[test]
+    fn forgets_a_file_that_is_gone() {
+        let place = Place::new(&["kept"]);
+        write_old(&place, "old");
+        let first = place.scan();
+        fs::remove_file(place.root().join("file")).unwrap();
+        assert_eq!(files(&place.scan()), ["kept"]);
+        write_old(&place, "new");
+        assert_ne!(place.scan().index, first.index);
+    }
+
+    /// On Windows, the listing can describe another file than the one that the scan then opens.
+    #[test]
+    fn reads_a_file_that_came_back_after_another_was_read_in_its_place() {
+        let place = Place::new(&[]);
+        write_old(&place, "old");
+        let mut walk = WalkBuilder::new(place.root()).build();
+        let listed = walk.find(|entry| entry.as_ref().unwrap().depth() == 1);
+        let listed = listed.unwrap().unwrap();
+        listed.metadata().unwrap();
+        place.write("file", "other");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(place.root().join("file"));
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000);
+        file.unwrap().set_modified(time).unwrap();
+        let cache = Cache::open(&place.cache());
+        let Some(Found::File { path, known }) = visit(&place.root(), &listed, None, &cache) else {
+            panic!("the file was not found");
+        };
+        cache.save([(path, known)].iter());
+
+        write_old(&place, "old");
+        let old = ContentId(blake3::hash(b"old").into());
+        assert_eq!(place.scan().index[&super::path("file")], Entry::File(old));
+    }
+}
+
+mod left_out {
+    use super::*;
+
+    #[test]
+    fn covers_what_the_patterns_leave_out() {
+        let place = Place::new(&["file"]);
+        place.write(".yonderignore", "target/\n");
+        let scan = place.scan();
+        assert!(leaves_out_file(&scan, "target/file"));
+        assert!(!leaves_out_file(&scan, "gone"));
+        // The pattern is about directories only.
+        assert!(scan.leaves_out(&path("target"), &Entry::Directory));
+        assert!(!leaves_out_file(&scan, "target"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn has_a_junction() {
+        let place = Place::new(&["directory/file"]);
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/c", "mklink", "/J", "link", "directory"]);
+        let output = command.current_dir(place.root()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let scan = place.scan();
+        assert_eq!(files(&scan), ["directory/file"]);
+        assert_eq!(left_out(&scan), [("link", Reason::Symlink)]);
+        assert!(leaves_out_file(&scan, "link/file"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn has_a_file_that_a_program_keeps_for_itself() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let place = Place::new(&["file", "locked"]);
+        let mut options = fs::OpenOptions::new();
+        let locked = options
+            .read(true)
+            .share_mode(0)
+            .open(place.root().join("locked"));
+        let scan = place.scan();
+        drop(locked.unwrap());
+        assert_eq!(files(&scan), ["file"]);
+        assert_eq!(left_out(&scan), [("locked", Reason::Unreadable)]);
+        assert!(leaves_out_file(&scan, "locked"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_names_and_files_that_cannot_be_synced() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let place = Place::new(&["file"]);
+        fs::create_dir(place.root().join(OsStr::from_bytes(b"\xff"))).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(place.root().join("socket")).unwrap();
+        let scan = place.scan();
+        assert_eq!(files(&scan), ["file"]);
+        let expected = [
+            ("socket", Reason::SpecialFile),
+            ("\u{fffd}", Reason::UnsupportedName),
+        ];
+        assert_eq!(left_out(&scan), expected);
+    }
+
+    /// `root` can read everything, so it cannot run this test.
+    #[cfg(unix)]
+    #[test]
+    fn has_a_directory_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let place = Place::new(&["file", "closed/file"]);
+        let closed = place.root().join("closed");
+        let set_mode = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode));
+        set_mode(0).unwrap();
+        let scan = place.scan();
+        set_mode(0o700).unwrap();
+        assert_eq!(files(&scan), ["file"]);
+        assert_eq!(directories(&scan), ["closed"]);
+        assert_eq!(left_out(&scan), [("closed", Reason::Unreadable)]);
+        assert!(leaves_out_file(&scan, "closed/file"));
+    }
+}
+
+mod changing_patterns {
+    use super::*;
+
+    /// Scans the directory, and gives `.yonderignore` the next content after each walk.
+    fn scan_while_changing(place: &Place, contents: &[&str]) -> Result<Scan, ScanError> {
+        let mut contents = contents.iter();
+        Scan::with_stable_patterns(&place.root(), |patterns| {
+            let scan = Scan::with_patterns(&place.root(), &place.cache(), patterns);
+            if let Some(content) = contents.next() {
+                place.write(".yonderignore", content);
+            }
+            scan
+        })
+    }
+
+    #[test]
+    fn apply_to_the_whole_scan() {
+        let place = Place::new(&["file", "secret"]);
+        let scan = scan_while_changing(&place, &["secret\n"]).unwrap();
+        assert_eq!(files(&scan), [".yonderignore", "file"]);
+    }
+
+    #[test]
+    fn end_the_scan_when_they_never_stay_the_same() {
+        let place = Place::new(&["file"]);
+        let scan = scan_while_changing(&place, &["a", "b", "c", "d"]);
+        let error = scan.err().unwrap();
+        let expected = ScanError::IgnoreFile(IgnoreFileError::Changing);
+        assert_eq!(error.to_string(), expected.to_string());
+    }
+}
+
+mod failure {
+    use super::*;
+
+    #[test]
+    fn comes_from_a_missing_root() {
+        let place = Place::new(&[]);
+        fs::remove_dir(place.root()).unwrap();
+        let error = place.try_scan().err().unwrap();
+        assert!(matches!(error, ScanError::Root(_)));
+    }
+
+    /// Yonder would otherwise copy what the file is meant to leave out.
+    #[test]
+    fn comes_from_a_wrong_pattern() {
+        let place = Place::new(&["file"]);
+        place.write(".yonderignore", "[b-a]\n");
+        let error = place.try_scan().err().unwrap();
+        assert!(matches!(error, ScanError::IgnoreFile(_)));
+    }
+}

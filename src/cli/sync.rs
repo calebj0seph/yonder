@@ -6,6 +6,8 @@ use clap::{Args, Subcommand};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use status::status_text;
+
 use super::{Output, parse, table::table};
 use crate::{
     config::ServerName,
@@ -15,6 +17,8 @@ use crate::{
     sync::name::SyncName,
     transport::escape_controls,
 };
+
+mod status;
 
 const CREATE_EXAMPLES: &str = "\
 Examples:
@@ -32,6 +36,9 @@ Error codes:
   server-not-found         The configuration has no server with that name (3)";
 
 const LIST_HELP: &str = "\
+The list does not compare files, so `local_files` and `differences` in the JSON document are null.
+`yonder sync status` compares them.
+
 States of a sync on a server:
   connected           The server answers and has the sync
   disconnected        The server cannot be reached, refuses this client or fails. The warning below
@@ -41,6 +48,8 @@ States of a sync on a server:
   deleting            A deletion was interrupted. Run `yonder sync delete` again
   local-root-missing  The directory on this machine is gone, or another one took its place
   orphan              The server has the sync, and this machine does not know it
+  index-lost          The server has lost its list of the files that Yonder copied. Only
+                      `yonder sync status` finds this out
 
 To clean up, look for local-root-missing and orphan.
 
@@ -48,10 +57,44 @@ Examples:
   yonder sync list
   yonder sync list --json";
 
-const STATUS_EXAMPLES: &str = "\
+const STATUS_HELP: &str = "\
+What copying would do on a server:
+  create  Yonder has not copied the file or directory there yet
+  change  The file differs there, or it is a file on one side and a directory on the other
+  remove  Yonder copied it, and it is gone from this machine
+  keep    Yonder copied it, and now leaves it out or cannot read it here. It stays there, with the
+          directories that hold it, and does not count as different
+
+The path of a directory ends with `/`. The text names files before directories.
+
+The command compares with Yonder's list of what it copied to a server, and does not look at the files
+there. Files that something else made there, such as build output, do not appear, even at a path that
+Yonder would create. Yonder never replaces or deletes them.
+
+The .yonderignore file:
+  Yonder syncs everything except what the file `.yonderignore` at the root of the directory leaves
+  out, including `.git` and hidden files. The file has the syntax of `.gitignore`, and upper and
+  lower case differ on every system. For example:
+
+    .git
+    target/
+    *.log
+
+  Yonder reads no other ignore file, neither `.gitignore` nor a `.yonderignore` further down. The
+  file cannot be a link or larger than 1 MiB, and cannot have a `\\` inside `[...]` or after `**`.
+
+What else is left out:
+  Sockets, named pipes and devices, names that are not valid Unicode or too long for Linux, and files
+  that cannot be read or change at that moment. On Windows also symlinks and junctions. The command
+  names each of them with the reason.
+
 Examples:
   yonder sync status my-project
-  yonder sync status my-project --json";
+  yonder sync status my-project --json
+
+Error codes:
+  ignore-file-unusable   `.yonderignore` has a mistake or cannot be read (exit code 6)
+  local-root-unreadable  The directory cannot be read (6)";
 
 const STOP_EXAMPLES: &str = "\
 Examples:
@@ -101,8 +144,14 @@ pub enum SyncCommand {
     /// some do not answer. It says which ones and why.
     #[command(after_help = LIST_HELP)]
     List,
-    /// Show one sync, with its state on each of its servers
-    #[command(after_help = STATUS_EXAMPLES)]
+    /// Show which files and directories of a sync differ on each of its servers
+    ///
+    /// The command names some of them, and all of them with --json. It changes nothing. The first
+    /// run reads every file. Later ones read only the files that have a new size or time, or that were
+    /// new in the last run.
+    ///
+    /// The states are those of `yonder sync list`.
+    #[command(after_help = STATUS_HELP)]
     Status(NameArgument),
     /// Stop a sync, and keep its files on the servers
     #[command(after_help = STOP_EXAMPLES)]
@@ -186,7 +235,7 @@ pub async fn execute(command: SyncCommand) -> Result<Output, CliError> {
         }
         SyncCommand::Status(NameArgument { name }) => {
             let reports: Reports = ask(SyncRequest::Status { name }).await?;
-            let syncs = reports.syncs.iter().map(sync_text).collect::<Vec<_>>();
+            let syncs = reports.syncs.iter().map(status_text).collect::<Vec<_>>();
             Ok(Output {
                 text: with_warnings(syncs.join("\n"), &reports),
                 json: reports_json(&reports),

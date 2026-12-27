@@ -12,9 +12,9 @@ use crate::{
     protocol::{
         frame::Frame,
         hello::{HelloError, Refusal, ServerDetails, greet_client, refuse_client},
-        message::{Failure, Reply, Request},
+        message::{Failure, Reply, Request, SyncKey},
     },
-    sync::id::Id,
+    sync::{id::Id, index::Digest},
     transport::{
         CONNECT_TIME_LIMIT,
         link::{Link, LinkError, link},
@@ -22,9 +22,11 @@ use crate::{
 };
 #[cfg(has_server)]
 use crate::{sandbox, transport::remote::DataRoot};
+use index::IndexError;
 use lock::{LockError, RootLock};
 use records::Records;
 
+pub(crate) mod index;
 mod lock;
 mod records;
 #[cfg(has_server)]
@@ -190,8 +192,17 @@ async fn answer(mut link: Link<Reply, Request>, root: &Path) -> Result<(), Serve
                     return Err(ServeError::RootReplaced);
                 }
                 let root = Arc::clone(root);
+                let outgoing = link.outgoing.clone();
+                // Waits for a client that reads slowly, so that only a few parts are in memory.
+                let send = move |message| {
+                    let frame = Frame {
+                        request_id,
+                        message,
+                    };
+                    outgoing.blocking_send(frame).is_ok()
+                };
                 running.spawn(async move {
-                    let answered = spawn_blocking(move || root.answer(&request)).await;
+                    let answered = spawn_blocking(move || root.answer(&request, &send)).await;
                     reply(answered.expect("a request does not panic")).await;
                 });
             }
@@ -217,7 +228,9 @@ async fn open_root(root: &Path, client: Id) -> Result<OpenRoot, ServeError> {
 }
 
 impl OpenRoot {
-    fn answer(&self, request: &Request) -> Reply {
+    /// Returns the last reply to a request. Earlier ones go through `send`, which returns false when
+    /// the client has gone.
+    fn answer(&self, request: &Request, send: &dyn Fn(Reply) -> bool) -> Reply {
         let failed = |action: String, error: io::Error| {
             Reply::Failed(Failure(format!("could not {action}: {error}")))
         };
@@ -236,6 +249,28 @@ impl OpenRoot {
                 Ok(had_directory) => Reply::SyncDeleted { had_directory },
                 Err(error) => failed(format!("delete `{}`", key.name), error),
             },
+            Request::CompareIndex { key, digest } => match self.compare(key, digest, send) {
+                Ok(reply) => reply,
+                Err(IndexError::Lost(reason)) => Reply::IndexLost(Failure(reason)),
+                Err(IndexError::Io(error)) => {
+                    failed(format!("compare the files of `{}`", key.name), error)
+                }
+            },
         }
+    }
+
+    /// Sends every part of an index that differs from the client's, and returns the last reply.
+    fn compare(
+        &self,
+        key: &SyncKey,
+        digest: &Digest,
+        send: &dyn Fn(Reply) -> bool,
+    ) -> Result<Reply, IndexError> {
+        let index = self.records.index(key)?;
+        if index.digest()? == *digest {
+            return Ok(Reply::IndexEqual);
+        }
+        index.send_parts(|part| send(Reply::IndexPart(part)))?;
+        Ok(Reply::IndexEnd)
     }
 }

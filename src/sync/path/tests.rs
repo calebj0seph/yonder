@@ -52,6 +52,20 @@ mod parsing {
             assert_eq!(parse(path), Err(InvalidPath::DotComponent), "{path:?}");
         }
     }
+
+    #[test]
+    fn rejects_a_name_that_linux_cannot_store() {
+        assert!(parse(&"n".repeat(255)).is_ok());
+        assert_eq!(parse(&"n".repeat(256)), Err(InvalidPath::TooLong));
+    }
+
+    #[test]
+    fn rejects_a_path_that_linux_cannot_open() {
+        let path = "name/".repeat(819);
+        assert_eq!(path.len(), 4095);
+        assert!(parse(&format!("{}n", &path[1..])).is_ok());
+        assert_eq!(parse(&format!("{path}n")), Err(InvalidPath::TooLong));
+    }
 }
 
 mod decoding {

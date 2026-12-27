@@ -8,7 +8,7 @@ use crate::{
     config::ServerName,
     daemon::registry::Direction,
     error::CliError,
-    sync::{id::Id, name::SyncName},
+    sync::{id::Id, name::SyncName, scan::LeftOut},
 };
 
 /// A request about syncs. The daemon answers with a `Result`, whose value depends on the request
@@ -27,7 +27,7 @@ pub enum SyncRequest {
     },
     /// Returns [`Reports`] of every sync, including those that only a server knows.
     List,
-    /// Returns [`Reports`] with one sync.
+    /// Compares the files of one sync with those on its servers. Returns [`Reports`] with that sync.
     Status { name: SyncName },
     /// Returns nothing.
     Stop { name: SyncName },
@@ -60,7 +60,7 @@ pub enum SyncRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Reports {
     pub syncs: Vec<SyncReport>,
-    /// Why a server did not answer.
+    /// Why a server did not answer, or could not say which files it has.
     pub unavailable_servers: Vec<UnavailableServer>,
 }
 
@@ -77,7 +77,22 @@ pub struct SyncReport {
     /// Missing for an orphan, because only the client that created a sync knows this.
     pub directory: Option<String>,
     pub direction: Option<Direction>,
+    /// Missing unless the request was [`SyncRequest::Status`] and the directory is in place.
+    pub local_files: Option<LocalFiles>,
     pub servers: Vec<ServerReport>,
+}
+
+/// What a sync covers on this machine.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LocalFiles {
+    /// The number of files and symlinks, without directories.
+    pub count: usize,
+    /// In bytes.
+    pub size: u64,
+    /// Whether there is a `.yonderignore`.
+    pub has_ignore_file: bool,
+    /// What Yonder does not sync, apart from what `.yonderignore` leaves out.
+    pub left_out: Vec<LeftOut>,
 }
 
 /// A sync on one server.
@@ -87,6 +102,18 @@ pub struct ServerReport {
     pub state: State,
     /// The directory on the server, when the server has answered and has the directory.
     pub path: Option<String>,
+    /// Missing unless the files were compared.
+    pub differences: Option<DifferentPaths>,
+}
+
+/// The paths that differ, as [`compare`](crate::sync::compare) describes them. Those of directories end
+/// with `/`. In `change`, that says what the path is on the client.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DifferentPaths {
+    pub create: Vec<String>,
+    pub change: Vec<String>,
+    pub remove: Vec<String>,
+    pub keep: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +126,9 @@ pub enum State {
     NotCreated,
     Stopped,
     Deleting,
+    /// The server has the sync, and has lost its list of the files that Yonder copied. Only
+    /// [`SyncRequest::Status`] finds this out.
+    IndexLost,
     /// The directory on the client is missing, or another one is in its place.
     LocalRootMissing,
     /// A server has the sync, and this client does not know it.

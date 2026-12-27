@@ -83,7 +83,12 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
     let registry = Registry::open(path.clone())
         .map_err(|source| DaemonError::Registry { path, source })
         .inspect_err(|error| tracing::error!("{error}"))?;
-    let syncs = Syncs::new(registry, config::default_path()?, servers::dial_with_ssh());
+    let syncs = Syncs::new(
+        registry,
+        config::default_path()?,
+        directory.caches(),
+        servers::dial_with_ssh(),
+    );
 
     let endpoint = Endpoint::new(directory.path()).map_err(DaemonError::Start)?;
     let listener = endpoint.listen().map_err(DaemonError::Start)?;
@@ -150,7 +155,9 @@ async fn answer(
             }
             // Nothing cancels this when the command goes away, so a sync is never left half created
             // or half deleted because of that.
-            Request::Sync(request) => connection.send(&syncs.answer(request).await).await?,
+            Request::Sync(request) => {
+                connection.send_line(syncs.answer(request).await).await?;
+            }
             Request::Stop => {
                 // Sending fails only when another command has already stopped the daemon.
                 let _ = stop.send(connection).await;

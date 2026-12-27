@@ -103,6 +103,11 @@ impl StateDirectory {
         self.0.join("syncs.json")
     }
 
+    /// The directory with a [cache](crate::sync::scan) for each sync.
+    pub fn caches(&self) -> PathBuf {
+        self.0.join("indexes")
+    }
+
     /// Takes the lock that a daemon holds from its start to its end, or returns `None` when there
     /// is a daemon.
     pub async fn lock(&self) -> Result<Option<File>, DaemonError> {

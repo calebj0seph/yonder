@@ -7,7 +7,7 @@ use std::{
 };
 
 use futures_util::future::join_all;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{sync::OwnedMutexGuard, task::spawn_blocking};
 
 use super::{
@@ -26,6 +26,7 @@ use crate::{
 mod create;
 mod delete;
 mod report;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +34,8 @@ mod tests;
 pub struct Syncs {
     /// We read the file for each command, so an edit applies to the next command.
     config: PathBuf,
+    /// The directory with a [cache](crate::sync::scan) for each sync.
+    caches: PathBuf,
     registry: Arc<tokio::sync::Mutex<Registry>>,
     servers: Servers,
     /// One lock for each name, with which commands for the same sync wait for each other.
@@ -43,9 +46,10 @@ pub struct Syncs {
 type Answer<T> = (ServerName, Result<T, CliError>);
 
 impl Syncs {
-    pub fn new(registry: Registry, config: PathBuf, dial: Dial) -> Self {
+    pub fn new(registry: Registry, config: PathBuf, caches: PathBuf, dial: Dial) -> Self {
         Self {
             config,
+            caches,
             servers: Servers::new(registry.client().clone(), dial),
             registry: Arc::new(tokio::sync::Mutex::new(registry)),
             turns: Mutex::default(),
@@ -53,15 +57,19 @@ impl Syncs {
     }
 
     /// Answers a command with a `Result` as JSON.
-    pub async fn answer(&self, request: SyncRequest) -> Value {
-        match request {
+    pub async fn answer(&self, request: SyncRequest) -> String {
+        let answer = match request {
             SyncRequest::Create {
                 name,
                 directory,
                 servers,
             } => json!(self.create(name, directory, servers).await),
             SyncRequest::List => json!(self.list().await),
-            SyncRequest::Status { name } => json!(self.status(name).await),
+            SyncRequest::Status { name } => {
+                // The answer can name every file, so writing it would stop the pings.
+                let status = self.status(name).await;
+                return blocking(move || json!(status).to_string()).await;
+            }
             SyncRequest::Stop { name } => json!(self.stop(&name).await),
             SyncRequest::Start { name } => json!(self.start(&name).await),
             SyncRequest::Delete {
@@ -76,7 +84,8 @@ impl Syncs {
             } => json!(self.delete_orphan(name, server, is_confirmed).await),
             SyncRequest::Path { name, server } => json!(self.path(&name, server).await),
             SyncRequest::ServerChanged { server } => json!(self.server_changed(&server).await),
-        }
+        };
+        answer.to_string()
     }
 
     async fn stop(&self, name: &SyncName) -> Result<(), CliError> {
