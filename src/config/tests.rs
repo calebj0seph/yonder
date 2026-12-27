@@ -204,6 +204,26 @@ mod replacing_the_file {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn keeps_the_access_rules() {
+        let icacls = |arguments: &[&str]| {
+            let output = std::process::Command::new("icacls")
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        let fixture = Fixture::new(TWO_SERVERS);
+        let path = fixture.path.to_str().unwrap();
+        // Removes the rules that come from the directory, and leaves one for the file's owner.
+        icacls(&[path, "/inheritance:r", "/grant:r", "*S-1-3-4:F"]);
+        let before = icacls(&[path]);
+        add_server(&fixture.path, &name("new"), &server()).unwrap();
+        assert_eq!(icacls(&[path]), before);
+    }
+
     #[cfg(unix)]
     #[test]
     fn follows_a_symlink() {

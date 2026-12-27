@@ -223,8 +223,21 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
     }
     temporary.write_all(text.as_bytes())?;
     temporary.as_file().sync_all()?;
-    // On Windows, `persist` fails while another program has the old file open. `rename` does not.
-    fs::rename(temporary.into_temp_path(), &target)
+    move_over(&temporary.into_temp_path(), &target)
+}
+
+/// Moves a file to the place of another file, which may be open in another program.
+fn move_over(new: &Path, old: &Path) -> io::Result<()> {
+    // Unlike `rename`, `ReplaceFile` keeps the old file's access rules. It fails when there is no
+    // old file, and on some file systems. It can also fail after it has removed the old file, and
+    // `rename` then still puts the new one in place.
+    #[cfg(windows)]
+    if let (Some(new), Some(old)) = (new.to_str(), old.to_str())
+        && winsafe::ReplaceFile(old, new, None, winsafe::co::REPLACEFILE::default()).is_ok()
+    {
+        return Ok(());
+    }
+    fs::rename(new, old)
 }
 
 /// Reads the configuration file. A file that does not exist is empty.
