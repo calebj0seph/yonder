@@ -1,0 +1,157 @@
+//! The ways in which a connection can fail before the server's hello.
+
+use std::{io, path::PathBuf};
+
+use super::{HELLO_TIME_LIMIT, destination::Destination, output::SshOutput};
+use crate::protocol::hello::HelloError;
+
+#[cfg(test)]
+mod tests;
+
+/// The reason that a connection to a server failed.
+///
+/// [`LoginFailed`](Self::LoginFailed) is permanent. An SSH server can block every client at an
+/// address after a few failed logins, so nothing may retry one without the user.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectError {
+    #[error("could not start `{}`: {source}", .program.display())]
+    Start { program: PathBuf, source: io::Error },
+    #[error("the SSH server refused the login{0}")]
+    LoginFailed(SshOutput),
+    #[error("the server's host key is not in your known hosts file{0}")]
+    UnknownHostKey(SshOutput),
+    #[error("the server's host key is not the one in your known hosts file{0}")]
+    ChangedHostKey(SshOutput),
+    #[error("the server could not find the `yonder` command{0}")]
+    BinaryMissing(SshOutput),
+    #[error("the server sent something else before yonder's hello: {0}")]
+    OutputCorrupt(#[source] HelloError),
+    #[error(transparent)]
+    VersionMismatch(HelloError),
+    #[error("the connection ended before yonder answered{0}")]
+    Closed(SshOutput),
+    #[error("yonder did not answer within {limit} seconds{0}", limit = HELLO_TIME_LIMIT.as_secs())]
+    NoAnswer(SshOutput),
+}
+
+impl ConnectError {
+    /// Returns the stable code that scripts can match.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::LoginFailed(_) => "server-auth-failed",
+            Self::BinaryMissing(_) => "server-binary-missing",
+            Self::OutputCorrupt(_) => "server-output-corrupt",
+            Self::VersionMismatch(_) => "server-version-mismatch",
+            Self::Start { .. }
+            | Self::UnknownHostKey(_)
+            | Self::ChangedHostKey(_)
+            | Self::Closed(_)
+            | Self::NoAnswer(_) => "server-unreachable",
+        }
+    }
+
+    /// Returns what the user can do about the failure.
+    pub fn hint(&self, destination: &Destination) -> String {
+        match self {
+            Self::Start { .. } => {
+                "Install the OpenSSH client, or name another `ssh` program with `--ssh` or in the \
+                 configuration file."
+                    .to_owned()
+            }
+            Self::LoginFailed(_) => format!(
+                "Make `ssh {destination}` log in without asking for anything, for example by \
+                 loading the key into an SSH agent. Fix this before you try again, because an SSH \
+                 server can block your address after a few failed logins."
+            ),
+            Self::UnknownHostKey(_) => format!(
+                "Run `ssh {destination}` in a terminal, compare the fingerprint with the server's, \
+                 and accept the key."
+            ),
+            Self::ChangedHostKey(_) => format!(
+                "Find out why the key changed before you connect, because another machine may be \
+                 posing as the server. If the change is expected, remove the old key with \
+                 `ssh-keygen -R <host>` and run `ssh {destination}` to accept the new one."
+            ),
+            Self::BinaryMissing(_) => {
+                "Install Yonder on the server. If it is installed outside the PATH that SSH \
+                 commands get, name its path with `--remote-command \"~/path/to/yonder\"` when you \
+                 add the server, or with `remote_command` in the configuration file."
+                    .to_owned()
+            }
+            Self::OutputCorrupt(_) => {
+                "Shell startup files on the server, such as `~/.bashrc`, must print nothing when \
+                 the shell is not interactive."
+                    .to_owned()
+            }
+            Self::VersionMismatch(_) => {
+                "Install the same version of Yonder on this machine and on the server.".to_owned()
+            }
+            Self::Closed(_) | Self::NoAnswer(_) => format!(
+                "Check that `ssh {destination}` connects. If logins failed recently, the server \
+                 may refuse your address for a few minutes."
+            ),
+        }
+    }
+
+    /// Whether ordinary pipes could give another result. Anything that `ssh` printed shows that the
+    /// pipes worked.
+    #[cfg(windows)]
+    pub(super) fn could_be_caused_by_pipes(&self) -> bool {
+        match self {
+            Self::Start { .. } => true,
+            Self::Closed(output) | Self::NoAnswer(output) => output.is_empty(),
+            Self::LoginFailed(_)
+            | Self::UnknownHostKey(_)
+            | Self::ChangedHostKey(_)
+            | Self::BinaryMissing(_)
+            | Self::OutputCorrupt(_)
+            | Self::VersionMismatch(_) => false,
+        }
+    }
+}
+
+/// How `ssh` stopped before the server's hello.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Ending {
+    /// The output ended. The exit code is missing when a signal ended `ssh`, or when `ssh` did
+    /// not exit in time.
+    Closed { exit_code: Option<i32> },
+    /// No hello came within [`HELLO_TIME_LIMIT`].
+    TimedOut,
+}
+
+/// Finds the reason that a connection failed before the server's hello.
+///
+/// `ssh` exits with 255 for its own failures, and otherwise with the exit code of the remote
+/// command. Without an exit code, what `ssh` printed still shows a refused login, which must
+/// never look like a failure that is worth another try.
+pub(super) fn diagnose(ending: Ending, output: SshOutput) -> ConnectError {
+    match ending {
+        // The code with which a shell reports that a command does not exist.
+        Ending::Closed {
+            exit_code: Some(127),
+        } => return ConnectError::BinaryMissing(output),
+        Ending::Closed {
+            exit_code: Some(255) | None,
+        }
+        | Ending::TimedOut => {}
+        Ending::Closed { exit_code: Some(_) } => return ConnectError::Closed(output),
+    }
+    // The parenthesis starts the list of login methods. A remote program that lacks a file
+    // permission prints the same words without one.
+    if output.contains(": Permission denied (")
+        || output.contains("Too many authentication failures")
+    {
+        return ConnectError::LoginFailed(output);
+    }
+    if output.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+        return ConnectError::ChangedHostKey(output);
+    }
+    if output.contains("Host key verification failed") {
+        return ConnectError::UnknownHostKey(output);
+    }
+    match ending {
+        Ending::Closed { .. } => ConnectError::Closed(output),
+        Ending::TimedOut => ConnectError::NoAnswer(output),
+    }
+}

@@ -1,0 +1,60 @@
+use super::*;
+
+fn diagnose_text(exit_code: i32, output: &str) -> ConnectError {
+    diagnose(
+        Ending::Closed {
+            exit_code: Some(exit_code),
+        },
+        SshOutput(output.to_owned()),
+    )
+}
+
+mod diagnosis {
+    use super::*;
+
+    #[test]
+    fn reports_a_refused_login() {
+        for output in [
+            "user@devbox: Permission denied (publickey,password).\r\n",
+            "Received disconnect from 203.0.113.5 port 22:2: Too many authentication failures\r\n\
+             Disconnected from 203.0.113.5 port 22\r\n",
+            "user@jump: Permission denied (publickey).\r\n\
+             Connection closed by UNKNOWN port 65535\r\n",
+        ] {
+            let error = diagnose_text(255, output);
+            assert!(matches!(error, ConnectError::LoginFailed(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn does_not_take_a_missing_file_permission_for_a_refused_login() {
+        let error = diagnose_text(126, "bash: line 1: /opt/yonder: Permission denied\n");
+        assert!(matches!(error, ConnectError::Closed(_)), "{error}");
+    }
+
+    #[test]
+    fn reports_a_changed_host_key() {
+        let output = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n\
+             Host key verification failed.\r\n";
+        let error = diagnose_text(255, output);
+        assert!(matches!(error, ConnectError::ChangedHostKey(_)), "{error}");
+    }
+
+    #[test]
+    fn reports_a_refused_login_without_an_exit_code() {
+        let output = "user@devbox: Permission denied (publickey).\r\n";
+        for ending in [Ending::Closed { exit_code: None }, Ending::TimedOut] {
+            let error = diagnose(ending, SshOutput(output.to_owned()));
+            assert!(matches!(error, ConnectError::LoginFailed(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn reports_a_connection_without_a_known_cause() {
+        let output = "ssh: Could not resolve hostname devbox: Name or service not known\r\n";
+        let error = diagnose_text(255, output);
+        assert!(matches!(error, ConnectError::Closed(_)), "{error}");
+        assert_eq!(error.code(), "server-unreachable");
+        assert!(error.to_string().contains("Could not resolve hostname"));
+    }
+}

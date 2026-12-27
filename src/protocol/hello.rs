@@ -73,6 +73,14 @@ pub enum Role {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionId(pub [u8; 16]);
 
+impl SessionId {
+    pub fn random() -> Self {
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).expect("the operating system provides random bytes");
+        Self(id)
+    }
+}
+
 /// The result of exchanging hellos with a side that runs the same protocol version.
 #[derive(Debug)]
 pub struct Greeting<D, R, M> {

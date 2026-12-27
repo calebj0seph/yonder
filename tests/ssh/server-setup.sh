@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Creates the users and the commands that the tests expect on the SSH server.
+set -eu
+chmod +x /yonder/tests/ssh/ssh.sh
+ln -s /target/debug/yonder /usr/local/bin/yonder
+
+# `stranger` never gets an authorised key. The password `*` matches nothing, and unlike the
+# default it does not lock the account. `limited` may try one key, which is not authorised.
+for user in tester noisy stranger limited; do
+  useradd --create-home --shell /bin/bash --password '*' "$user"
+done
+echo 'echo "Welcome to the server"' > /home/noisy/.bashrc
+
+mkdir -p "/opt/it's a \"\$HOME\" \\ copy" /home/tester/bin
+ln -s /target/debug/yonder "/opt/it's a \"\$HOME\" \\ copy/yonder"
+ln -s /target/debug/yonder /home/tester/bin/yonder-at-home
+
+# A hello from protocol version 2: the length of the rest, the version, and "9.0.0".
+cat > /usr/local/bin/yonder-newer <<'SCRIPT'
+#!/bin/sh
+printf '\000yonder\n\000\007\002\0059.0.0'
+cat > /dev/null
+SCRIPT
+cat > /usr/local/bin/yonder-silent <<'SCRIPT'
+#!/bin/sh
+cat > /dev/null
+SCRIPT
+cat > /usr/local/bin/yonder-without-agent <<'SCRIPT'
+#!/bin/sh
+[ -z "$SSH_AUTH_SOCK" ] || { echo 'found a forwarded agent' >&2; exit 1; }
+exec yonder "$@"
+SCRIPT
+chmod +x /usr/local/bin/yonder-*
+
+mkdir -p /run/sshd /etc/ssh/authorized_keys
+cat > /etc/ssh/sshd_config <<'CONFIG'
+HostKey /etc/ssh/ssh_host_ed25519_key
+AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+# The tests fail to log in on purpose and connect at the same time, for which these limits
+# would refuse the tests' address.
+PerSourcePenalties no
+MaxStartups 100:30:100
+Match User limited
+  MaxAuthTries 1
+CONFIG

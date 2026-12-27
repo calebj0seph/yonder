@@ -1,0 +1,414 @@
+//! Tests of the `yonder` command through a real SSH server. `tests/ssh/run.sh` starts the server
+//! and runs them.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread,
+};
+#[cfg(unix)]
+use std::{process::Stdio, time::Duration};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+#[cfg(windows)]
+#[path = "ssh/windows.rs"]
+mod windows;
+
+const WRAPPER: &str = if cfg!(windows) {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ssh/ssh.cmd")
+} else {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ssh/ssh.sh")
+};
+
+/// A client with its own Yonder and SSH configuration.
+struct Client {
+    directory: TempDir,
+    port: String,
+    known_hosts: PathBuf,
+    /// The first lines of the SSH configuration, which win over the later ones.
+    settings: String,
+}
+
+impl Client {
+    fn new() -> Self {
+        let client = Self {
+            directory: tempfile::tempdir().unwrap(),
+            port: std::env::var("YONDER_TEST_PORT").expect("run tests/ssh/run.sh"),
+            known_hosts: keys().join("known_hosts"),
+            settings: String::new(),
+        };
+        client.write_ssh_config();
+        client
+    }
+
+    fn with_port(mut self, port: &str) -> Self {
+        port.clone_into(&mut self.port);
+        self.write_ssh_config();
+        self
+    }
+
+    fn with_known_hosts(mut self, content: &str) -> Self {
+        self.known_hosts = self.directory.path().join("known_hosts");
+        fs::write(&self.known_hosts, content).unwrap();
+        self.write_ssh_config();
+        self
+    }
+
+    fn with_settings(mut self, settings: String) -> Self {
+        self.settings = settings;
+        self.write_ssh_config();
+        self
+    }
+
+    fn ssh_config(&self) -> PathBuf {
+        self.directory.path().join("ssh_config")
+    }
+
+    /// Writes the SSH configuration. `LogLevel QUIET` hides every message on which Yonder relies,
+    /// unless Yonder overrides it.
+    fn write_ssh_config(&self) {
+        let config = format!(
+            "{}HostName 127.0.0.1\n\
+             Port {}\n\
+             HostKeyAlias yonder-test\n\
+             IdentityFile \"{}\"\n\
+             IdentitiesOnly yes\n\
+             IdentityAgent none\n\
+             UserKnownHostsFile \"{}\"\n\
+             GlobalKnownHostsFile none\n\
+             LogLevel QUIET\n",
+            self.settings,
+            self.port,
+            keys().join("key").display(),
+            self.known_hosts.display(),
+        );
+        fs::write(self.ssh_config(), config).unwrap();
+    }
+
+    fn environment(&self) -> [(&str, PathBuf); 4] {
+        [
+            ("APPDATA", self.directory.path().to_owned()),
+            ("XDG_CONFIG_HOME", self.directory.path().to_owned()),
+            ("YONDER_TEST_SSH_CONFIG", self.ssh_config()),
+            ("YONDER_TEST_CONNECTIONS", self.connections()),
+        ]
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_yonder"));
+        command.args(arguments).envs(self.environment());
+        command
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command(arguments).output().unwrap()
+    }
+
+    /// Adds a server called `devbox`, and returns the exit code and the JSON document.
+    fn add(&self, destination: &str, options: &[&str]) -> (i32, Value) {
+        let add = [
+            "server",
+            "add",
+            "devbox",
+            destination,
+            "--json",
+            "--ssh",
+            WRAPPER,
+        ];
+        let output = self.run(&[&add[..], options].concat());
+        let document = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error} in {output:?}"));
+        (output.status.code().unwrap(), document)
+    }
+
+    /// Checks that adding a server fails, and returns the message.
+    fn expect_failure(&self, code: &str, destination: &str, options: &[&str]) -> String {
+        let (exit_code, document) = self.add(destination, options);
+        assert_eq!(document["error"]["code"], code, "{document:#}");
+        assert_eq!(exit_code, 4);
+        assert_eq!(
+            self.server_names(),
+            Vec::<String>::new(),
+            "the server was added"
+        );
+        document["error"]["message"].as_str().unwrap().to_owned()
+    }
+
+    fn server_names(&self) -> Vec<String> {
+        let output = self.run(&["server", "list", "--json"]);
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let servers = document["servers"].as_array().unwrap();
+        servers
+            .iter()
+            .map(|server| server["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn connections(&self) -> PathBuf {
+        self.directory.path().join("connections")
+    }
+
+    fn connection_count(&self) -> usize {
+        let connections = fs::read_to_string(self.connections()).unwrap();
+        connections.lines().count()
+    }
+}
+
+fn keys() -> PathBuf {
+    std::env::var_os("YONDER_TEST_KEYS")
+        .expect("run tests/ssh/run.sh")
+        .into()
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+mod success {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn adds_a_server_that_answers() {
+        let client = Client::new();
+        let (exit_code, document) = client.add("tester@devbox", &[]);
+        assert_eq!(exit_code, 0, "{document:#}");
+        assert_eq!(document["server_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(client.server_names(), ["devbox"]);
+        assert_eq!(client.connection_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn checks_a_server_from_the_configuration() {
+        let client = Client::new();
+        client.add("tester@devbox", &[]);
+        let output = client.run(&["server", "check", "devbox"]);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.starts_with("devbox answered\n"), "{text}");
+        assert!(output.status.success());
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn finds_a_remote_command_with_special_characters() {
+        let command = r#"/opt/it's a "$HOME" \ copy/yonder"#;
+        let (exit_code, document) =
+            Client::new().add("tester@devbox", &["--remote-command", command]);
+        assert_eq!(exit_code, 0, "{document:#}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn finds_a_remote_command_in_the_home_directory() {
+        let options = ["--remote-command", "~/bin/yonder-at-home"];
+        let (exit_code, document) = Client::new().add("tester@devbox", &options);
+        assert_eq!(exit_code, 0, "{document:#}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn overrides_settings_that_do_not_suit_yonder() {
+        // `ssh` fails if it opens this port too, because of `ExitOnForwardFailure`.
+        let taken_port = TcpListener::bind("127.0.0.1:0").unwrap();
+        let settings = format!(
+            "RemoteCommand echo from the configuration\n\
+             LocalForward {} 127.0.0.1:1\n\
+             ExitOnForwardFailure yes\n\
+             ForwardX11 yes\n\
+             PermitLocalCommand yes\n\
+             LocalCommand echo connected\n",
+            taken_port.local_addr().unwrap(),
+        );
+        let client = Client::new().with_settings(settings);
+        let (exit_code, document) = client.add("tester@devbox", &[]);
+        assert_eq!(exit_code, 0, "{document:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn does_not_forward_the_ssh_agent() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("agent");
+        let mut agent = Command::new("ssh-agent")
+            .args(["-D", "-a"])
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        while !socket.exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let settings = format!("ForwardAgent yes\nIdentityAgent {}\n", socket.display());
+        let client = Client::new().with_settings(settings);
+        // This command fails when it finds a forwarded agent.
+        let options = ["--remote-command", "yonder-without-agent"];
+        let (exit_code, document) = client.add("tester@devbox", &options);
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        assert_eq!(exit_code, 0, "{document:#}");
+    }
+
+    /// `script` gives the command a terminal, and types the answer.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn asks_on_a_terminal_to_approve_an_unknown_host_key() {
+        let client = Client::new().with_known_hosts("");
+        let add = format!(
+            "{} server add devbox tester@devbox --ssh {WRAPPER}",
+            env!("CARGO_BIN_EXE_yonder")
+        );
+        let output = Command::new("sh")
+            .args([
+                "-c",
+                r#"(sleep 2; echo yes; sleep 3) | script -qec "$0" /dev/null"#,
+                &add,
+            ])
+            .envs(client.environment())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("Added devbox"), "{text}");
+        assert!(read(&client.known_hosts).starts_with("yonder-test "));
+    }
+}
+
+mod failure {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_a_missing_binary() {
+        let options = ["--remote-command", "yonder-absent"];
+        let message =
+            Client::new().expect_failure("server-binary-missing", "tester@devbox", &options);
+        assert!(message.contains("yonder-absent"), "{message}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_a_version_mismatch() {
+        let options = ["--remote-command", "yonder-newer"];
+        let message =
+            Client::new().expect_failure("server-version-mismatch", "tester@devbox", &options);
+        assert!(message.contains("yonder 9.0.0"), "{message}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_a_startup_file_that_prints_text() {
+        let message = Client::new().expect_failure("server-output-corrupt", "noisy@devbox", &[]);
+        assert!(message.contains("Welcome to the server"), "{message}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn tries_a_refused_login_only_once() {
+        let client = Client::new();
+        let message = client.expect_failure("server-auth-failed", "stranger@devbox", &[]);
+        assert!(
+            message.contains("Permission denied (publickey)"),
+            "{message}"
+        );
+        assert_eq!(client.connection_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn tries_only_once_when_the_server_ends_the_login() {
+        let client = Client::new();
+        // Ubuntu's server answers "Too many authentication failures" here. Fedora's newer one does
+        // not count a key that it only refuses, so it answers "Permission denied".
+        client.expect_failure("server-auth-failed", "limited@devbox", &[]);
+        assert_eq!(client.connection_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn tries_only_once_when_the_server_drops_the_connection() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port().to_string();
+        thread::spawn(move || {
+            for connection in server.incoming() {
+                let mut connection = connection.unwrap();
+                connection.write_all(b"SSH-2.0-OpenSSH_10.0\r\n").unwrap();
+                // Reads the start of the key exchange, so that `ssh` is past its greeting.
+                let _ = connection.read(&mut [0; 4096]);
+            }
+        });
+        let client = Client::new().with_port(&port);
+        let message = client.expect_failure("server-unreachable", "tester@devbox", &[]);
+        assert!(!message.contains("printed nothing"), "{message}");
+        assert_eq!(client.connection_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn tries_only_once_when_ssh_reports_a_refused_login_without_exiting() {
+        let client = Client::new();
+        let output = client
+            .command(&[
+                "server",
+                "add",
+                "devbox",
+                "tester@devbox",
+                "--json",
+                "--ssh",
+                WRAPPER,
+            ])
+            .env("YONDER_TEST_REFUSE_AND_WAIT", "1")
+            .output()
+            .unwrap();
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            document["error"]["code"], "server-auth-failed",
+            "{document:#}"
+        );
+        assert_eq!(client.connection_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_an_unknown_host_key() {
+        let client = Client::new().with_known_hosts("");
+        let message = client.expect_failure("server-unreachable", "tester@devbox", &[]);
+        assert!(message.contains("host key is not in"), "{message}");
+        assert_eq!(read(&client.known_hosts), "");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_a_changed_host_key() {
+        // A well-formed key that no server has.
+        let other_key = "yonder-test ssh-ed25519 \
+            AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n";
+        let client = Client::new().with_known_hosts(other_key);
+        let message = client.expect_failure("server-unreachable", "tester@devbox", &[]);
+        assert!(message.contains("host key is not the one"), "{message}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_a_host_that_refuses_the_connection() {
+        // Nothing listens on port 1.
+        let client = Client::new().with_port("1");
+        let message = client.expect_failure("server-unreachable", "tester@devbox", &[]);
+        assert!(message.contains("Connection refused"), "{message}");
+        assert_eq!(client.connection_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn stops_waiting_for_a_server_that_never_answers() {
+        let options = ["--remote-command", "yonder-silent"];
+        let message = Client::new().expect_failure("server-unreachable", "tester@devbox", &options);
+        assert!(message.contains("within 15 seconds"), "{message}");
+    }
+}

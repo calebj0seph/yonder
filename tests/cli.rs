@@ -1,0 +1,139 @@
+//! Tests of the `yonder` command that need no server.
+
+use std::{
+    fs,
+    process::{Command, Output},
+};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+/// Builds a `yonder` command that uses the configuration file in `directory`.
+fn command(directory: &TempDir, arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_yonder"));
+    command
+        .args(arguments)
+        .env("APPDATA", directory.path())
+        .env("XDG_CONFIG_HOME", directory.path());
+    command
+}
+
+fn run(directory: &TempDir, arguments: &[&str]) -> Output {
+    command(directory, arguments).output().unwrap()
+}
+
+/// Returns a directory with a configuration file that holds `text`.
+fn configured(text: &str) -> TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let yonder = directory.path().join("yonder");
+    fs::create_dir(&yonder).unwrap();
+    fs::write(yonder.join("config.toml"), text).unwrap();
+    directory
+}
+
+fn json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error} in {output:?}"))
+}
+
+const DEVBOX: &str = "[servers.devbox]\ndestination = \"user@devbox\"\nroot = \"/srv/yonder\"\n";
+
+mod output {
+    use super::*;
+
+    #[test]
+    fn lists_servers_as_json() {
+        let output = run(&configured(DEVBOX), &["server", "list", "--json"]);
+        let expected = serde_json::json!({
+            "schema": 1,
+            "servers": [{
+                "name": "devbox",
+                "destination": "user@devbox",
+                "root": "/srv/yonder",
+                "remote_command": "yonder",
+            }],
+        });
+        assert_eq!(json(&output), expected);
+        assert_eq!(output.status.code(), Some(0));
+    }
+
+    #[test]
+    fn lists_servers_as_a_table() {
+        let output = run(&configured(DEVBOX), &["server", "list"]);
+        let expected = "NAME    DESTINATION  DATA ROOT\n\
+                        devbox  user@devbox  /srv/yonder\n";
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    }
+
+    #[test]
+    fn removes_a_server() {
+        let directory = configured(DEVBOX);
+        let output = run(&directory, &["server", "remove", "devbox", "--json"]);
+        assert_eq!(json(&output)["removed"], "devbox");
+        let list = run(&directory, &["server", "list", "--json"]);
+        assert_eq!(json(&list)["servers"], Value::Array(Vec::new()));
+    }
+}
+
+mod errors {
+    use super::*;
+
+    #[track_caller]
+    fn expect(config: &str, arguments: &[&str], code: &str, exit_code: i32) {
+        let directory = configured(config);
+        let output = run(&directory, &[arguments, &["--json"]].concat());
+        let error = &json(&output)["error"];
+        assert_eq!(error["code"], code);
+        assert_eq!(output.status.code(), Some(exit_code));
+
+        // Standard error has the same message as text.
+        let text = String::from_utf8(output.stderr).unwrap();
+        let message = error["message"].as_str().unwrap();
+        assert!(text.starts_with(&format!("error: {message}")), "{text}");
+    }
+
+    #[test]
+    fn reports_an_unknown_server() {
+        let check = ["server", "check", "buildbox"];
+        expect(DEVBOX, &check, "server-not-found", 3);
+    }
+
+    #[test]
+    fn reports_a_name_that_is_taken() {
+        let add = ["server", "add", "devbox", "user@other"];
+        expect(DEVBOX, &add, "server-exists", 2);
+    }
+
+    #[test]
+    fn reports_wrong_arguments() {
+        let add = ["server", "add", "devbox"];
+        expect("", &add, "usage", 2);
+    }
+
+    #[test]
+    fn reports_a_configuration_file_that_is_not_valid() {
+        expect("servers = 1", &["server", "list"], "config-invalid", 2);
+    }
+
+    #[test]
+    fn reports_an_ssh_program_that_does_not_exist() {
+        let config = format!("ssh = 'no-such-ssh'\n{DEVBOX}");
+        let check = ["server", "check", "devbox"];
+        expect(&config, &check, "server-unreachable", 4);
+    }
+
+    #[test]
+    fn does_not_look_for_ssh_in_the_current_directory() {
+        let directory = configured(&format!("ssh = 'client'\n{DEVBOX}"));
+        let program = format!("client{}", std::env::consts::EXE_SUFFIX);
+        fs::copy(env!("CARGO_BIN_EXE_yonder"), directory.path().join(program)).unwrap();
+        let output = command(&directory, &["server", "check", "devbox"])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            text.starts_with("error: could not start `client`"),
+            "{text}"
+        );
+    }
+}

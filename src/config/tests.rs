@@ -1,0 +1,261 @@
+use std::{io::Read, thread};
+
+use tempfile::TempDir;
+
+use super::*;
+
+/// A configuration file in a temporary directory.
+struct Fixture {
+    _directory: TempDir,
+    path: PathBuf,
+}
+
+impl Fixture {
+    fn new(text: &str) -> Self {
+        let fixture = Self::without_file();
+        fs::create_dir(fixture.path.parent().unwrap()).unwrap();
+        fs::write(&fixture.path, text).unwrap();
+        fixture
+    }
+
+    fn without_file() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        Self {
+            path: directory.path().join("yonder").join("config.toml"),
+            _directory: directory,
+        }
+    }
+
+    fn text(&self) -> String {
+        fs::read_to_string(&self.path).unwrap()
+    }
+}
+
+fn name(name: &str) -> ServerName {
+    ServerName::try_from(name.to_owned()).unwrap()
+}
+
+fn server() -> Server {
+    Server {
+        destination: Destination::try_from("user@devbox".to_owned()).unwrap(),
+        root: DataRoot::try_from("~/yonder".to_owned()).unwrap(),
+        remote_command: RemoteCommand::default(),
+        ssh: None,
+    }
+}
+
+const TWO_SERVERS: &str = r#"# Used for every server.
+ssh = "first-ssh"
+
+# The build server.
+[servers.devbox]
+destination = "devbox"   # an alias
+root = "/srv/yonder"
+
+[servers."build.box"]
+destination = "user@buildbox"
+root = "~/yonder"
+ssh = "second-ssh"
+"#;
+
+mod loading {
+    use super::*;
+
+    #[test]
+    fn reads_a_missing_file_as_no_servers() {
+        let fixture = Fixture::without_file();
+        assert_eq!(Config::load(&fixture.path).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn rejects_values_that_are_not_valid() {
+        for (text, problem) in [
+            (
+                "[servers.a]\ndestination = \"-V\"\nroot = \"/srv\"",
+                "starts with `-`",
+            ),
+            (
+                "[servers.a]\ndestination = \"a\"\nroot = \"srv\"",
+                "must be a Linux path",
+            ),
+            (
+                "[servers.A]\ndestination = \"a\"\nroot = \"/srv\"",
+                "lower-case",
+            ),
+            (
+                "[servers.a]\ndestination = \"a\"\nroot = \"/srv\"\nport = 1",
+                "unknown field `port`",
+            ),
+            ("ssh = './client'", "an absolute path"),
+            (
+                "[servers.a]\ndestination = \"a\"\nroot = \"/srv\"\nssh = 'tools/client'",
+                "an absolute path",
+            ),
+        ] {
+            let fixture = Fixture::new(text);
+            let error = Config::load(&fixture.path).unwrap_err();
+            assert!(matches!(error, ConfigError::Invalid { .. }));
+            assert!(error.to_string().contains(problem), "{error}");
+        }
+    }
+}
+
+mod ssh_program {
+    use super::*;
+
+    #[test]
+    fn prefers_the_servers_own_program() {
+        let config = Config::load(&Fixture::new(TWO_SERVERS).path).unwrap();
+        let program = |server| config.ssh_program(config.server(&name(server)).unwrap());
+        assert_eq!(program("build.box").as_path(), Path::new("second-ssh"));
+        assert_eq!(program("devbox").as_path(), Path::new("first-ssh"));
+    }
+
+    #[test]
+    fn has_a_default() {
+        let program = Config::default().ssh_program(&server());
+        assert_eq!(program.as_path().file_stem().unwrap(), "ssh");
+    }
+}
+
+mod adding {
+    use super::*;
+
+    #[test]
+    fn creates_the_file() {
+        let fixture = Fixture::without_file();
+        add_server(&fixture.path, &name("devbox"), &server()).unwrap();
+        assert_eq!(
+            fixture.text(),
+            "[servers.devbox]\n\
+             destination = \"user@devbox\"\n\
+             root = \"~/yonder\"\n\
+             remote_command = \"yonder\"\n"
+        );
+    }
+
+    #[test]
+    fn keeps_the_rest_of_the_file() {
+        let fixture = Fixture::new(TWO_SERVERS);
+        add_server(&fixture.path, &name("new"), &server()).unwrap();
+        assert!(fixture.text().starts_with(TWO_SERVERS));
+        assert_eq!(
+            Config::load(&fixture.path)
+                .unwrap()
+                .server(&name("new"))
+                .unwrap(),
+            &server()
+        );
+    }
+
+    #[test]
+    fn refuses_a_name_that_exists() {
+        let fixture = Fixture::new(TWO_SERVERS);
+        let error = add_server(&fixture.path, &name("devbox"), &server()).unwrap_err();
+        assert!(matches!(error, ConfigError::ServerExists(_)));
+        assert_eq!(fixture.text(), TWO_SERVERS);
+    }
+
+    #[test]
+    fn keeps_every_server_that_is_added_at_the_same_time() {
+        let fixture = Fixture::without_file();
+        thread::scope(|scope| {
+            for number in 0..16 {
+                let path = &fixture.path;
+                scope.spawn(move || add_server(path, &name(&format!("s{number}")), &server()));
+            }
+        });
+        assert_eq!(Config::load(&fixture.path).unwrap().servers.len(), 16);
+    }
+}
+
+mod replacing_the_file {
+    use super::*;
+
+    /// A handle that was open before the edit shows whether the edit wrote to the same file.
+    #[test]
+    fn never_writes_to_the_old_file() {
+        let fixture = Fixture::new(TWO_SERVERS);
+        let mut old = File::open(&fixture.path).unwrap();
+        add_server(&fixture.path, &name("new"), &server()).unwrap();
+        let mut text = String::new();
+        old.read_to_string(&mut text).unwrap();
+        assert_eq!(text, TWO_SERVERS);
+    }
+
+    #[test]
+    fn leaves_the_other_files_in_the_directory_alone() {
+        let fixture = Fixture::new(TWO_SERVERS);
+        let other = fixture.path.with_file_name("config.toml.new");
+        fs::write(&other, "mine").unwrap();
+        add_server(&fixture.path, &name("new"), &server()).unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_the_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new(TWO_SERVERS);
+        fs::set_permissions(&fixture.path, fs::Permissions::from_mode(0o600)).unwrap();
+        add_server(&fixture.path, &name("new"), &server()).unwrap();
+        let mode = fs::metadata(&fixture.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_a_symlink() {
+        let fixture = Fixture::new("");
+        let target = fixture.path.with_file_name("linked.toml");
+        fs::rename(&fixture.path, &target).unwrap();
+        std::os::unix::fs::symlink("linked.toml", &fixture.path).unwrap();
+        add_server(&fixture.path, &name("new"), &server()).unwrap();
+        assert!(fixture.path.is_symlink());
+        assert!(
+            fs::read_to_string(&target)
+                .unwrap()
+                .contains("[servers.new]")
+        );
+    }
+}
+
+mod removing {
+    use super::*;
+
+    #[test]
+    fn keeps_the_rest_of_the_file() {
+        let fixture = Fixture::new(TWO_SERVERS);
+        remove_server(&fixture.path, &name("build.box")).unwrap();
+        let end = TWO_SERVERS.find("\n[servers.\"build.box\"]").unwrap();
+        assert_eq!(fixture.text(), TWO_SERVERS[..end]);
+    }
+
+    #[test]
+    fn reports_an_unknown_name() {
+        let fixture = Fixture::without_file();
+        let error = remove_server(&fixture.path, &name("devbox")).unwrap_err();
+        assert!(matches!(error, ConfigError::ServerNotFound(_)));
+        assert!(!fixture.path.exists());
+    }
+}
+
+mod names {
+    use super::*;
+
+    #[test]
+    fn accepts_the_documented_characters() {
+        for text in ["devbox", "0", "a.b_c-d"] {
+            assert_eq!(name(text).as_str(), text);
+        }
+    }
+
+    #[test]
+    fn rejects_other_names() {
+        for text in ["", "Devbox", ".a", "-a", "a b", "a/b", "é"] {
+            let result = ServerName::try_from(text.to_owned());
+            assert_eq!(result, Err(InvalidServerName), "{text:?}");
+        }
+    }
+}

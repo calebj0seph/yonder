@@ -1,0 +1,78 @@
+use super::*;
+
+fn root(path: &str) -> Result<DataRoot, InvalidRemotePath> {
+    DataRoot::try_from(path.to_owned())
+}
+
+mod arguments {
+    use super::*;
+
+    #[test]
+    fn starts_the_server_without_asking_the_user() {
+        let ssh = SshCommand::serve(
+            &SshProgram::default(),
+            &Destination::try_from("user@devbox".to_owned()).unwrap(),
+            &RemoteCommand::default(),
+            &root("~/my projects").unwrap(),
+        );
+        let expected = "-T -o LogLevel=INFO -o ForwardAgent=no -o ForwardX11=no \
+             -o ClearAllForwardings=yes -o RemoteCommand=none -o PermitLocalCommand=no \
+             -o BatchMode=yes -o Compression=no -- user@devbox";
+        let (remote, local) = ssh.arguments.split_last().unwrap();
+        assert_eq!(local.join(" "), expected);
+        assert_eq!(remote, r"yonder serve --stdio --root ~/my\ projects");
+    }
+}
+
+mod quoting {
+    use super::*;
+
+    #[test]
+    fn leaves_an_ordinary_path_unchanged() {
+        for path in ["/srv/my-project_1.0", "~/yonder", "yonder", "/srv/ü"] {
+            assert_eq!(quote(path), path);
+        }
+    }
+
+    #[test]
+    fn escapes_special_characters() {
+        assert_eq!(quote(r#"a b'c"d\e$f"#), r#"a\ b\'c\"d\\e\$f"#);
+    }
+
+    #[test]
+    fn escapes_a_tilde_that_does_not_name_the_users_home_directory() {
+        assert_eq!(quote("~root/x"), r"\~root/x");
+        assert_eq!(quote("~/a~"), r"~/a\~");
+    }
+}
+
+mod validation {
+    use super::*;
+
+    #[test]
+    fn rejects_a_root_that_a_local_shell_expanded() {
+        for path in ["C:/Program Files/Git/srv/yonder", r"D:\yonder"] {
+            assert_eq!(root(path), Err(InvalidRemotePath::NotAbsolute));
+        }
+    }
+
+    #[test]
+    fn rejects_a_relative_root() {
+        for path in ["yonder", "~", "~root/yonder", "./yonder"] {
+            assert_eq!(root(path), Err(InvalidRemotePath::NotAbsolute), "{path}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_control_character() {
+        assert_eq!(root("/srv/a\nb"), Err(InvalidRemotePath::ControlCharacter));
+        let command = RemoteCommand::try_from("yonder\n".to_owned());
+        assert_eq!(command, Err(InvalidRemotePath::ControlCharacter));
+    }
+
+    #[test]
+    fn rejects_an_empty_command() {
+        let command = RemoteCommand::try_from(String::new());
+        assert_eq!(command, Err(InvalidRemotePath::Empty));
+    }
+}

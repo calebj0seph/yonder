@@ -1,0 +1,274 @@
+//! The `yonder server` commands.
+
+use std::{
+    io::{self, IsTerminal},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+
+use super::{Output, error::CliError, parse};
+use crate::{
+    config::{self, Config, Server, ServerName},
+    protocol::hello::{ClientDetails, PROTOCOL_VERSION, Role, SessionId},
+    transport::{
+        self,
+        destination::Destination,
+        error::ConnectError,
+        escape_controls,
+        program::SshProgram,
+        remote::{DataRoot, RemoteCommand, SshCommand},
+    },
+};
+
+const OUR_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const ADD_EXAMPLES: &str = "\
+Examples:
+  yonder server add devbox user@devbox.example.com
+  yonder server add devbox ssh://user@devbox.example.com:2222
+  yonder server add devbox devbox --root /srv/yonder
+  yonder server add devbox devbox --remote-command \"~/.cargo/bin/yonder\"
+
+Quote a path that starts with `~`, so that your own shell does not expand it.";
+
+const CHECK_EXAMPLES: &str = "\
+Examples:
+  yonder server check devbox
+  yonder server check devbox --json
+
+Error codes (exit code 4):
+  server-auth-failed       The SSH server refused the login. Do not retry it unchanged
+  server-binary-missing    The server has no `yonder` command
+  server-version-mismatch  The two sides run different protocol versions
+  server-output-corrupt    Something else, such as a startup file, printed text first
+  server-unreachable       Any other failure, with the last lines that `ssh` printed";
+
+const LIST_EXAMPLES: &str = "\
+Examples:
+  yonder server list
+  yonder server list --json";
+
+const REMOVE_EXAMPLES: &str = "\
+Examples:
+  yonder server remove devbox";
+
+#[derive(Debug, Subcommand)]
+pub enum ServerCommand {
+    /// Check a server, and add it to the configuration
+    ///
+    /// Yonder connects with your `ssh` program, so your SSH configuration, keys and agent apply.
+    /// Install `yonder` on the server first. When the check fails, nothing is added.
+    ///
+    /// If your known hosts file does not have the server's host key, and you run this command in
+    /// a terminal without --json, then `ssh` asks you to approve the key. Otherwise the check
+    /// fails and the hint says how to approve it.
+    #[command(after_help = ADD_EXAMPLES)]
+    Add(AddArguments),
+    /// Connect to a server, and report the version of Yonder there
+    ///
+    /// The command waits at most 15 seconds for the server. On Windows it can try twice, which
+    /// takes at most 30 seconds.
+    #[command(after_help = CHECK_EXAMPLES)]
+    Check(NameArgument),
+    /// List the servers in the configuration, without connecting to them
+    #[command(after_help = LIST_EXAMPLES)]
+    List,
+    /// Remove a server from the configuration
+    ///
+    /// Nothing changes on the server itself.
+    #[command(after_help = REMOVE_EXAMPLES)]
+    Remove(NameArgument),
+}
+
+#[derive(Debug, Args)]
+pub struct AddArguments {
+    /// A name of your choice, with lower-case letters, digits, `.`, `_` and `-`
+    #[arg(value_parser = parse::<ServerName>)]
+    name: ServerName,
+    /// Where `ssh` connects to: `user@host`, `ssh://user@host:port` or a host alias from your SSH
+    /// configuration file
+    #[arg(value_parser = parse::<Destination>)]
+    destination: Destination,
+    /// The directory on the server that holds every sync, starting with `/` or `~/`
+    #[arg(long, value_name = "PATH", default_value = "~/yonder", value_parser = parse::<DataRoot>)]
+    root: DataRoot,
+    /// The name or the path of `yonder` on the server
+    #[arg(long, value_name = "COMMAND", default_value = "yonder", value_parser = parse::<RemoteCommand>)]
+    remote_command: RemoteCommand,
+    /// The `ssh` program to run on this machine instead of the default one, as an absolute path or
+    /// a name in the PATH
+    #[arg(long, value_name = "PROGRAM", value_parser = parse::<SshProgram>)]
+    ssh: Option<SshProgram>,
+}
+
+#[derive(Debug, Args)]
+pub struct NameArgument {
+    /// The server's name, as `yonder server list` shows it
+    #[arg(value_parser = parse::<ServerName>)]
+    name: ServerName,
+}
+
+pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, CliError> {
+    let path = config::default_path()?;
+    let config = Config::load(&path)?;
+    match command {
+        ServerCommand::Add(AddArguments {
+            name,
+            destination,
+            root,
+            remote_command,
+            ssh,
+        }) => {
+            if config.servers.contains_key(&name) {
+                return Err(config::ConfigError::ServerExists(name).into());
+            }
+            let server = Server {
+                destination,
+                root,
+                remote_command,
+                ssh,
+            };
+            let can_ask = !is_json && io::stdin().is_terminal();
+            let check = match check(&config, &server).await {
+                Err(ConnectError::UnknownHostKey(_)) if can_ask => {
+                    approve_host_key(&config, &server).await;
+                    self::check(&config, &server).await
+                }
+                result => result,
+            }
+            .map_err(|error| CliError::connect(&error, &server.destination))?;
+            config::add_server(&path, &name, &server)?;
+            Ok(Output {
+                text: format!("Added {name}\n{}", check.text(&server)),
+                json: check.json(&name, &server),
+            })
+        }
+        ServerCommand::Check(NameArgument { name }) => {
+            let server = config.server(&name)?;
+            let check = check(&config, server)
+                .await
+                .map_err(|error| CliError::connect(&error, &server.destination))?;
+            Ok(Output {
+                text: format!("{name} answered\n{}", check.text(server)),
+                json: check.json(&name, server),
+            })
+        }
+        ServerCommand::List => Ok(list(&config)),
+        ServerCommand::Remove(NameArgument { name }) => {
+            config::remove_server(&path, &name)?;
+            Ok(Output {
+                text: format!("Removed {name}. Nothing changed on the server itself."),
+                json: json!({ "removed": name }),
+            })
+        }
+    }
+}
+
+/// What a successful connection says about a server.
+struct Check {
+    server_version: String,
+    connect_time: Duration,
+}
+
+async fn check(config: &Config, server: &Server) -> Result<Check, ConnectError> {
+    let details = ClientDetails {
+        role: Role::Primary,
+        session: SessionId::random(),
+    };
+    let start = Instant::now();
+    let connection = transport::connect::<()>(&config.serve_command(server), &details).await?;
+    Ok(Check {
+        connect_time: start.elapsed(),
+        server_version: connection.software_version,
+    })
+}
+
+impl Check {
+    fn text(&self, server: &Server) -> String {
+        format!(
+            "  destination     {}\n  data root       {}\n  server version  {}\n  \
+             client version  {OUR_VERSION}\n  connected in    {} ms",
+            server.destination,
+            server.root.as_str(),
+            escape_controls(&self.server_version),
+            self.connect_time.as_millis(),
+        )
+    }
+
+    fn json(&self, name: &ServerName, server: &Server) -> Value {
+        json!({
+            "server": server_json(name, server),
+            "server_version": self.server_version,
+            "client_version": OUR_VERSION,
+            "protocol_version": PROTOCOL_VERSION,
+            "connect_ms": u64::try_from(self.connect_time.as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+}
+
+/// Lets `ssh` ask the user to approve the host key. `ssh` asks on the terminal, whatever its
+/// standard streams are. The next check reports the result, because `ssh` ends with a failed
+/// login even after the user approves.
+async fn approve_host_key(config: &Config, server: &Server) {
+    let ssh = SshCommand::approve_host_key(&config.ssh_program(server), &server.destination);
+    let _ = tokio::process::Command::new(&ssh.program)
+        .args(&ssh.arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+fn list(config: &Config) -> Output {
+    let servers: Vec<_> = config
+        .servers
+        .iter()
+        .map(|(name, server)| server_json(name, server))
+        .collect();
+    Output {
+        text: list_text(config),
+        json: json!({ "servers": servers }),
+    }
+}
+
+fn list_text(config: &Config) -> String {
+    if config.servers.is_empty() {
+        return "There are no servers. Add one with `yonder server add <NAME> <DESTINATION>`."
+            .to_owned();
+    }
+    let rows: Vec<_> = config
+        .servers
+        .iter()
+        .map(|(name, server)| {
+            [
+                name.as_str(),
+                server.destination.as_str(),
+                server.root.as_str(),
+            ]
+        })
+        .collect();
+    let header = ["NAME", "DESTINATION", "DATA ROOT"];
+    let width = |column: usize| {
+        let cells = rows.iter().chain([&header]).map(|row| row[column].len());
+        cells.max().unwrap_or(0)
+    };
+    let (name_width, destination_width) = (width(0), width(1));
+    [header]
+        .iter()
+        .chain(&rows)
+        .map(|[name, destination, root]| {
+            format!("{name:name_width$}  {destination:destination_width$}  {root}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn server_json(name: &ServerName, server: &Server) -> Value {
+    let mut fields = json!(server);
+    fields["name"] = json!(name);
+    fields
+}
