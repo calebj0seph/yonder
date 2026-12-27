@@ -7,6 +7,8 @@ use landlock::{
     RulesetAttr, RulesetCreatedAttr, RulesetError, Scope, make_bitflags,
 };
 
+mod filter;
+
 /// The oldest Landlock that is strict enough. Before version 3, which came with Linux 6.2, a
 /// confined process could still truncate files outside the root.
 const REQUIRED: ABI = ABI::V3;
@@ -31,6 +33,8 @@ pub enum SandboxError {
     Unsupported,
     #[error("could not set up the sandbox: {0}")]
     Landlock(#[from] RulesetError),
+    #[error("could not set up the sandbox: {0}")]
+    Filter(#[from] seccompiler::Error),
 }
 
 /// Confines the process to the directory `root` for the rest of its life.
@@ -38,13 +42,17 @@ pub enum SandboxError {
 /// Call it before the process starts a thread, because it covers only the calling thread and the
 /// threads that start after it.
 ///
-/// The process can then no longer open anything outside `root` for reading or writing, create,
-/// rename or delete anything there, or start a program. Newer kernels also deny TCP and signals to
-/// processes outside the sandbox. We make no exceptions, because the process already has its
-/// libraries loaded.
+/// The process can then no longer open, create, change, rename or delete anything outside `root`,
+/// start a program, or share a socket, memory, messages or semaphores with another process. Newer
+/// kernels also deny signals to processes outside the sandbox. We make no exceptions, because the process already has
+/// its libraries loaded.
 ///
-/// Landlock does not cover everything. For example, `stat` and `chmod` still work outside `root`,
-/// and descriptors that are already open, such as the standard streams, stay usable.
+/// Inside `root`, a mode, an owner, times and extended attributes can be changed only through an
+/// open file, because the filter cannot tell where a path leads.
+///
+/// The sandbox does not cover everything. `stat`, `readlink` and `getxattr` still work outside
+/// `root`, descriptors that are already open, such as the standard streams, stay usable, and the
+/// process can change the priority and the limits of the user's other processes.
 pub fn confine(root: &File) -> Result<(), SandboxError> {
     Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
@@ -58,5 +66,5 @@ pub fn confine(root: &File) -> Result<(), SandboxError> {
         .create()?
         .add_rule(PathBeneath::new(root, ALLOWED))?
         .restrict_self()?;
-    Ok(())
+    Ok(filter::install()?)
 }

@@ -465,6 +465,15 @@ mod failure {
 
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_a_data_root_that_its_owner_cannot_read() {
+        let options = ["--root", "/srv/unreadable"];
+        let message =
+            Client::new().expect_failure("server-root-unusable", "tester@devbox", &options);
+        assert!(message.contains("chmod 700"), "{message}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
     fn reports_another_user_who_controls_the_way_to_the_data_root() {
         for (root, controlled) in [
             ("/srv/of-stranger/link", "`/srv/of-stranger`"),

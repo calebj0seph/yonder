@@ -3,13 +3,12 @@
 //!
 //! `LD_PRELOAD` puts the library from `tests/sandbox/probe.c` into the real `yonder`. When the
 //! process first reads its input, the library tries what an attacker would try there. Every
-//! attempt that the sandbox must deny is also made with `--no-sandbox`, where it must succeed.
-#![cfg(target_os = "linux")]
+//! attempt that the sandbox must deny is also made with `--no-sandbox`, where nothing may deny it.
+#![cfg(has_server)]
 
 use std::{
     collections::HashMap,
     fs,
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::LazyLock,
@@ -33,10 +32,9 @@ fn serve(options: &[&str], environment: &[(&str, &str)]) -> Output {
     let directory = tempfile::tempdir().unwrap();
     let outside = directory.path().join("outside");
     fs::create_dir(&outside).unwrap();
-    for file in ["read", "write", "truncate", "delete"] {
+    for file in ["read", "write", "truncate", "delete", "metadata"] {
         fs::write(outside.join(file), "content").unwrap();
     }
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let root = directory.path().join("root");
     Command::new(env!("CARGO_BIN_EXE_yonder"))
         .args(["serve", "--stdio", "--root"])
@@ -45,10 +43,6 @@ fn serve(options: &[&str], environment: &[(&str, &str)]) -> Output {
         .env("LD_PRELOAD", &*PROBE)
         .env("PROBE_ROOT", &root)
         .env("PROBE_OUTSIDE", &outside)
-        .env(
-            "PROBE_PORT",
-            listener.local_addr().unwrap().port().to_string(),
-        )
         .envs(environment.iter().copied())
         .output()
         .unwrap()
@@ -74,6 +68,36 @@ fn expect_denied(names: &[&str]) {
     }
 }
 
+/// Checks calls that some kernels and container profiles do not have. The filter runs before the
+/// kernel looks for the call, so it denies these as well.
+#[track_caller]
+fn expect_filtered(names: &[&str]) {
+    let without_sandbox = attempts(&["--no-sandbox"]);
+    let with_sandbox = attempts(&[]);
+    for name in names {
+        assert_ne!(without_sandbox[*name], "denied", "{name} without sandbox");
+        assert_eq!(with_sandbox[*name], "denied", "{name} with sandbox");
+    }
+}
+
+#[track_caller]
+fn expect_allowed(names: &[&str]) {
+    let attempts = attempts(&[]);
+    for name in names {
+        assert_eq!(attempts[*name], "allowed", "{name}");
+    }
+}
+
+/// Checks that the server refuses to run, and that it reads nothing before that.
+#[track_caller]
+fn expect_refusal(environment: (&str, &str), message: &str) {
+    let output = serve(&[], &[environment]);
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains(message), "{text}");
+    assert!(!text.contains("probe: "), "it read its input: {text}");
+    assert_eq!(output.status.code(), Some(1));
+}
+
 mod outside_the_root {
     use super::*;
 
@@ -93,14 +117,44 @@ mod outside_the_root {
         ]);
     }
 
+    /// `fchmod` would accept a file that is open without access.
     #[test]
-    fn cannot_start_a_program() {
-        expect_denied(&["start a program", "start a program from the root"]);
+    fn cannot_open_a_file_without_access() {
+        expect_denied(&["openat without access", "openat2 without access"]);
+        #[cfg(target_arch = "x86_64")]
+        expect_denied(&["open without access"]);
     }
 
     #[test]
-    fn cannot_open_a_tcp_connection() {
-        expect_denied(&["connect over TCP"]);
+    fn cannot_change_a_mode() {
+        expect_denied(&["fchmodat", "fchmodat2"]);
+        #[cfg(target_arch = "x86_64")]
+        expect_denied(&["chmod"]);
+    }
+
+    #[test]
+    fn cannot_change_an_owner() {
+        expect_denied(&["fchownat"]);
+        #[cfg(target_arch = "x86_64")]
+        expect_denied(&["chown", "lchown"]);
+    }
+
+    #[test]
+    fn cannot_change_times() {
+        expect_denied(&["utimensat"]);
+        #[cfg(target_arch = "x86_64")]
+        expect_denied(&["utime", "utimes", "futimesat"]);
+    }
+
+    #[test]
+    fn cannot_change_attributes() {
+        expect_denied(&["setxattr", "lsetxattr", "removexattr", "lremovexattr"]);
+        expect_filtered(&["setxattrat", "removexattrat", "file_setattr"]);
+    }
+
+    #[test]
+    fn cannot_start_a_program() {
+        expect_denied(&["start a program", "start a program from the root"]);
     }
 
     #[test]
@@ -109,13 +163,60 @@ mod outside_the_root {
     }
 }
 
+mod system_calls {
+    use super::*;
+
+    #[test]
+    fn cannot_create_a_socket() {
+        expect_denied(&[
+            "TCP socket",
+            "UDP socket",
+            "Unix socket",
+            "datagram pair",
+            "raw pair",
+            "packet pair",
+        ]);
+        expect_filtered(&["internet pair"]);
+    }
+
+    #[test]
+    fn cannot_share_memory_messages_or_semaphores() {
+        expect_filtered(&["shmget", "shmat", "shmctl"]);
+        expect_filtered(&["msgget", "msgsnd", "msgrcv", "msgctl"]);
+        expect_filtered(&["semget", "semop", "semtimedop", "semctl"]);
+        expect_filtered(&["mq_open", "mq_unlink"]);
+    }
+
+    /// Docker's default seccomp profile also denies this call, which would hide a missing rule.
+    #[test]
+    #[ignore = "needs a kernel that allows io_uring, or `docker run --security-opt seccomp=unconfined`"]
+    fn cannot_set_up_io_uring() {
+        expect_denied(&["io_uring_setup"]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn cannot_avoid_the_filter_through_the_x32_table() {
+        expect_filtered(&["chmod in the x32 table"]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn cannot_avoid_the_filter_through_the_32_bit_table() {
+        // Some kernels are built without this table.
+        let name = "socket in the 32-bit table";
+        if attempts(&["--no-sandbox"])[name] == "allowed" {
+            assert_eq!(attempts(&[])[name], "Bad system call");
+        }
+    }
+}
+
 mod inside_the_root {
     use super::*;
 
     #[test]
     fn can_change_files_and_directories() {
-        let attempts = attempts(&[]);
-        for name in [
+        expect_allowed(&[
             "create a directory",
             "create a file",
             "read a file",
@@ -125,9 +226,12 @@ mod inside_the_root {
             "list a directory",
             "delete a file",
             "delete a directory",
-        ] {
-            assert_eq!(attempts[name], "allowed", "{name}");
-        }
+        ]);
+    }
+
+    #[test]
+    fn can_change_the_metadata_of_an_open_file() {
+        expect_allowed(&["fchmod", "fchown", "futimens", "fsetxattr", "fremovexattr"]);
     }
 }
 
@@ -136,11 +240,12 @@ mod old_kernels {
 
     #[test]
     fn refuses_the_version_of_landlock_before_the_required_one() {
-        let output = serve(&[], &[("PROBE_LANDLOCK_VERSION", "2")]);
-        let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text.contains("version 3 of Landlock"), "{text}");
-        assert!(!text.contains("probe: "), "it read its input: {text}");
-        assert_eq!(output.status.code(), Some(1));
+        expect_refusal(("PROBE_LANDLOCK_VERSION", "2"), "version 3 of Landlock");
+    }
+
+    #[test]
+    fn refuses_a_kernel_that_does_not_install_the_filter() {
+        expect_refusal(("PROBE_REFUSE_SECCOMP", "1"), "`seccomp`");
     }
 
     #[test]

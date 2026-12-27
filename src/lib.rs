@@ -5,7 +5,7 @@ pub mod config;
 pub mod daemon;
 mod ipc;
 pub mod protocol;
-#[cfg(target_os = "linux")]
+#[cfg(has_server)]
 mod sandbox;
 pub mod server;
 pub mod sync;

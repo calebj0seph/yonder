@@ -114,11 +114,28 @@ mod errors {
         expect("servers = 1", &["server", "list"], "config-invalid", 2);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(has_server))]
     #[test]
     fn reports_that_the_server_runs_only_on_linux() {
         let serve = ["serve", "--stdio", "--root", "~/yonder"];
         expect("", &serve, "serve-unsupported", 1);
+    }
+
+    #[cfg(has_server)]
+    #[test]
+    fn refuses_a_data_root_above_a_home_directory_that_is_not_unicode() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join(OsStr::from_bytes(b"\xff"));
+        fs::create_dir(&home).unwrap();
+        let root = directory.path().to_str().unwrap();
+        let output = command(&directory, &["serve", "--stdio", "--root", root])
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains("contains the home directory"), "{text}");
     }
 
     #[test]

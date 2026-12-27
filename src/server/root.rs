@@ -2,9 +2,9 @@
 
 use std::{
     ffi::OsString,
-    fs::{self, DirBuilder, File, Metadata},
+    fs::{self, DirBuilder, File, Metadata, OpenOptions},
     io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -45,6 +45,17 @@ pub enum RootError {
         path = .path.display()
     )]
     OpenToOthers { path: PathBuf, mode: u32 },
+    #[error(
+        "the user that runs Yonder cannot read, write and search the data root `{path}`, which has \
+         mode {mode:04o}. Run `chmod 700` on it",
+        path = .path.display()
+    )]
+    ClosedToOwner { path: PathBuf, mode: u32 },
+    #[error(
+        "could not find out whether the data root contains the home directory `{}`: {source}",
+        .path.display()
+    )]
+    Home { path: PathBuf, source: io::Error },
 }
 
 /// Creates the data root with mode 0700 when it is missing, and returns a handle to it.
@@ -58,18 +69,37 @@ pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
     };
     let real_path = resolve(path)?;
 
-    // A home directory that does not exist has no startup files.
-    let real_home = home.and_then(|home| fs::canonicalize(home).ok());
-    if real_home.is_some_and(|home| home.starts_with(&real_path)) {
-        return Err(RootError::ContainsHome(real_path));
+    if let Some(home) = home {
+        match fs::canonicalize(home) {
+            Ok(real_home) if real_home.starts_with(&real_path) => {
+                return Err(RootError::ContainsHome(real_path));
+            }
+            // A home directory that does not exist has no startup files.
+            Err(source) if source.kind() != io::ErrorKind::NotFound => {
+                let path = home.to_owned();
+                return Err(RootError::Home { path, source });
+            }
+            _ => {}
+        }
     }
-    let root = File::open(&real_path).map_err(io_error)?;
+    // `O_PATH` opens a directory that its owner cannot read, so that we can report its mode.
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(&real_path)
+        .map_err(io_error)?;
     let metadata = root.metadata().map_err(io_error)?;
     if metadata.uid() != our_user() {
         return Err(RootError::OtherOwner(real_path));
     }
     if metadata.mode() & 0o077 != 0 {
         return Err(RootError::OpenToOthers {
+            path: real_path,
+            mode: metadata.mode() & 0o7777,
+        });
+    }
+    if metadata.mode() & 0o700 != 0o700 {
+        return Err(RootError::ClosedToOwner {
             path: real_path,
             mode: metadata.mode() & 0o7777,
         });

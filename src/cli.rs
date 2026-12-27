@@ -48,6 +48,31 @@ Yonder keeps the servers in a file that you can also edit:
 To use another `ssh` program for every server, put this line at the top of the file:
   ssh = '/path/to/ssh'";
 
+const RESTRICTED_LOGIN_HELP: &str = "\
+Restricted logins:
+  An administrator can limit a login to this command. The login then uses the data root in the
+  command, whatever the client asks for. Both examples also turn off port forwarding, through which
+  the client could otherwise reach other machines.
+
+  For every member of a group, add this to the end of /etc/ssh/sshd_config:
+
+    Match Group yonder-only
+        ForceCommand /usr/local/bin/yonder serve --stdio --root ~/yonder
+        DisableForwarding yes
+        PermitTTY no
+        PermitUserRC no
+
+  For one key, change its line in ~/.ssh/authorized_keys to this form:
+
+    restrict,command=\"/usr/local/bin/yonder serve --stdio --root ~/yonder\" ssh-ed25519 AAAA...
+
+  Run `sshd -t` to check sshd_config, and then reload the SSH server, for example with
+  `systemctl reload ssh` on Ubuntu or `systemctl reload sshd` on Fedora. A login is not limited
+  before that. Test one before you close your own session.
+
+  AcceptEnv in sshd_config must not accept variables of the program loader, such as LD_PRELOAD. They
+  could run a client's code before the sandbox starts. OpenSSH accepts none by default.";
+
 /// Syncs directories with servers in real time over SSH.
 #[derive(Debug, Parser)]
 #[command(version, after_long_help = HELP_AFTER)]
@@ -67,21 +92,23 @@ enum Command {
     /// Manage the background process that keeps running between commands
     #[command(subcommand, after_help = DAEMON_HELP)]
     Daemon(DaemonCommand),
-    #[command(hide = true)]
+    #[command(hide = true, after_long_help = RESTRICTED_LOGIN_HELP)]
     Serve(ServeArguments),
 }
 
 /// Answer one client on standard input and output
 ///
 /// `yonder` runs this command on a server through SSH, so there is no need to run it by hand. It
-/// exits when its input closes. An administrator can name it in `ForceCommand` in `sshd_config`,
-/// or in `command="..."` in `authorized_keys`. The login then uses the data root in that command,
-/// whatever the client asks for.
+/// exits when its input closes.
 ///
 /// Before it reads anything from the client, the command enters a sandbox. It can then no longer
-/// read, write, create, rename or delete anything outside the data root, start programs or, from
-/// Linux 6.7, use TCP. It can still change the mode of a file outside, which Landlock does not
-/// cover. The sandbox needs Linux 6.2 or later with Landlock enabled.
+/// read, write, create, rename or delete anything outside the data root, change the mode, owner or
+/// times of a file there, start programs, open network connections or share memory with other
+/// processes. It can still find out whether a file outside exists, see its size, owner, mode, times
+/// and extended attributes, and see where a symlink leads. It can also use files that were already
+/// open when it started, which an SSH server does not pass on. It can change the
+/// priority and the resource limits of the user's other processes and, before Linux 6.12, send
+/// signals to them. The sandbox needs Linux 6.2 or later with Landlock and seccomp filters enabled.
 #[derive(Debug, Args)]
 struct ServeArguments {
     /// Talk to the client on standard input and output, which is the only way so far
@@ -90,8 +117,9 @@ struct ServeArguments {
     /// The directory that holds every sync, as an absolute path or one that starts with `~/`
     ///
     /// The command creates a missing directory with mode 0700. It refuses a directory that belongs
-    /// to another user or that other users can access. It also refuses the home directory and any
-    /// directory above it, because startup files there could run programs outside the sandbox.
+    /// to another user, that other users can access, or that its owner cannot read, write and
+    /// search. It also refuses the home directory and any directory above it, because startup files
+    /// there could run programs outside the sandbox.
     ///
     /// Every directory and symlink on the way must belong to the user or root. Other users must not
     /// be able to write to those directories, unless they have the sticky bit, as `/tmp` does.
@@ -143,18 +171,18 @@ pub fn run() -> ExitCode {
 
 /// Prepares the server before the event loop starts, because the sandbox covers only the calling
 /// thread and the threads that start after it.
-#[cfg(target_os = "linux")]
+#[cfg(has_server)]
 fn serve(arguments: &ServeArguments) -> Result<(), CliError> {
     let prepared = crate::server::prepare(&arguments.root, !arguments.no_sandbox);
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
     Ok(block_on(crate::server::serve(stdin, stdout, prepared))?)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(has_server))]
 fn serve(_: &ServeArguments) -> Result<(), CliError> {
     Err(CliError::unexpected(
         "serve-unsupported",
-        "`yonder serve` runs only on Linux for now".to_owned(),
+        "`yonder serve` runs only on Linux for now, on x86-64 and ARM64".to_owned(),
     ))
 }
 

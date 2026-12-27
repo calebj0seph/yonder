@@ -29,8 +29,11 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 widestring = "1.2.1"
 winsafe = { version = "0.0.29", features = ["advapi", "kernel"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+# `build.rs` has the same condition.
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 landlock = "0.4.8"
+libc = "0.2.192"
+seccompiler = "0.5.0"
 
 [target.'cfg(unix)'.dependencies]
 command-fds = "0.3.4"

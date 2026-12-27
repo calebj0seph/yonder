@@ -1,6 +1,6 @@
 //! The server's end of a connection, which `yonder serve` runs.
 
-#[cfg(target_os = "linux")]
+#[cfg(has_server)]
 use std::path::Path;
 
 use tokio::io::{self, AsyncRead, AsyncWrite};
@@ -9,10 +9,10 @@ use crate::{
     protocol::hello::{HelloError, Refusal, ServerDetails, greet_client, refuse_client},
     transport::HELLO_TIME_LIMIT,
 };
-#[cfg(target_os = "linux")]
+#[cfg(has_server)]
 use crate::{sandbox, transport::remote::DataRoot};
 
-#[cfg(target_os = "linux")]
+#[cfg(has_server)]
 mod root;
 #[cfg(test)]
 mod tests;
@@ -33,15 +33,18 @@ pub enum ServeError {
 /// Prepares the data root, and confines the process to it unless `is_sandboxed` is false.
 ///
 /// Call it before the process reads anything from the client or starts a thread.
-#[cfg(target_os = "linux")]
+#[cfg(has_server)]
 pub fn prepare(root: &DataRoot, is_sandboxed: bool) -> Result<ServerDetails, Refusal> {
-    let home = etcetera::home_dir()
-        .ok()
-        .and_then(|home| home.into_os_string().into_string().ok());
-    let path = root
-        .expand(home.as_deref())
-        .ok_or_else(|| Refusal::RootUnusable("the user has no home directory".to_owned()))?;
-    let handle = root::prepare(Path::new(&path), home.as_deref().map(Path::new))
+    let native_home = etcetera::home_dir().ok();
+    let home = native_home
+        .as_deref()
+        .and_then(Path::to_str)
+        .map(str::to_owned);
+    let path = root.expand(home.as_deref()).ok_or_else(|| {
+        let reason = "the user has no home directory, or its path is not valid Unicode";
+        Refusal::RootUnusable(reason.to_owned())
+    })?;
+    let handle = root::prepare(Path::new(&path), native_home.as_deref())
         .map_err(|error| Refusal::RootUnusable(error.to_string()))?;
     if is_sandboxed {
         sandbox::confine(&handle)

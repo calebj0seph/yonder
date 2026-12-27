@@ -59,6 +59,34 @@ fn refuses_a_root_that_contains_the_home_directory() {
 }
 
 #[test]
+fn refuses_a_home_directory_that_cannot_be_resolved() {
+    let (directory, home) = directory_with_home();
+    let link = directory.path().join("link");
+    symlink("link", &link).unwrap();
+    let error = prepare(&home.join("yonder"), Some(&link)).unwrap_err();
+    assert!(matches!(error, RootError::Home { .. }), "{error}");
+}
+
+#[test]
+fn ignores_a_home_directory_that_does_not_exist() {
+    let (directory, home) = directory_with_home();
+    prepare(&home.join("yonder"), Some(&directory.path().join("absent"))).unwrap();
+}
+
+#[test]
+fn refuses_a_root_that_its_owner_cannot_use() {
+    let (_directory, home) = directory_with_home();
+    let root = home.join("yonder");
+    prepare(&root, Some(&home)).unwrap();
+    for mode in [0o300, 0o500, 0o600] {
+        set_mode(&root, mode);
+        let message = prepare(&root, Some(&home)).unwrap_err().to_string();
+        assert!(message.contains(&format!("mode {mode:04o}")), "{message}");
+        assert!(message.contains("chmod 700"), "{message}");
+    }
+}
+
+#[test]
 fn refuses_a_root_that_other_users_can_access() {
     let (_directory, home) = directory_with_home();
     let root = home.join("yonder");

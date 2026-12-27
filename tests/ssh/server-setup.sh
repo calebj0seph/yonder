@@ -39,6 +39,7 @@ exec yonder "$@" --no-sandbox
 SCRIPT
 chmod +x /usr/local/bin/yonder-*
 mkdir --mode 0777 /srv/of-another-user
+install --directory --mode 0300 --owner tester /srv/unreadable
 
 # `stranger` leads `tester` to a directory that only `tester` can use.
 install --directory --mode 0700 --owner tester /home/tester/private

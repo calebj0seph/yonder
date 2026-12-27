@@ -78,8 +78,8 @@ pub enum ServerCommand {
     Add(AddArguments),
     /// Connect to a server, and report its version, data root and sandbox
     ///
-    /// The sandbox keeps Yonder on the server from opening or changing the content of files outside
-    /// the data root, and from starting programs. The command prints a warning, and
+    /// The sandbox keeps Yonder on the server from opening or changing files outside the data root,
+    /// starting programs and opening network connections. The command prints a warning, and
     /// `"sandboxed": false` in JSON, when the server runs without it. The server creates the data
     /// root when it is missing.
     ///
