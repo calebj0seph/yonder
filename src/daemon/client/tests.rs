@@ -4,7 +4,10 @@ use tempfile::TempDir;
 use tokio::time;
 
 use super::*;
-use crate::{daemon::serve, ipc};
+use crate::{
+    daemon::{fake::Network, serve},
+    ipc,
+};
 
 fn directory() -> (TempDir, StateDirectory) {
     let parent = tempfile::tempdir().unwrap();
@@ -23,8 +26,9 @@ async fn stop_waits_for_a_daemon_that_is_starting() {
     let endpoint = Endpoint::new(directory.path()).unwrap();
     let listener = endpoint.listen().unwrap();
     endpoint.write(&directory.endpoint()).unwrap();
+    let syncs = Network::new(&[]).syncs();
     let daemon = async {
-        let last_connection = serve(listener, endpoint.greeting()).await;
+        let last_connection = serve(listener, endpoint.greeting(), syncs).await;
         drop(lock);
         drop(last_connection);
     };

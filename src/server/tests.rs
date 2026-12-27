@@ -14,6 +14,12 @@ use crate::{
     transport::link::SILENCE_LIMIT,
 };
 
+/// Returns a directory that its servers share, because Windows deletes it only after they have closed
+/// their handles.
+fn data_root() -> Arc<TempDir> {
+    Arc::new(tempfile::tempdir().unwrap())
+}
+
 fn server_details(root: &Path) -> ServerDetails {
     ServerDetails {
         root: root.to_str().unwrap().to_owned(),
@@ -24,6 +30,7 @@ fn server_details(root: &Path) -> ServerDetails {
 
 /// A client that has finished the hello, and the server that serves it.
 struct Client {
+    client: Id,
     link: Link<Request, Reply>,
     /// Freezes the client, which leaves the connection open.
     freeze: Arc<Notify>,
@@ -31,12 +38,19 @@ struct Client {
 }
 
 impl Client {
-    async fn connect(root: &TempDir) -> Self {
-        let (client, server) = duplex(1024);
-        let (reader, writer) = split(server);
-        let served = tokio::spawn(serve(reader, writer, Ok(server_details(root.path()))));
+    async fn connect(root: &Arc<TempDir>) -> Self {
+        Self::connect_as(root, Id::random()).await
+    }
 
-        let (reader, mut writer) = split(client);
+    async fn connect_as(root: &Arc<TempDir>, client: Id) -> Self {
+        let (stream, server) = duplex(1024);
+        let (reader, writer) = split(server);
+        let served = tokio::spawn({
+            let root = Arc::clone(root);
+            async move { serve(reader, writer, Ok(server_details(root.path()))).await }
+        });
+
+        let (reader, mut writer) = split(stream);
         let details = ClientDetails {
             role: Role::Primary,
             session: SessionId([0; 16]),
@@ -54,18 +68,24 @@ impl Client {
             }
         });
         Self {
+            client,
             link,
             freeze,
             served,
         }
     }
 
-    async fn ask_for_root(&self) {
+    async fn send(&self, message: Request) {
         let request = Frame {
             request_id: 7,
-            message: Request::OpenRoot,
+            message,
         };
         self.link.outgoing.send(request).await.unwrap();
+    }
+
+    async fn ask_for_root(&self) {
+        let client = self.client.clone();
+        self.send(Request::OpenRoot { client }).await;
     }
 
     async fn receive(&mut self) -> Reply {
@@ -78,6 +98,11 @@ impl Client {
         self.ask_for_root().await;
         self.receive().await
     }
+
+    async fn request(&mut self, message: Request) -> Reply {
+        self.send(message).await;
+        self.receive().await
+    }
 }
 
 mod connection {
@@ -85,7 +110,7 @@ mod connection {
 
     #[tokio::test(start_paused = true)]
     async fn serves_an_idle_client_until_it_leaves() {
-        let root = tempfile::tempdir().unwrap();
+        let root = data_root();
         let mut client = Client::connect(&root).await;
         let early = timeout(10 * SILENCE_LIMIT, &mut client.served).await;
         assert!(early.is_err(), "the server left before the client");
@@ -125,7 +150,7 @@ mod root_lock {
 
     #[tokio::test(start_paused = true)]
     async fn passes_from_a_frozen_client_to_the_next_one() {
-        let root = tempfile::tempdir().unwrap();
+        let root = data_root();
         let mut frozen = Client::connect(&root).await;
         assert_eq!(frozen.open_root().await, Reply::RootOpened);
         let mut next = Client::connect(&root).await;
@@ -140,7 +165,7 @@ mod root_lock {
 
     #[tokio::test(start_paused = true)]
     async fn passes_on_from_a_frozen_client_that_left_all_queues_full() {
-        let root = tempfile::tempdir().unwrap();
+        let root = data_root();
         let mut frozen = Client::connect(&root).await;
         assert_eq!(frozen.open_root().await, Reply::RootOpened);
         // The client takes no replies, so its requests fill every queue on the way.
@@ -160,7 +185,7 @@ mod root_lock {
 
     #[tokio::test(start_paused = true)]
     async fn tells_the_client_why_it_cannot_be_taken() {
-        let root = tempfile::tempdir().unwrap();
+        let root = data_root();
         std::fs::write(root.path().join(".yonder"), "a file").unwrap();
         let mut client = Client::connect(&root).await;
         let Reply::Failed(failure) = client.open_root().await else {
@@ -173,7 +198,7 @@ mod root_lock {
 
     #[tokio::test(start_paused = true)]
     async fn stays_with_a_client_that_is_alive() {
-        let root = tempfile::tempdir().unwrap();
+        let root = data_root();
         let mut holder = Client::connect(&root).await;
         assert_eq!(holder.open_root().await, Reply::RootOpened);
 
@@ -194,7 +219,7 @@ mod root_lock {
 
     #[tokio::test(start_paused = true)]
     async fn does_not_stop_the_pings_of_a_client_that_waits_for_it() {
-        let root = tempfile::tempdir().unwrap();
+        let root = data_root();
         let mut holder = Client::connect(&root).await;
         assert_eq!(holder.open_root().await, Reply::RootOpened);
 
@@ -204,5 +229,96 @@ mod root_lock {
         waiting.link.round_trip.mark_unchanged();
         waiting.link.round_trip.changed().await.unwrap();
         assert!(waiting.link.incoming.is_empty());
+    }
+}
+
+mod syncs {
+    use super::*;
+    use crate::protocol::message::{RecordState, ServerSync, SyncKey};
+
+    fn key(name: &str) -> SyncKey {
+        SyncKey {
+            name: name.to_owned().try_into().unwrap(),
+            id: Id::random(),
+        }
+    }
+
+    #[tokio::test]
+    async fn exist_from_creation_to_deletion() {
+        let root = data_root();
+        let mut client = Client::connect(&root).await;
+        client.open_root().await;
+        let key = key("my-project");
+        let create = Request::CreateSync(key.clone());
+        assert_eq!(client.request(create).await, Reply::SyncCreated);
+        assert!(root.path().join("my-project").is_dir());
+
+        let created = ServerSync {
+            key: key.clone(),
+            state: RecordState::Created,
+        };
+        let list = client.request(Request::ListSyncs).await;
+        assert_eq!(list, Reply::Syncs(vec![created]));
+
+        let delete = Request::DeleteSync(key);
+        let deleted = |had_directory| Reply::SyncDeleted { had_directory };
+        assert_eq!(client.request(delete.clone()).await, deleted(true));
+        assert!(!root.path().join("my-project").exists());
+        let list = client.request(Request::ListSyncs).await;
+        assert_eq!(list, Reply::Syncs(Vec::new()));
+        assert_eq!(client.request(delete).await, deleted(false));
+    }
+
+    #[tokio::test]
+    async fn can_be_created_at_the_same_time_in_a_new_data_root() {
+        let root = data_root();
+        let mut client = Client::connect(&root).await;
+        client.open_root().await;
+        for number in 0..10 {
+            let key = key(&format!("sync-{number}"));
+            client.send(Request::CreateSync(key)).await;
+        }
+        for _ in 0..10 {
+            assert_eq!(client.receive().await, Reply::SyncCreated);
+        }
+    }
+
+    #[tokio::test]
+    async fn need_an_open_data_root() {
+        let root = data_root();
+        let mut client = Client::connect(&root).await;
+        let reply = client.request(Request::CreateSync(key("my-project"))).await;
+        assert!(matches!(reply, Reply::Failed(_)), "{reply:?}");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn belong_to_the_client_that_created_the_first_one() {
+        let root = data_root();
+        let mut first = Client::connect(&root).await;
+        first.open_root().await;
+        first.request(Request::CreateSync(key("first"))).await;
+        drop(first.link);
+        first.served.await.unwrap().unwrap();
+
+        let mut other = Client::connect(&root).await;
+        assert_eq!(other.open_root().await, Reply::RootOfOtherClient);
+        let error = other.served.await.unwrap().unwrap_err();
+        assert!(matches!(error, ServeError::OtherClient), "{error}");
+
+        let mut again = Client::connect_as(&root, first.client).await;
+        assert_eq!(again.open_root().await, Reply::RootOpened);
+    }
+
+    #[tokio::test]
+    async fn leave_an_unused_data_root_to_every_client() {
+        let root = data_root();
+        for _ in 0..2 {
+            let mut client = Client::connect(&root).await;
+            assert_eq!(client.open_root().await, Reply::RootOpened);
+            client.request(Request::ListSyncs).await;
+            drop(client.link);
+            client.served.await.unwrap().unwrap();
+        }
     }
 }

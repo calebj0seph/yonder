@@ -3,10 +3,11 @@
 use clap::{Args, Subcommand};
 use serde_json::json;
 
-use super::{Output, error::CliError};
+use super::Output;
 use crate::{
     BUILD,
     daemon::{self, AnyDaemon, Ending, directory::StateDirectory},
+    error::CliError,
 };
 
 pub const DAEMON_HELP: &str = "\

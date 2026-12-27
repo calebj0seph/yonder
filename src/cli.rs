@@ -9,14 +9,15 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use tokio::runtime;
 
-use crate::transport::remote::DataRoot;
+use crate::{error::CliError, transport::remote::DataRoot};
 use daemon::{DAEMON_HELP, DaemonCommand};
-use error::CliError;
 use server::ServerCommand;
+use sync::{PathArguments, SyncCommand};
 
 mod daemon;
-mod error;
 mod server;
+mod sync;
+mod table;
 
 /// The version of the JSON output. Raise it when a field changes its meaning or goes away.
 const SCHEMA: u32 = 1;
@@ -25,15 +26,17 @@ const HELP_AFTER: &str = "\
 Examples:
   yonder server add devbox user@devbox.example.com
   yonder server check devbox
-  yonder server list --json
-  yonder daemon status
+  yonder sync create ./my-project --server devbox
+  yonder sync list --json
+  yonder path my-project
 
 Exit codes:
   0  Success
   1  Unexpected error
-  2  Wrong arguments, or a configuration file that is not valid
-  3  No server with that name
+  2  Wrong arguments, a name or a directory that is taken, or a configuration file that is not valid
+  3  No server or sync with that name
   4  The server is not available
+  6  The sync is blocked, for example because its directory on this machine is missing
   7  The daemon cannot be used, or is from another build
 
 Errors go to standard error. With --json, standard output also gets
@@ -89,6 +92,14 @@ enum Command {
     /// Add, check, list and remove servers
     #[command(subcommand, after_help = CONFIGURATION_HELP)]
     Server(ServerCommand),
+    /// Create, list, stop, start and delete syncs
+    ///
+    /// A sync joins a directory on this machine to a directory on one or more servers. This version
+    /// manages syncs and does not copy files yet.
+    #[command(subcommand)]
+    Sync(SyncCommand),
+    /// Print a sync's directory on a server
+    Path(PathArguments),
     /// Manage the background process that keeps running between commands
     #[command(subcommand, after_help = DAEMON_HELP)]
     Daemon(DaemonCommand),
@@ -154,6 +165,8 @@ pub fn run() -> ExitCode {
     };
     let result = match cli.command {
         Command::Server(command) => block_on(server::execute(command, cli.json)).map(Some),
+        Command::Sync(command) => block_on(sync::execute(command)).map(Some),
+        Command::Path(arguments) => block_on(sync::path(arguments)).map(Some),
         Command::Daemon(command) => block_on(daemon::execute(command)).map(Some),
         Command::Serve(arguments) => serve(&arguments).map(|()| None),
     };
@@ -204,7 +217,7 @@ fn report(error: &CliError, is_json: bool) -> ExitCode {
         let _ = writeln!(io::stderr(), "\nhint: {hint}");
     }
     if is_json {
-        let _ = print_json(json!({ "error": error }));
+        let _ = print_json(json!({ "error": error.json() }));
     }
     ExitCode::from(error.exit_code)
 }
@@ -216,7 +229,7 @@ fn report_usage(error: &clap::Error) -> ExitCode {
     if error.use_stderr() && std::env::args_os().any(|argument| argument == "--json") {
         let text = error.to_string();
         let message = text.trim_start_matches("error: ").trim_end().to_owned();
-        let _ = print_json(json!({ "error": CliError::usage(message) }));
+        let _ = print_json(json!({ "error": CliError::usage(message).json() }));
     }
     error
         .exit_code()

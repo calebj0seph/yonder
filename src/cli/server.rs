@@ -9,10 +9,14 @@ use std::{
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-use super::{Output, error::CliError, parse};
+use super::{Output, parse, table::table};
 use crate::{
     config::{self, Config, Server, ServerName},
+    daemon::{self, directory::StateDirectory},
+    error::{CliError, MISSING_SERVER_ADVICE},
+    ipc::sync::SyncRequest,
     protocol::hello::{ClientDetails, PROTOCOL_VERSION, Role, ServerDetails, SessionId},
+    sync::name::SyncName,
     transport::{
         self,
         destination::Destination,
@@ -95,7 +99,8 @@ pub enum ServerCommand {
     List,
     /// Remove a server from the configuration
     ///
-    /// Nothing changes on the server itself.
+    /// Nothing changes on the server itself. If the daemon runs, the command warns about syncs that still
+    /// use the server. In JSON, "syncs" has their names, or null without a daemon.
     #[command(after_help = REMOVE_EXAMPLES)]
     Remove(NameArgument),
 }
@@ -158,6 +163,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
             }
             .map_err(|error| CliError::connect(&error, &server.destination))?;
             config::add_server(&path, &name, &server)?;
+            server_changed(&name).await;
             Ok(Output {
                 text: format!("Added {name}\n{}", check.text(&server)),
                 json: check.json(&name, &server),
@@ -168,6 +174,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
             let check = check(&config, server)
                 .await
                 .map_err(|error| CliError::connect(&error, &server.destination))?;
+            server_changed(&name).await;
             Ok(Output {
                 text: format!("{name} answered\n{}", check.text(server)),
                 json: check.json(&name, server),
@@ -176,9 +183,20 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
         ServerCommand::List => Ok(list(&config)),
         ServerCommand::Remove(NameArgument { name }) => {
             config::remove_server(&path, &name)?;
+            let syncs = server_changed(&name).await;
+            let mut text = format!("Removed {name}. Nothing changed on the server itself.");
+            if let Some(syncs) = &syncs
+                && !syncs.is_empty()
+            {
+                let names: Vec<_> = syncs.iter().map(SyncName::as_str).collect();
+                text += &format!(
+                    "\n\nwarning: these syncs still use {name}: {}\n{MISSING_SERVER_ADVICE}",
+                    names.join(", ")
+                );
+            }
             Ok(Output {
-                text: format!("Removed {name}. Nothing changed on the server itself."),
-                json: json!({ "removed": name }),
+                text,
+                json: json!({ "removed": name, "syncs": syncs }),
             })
         }
     }
@@ -246,6 +264,19 @@ fn milliseconds(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 10_000.0).round() / 10.0
 }
 
+/// Tells the daemon that a server answers or was removed, and returns the syncs that use the server.
+/// The daemon does not repeat a refused login by itself, and keeps the data root of a server locked
+/// while it is connected. The command has succeeded even if this returns `None`, for example because
+/// no daemon runs.
+async fn server_changed(name: &ServerName) -> Option<Vec<SyncName>> {
+    let daemon = daemon::connect(&StateDirectory::prepare().ok()?)
+        .await
+        .ok()??;
+    let server = name.clone();
+    let mut daemon = daemon.require_our_build().ok()?;
+    daemon.ask(SyncRequest::ServerChanged { server }).await.ok()
+}
+
 /// Lets `ssh` ask the user to approve the host key. `ssh` asks on the terminal, whatever its
 /// standard streams are. The next check reports the result, because `ssh` ends with a failed
 /// login even after the user approves.
@@ -282,26 +313,13 @@ fn list_text(config: &Config) -> String {
         .iter()
         .map(|(name, server)| {
             [
-                name.as_str(),
-                server.destination.as_str(),
-                server.root.as_str(),
+                name.to_string(),
+                server.destination.to_string(),
+                server.root.as_str().to_owned(),
             ]
         })
         .collect();
-    let header = ["NAME", "DESTINATION", "DATA ROOT"];
-    let width = |column: usize| {
-        let cells = rows.iter().chain([&header]).map(|row| row[column].len());
-        cells.max().unwrap_or(0)
-    };
-    let (name_width, destination_width) = (width(0), width(1));
-    [header]
-        .iter()
-        .chain(&rows)
-        .map(|[name, destination, root]| {
-            format!("{name:name_width$}  {destination:destination_width$}  {root}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    table(["NAME", "DESTINATION", "DATA ROOT"], &rows)
 }
 
 fn server_json(name: &ServerName, server: &Server) -> Value {

@@ -4,8 +4,13 @@ use std::{io, time::Duration};
 
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use serde::de::DeserializeOwned;
+
 use super::{DaemonError, directory::StateDirectory, launch};
-use crate::ipc::{ClientStream, Connection, Endpoint, Request, Status};
+use crate::{
+    error::CliError,
+    ipc::{ClientStream, Connection, Endpoint, Request, Status, sync::SyncRequest},
+};
 
 #[cfg(test)]
 mod tests;
@@ -123,5 +128,18 @@ impl Daemon {
         let reply = timeout(TIME_LIMIT, reply).await;
         let reply = reply.map_err(|_| DaemonError::NotAnswering)?;
         reply.ok().flatten().ok_or(DaemonError::Stopped)
+    }
+
+    /// Returns the answer to a request about syncs. The wait has no time limit, because deleting many
+    /// files can take long. It ends when the daemon does.
+    pub async fn ask<T: DeserializeOwned>(&mut self, request: SyncRequest) -> Result<T, CliError> {
+        let reply = async {
+            self.0.send(&Request::Sync(request)).await?;
+            self.0.receive::<Result<T, CliError>>().await
+        };
+        match reply.await {
+            Ok(Some(result)) => result,
+            _ => Err(DaemonError::Stopped.into()),
+        }
     }
 }

@@ -35,9 +35,18 @@ pub struct SshProcess {
 }
 
 impl SshProcess {
+    /// Starts `ssh` so that nothing can ask the user a question.
+    ///
+    /// `BatchMode` does not reach the second `ssh` that a `ProxyJump` starts. These variables do. They
+    /// send its questions to a program that cannot run, which counts as a refusal, and not to a
+    /// terminal or a window.
     pub async fn start(ssh: &SshCommand, pipes: Pipes) -> io::Result<Self> {
         let mut command = Command::new(&ssh.program);
-        command.args(&ssh.arguments).kill_on_drop(true);
+        command
+            .args(&ssh.arguments)
+            .env("SSH_ASKPASS", "/dev/null")
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .kill_on_drop(true);
         match pipes {
             Pipes::Ordinary => Self::start_ordinary(command),
             #[cfg(windows)]

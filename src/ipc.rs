@@ -32,6 +32,7 @@ mod platform;
 #[cfg(windows)]
 #[path = "ipc/windows.rs"]
 mod platform;
+pub mod sync;
 #[cfg(test)]
 mod tests;
 
@@ -62,6 +63,7 @@ pub enum Request {
     Status,
     /// Ends the daemon. The connection closes when the next daemon can start.
     Stop,
+    Sync(sync::SyncRequest),
 }
 
 /// What the daemon says about itself.
@@ -151,7 +153,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 }
 
-fn random_hex() -> io::Result<String> {
+pub fn random_hex() -> io::Result<String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes)?;
     Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))

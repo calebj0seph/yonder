@@ -21,6 +21,9 @@ clean_up() {
 }
 trap clean_up EXIT
 
+# Lets the tests mount something in a sync's directory.
+can_mount=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined)
+
 # Starts a container, and waits until its SSH server answers.
 start() { # <distribution> <container> [option...]
   docker run -d --name "yonder-ssh-$2-$$" -p 127.0.0.1::22 "${@:3}" "yonder-ssh-test-$1" &&
@@ -40,7 +43,7 @@ run_tests() { # <container> <test argument>...
 }
 
 start_ubuntu() {
-  build ubuntu ubuntu:26.04 && start ubuntu ubuntu &&
+  build ubuntu ubuntu:26.04 && start ubuntu ubuntu "${can_mount[@]}" &&
     start ubuntu no-landlock --security-opt seccomp=tests/ssh/without-landlock.json
 }
 
@@ -53,7 +56,7 @@ test_without_landlock() {
 }
 
 test_on_fedora() {
-  build fedora fedora:45 && start fedora fedora && run_tests fedora --skip without_landlock
+  build fedora fedora:45 && start fedora fedora "${can_mount[@]}" && run_tests fedora --skip without_landlock
 }
 
 test_on_windows() {

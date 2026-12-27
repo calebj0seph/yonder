@@ -1,0 +1,264 @@
+//! The record of each sync, and the directory that belongs to it.
+//!
+//! A record is written before its directory is created and removed after its directory is deleted.
+//! An interruption therefore never leaves a directory that Yonder created and does not know.
+
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, Metadata},
+};
+use serde::{Deserialize, Serialize};
+
+use super::tree;
+use crate::{
+    protocol::message::{CreationRefusal, RecordState, ServerSync, SyncKey},
+    sync::{id::Id, name::SyncName},
+};
+
+#[cfg(test)]
+mod tests;
+
+/// The file in `.yonder` that names the client to which the data root belongs.
+const CLIENT_FILE: &str = "client";
+
+/// The content of `.yonder/syncs/<name>.json`.
+#[derive(Serialize, Deserialize)]
+struct Record {
+    id: Id,
+    state: RecordState,
+}
+
+/// The records and directories in a data root. The caller holds the lock on the data root.
+pub struct Records {
+    path: PathBuf,
+    root: Dir,
+    /// `<data root>/.yonder`.
+    private: Dir,
+    /// Held while a sync makes the data root belong to the client, which several can do at once.
+    claiming: Mutex<()>,
+    /// `<data root>/.yonder/syncs`.
+    syncs: Dir,
+}
+
+impl Records {
+    /// Opens the data root, in which `.yonder` exists.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let root = Dir::open_ambient_dir(path, ambient_authority())?;
+        let private = root.open_dir(".yonder")?;
+        private.create_dir_all("syncs")?;
+        Ok(Self {
+            path: path.to_owned(),
+            syncs: private.open_dir("syncs")?,
+            private,
+            claiming: Mutex::default(),
+            root,
+        })
+    }
+
+    /// Whether the paths still lead to the directories that we opened. We would otherwise work in
+    /// directories that nobody can see.
+    #[cfg(unix)]
+    pub fn is_in_place(&self) -> bool {
+        use std::{fs, os::unix::fs::MetadataExt};
+
+        use cap_std::fs::MetadataExt as _;
+
+        let places = [
+            (self.path.clone(), &self.root),
+            (self.path.join(".yonder"), &self.private),
+            (self.path.join(".yonder/syncs"), &self.syncs),
+        ];
+        places.iter().all(|(path, opened)| {
+            fs::metadata(path).is_ok_and(|now| {
+                let opened = opened.dir_metadata();
+                opened.is_ok_and(|opened| (opened.dev(), opened.ino()) == (now.dev(), now.ino()))
+            })
+        })
+    }
+
+    /// Windows, where only tests use this, lets nobody replace a directory that we have open.
+    #[cfg(not(unix))]
+    pub fn is_in_place(&self) -> bool {
+        self.path.is_dir()
+    }
+
+    /// Returns the client that created the first sync, or `None` when there has not been one.
+    pub fn client(&self) -> io::Result<Option<Id>> {
+        let advice = "Delete that file, and run `yonder sync create` again for a sync that is here, \
+                      so that no other client can take the data root";
+        read(&self.private, CLIENT_FILE, advice)
+    }
+
+    pub fn list(&self) -> io::Result<Vec<ServerSync>> {
+        let mut syncs = Vec::new();
+        for entry in self.syncs.entries()? {
+            let file = entry?.file_name();
+            // An interrupted write leaves a file with another extension.
+            let Some(name) = file.to_str().and_then(|file| file.strip_suffix(".json")) else {
+                continue;
+            };
+            let name = SyncName::try_from(name.to_owned()).map_err(io::Error::other)?;
+            // The deletion of another sync can finish while we read the list.
+            if let Some(Record { id, mut state }) = self.read(&name)? {
+                // Someone deleted the directory. The client can create it again.
+                if state == RecordState::Created
+                    && !self
+                        .existing(&name)?
+                        .is_some_and(|existing| existing.is_dir())
+                {
+                    state = RecordState::Creating;
+                }
+                let key = SyncKey { name, id };
+                syncs.push(ServerSync { key, state });
+            }
+        }
+        Ok(syncs)
+    }
+
+    /// Creates a sync, or finishes an attempt that was interrupted. The data root then belongs to
+    /// `client`.
+    pub fn create(&self, client: &Id, key: &SyncKey) -> io::Result<Result<(), CreationRefusal>> {
+        let name = &key.name;
+        let record = self.read(name)?;
+        let existing = self.existing(name)?;
+        match &record {
+            Some(record) if record.id != key.id => return Ok(Err(CreationRefusal::NameTaken)),
+            Some(Record { state, .. }) => match state {
+                RecordState::Deleting => return Ok(Err(CreationRefusal::BeingDeleted)),
+                // Someone else can have deleted the directory, or put something in its place.
+                RecordState::Created => {
+                    self.claim(client)?;
+                    return match &existing {
+                        None => self.root.create_dir(name).map(Ok),
+                        Some(existing) if existing.is_dir() => Ok(Ok(())),
+                        Some(_) => Ok(Err(CreationRefusal::DirectoryExists)),
+                    };
+                }
+                RecordState::Creating => {}
+            },
+            None => {}
+        }
+
+        // An interrupted attempt put nothing into the directory.
+        if let Some(metadata) = &existing
+            && !(record.is_some()
+                && metadata.is_dir()
+                && self.root.read_dir(name)?.next().is_none())
+        {
+            if record.is_some() {
+                self.remove(name)?;
+            }
+            return Ok(Err(CreationRefusal::DirectoryExists));
+        }
+
+        self.claim(client)?;
+        self.write(key, RecordState::Creating)?;
+        if existing.is_none() {
+            self.root.create_dir(name)?;
+        }
+        flush_directory(&self.root)?;
+        self.write(key, RecordState::Created)?;
+        Ok(Ok(()))
+    }
+
+    /// Deletes a sync, or finishes an attempt that was interrupted. Returns whether this deleted its
+    /// directory.
+    pub fn delete(&self, key: &SyncKey) -> io::Result<bool> {
+        match self.read(&key.name)? {
+            Some(record) if record.id == key.id => {}
+            _ => return Ok(false),
+        }
+        self.write(key, RecordState::Deleting)?;
+        let had_directory = tree::remove(&self.root, key.name.as_ref())?;
+        // Without its record, a directory that came back after a power cut would look like someone
+        // else's.
+        flush_directory(&self.root)?;
+        self.remove(&key.name)?;
+        Ok(had_directory)
+    }
+
+    /// Makes the data root belong to the client, unless it does already.
+    fn claim(&self, client: &Id) -> io::Result<()> {
+        let _claiming = self.claiming.lock().unwrap();
+        if self.client()?.is_none() {
+            write(&self.private, CLIENT_FILE, client)?;
+        }
+        Ok(())
+    }
+
+    /// Returns what has the name of a sync in the data root, without following a link.
+    fn existing(&self, name: &SyncName) -> io::Result<Option<Metadata>> {
+        match self.root.symlink_metadata(name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            metadata => metadata.map(Some),
+        }
+    }
+
+    fn read(&self, name: &SyncName) -> io::Result<Option<Record>> {
+        let advice = format!(
+            "Look at the directory `{name}` next to `.yonder`, and move or delete it by hand. Then \
+             delete that file. Without it, Yonder does not touch the directory"
+        );
+        read(
+            &self.private,
+            &format!("syncs/{}", file_name(name)),
+            &advice,
+        )
+    }
+
+    fn write(&self, key: &SyncKey, state: RecordState) -> io::Result<()> {
+        let id = key.id.clone();
+        write(&self.syncs, &file_name(&key.name), &Record { id, state })
+    }
+
+    fn remove(&self, name: &SyncName) -> io::Result<()> {
+        self.syncs.remove_file(file_name(name))?;
+        flush_directory(&self.syncs)
+    }
+}
+
+fn file_name(name: &SyncName) -> String {
+    format!("{name}.json")
+}
+
+/// Reads a file in `.yonder`. `advice` says what to do on the server when the file is damaged.
+fn read<T: for<'a> Deserialize<'a>>(
+    private: &Dir,
+    file: &str,
+    advice: &str,
+) -> io::Result<Option<T>> {
+    let bytes = match private.read(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        bytes => bytes?,
+    };
+    serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+        let message =
+            format!("the file `.yonder/{file}` in the data root is damaged ({error}). {advice}");
+        io::Error::other(message)
+    })
+}
+
+/// Replaces a file in one step, and returns when the change would survive a power cut.
+fn write(directory: &Dir, file: &str, value: &impl Serialize) -> io::Result<()> {
+    let new = format!("{file}.new");
+    let mut content = directory.create(&new)?;
+    content.write_all(&serde_json::to_vec(value)?)?;
+    content.sync_all()?;
+    drop(content);
+    directory.rename(&new, directory, file)?;
+    flush_directory(directory)
+}
+
+/// Writes the names in a directory to the disk. Windows, where only tests use this, cannot do it.
+fn flush_directory(directory: &Dir) -> io::Result<()> {
+    if cfg!(unix) {
+        directory.open(".")?.sync_all()?;
+    }
+    Ok(())
+}

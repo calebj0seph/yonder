@@ -92,9 +92,11 @@ impl Client {
         fs::write(self.ssh_config(), config).unwrap();
     }
 
-    fn environment(&self) -> [(&str, PathBuf); 4] {
+    fn environment(&self) -> [(&str, PathBuf); 6] {
         [
             ("APPDATA", self.directory.path().to_owned()),
+            ("LOCALAPPDATA", self.directory.path().join("state")),
+            ("XDG_STATE_HOME", self.directory.path().join("state")),
             ("XDG_CONFIG_HOME", self.directory.path().to_owned()),
             ("YONDER_TEST_SSH_CONFIG", self.ssh_config()),
             ("YONDER_TEST_CONNECTIONS", self.connections()),
@@ -180,6 +182,26 @@ impl Client {
     fn connection_count(&self) -> usize {
         let connections = fs::read_to_string(self.connections()).unwrap();
         connections.lines().count()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if self
+            .directory
+            .path()
+            .join("state/yonder/daemon.json")
+            .exists()
+        {
+            self.run(&["daemon", "stop"]);
+            // On Windows, an `ssh` that is ending can keep the daemon's directory open for a moment.
+            for _ in 0..200 {
+                if fs::remove_dir_all(self.directory.path()).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }
 
@@ -403,6 +425,9 @@ mod daemon {
     }
 }
 
+#[path = "ssh/sync.rs"]
+mod sync;
+
 /// Tests of clients that use the library itself, because no command keeps a connection open.
 mod connection {
     use tokio::time::{Instant, timeout};
@@ -413,6 +438,7 @@ mod connection {
             hello::{ClientDetails, Role, SessionId, greet_server},
             message::{Message, Reply, Request},
         },
+        sync::id::Id,
         transport::{
             self, Connection,
             process::{Pipes, SshProcess},
@@ -437,7 +463,9 @@ mod connection {
         assert!(connection.server.is_sandboxed);
         let request = Frame {
             request_id: 1,
-            message: Request::OpenRoot,
+            message: Request::OpenRoot {
+                client: Id::random(),
+            },
         };
         connection.link.outgoing.send(request).await.unwrap();
         connection

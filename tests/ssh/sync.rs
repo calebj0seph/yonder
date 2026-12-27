@@ -1,0 +1,265 @@
+//! Tests of the `yonder sync` commands, with a daemon and a server.
+
+use std::{env::consts::OS, time::Instant};
+
+use super::*;
+
+impl Client {
+    /// Returns a client that knows a server called `devbox`, and has a directory `my-project`. The
+    /// data root is `~/<name>-<OS>`, because clients on two systems use the same server at once.
+    fn with_data_root(name: &str) -> Self {
+        Self::with_remote_command(name, "yonder")
+    }
+
+    fn with_remote_command(name: &str, command: &str) -> Self {
+        let client = Self::new();
+        let root = format!("~/{name}-{OS}");
+        let options = ["--root", &root, "--remote-command", command];
+        let (exit_code, document) = client.add("tester@devbox", &options);
+        assert_eq!(exit_code, 0, "{document:#}");
+        fs::create_dir(client.directory.path().join("my-project")).unwrap();
+        client
+    }
+
+    fn json(&self, arguments: &[&str]) -> (i32, Value) {
+        let mut command = self.command(arguments);
+        let output = command.arg("--json").current_dir(self.directory.path());
+        let output = output.output().unwrap();
+        let document = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error} in {output:?}"));
+        (output.status.code().unwrap(), document)
+    }
+
+    #[track_caller]
+    fn succeed(&self, arguments: &[&str]) -> Value {
+        let (exit_code, document) = self.json(arguments);
+        assert_eq!(exit_code, 0, "{document:#}");
+        document
+    }
+
+    fn create(&self) -> (i32, Value) {
+        self.json(&["sync", "create", "my-project", "--server", "devbox"])
+    }
+
+    /// Returns the state of the only sync.
+    #[track_caller]
+    fn state(&self) -> Value {
+        self.succeed(&["sync", "list"])["syncs"][0]["servers"][0]["state"].clone()
+    }
+
+    /// Runs a script on the server as `tester`, outside Yonder.
+    fn on_server(&self, script: &str) -> String {
+        let ssh = self.ssh(script);
+        let output = Command::new(ssh.program).args(ssh.arguments).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+}
+
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn go_from_creation_to_deletion_over_one_connection() {
+    let client = Client::with_data_root("syncs");
+    let (exit_code, document) = client.create();
+    assert_eq!(exit_code, 0, "{document:#}");
+    let path = client.succeed(&["path", "my-project"])["path"].clone();
+    assert_eq!(path, format!("/home/tester/syncs-{OS}/my-project"));
+    assert_eq!(client.state(), "connected");
+    client.succeed(&["sync", "stop", "my-project"]);
+    assert_eq!(client.state(), "stopped");
+    client.succeed(&["sync", "start", "my-project"]);
+
+    // A build can leave all of this in the directory.
+    client.on_server(&format!(
+        "mkdir ~/outside-{OS} && echo content > ~/outside-{OS}/file && \
+         cd ~/syncs-{OS}/my-project && mkdir -p cache/module/nested && \
+         touch cache/module/nested/file && \
+         ln -s ~/outside-{OS} link && ln -s ~/outside-{OS} cache/module/link && \
+         chmod 500 ~/outside-{OS} cache/module/nested cache/module cache",
+    ));
+    let delete = ["sync", "delete", "my-project"];
+    let (exit_code, document) = client.json(&delete);
+    assert_eq!(document["error"]["code"], "confirmation-required");
+    assert_eq!(exit_code, 2);
+    client.succeed(&[&delete[..], &["--yes"]].concat());
+    let left = client.on_server(&format!(
+        "ls ~/syncs-{OS}; cat ~/outside-{OS}/file; stat -c %a ~/outside-{OS}"
+    ));
+    assert_eq!(left, "content\n500\n");
+    assert_eq!(
+        client.succeed(&["sync", "list"])["syncs"],
+        serde_json::json!([])
+    );
+
+    // The first connection was the check in `yonder server add`.
+    assert_eq!(client.connection_count(), 2);
+}
+
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn belong_to_the_client_that_created_them() {
+    let first = Client::with_data_root("owned");
+    assert_eq!(first.create().0, 0);
+    let removed = first.succeed(&["server", "remove", "devbox"]);
+    assert_eq!(removed["syncs"], serde_json::json!(["my-project"]));
+    let other = Client::with_data_root("owned");
+    let (exit_code, document) = other.create();
+    let code = &document["error"]["code"];
+    assert_eq!(code, "server-root-of-other-client", "{document:#}");
+    assert_eq!(exit_code, 4);
+}
+
+/// The `ssh` that connects to the jump host does not get our options, and would ask about the key
+/// until the time limit.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn never_ask_about_the_key_of_a_jump_host() {
+    let client = Client::with_data_root("jump").with_settings(
+        "LogLevel INFO\n\
+         Match originalhost devbox\nProxyJump tester@jump\n\
+         Match originalhost jump\nHostKeyAlias unknown\nMatch all\n"
+            .to_owned(),
+    );
+    let started = Instant::now();
+    let document = client.succeed(&["sync", "list"]);
+    let message = document["unavailable_servers"][0]["message"].to_string();
+    assert!(
+        message.contains("Host key verification failed"),
+        "{message}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10), "{message}");
+}
+
+/// Without the check, the daemon would wait 15 seconds after the failure.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn work_again_after_a_check_that_reaches_the_server() {
+    let is_available = |client: &Client| {
+        let document = client.succeed(&["sync", "list"]);
+        document["unavailable_servers"] == serde_json::json!([])
+    };
+    let client = Client::with_data_root("again").with_known_hosts("");
+    assert!(!is_available(&client));
+    fs::copy(keys().join("known_hosts"), &client.known_hosts).unwrap();
+    assert!(!is_available(&client));
+    client.succeed(&["server", "check", "devbox"]);
+    assert!(is_available(&client));
+}
+
+/// The server waits 20 seconds for the lock on the data root, and then gives up.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn leave_the_data_root_when_the_user_removes_the_server() {
+    let first = Client::with_data_root("removed");
+    first.succeed(&["sync", "list"]);
+    first.succeed(&["server", "remove", "devbox"]);
+    let next = Client::with_data_root("removed");
+    let document = next.succeed(&["sync", "list"]);
+    assert_eq!(document["unavailable_servers"], serde_json::json!([]));
+}
+
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn can_be_created_again_after_the_data_root_was_deleted() {
+    let client = Client::with_data_root("deleted");
+    assert_eq!(client.create().0, 0);
+    client.on_server(&format!("rm -r ~/deleted-{OS}"));
+    let (exit_code, document) = client.create();
+    assert_eq!(exit_code, 0, "{document:#}");
+    client.on_server(&format!("test -d ~/deleted-{OS}/my-project"));
+}
+
+/// A container that runs as `root` can leave such files. The message names their directory, because it
+/// is what the user cannot change.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn say_what_to_delete_by_hand_when_it_belongs_to_another_user() {
+    for (name, command) in [
+        ("foreign", "yonder"),
+        ("bare-foreign", "yonder-without-sandbox"),
+    ] {
+        let client = Client::with_remote_command(name, command);
+        assert_eq!(client.create().0, 0);
+        let foreign = format!("/home/tester/{name}-{OS}/my-project/cache/foreign");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(format!("{foreign}/file"), "").unwrap();
+
+        let delete = ["sync", "delete", "my-project", "--yes"];
+        let (_, document) = client.json(&delete);
+        let message = document["error"]["message"].to_string();
+        assert!(message.contains("`my-project/cache/foreign`"), "{message}");
+        assert!(message.contains("by hand"), "{message}");
+        fs::remove_dir_all(&foreign).unwrap();
+        fs::remove_dir_all(Path::new(&foreign).parent().unwrap()).unwrap();
+        client.succeed(&delete);
+    }
+}
+
+/// Tests of mounts in a sync's directory. Only `root` can mount, which the tests are in a container.
+#[cfg(unix)]
+mod mounts {
+    use super::*;
+
+    fn succeed(program: &str, arguments: &[&str]) {
+        let output = Command::new(program).args(arguments).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Checks that a deletion stops before it changes anything, and works after the unmount.
+    /// `options` leads to what is mounted.
+    #[track_caller]
+    fn expect_untouched(client: &Client, home: &str, options: &[&str], place: &str, kept: &str) {
+        assert_eq!(client.create().0, 0);
+        client.on_server(&format!(
+            "cd {home}/my-project && mkdir -p a z/directory && touch a/file z/file"
+        ));
+        let mount_point = format!("{home}/my-project{place}");
+        succeed("mount", &[options, &[&*mount_point]].concat());
+        succeed("touch", &[kept]);
+
+        let delete = ["sync", "delete", "my-project", "--yes"];
+        let (_, document) = client.json(&delete);
+        let is_kept = Path::new(kept).exists();
+        let is_unchanged = place.is_empty() || Path::new(home).join("my-project/a/file").exists();
+        succeed("umount", &[&mount_point]);
+        let message = document["error"]["message"].to_string();
+        assert!(is_kept, "the mounted files are gone: {message}");
+        let named = format!("`my-project{place}` is a mount point");
+        assert!(message.contains(&named), "{message}");
+        assert!(message.contains("Unmount it"), "{message}");
+        assert!(is_unchanged, "something was deleted: {message}");
+        client.succeed(&delete);
+    }
+
+    #[track_caller]
+    fn expect_untouched_mounts(name: &str, command: &str) {
+        let client = Client::with_remote_command(name, command);
+        let home = format!("/home/tester/{name}-{OS}");
+        let outside = format!("/home/tester/{name}-outside");
+        client.on_server(&format!("mkdir {outside} && touch {outside}/file"));
+        let file = format!("{outside}/file");
+
+        let mounted = format!("{home}/my-project/z/directory/file");
+        let tmpfs = ["-t", "tmpfs", "-o", "mode=0777", "tmpfs"];
+        expect_untouched(&client, &home, &tmpfs, "/z/directory", &mounted);
+        // A bind mount from the same file system has the same device number.
+        let bind = ["--bind", &outside];
+        expect_untouched(&client, &home, &bind, "/z/directory", &file);
+        expect_untouched(&client, &home, &bind, "", &file);
+        expect_untouched(&client, &home, &["--bind", &file], "/z/file", &file);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn are_never_entered_in_the_sandbox() {
+        expect_untouched_mounts("mounts", "yonder");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn are_never_entered_without_a_sandbox() {
+        expect_untouched_mounts("bare-mounts", "yonder-without-sandbox");
+    }
+}

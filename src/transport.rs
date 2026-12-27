@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tokio::{
     process::Child,
+    task::JoinHandle,
     time::{Instant, timeout, timeout_at},
 };
 use tokio_io_timeout::TimeoutReader;
@@ -42,7 +43,10 @@ pub struct Connection {
     /// The time that the first ping took.
     pub round_trip: Duration,
     pub link: Link<Request, Reply>,
-    _ssh: Child,
+    /// Ends with the connection, and then says why.
+    pub ended: JoinHandle<Result<(), LinkError>>,
+    /// The process that carries the connection. A test can join both sides without one.
+    pub ssh: Option<Child>,
 }
 
 /// Starts `ssh`, exchanges hellos with the server, checks that the server uses `root`, and waits
@@ -125,7 +129,8 @@ async fn attempt(
             server: greeting.details,
             round_trip,
             link,
-            _ssh: child,
+            ended: carried,
+            ssh: Some(child),
         }),
         Ok(None) => match carried.await {
             Ok(Err(LinkError::Frame(error @ FrameError::UnknownMessage { .. }))) => {

@@ -6,16 +6,20 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    thread,
+    time::Duration,
 };
 
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[path = "daemon/sync.rs"]
+mod sync;
 #[cfg(windows)]
 #[path = "daemon/windows.rs"]
 mod windows;
 
-/// A user with an own state directory.
+/// A user with an own state directory and configuration.
 struct User(TempDir);
 
 impl User {
@@ -30,7 +34,9 @@ impl User {
     fn command_of(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
         command
+            .env("APPDATA", self.0.path().join("config"))
             .env("LOCALAPPDATA", self.0.path())
+            .env("XDG_CONFIG_HOME", self.0.path().join("config"))
             .env("XDG_STATE_HOME", self.0.path());
         command
     }
@@ -61,6 +67,13 @@ impl Drop for User {
     fn drop(&mut self) {
         let output = self.command(&["stop"]).output();
         if output.is_ok_and(|output| output.status.success()) {
+            // On Windows, the process that is ending can keep its directory open for a moment.
+            for _ in 0..200 {
+                if fs::remove_dir_all(self.0.path()).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             return;
         }
         // The daemon is broken, so end the process that its log names.

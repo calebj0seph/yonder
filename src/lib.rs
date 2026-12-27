@@ -3,8 +3,10 @@
 pub mod cli;
 pub mod config;
 pub mod daemon;
+mod error;
 mod ipc;
 pub mod protocol;
+mod replace;
 #[cfg(has_server)]
 mod sandbox;
 pub mod server;

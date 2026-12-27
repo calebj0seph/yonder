@@ -1,8 +1,11 @@
 //! The server's end of a connection, which `yonder serve` runs.
 
-use std::path::Path;
+use std::{io, path::Path, sync::Arc};
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    task::{JoinSet, spawn_blocking},
+};
 use tokio_io_timeout::TimeoutReader;
 
 use crate::{
@@ -11,6 +14,7 @@ use crate::{
         hello::{HelloError, Refusal, ServerDetails, greet_client, refuse_client},
         message::{Failure, Reply, Request},
     },
+    sync::id::Id,
     transport::{
         CONNECT_TIME_LIMIT,
         link::{Link, LinkError, link},
@@ -19,12 +23,18 @@ use crate::{
 #[cfg(has_server)]
 use crate::{sandbox, transport::remote::DataRoot};
 use lock::{LockError, RootLock};
+use records::Records;
 
 mod lock;
+mod records;
 #[cfg(has_server)]
 mod root;
 #[cfg(test)]
 mod tests;
+mod tree;
+
+/// The number of requests that are in progress at once.
+const MAX_RUNNING: usize = 16;
 
 /// The reason that `yonder serve` stopped before the client closed the connection.
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +49,20 @@ pub enum ServeError {
     Link(#[from] LinkError),
     #[error(transparent)]
     Lock(#[from] LockError),
+    #[error("the data root belongs to another client")]
+    OtherClient,
+    #[error("the data root was deleted or replaced")]
+    RootReplaced,
+    #[error("could not use `.yonder` in the data root: {0}")]
+    Records(#[from] io::Error),
+}
+
+/// A data root that a client has opened. The lock is released when the last request has finished,
+/// even if the connection has ended before that.
+struct OpenRoot {
+    records: Records,
+    client: Id,
+    _lock: RootLock,
 }
 
 /// Prepares the data root, and confines the process to it unless `is_sandboxed` is false.
@@ -109,40 +133,109 @@ where
     answered
 }
 
-/// Answers a client's requests one at a time, and holds the lock on `root` once the client has asked
-/// for it.
+/// Answers a client's requests, several at once, because one that deletes many files takes long.
+///
+/// The client does not send a request about a sync while another one about it is in progress.
 async fn answer(mut link: Link<Reply, Request>, root: &Path) -> Result<(), ServeError> {
-    let mut lock = None;
-    while let Some(Frame {
-        request_id,
-        message,
-    }) = link.incoming.recv().await
-    {
-        let reply = |message| {
-            link.outgoing.send(Frame {
-                request_id,
-                message,
-            })
+    let mut opened = None;
+    let mut running = JoinSet::new();
+    loop {
+        let frame = tokio::select! {
+            frame = link.incoming.recv(), if running.len() < MAX_RUNNING => frame,
+            Some(finished) = running.join_next() => {
+                finished.expect("a request does not panic");
+                continue;
+            }
         };
+        let Some(Frame {
+            request_id,
+            message,
+        }) = frame
+        else {
+            return Ok(());
+        };
+        let outgoing = link.outgoing.clone();
         // Sending fails only when the connection has ended, which `serve` notices.
-        match message {
-            Request::OpenRoot => {
-                if lock.is_none() {
-                    match RootLock::take(root).await {
-                        Ok(taken) => lock = Some(taken),
-                        Err(error) => {
-                            let message = match error {
-                                LockError::Held { process_id } => Reply::RootLocked { process_id },
-                                LockError::Io { .. } => Reply::Failed(Failure(error.to_string())),
-                            };
-                            let _ = reply(message).await;
-                            return Err(error.into());
-                        }
-                    }
+        let reply = async move |message| {
+            let _ = outgoing
+                .send(Frame {
+                    request_id,
+                    message,
+                })
+                .await;
+        };
+        match (message, &opened) {
+            (Request::OpenRoot { client }, None) => match open_root(root, client).await {
+                Ok(root) => {
+                    opened = Some(Arc::new(root));
+                    reply(Reply::RootOpened).await;
                 }
-                let _ = reply(Reply::RootOpened).await;
+                Err(error) => {
+                    reply(match error {
+                        ServeError::Lock(LockError::Held { process_id }) => {
+                            Reply::RootLocked { process_id }
+                        }
+                        ServeError::OtherClient => Reply::RootOfOtherClient,
+                        _ => Reply::Failed(Failure(error.to_string())),
+                    })
+                    .await;
+                    return Err(error);
+                }
+            },
+            (request, Some(root)) => {
+                let current = Arc::clone(root);
+                let is_in_place = spawn_blocking(move || current.records.is_in_place()).await;
+                if !is_in_place.expect("the check does not panic") {
+                    reply(Reply::RootReplaced).await;
+                    return Err(ServeError::RootReplaced);
+                }
+                let root = Arc::clone(root);
+                running.spawn(async move {
+                    let answered = spawn_blocking(move || root.answer(&request)).await;
+                    reply(answered.expect("a request does not panic")).await;
+                });
+            }
+            (_, None) => {
+                let message = "the client has not opened the data root";
+                reply(Reply::Failed(Failure(message.to_owned()))).await;
             }
         }
     }
-    Ok(())
+}
+
+async fn open_root(root: &Path, client: Id) -> Result<OpenRoot, ServeError> {
+    let lock = RootLock::take(root).await?;
+    let records = Records::open(root)?;
+    if records.client()?.is_some_and(|owner| owner != client) {
+        return Err(ServeError::OtherClient);
+    }
+    Ok(OpenRoot {
+        records,
+        client,
+        _lock: lock,
+    })
+}
+
+impl OpenRoot {
+    fn answer(&self, request: &Request) -> Reply {
+        let failed = |action: String, error: io::Error| {
+            Reply::Failed(Failure(format!("could not {action}: {error}")))
+        };
+        match request {
+            Request::OpenRoot { .. } => Reply::RootOpened,
+            Request::ListSyncs => match self.records.list() {
+                Ok(syncs) => Reply::Syncs(syncs),
+                Err(error) => failed("list the syncs".to_owned(), error),
+            },
+            Request::CreateSync(key) => match self.records.create(&self.client, key) {
+                Ok(Ok(())) => Reply::SyncCreated,
+                Ok(Err(refusal)) => Reply::CreationRefused(refusal),
+                Err(error) => failed(format!("create `{}`", key.name), error),
+            },
+            Request::DeleteSync(key) => match self.records.delete(key) {
+                Ok(had_directory) => Reply::SyncDeleted { had_directory },
+                Err(error) => failed(format!("delete `{}`", key.name), error),
+            },
+        }
+    }
 }

@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     fs::{self, File},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -12,10 +12,13 @@ use etcetera::BaseStrategy;
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Table};
 
-use crate::transport::{
-    destination::Destination,
-    program::SshProgram,
-    remote::{DataRoot, RemoteCommand, SshCommand},
+use crate::{
+    replace::replace,
+    transport::{
+        destination::Destination,
+        program::SshProgram,
+        remote::{DataRoot, RemoteCommand, SshCommand},
+    },
 };
 
 #[cfg(test)]
@@ -201,51 +204,7 @@ fn edit(
                 source: source.into(),
             })?;
     change(&config, &mut document)?;
-    replace(path, &document.to_string()).map_err(|source| io_error(path, source))
-}
-
-/// Replaces the content of a file in one step, so that an interruption leaves either the old or
-/// the new content. A new file keeps the old one's permissions, and a symlink keeps its place.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
-    let target = match fs::canonicalize(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
-            path.to_owned()
-        }
-        target => target?,
-    };
-    let directory = target.parent().expect("a file has a parent directory");
-    let mut temporary =
-        tempfile::Builder::new().make_in(directory, |path| File::create_new(path))?;
-    if let Ok(metadata) = fs::metadata(&target) {
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())?;
-    }
-    temporary.write_all(text.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    move_over(&temporary.into_temp_path(), &target)
-}
-
-/// Moves a file to the place of another file, which may be open in another program.
-fn move_over(new: &Path, old: &Path) -> io::Result<()> {
-    // Unlike `rename`, `ReplaceFile` keeps the old file's access rules. It fails when there is no
-    // old file, and it can fail after it has removed the old file. Only then is `rename` safe.
-    #[cfg(windows)]
-    {
-        let replaced = match (new.to_str(), old.to_str()) {
-            (Some(new), Some(old)) => {
-                winsafe::ReplaceFile(old, new, None, winsafe::co::REPLACEFILE::default())
-                    .map_err(|error| io::Error::from_raw_os_error(error.raw().cast_signed()))
-            }
-            _ => Err(io::Error::other("the path is not valid Unicode")),
-        };
-        match replaced {
-            Ok(()) => return Ok(()),
-            Err(error) if old.try_exists()? => return Err(error),
-            Err(_) => {}
-        }
-    }
-    fs::rename(new, old)
+    replace(path, document.to_string().as_bytes()).map_err(|source| io_error(path, source))
 }
 
 /// Reads the configuration file. A file that does not exist is empty.

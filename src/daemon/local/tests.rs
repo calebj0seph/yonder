@@ -1,0 +1,144 @@
+use std::path::PathBuf;
+
+use tempfile::TempDir;
+
+use super::*;
+
+/// Creates `a`, `a/b` and `ab` in a temporary directory.
+fn directories() -> (TempDir, impl Fn(&str) -> PathBuf) {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().to_owned();
+    fs::create_dir_all(path.join("a/b")).unwrap();
+    fs::create_dir(path.join("ab")).unwrap();
+    (parent, move |name| path.join(name))
+}
+
+fn find(path: impl AsRef<Path>) -> LocalDirectory {
+    LocalDirectory::find(path.as_ref()).unwrap()
+}
+
+mod overlap {
+    use super::*;
+
+    #[track_caller]
+    fn expect(first: impl AsRef<Path>, second: impl AsRef<Path>, expected: bool) {
+        let (first, second) = (find(first), find(second));
+        assert_eq!(first.overlaps(&second), expected);
+        assert_eq!(second.overlaps(&first), expected);
+    }
+
+    #[test]
+    fn covers_a_directory_and_what_is_inside() {
+        let (_parent, path) = directories();
+        expect(path("a"), path("a"), true);
+        expect(path("a"), path("a/b"), true);
+        expect(path("a"), path("ab"), false);
+    }
+
+    #[test]
+    fn covers_a_directory_that_is_missing_now() {
+        let (_parent, path) = directories();
+        let (outer, inner) = (find(path("a")), find(path("a/b")));
+        fs::remove_dir(path("a/b")).unwrap();
+        assert!(inner.overlaps(&outer));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sees_through_a_symlink() {
+        let (_parent, path) = directories();
+        std::os::unix::fs::symlink(path("a/b"), path("link")).unwrap();
+        expect(path("link"), path("a/b"), true);
+        expect(path("link"), path("a"), true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sees_through_a_junction() {
+        let (_parent, path) = directories();
+        let output = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([path("link"), path("a").join("b")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        expect(path("link"), path("a/b"), true);
+        expect(path("link"), path("a"), true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ignores_letter_case() {
+        let (_parent, path) = directories();
+        expect(path("A"), path("a/B"), true);
+    }
+
+    /// A volume can be set to create no short names, and then this test checks nothing.
+    #[cfg(windows)]
+    #[test]
+    fn sees_through_a_short_name() {
+        let (_parent, path) = directories();
+        let (long, short) = (path("a long name"), path("ALONGN~1"));
+        fs::create_dir(&long).unwrap();
+        if short.exists() {
+            expect(long, short, true);
+        }
+    }
+}
+
+mod place {
+    use super::*;
+
+    #[test]
+    fn is_kept_when_the_content_changes() {
+        let (_parent, path) = directories();
+        let directory = find(path("a"));
+        fs::write(path("a/file"), "").unwrap();
+        fs::remove_dir(path("a/b")).unwrap();
+        assert!(directory.is_in_place());
+    }
+
+    #[test]
+    fn is_lost_when_the_directory_is_missing() {
+        let (_parent, path) = directories();
+        let directory = find(path("ab"));
+        fs::remove_dir(path("ab")).unwrap();
+        assert!(!directory.is_in_place());
+    }
+
+    #[test]
+    fn is_lost_when_another_directory_replaces_it() {
+        let (_parent, path) = directories();
+        let directory = find(path("ab"));
+        fs::remove_dir(path("ab")).unwrap();
+        fs::create_dir(path("ab")).unwrap();
+        assert!(!directory.is_in_place());
+    }
+
+    #[test]
+    fn is_kept_when_the_directory_comes_back() {
+        let (_parent, path) = directories();
+        let directory = find(path("a"));
+        fs::rename(path("a"), path("moved")).unwrap();
+        assert!(!directory.is_in_place());
+        fs::rename(path("moved"), path("a")).unwrap();
+        assert!(directory.is_in_place());
+    }
+}
+
+#[test]
+fn refuses_a_file() {
+    let (_parent, path) = directories();
+    fs::write(path("file"), "").unwrap();
+    let error = LocalDirectory::find(&path("file")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+}
+
+#[cfg(windows)]
+#[test]
+fn shows_a_path_without_the_long_path_prefix() {
+    let (_parent, path) = directories();
+    let shown = find(path("a")).display_path();
+    assert!(!shown.starts_with(r"\\"), "{shown}");
+    assert!(Path::new(&shown).is_dir());
+}

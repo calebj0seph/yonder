@@ -99,6 +99,10 @@ impl StateDirectory {
         self.0.join("daemon.log")
     }
 
+    pub fn registry(&self) -> PathBuf {
+        self.0.join("syncs.json")
+    }
+
     /// Takes the lock that a daemon holds from its start to its end, or returns `None` when there
     /// is a daemon.
     pub async fn lock(&self) -> Result<Option<File>, DaemonError> {

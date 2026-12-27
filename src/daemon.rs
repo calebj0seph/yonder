@@ -11,14 +11,26 @@ use interprocess::local_socket::tokio::{Listener, Stream};
 use tokio::{select, sync::mpsc};
 use tracing::{info, warn};
 
-use crate::ipc::{self, Connection, Endpoint, Greeting, Request, Status};
+use crate::{
+    config::{self, ConfigError},
+    ipc::{self, Connection, Endpoint, Greeting, Request, Status},
+};
 use directory::StateDirectory;
+use registry::Registry;
+use syncs::Syncs;
 
 mod client;
 pub use client::{AnyDaemon, Daemon, connect, start, stop};
 pub mod directory;
+#[cfg(test)]
+mod fake;
 mod launch;
+mod local;
 mod log;
+mod primary;
+pub(crate) mod registry;
+mod servers;
+mod syncs;
 #[cfg(test)]
 mod tests;
 
@@ -42,6 +54,10 @@ pub enum DaemonError {
     Start(#[source] io::Error),
     #[error("the daemon stopped before it answered")]
     Stopped,
+    #[error("could not read the list of syncs in `{}`: {source}", .path.display())]
+    Registry { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Config(#[from] ConfigError),
 }
 
 /// How [`run`] ended.
@@ -63,6 +79,11 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
         .restrict()
         .map_err(|source| directory.error(source))?;
     log::start(directory).map_err(|source| directory.error(source))?;
+    let path = directory.registry();
+    let registry = Registry::open(path.clone())
+        .map_err(|source| DaemonError::Registry { path, source })
+        .inspect_err(|error| tracing::error!("{error}"))?;
+    let syncs = Syncs::new(registry, config::default_path()?, servers::dial_with_ssh());
 
     let endpoint = Endpoint::new(directory.path()).map_err(DaemonError::Start)?;
     let listener = endpoint.listen().map_err(DaemonError::Start)?;
@@ -71,7 +92,7 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
         .map_err(|source| directory.error(source))?;
     info!("started {} as process {}", crate::BUILD, std::process::id());
 
-    let last_connection = serve(listener, endpoint.greeting()).await;
+    let last_connection = serve(listener, endpoint.greeting(), syncs).await;
     // A file that stays behind only costs the next command an attempt to connect.
     let _ = fs::remove_file(directory.endpoint());
     info!("stopped");
@@ -82,8 +103,9 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
 }
 
 /// Answers commands until one asks the daemon to stop, and returns the connection of that command.
-async fn serve(listener: Listener, greeting: Greeting) -> Connection<Stream> {
+async fn serve(listener: Listener, greeting: Greeting, syncs: Syncs) -> Connection<Stream> {
     let greeting = Arc::new(greeting);
+    let syncs = Arc::new(syncs);
     let started = Instant::now();
     let (stop, mut stopped) = mpsc::channel(1);
     loop {
@@ -91,8 +113,9 @@ async fn serve(listener: Listener, greeting: Greeting) -> Connection<Stream> {
             connection = ipc::accept(&listener) => match connection {
                 Ok(connection) => {
                     let (greeting, stop) = (Arc::clone(&greeting), stop.clone());
+                    let syncs = Arc::clone(&syncs);
                     tokio::spawn(async move {
-                        if let Err(error) = answer(connection, &greeting, started, stop).await {
+                        if let Err(error) = answer(connection, &greeting, started, &syncs, stop).await {
                             warn!("lost the connection to a command: {error}");
                         }
                     });
@@ -112,6 +135,7 @@ async fn answer(
     mut connection: Connection<Stream>,
     greeting: &Greeting,
     started: Instant,
+    syncs: &Syncs,
     stop: mpsc::Sender<Connection<Stream>>,
 ) -> io::Result<()> {
     connection.send(greeting).await?;
@@ -124,6 +148,9 @@ async fn answer(
                 };
                 connection.send(&status).await?;
             }
+            // Nothing cancels this when the command goes away, so a sync is never left half created
+            // or half deleted because of that.
+            Request::Sync(request) => connection.send(&syncs.answer(request).await).await?,
             Request::Stop => {
                 // Sending fails only when another command has already stopped the daemon.
                 let _ = stop.send(connection).await;

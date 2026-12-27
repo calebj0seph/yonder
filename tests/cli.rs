@@ -8,12 +8,14 @@ use std::{
 use serde_json::Value;
 use tempfile::TempDir;
 
-/// Builds a `yonder` command that uses the configuration file in `directory`.
+/// Builds a `yonder` command that uses the configuration file and the daemon in `directory`.
 fn command(directory: &TempDir, arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_yonder"));
     command
         .args(arguments)
         .env("APPDATA", directory.path())
+        .env("LOCALAPPDATA", directory.path().join("state"))
+        .env("XDG_STATE_HOME", directory.path().join("state"))
         .env("XDG_CONFIG_HOME", directory.path());
     command
 }
