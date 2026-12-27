@@ -1,0 +1,108 @@
+//! Tests of access rules and job objects, which only Windows has.
+
+use std::{
+    io::Write,
+    os::windows::{io::AsRawHandle, process::CommandExt},
+};
+
+use win32job::{ExtendedLimitInfo, Job};
+
+use super::*;
+
+fn icacls(path: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("icacls").arg(path).args(arguments).output();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Returns the security identifiers of the accounts that a path's rules name, in a fixed order.
+fn accounts(path: &Path) -> Vec<String> {
+    let directory = tempfile::tempdir().unwrap();
+    let saved = directory.path().join("rules");
+    icacls(path, &["/save", saved.to_str().unwrap()]);
+    let bytes = fs::read(saved).unwrap();
+    let units: Vec<_> = bytes
+        .as_chunks()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .collect();
+    let rules = String::from_utf16(&units).unwrap();
+    let mut accounts: Vec<_> = rules
+        .split(')')
+        .filter_map(|rule| rule.rsplit_once(";;;"))
+        .map(|(_, account)| account.to_owned())
+        .collect();
+    accounts.sort_unstable();
+    accounts
+}
+
+/// `S-1-5-32-545` is the group `Users`, and `OW` stands for the account that owns a file, which
+/// could otherwise change its rules.
+#[test]
+fn takes_access_from_another_account_that_had_it() {
+    let user = User::new();
+    icacls(user.0.path(), &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
+    let directory = user.state_directory();
+    let files = ["daemon.json", "daemon.log"].map(|file| directory.join(file));
+    fs::create_dir(&directory).unwrap();
+    icacls(&directory, &["/grant", "*S-1-5-32-545:(OI)(CI)F"]);
+    for file in &files {
+        fs::write(file, "").unwrap();
+        icacls(file, &["/grant", "*S-1-5-32-545:F"]);
+    }
+    user.start("start");
+
+    // The PATH can name another `whoami`, such as the one of Git for Windows.
+    let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let output = Command::new(windows.join(r"System32\whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&output.stdout).into_owned();
+    let us = output.trim().trim_matches('"').rsplit('"').next().unwrap();
+    for path in files.iter().chain([&directory]) {
+        assert_eq!(accounts(path), ["OW", us], "{}", path.display());
+    }
+}
+
+/// Tests in a job object, in which some programs run each command. A job can end every process in
+/// it when the command ends.
+mod job {
+    use super::*;
+
+    /// Runs `yonder daemon start` in a job that ends its processes, and then ends the job.
+    fn start_in_job(user: &User, limits: &mut ExtendedLimitInfo) {
+        let job = Job::create_with_limit_info(limits.limit_kill_on_job_close()).unwrap();
+        // `cmd` waits for a line, so that it is in the job before it starts `yonder`.
+        let mut shell = user
+            .command_of("cmd".as_ref())
+            .args(["/d", "/c"])
+            .raw_arg(r#"set /p line= & "%YONDER%" daemon start"#)
+            .env("YONDER", env!("CARGO_BIN_EXE_yonder"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        job.assign_process(shell.as_raw_handle() as isize).unwrap();
+        shell.stdin.take().unwrap().write_all(b"\r\n").unwrap();
+        assert!(shell.wait().unwrap().success());
+    }
+
+    #[test]
+    fn leaves_a_job_that_allows_it() {
+        let user = User::new();
+        start_in_job(&user, ExtendedLimitInfo::new().limit_breakaway_ok());
+        assert_eq!(user.run("status").1["running"], true);
+    }
+
+    #[test]
+    fn starts_in_a_job_that_it_cannot_leave() {
+        let user = User::new();
+        start_in_job(&user, &mut ExtendedLimitInfo::new());
+        // The end of the job ended the daemon as well, and the next command starts another.
+        assert_eq!(user.run("status").1["running"], false);
+        assert_eq!(user.run("start").1["running"], true);
+    }
+}

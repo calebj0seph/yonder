@@ -319,6 +319,72 @@ mod success {
     }
 }
 
+/// Tests of the daemon on a machine that its users reach over SSH.
+#[cfg(unix)]
+mod daemon {
+    use super::*;
+
+    /// Runs a script on the server, in a login with a terminal.
+    fn on_server(client: &Client, script: &str) -> String {
+        let output = Command::new("ssh")
+            .arg("-F")
+            .arg(client.ssh_config())
+            .args(["-tt", "tester@devbox", script])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn survives_the_login_that_started_it() {
+        let client = Client::new();
+        let in_directory = |command: &str| {
+            let script = format!("XDG_STATE_HOME=~/survives yonder daemon {command} --json");
+            serde_json::from_str::<Value>(&on_server(&client, &script)).unwrap()
+        };
+        let started = in_directory("start");
+        let status = in_directory("status");
+        in_directory("stop");
+        assert_eq!(started["running"], true);
+        assert_eq!(status["process_id"], started["process_id"]);
+    }
+
+    /// `ssh-add` connects to any socket, and says whether that worked.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn refuses_another_user() {
+        use std::os::unix::process::CommandExt;
+
+        let client = Client::new();
+        on_server(&client, "XDG_STATE_HOME=~/refuses yonder daemon start");
+        // Only the mode of the socket still keeps other users out.
+        on_server(&client, "chmod 711 ~ ~/refuses ~/refuses/yonder");
+        let connect = |user: &str| {
+            let id = Command::new("id").args(["-u", user]).output().unwrap();
+            let id = String::from_utf8(id.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let output = Command::new("ssh-add")
+                .arg("-l")
+                .env("SSH_AUTH_SOCK", "/home/tester/refuses/yonder/daemon.sock")
+                .uid(id)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stderr).unwrap()
+        };
+        let (ours, theirs) = (connect("tester"), connect("stranger"));
+        on_server(&client, "chmod 700 ~/refuses/yonder");
+        on_server(&client, "XDG_STATE_HOME=~/refuses yonder daemon stop");
+        assert!(!ours.contains("Error connecting"), "{ours}");
+        assert!(theirs.contains("Permission denied"), "{theirs}");
+    }
+}
+
 /// Tests of logins for which the SSH server runs its own command, whatever the client asks for.
 mod forced_command {
     use super::*;

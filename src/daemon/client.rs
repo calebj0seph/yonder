@@ -1,0 +1,127 @@
+//! How a command finds, starts and stops the daemon.
+
+use std::{io, time::Duration};
+
+use tokio::time::{Instant, sleep, timeout, timeout_at};
+
+use super::{DaemonError, directory::StateDirectory, launch};
+use crate::ipc::{ClientStream, Connection, Endpoint, Request, Status};
+
+#[cfg(test)]
+mod tests;
+
+/// The longest wait for the daemon to start, to greet a command, to report its status or to stop.
+const TIME_LIMIT: Duration = Duration::from_secs(10);
+
+const RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+/// A running daemon of any build, which a command can only stop.
+pub struct AnyDaemon {
+    connection: Connection<ClientStream>,
+    build: String,
+}
+
+/// A running daemon of our own build.
+pub struct Daemon(Connection<ClientStream>);
+
+/// Connects to the daemon, or returns `None` when none is running. It waits for a daemon that is
+/// starting.
+pub async fn connect(directory: &StateDirectory) -> Result<Option<AnyDaemon>, DaemonError> {
+    let deadline = Instant::now() + TIME_LIMIT;
+    while directory.has_daemon()? {
+        match try_connect(directory, deadline).await {
+            Ok(daemon) => return Ok(Some(daemon)),
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => sleep(RETRY_INTERVAL).await,
+        }
+    }
+    Ok(None)
+}
+
+async fn try_connect(
+    directory: &StateDirectory,
+    deadline: Instant,
+) -> Result<AnyDaemon, DaemonError> {
+    let path = directory.endpoint();
+    let endpoint =
+        Endpoint::read(&path).map_err(|source| DaemonError::EndpointFile { path, source })?;
+    match timeout_at(deadline, endpoint.connect()).await {
+        Ok(Ok((connection, build))) => Ok(AnyDaemon { connection, build }),
+        _ => Err(DaemonError::NotAnswering),
+    }
+}
+
+/// Connects to the daemon, and starts one when none is running.
+///
+/// Several commands can do this at once. Each starts a process, and the lock lets one of them
+/// become the daemon. The others exit with success. When such a process has exited and there is no
+/// daemon, the process that held the lock was a daemon that was about to stop, so we start another.
+pub async fn start(directory: &StateDirectory) -> Result<AnyDaemon, DaemonError> {
+    let deadline = Instant::now() + TIME_LIMIT;
+    let mut launched = None;
+    loop {
+        if let Some(daemon) = connect(directory).await? {
+            return Ok(daemon);
+        }
+        if Instant::now() >= deadline {
+            return Err(DaemonError::NotAnswering);
+        }
+        let exit_code = match &mut launched {
+            Some(process) => launch::exit_code(process).map_err(DaemonError::Start)?,
+            None => Some(0),
+        };
+        match exit_code {
+            None => {}
+            Some(0) => {
+                launched = Some(launch::launch(directory.path()).map_err(DaemonError::Start)?);
+            }
+            Some(code) => {
+                let message = format!("its process ended with exit code {code}");
+                return Err(DaemonError::Start(io::Error::other(message)));
+            }
+        }
+        sleep(RETRY_INTERVAL).await;
+    }
+}
+
+/// Stops the daemon, whatever its build, and returns whether one was running.
+pub async fn stop(directory: &StateDirectory) -> Result<bool, DaemonError> {
+    match connect(directory).await? {
+        Some(daemon) => daemon.stop().await.map(|()| true),
+        None => Ok(false),
+    }
+}
+
+impl AnyDaemon {
+    pub fn require_our_build(self) -> Result<Daemon, DaemonError> {
+        if self.build == crate::BUILD {
+            Ok(Daemon(self.connection))
+        } else {
+            Err(DaemonError::OtherBuild { theirs: self.build })
+        }
+    }
+
+    /// Stops the daemon, and returns when another one can start.
+    async fn stop(mut self) -> Result<(), DaemonError> {
+        let closed = async {
+            // An error also means that the daemon has gone.
+            let _ = self.connection.send(&Request::Stop).await;
+            let _ = self.connection.receive::<()>().await;
+        };
+        timeout(TIME_LIMIT, closed)
+            .await
+            .map_err(|_| DaemonError::NotAnswering)
+    }
+}
+
+impl Daemon {
+    pub async fn status(&mut self) -> Result<Status, DaemonError> {
+        let reply = async {
+            self.0.send(&Request::Status).await?;
+            self.0.receive().await
+        };
+        let reply = timeout(TIME_LIMIT, reply).await;
+        let reply = reply.map_err(|_| DaemonError::NotAnswering)?;
+        reply.ok().flatten().ok_or(DaemonError::Stopped)
+    }
+}

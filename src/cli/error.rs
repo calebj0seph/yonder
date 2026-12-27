@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::{
     config::ConfigError,
+    daemon::DaemonError,
     server::ServeError,
     transport::{destination::Destination, error::ConnectError},
 };
@@ -77,6 +78,35 @@ impl From<ConfigError> for CliError {
             message,
             hint: Some(hint),
             exit_code,
+        }
+    }
+}
+
+impl From<DaemonError> for CliError {
+    fn from(error: DaemonError) -> Self {
+        let message = error.to_string();
+        let (code, hint) = match error {
+            DaemonError::NoHomeDirectory(_) | DaemonError::StateDirectory { .. } => {
+                return Self::unexpected("state-unavailable", message);
+            }
+            DaemonError::NotAnswering | DaemonError::EndpointFile { .. } => (
+                "daemon-not-answering",
+                "End the `yonder daemon run` process, and try again.",
+            ),
+            DaemonError::OtherBuild { .. } => {
+                ("daemon-other-build", "Run `yonder daemon restart`.")
+            }
+            DaemonError::Start(_) => (
+                "daemon-start-failed",
+                "Run `yonder daemon run`, which shows what happens.",
+            ),
+            DaemonError::Stopped => ("daemon-stopped", "Run the command again."),
+        };
+        Self {
+            code,
+            message,
+            hint: Some(hint.to_owned()),
+            exit_code: 7,
         }
     }
 }

@@ -1,0 +1,258 @@
+//! Tests of the daemon as a real process. Each test has its own state directory, and stops its
+//! daemon at the end, even when it fails.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+#[cfg(windows)]
+#[path = "daemon/windows.rs"]
+mod windows;
+
+/// A user with an own state directory.
+struct User(TempDir);
+
+impl User {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn state_directory(&self) -> PathBuf {
+        self.0.path().join("yonder")
+    }
+
+    fn command_of(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env("LOCALAPPDATA", self.0.path())
+            .env("XDG_STATE_HOME", self.0.path());
+        command
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = self.command_of(env!("CARGO_BIN_EXE_yonder").as_ref());
+        command.arg("daemon").args(arguments);
+        command
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.state_directory().join("daemon.log")).unwrap_or_default()
+    }
+
+    /// Runs `yonder daemon <argument> --json`, and returns the exit code and the JSON document.
+    fn run(&self, argument: &str) -> (i32, Value) {
+        result(&self.command(&[argument, "--json"]).output().unwrap())
+    }
+
+    /// Runs a command that starts the daemon, and returns the daemon's process ID.
+    #[track_caller]
+    fn start(&self, argument: &str) -> u64 {
+        process_id(&self.run(argument))
+    }
+}
+
+impl Drop for User {
+    fn drop(&mut self) {
+        let output = self.command(&["stop"]).output();
+        if output.is_ok_and(|output| output.status.success()) {
+            return;
+        }
+        // The daemon is broken, so end the process that its log names.
+        let log = self.log();
+        let started = log
+            .lines()
+            .rev()
+            .find_map(|line| line.split_once(" as process "));
+        if let Some(id) = started.and_then(|(_, id)| id.parse().ok()) {
+            kill(id);
+        }
+    }
+}
+
+fn result(output: &Output) -> (i32, Value) {
+    let document = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error} in {output:?}"));
+    (output.status.code().unwrap(), document)
+}
+
+#[track_caller]
+fn process_id((exit_code, document): &(i32, Value)) -> u64 {
+    assert_eq!(*exit_code, 0, "{document}");
+    document["process_id"].as_u64().unwrap()
+}
+
+fn kill(process_id: u64) {
+    let id = process_id.to_string();
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("taskkill");
+        command.args(["/F", "/PID", &id]);
+        command
+    } else {
+        let mut command = Command::new("sh");
+        // The daemon is not our child, so we wait until the process has gone.
+        let script = "kill -9 $0; while grep -q '^State:[^Z]*$' /proc/$0/status; do :; done";
+        command.args(["-c", script, &id]).stderr(Stdio::null());
+        command
+    };
+    command.output().unwrap();
+}
+
+mod start {
+    use super::*;
+
+    #[test]
+    fn leaves_a_daemon_running() {
+        let user = User::new();
+        let id = user.start("start");
+        assert_eq!(user.start("status"), id);
+    }
+
+    /// The daemon would otherwise keep a pipe open whose reader waits for its end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn does_not_pass_on_open_files() {
+        let user = User::new();
+        let file = user.0.path().join("inherited");
+        let output = user
+            .command_of("sh".as_ref())
+            .args(["-c", r#"exec "$0" daemon start --json 3>"$1""#])
+            .arg(env!("CARGO_BIN_EXE_yonder"))
+            .arg(&file)
+            .output()
+            .unwrap();
+        let id = process_id(&result(&output));
+        let open = fs::read_dir(format!("/proc/{id}/fd")).unwrap();
+        let mut open = open.map(|entry| fs::read_link(entry.unwrap().path()).unwrap());
+        assert!(!open.any(|target| target == file));
+    }
+
+    #[test]
+    fn starts_one_daemon_for_many_commands_at_once() {
+        let user = User::new();
+        let start = || {
+            let mut command = user.command(&["start", "--json"]);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            command.spawn().unwrap()
+        };
+        let commands: Vec<_> = (0..8).map(|_| start()).collect();
+        let mut ids: Vec<_> = commands
+            .into_iter()
+            .map(|command| process_id(&result(&command.wait_with_output().unwrap())))
+            .collect();
+        ids.dedup();
+        assert_eq!(ids, [user.start("status")]);
+    }
+
+    #[test]
+    fn replaces_a_daemon_that_crashed() {
+        let user = User::new();
+        let crashed = user.start("start");
+        kill(crashed);
+        assert!(user.state_directory().join("daemon.json").exists());
+        assert_eq!(user.run("status").1["running"], false);
+        assert_ne!(user.start("start"), crashed);
+    }
+
+    #[test]
+    fn reports_a_daemon_that_cannot_start() {
+        let user = User::new();
+        user.run("status");
+        fs::create_dir(user.state_directory().join("daemon.json")).unwrap();
+        let (exit_code, document) = user.run("start");
+        assert_eq!(document["error"]["code"], "daemon-start-failed");
+        assert_eq!(exit_code, 7);
+    }
+}
+
+mod stop {
+    use super::*;
+
+    #[test]
+    fn stops_the_daemon() {
+        let user = User::new();
+        user.start("start");
+        assert_eq!(user.run("stop").1["stopped"], true);
+        assert_eq!(user.run("status").1["running"], false);
+        let log = user.log();
+        assert!(log.trim_end().ends_with("stopped"), "{log}");
+    }
+
+    #[test]
+    fn succeeds_when_no_daemon_is_running() {
+        let (exit_code, document) = User::new().run("stop");
+        assert_eq!((exit_code, &document["stopped"]), (0, &Value::Bool(false)));
+    }
+}
+
+mod restart {
+    use super::*;
+
+    #[test]
+    fn replaces_the_daemon() {
+        let user = User::new();
+        let first = user.start("restart");
+        let second = user.start("restart");
+        assert_ne!(first, second);
+        assert_eq!(user.start("status"), second);
+    }
+
+    #[test]
+    fn replaces_a_daemon_from_another_build() {
+        let user = User::new();
+        let other_build = other_build(user.0.path());
+        let mut start = user.command_of(&other_build);
+        let output = start.args(["daemon", "start", "--json"]).output().unwrap();
+        let other = process_id(&result(&output));
+
+        let (exit_code, document) = user.run("status");
+        assert_eq!(document["error"]["code"], "daemon-other-build");
+        let hint = document["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("yonder daemon restart"), "{hint}");
+        assert_eq!(exit_code, 7);
+
+        assert_ne!(user.start("restart"), other);
+    }
+
+    /// Copies `yonder`, and changes the name of the build inside the copy.
+    fn other_build(directory: &Path) -> PathBuf {
+        let mut program = fs::read(env!("CARGO_BIN_EXE_yonder")).unwrap();
+        let build = yonder::BUILD.as_bytes();
+        let places: Vec<_> = (0..=program.len() - build.len())
+            .filter(|&place| program[place..].starts_with(build))
+            .collect();
+        assert!(!places.is_empty());
+        for place in places {
+            program[place + build.len() - 1] = b'x';
+        }
+        let path = directory.join(format!("other{}", std::env::consts::EXE_SUFFIX));
+        fs::copy(env!("CARGO_BIN_EXE_yonder"), &path).unwrap();
+        fs::write(&path, program).unwrap();
+        path
+    }
+}
+
+mod run {
+    use super::*;
+
+    #[test]
+    fn stays_in_the_foreground_until_a_command_stops_it() {
+        let user = User::new();
+        let mut command = user.command(&["run"]);
+        let mut daemon = command.stderr(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(daemon.stderr.take().unwrap()).lines();
+        let line = lines.next().unwrap().unwrap();
+        assert!(line.contains("started"), "{line}");
+        assert_eq!(user.start("status"), u64::from(daemon.id()));
+
+        assert_eq!(user.run("run").1["already_running"], true);
+
+        user.run("stop");
+        assert!(daemon.wait().unwrap().success());
+    }
+}

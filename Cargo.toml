@@ -11,25 +11,34 @@ unsafe_code = "deny"
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
 etcetera = "0.11"
-futures-util = { version = "0.3.34", default-features = false }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 getrandom = { version = "0.4.4", features = ["std"] }
+interprocess = { version = "2.4.11", features = ["tokio"] }
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27"
 thiserror = "2.0.24"
-tokio = { version = "1.55", features = ["io-std", "io-util", "net", "process", "rt", "time"] }
+tokio = { version = "1.55", features = ["io-std", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["codec"] }
 toml_edit = { version = "0.25.22", features = ["serde"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }
 
 [target.'cfg(windows)'.dependencies]
-winsafe = { version = "0.0.29", features = ["kernel"] }
+widestring = "1.2.1"
+winsafe = { version = "0.0.29", features = ["advapi", "kernel"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
+
+[target.'cfg(unix)'.dependencies]
+command-fds = "0.3.4"
 rustix = { version = "1.1.7", features = ["process"] }
 
 [dev-dependencies]
-futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1.55", features = ["macros", "rt", "test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+win32job = "2.1"

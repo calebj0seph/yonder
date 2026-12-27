@@ -2,9 +2,20 @@
 
 pub mod cli;
 pub mod config;
+pub mod daemon;
+mod ipc;
 pub mod protocol;
 #[cfg(target_os = "linux")]
 mod sandbox;
 pub mod server;
 pub mod sync;
 pub mod transport;
+#[cfg(windows)]
+mod windows;
+
+/// The version, and a hash of `Cargo.toml`, `Cargo.lock` and everything in `src`.
+///
+/// Any change to those files gives another value, even one to a unit test. The profile, the compiler
+/// options and the place of the source code do not count, so a debug and a release build of the same
+/// source share the value.
+pub const BUILD: &str = env!("YONDER_BUILD");

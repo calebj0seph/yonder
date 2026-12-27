@@ -1,0 +1,135 @@
+//! The client daemon, which is one background process for each user.
+
+use std::{
+    fs, io,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use interprocess::local_socket::tokio::{Listener, Stream};
+use tokio::{select, sync::mpsc};
+use tracing::{info, warn};
+
+use crate::ipc::{self, Connection, Endpoint, Greeting, Request, Status};
+use directory::StateDirectory;
+
+mod client;
+pub use client::{AnyDaemon, Daemon, connect, start, stop};
+pub mod directory;
+mod launch;
+mod log;
+#[cfg(test)]
+mod tests;
+
+/// The reason that a command could not use the daemon, or that the daemon could not run.
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    #[error("could not find your home directory: {0}")]
+    NoHomeDirectory(#[from] etcetera::HomeDirError),
+    #[error("could not use the state directory `{}`: {source}", .path.display())]
+    StateDirectory { path: PathBuf, source: io::Error },
+    #[error("a daemon is running, but its address in `{}` is unreadable: {source}", .path.display())]
+    EndpointFile { path: PathBuf, source: io::Error },
+    #[error("the daemon did not answer in time")]
+    NotAnswering,
+    #[error(
+        "the daemon is from another build of `yonder`. It is {theirs}, and this command is {}",
+        crate::BUILD
+    )]
+    OtherBuild { theirs: String },
+    #[error("could not start the daemon: {0}")]
+    Start(#[source] io::Error),
+    #[error("the daemon stopped before it answered")]
+    Stopped,
+}
+
+/// How [`run`] ended.
+pub enum Ending {
+    AlreadyRunning,
+    Stopped,
+}
+
+/// Runs the daemon in this process until a command stops it.
+pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
+    // The operating system releases the lock when a daemon crashes.
+    let Some(lock) = directory.lock().await? else {
+        return Ok(Ending::AlreadyRunning);
+    };
+    // The address in the file of a daemon that crashed can now belong to another program.
+    let _ = fs::remove_file(directory.endpoint());
+    #[cfg(windows)]
+    directory
+        .restrict()
+        .map_err(|source| directory.error(source))?;
+    log::start(directory).map_err(|source| directory.error(source))?;
+
+    let endpoint = Endpoint::new(directory.path()).map_err(DaemonError::Start)?;
+    let listener = endpoint.listen().map_err(DaemonError::Start)?;
+    endpoint
+        .write(&directory.endpoint())
+        .map_err(|source| directory.error(source))?;
+    info!("started {} as process {}", crate::BUILD, std::process::id());
+
+    let last_connection = serve(listener, endpoint.greeting()).await;
+    // A file that stays behind only costs the next command an attempt to connect.
+    let _ = fs::remove_file(directory.endpoint());
+    info!("stopped");
+    // The end of the connection tells the command that the lock is free.
+    drop(lock);
+    drop(last_connection);
+    Ok(Ending::Stopped)
+}
+
+/// Answers commands until one asks the daemon to stop, and returns the connection of that command.
+async fn serve(listener: Listener, greeting: Greeting) -> Connection<Stream> {
+    let greeting = Arc::new(greeting);
+    let started = Instant::now();
+    let (stop, mut stopped) = mpsc::channel(1);
+    loop {
+        select! {
+            connection = ipc::accept(&listener) => match connection {
+                Ok(connection) => {
+                    let (greeting, stop) = (Arc::clone(&greeting), stop.clone());
+                    tokio::spawn(async move {
+                        if let Err(error) = answer(connection, &greeting, started, stop).await {
+                            warn!("lost the connection to a command: {error}");
+                        }
+                    });
+                }
+                Err(error) => {
+                    warn!("could not accept a command: {error}");
+                    // Accepting keeps failing while the process has too many open files.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            Some(connection) = stopped.recv() => return connection,
+        }
+    }
+}
+
+async fn answer(
+    mut connection: Connection<Stream>,
+    greeting: &Greeting,
+    started: Instant,
+    stop: mpsc::Sender<Connection<Stream>>,
+) -> io::Result<()> {
+    connection.send(greeting).await?;
+    while let Some(request) = connection.receive().await? {
+        match request {
+            Request::Status => {
+                let status = Status {
+                    process_id: std::process::id(),
+                    uptime_seconds: started.elapsed().as_secs(),
+                };
+                connection.send(&status).await?;
+            }
+            Request::Stop => {
+                // Sending fails only when another command has already stopped the daemon.
+                let _ = stop.send(connection).await;
+                break;
+            }
+        }
+    }
+    Ok(())
+}

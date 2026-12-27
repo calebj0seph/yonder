@@ -10,9 +10,11 @@ use serde_json::{Value, json};
 use tokio::runtime;
 
 use crate::transport::remote::DataRoot;
+use daemon::{DAEMON_HELP, DaemonCommand};
 use error::CliError;
 use server::ServerCommand;
 
+mod daemon;
 mod error;
 mod server;
 
@@ -24,6 +26,7 @@ Examples:
   yonder server add devbox user@devbox.example.com
   yonder server check devbox
   yonder server list --json
+  yonder daemon status
 
 Exit codes:
   0  Success
@@ -31,6 +34,7 @@ Exit codes:
   2  Wrong arguments, or a configuration file that is not valid
   3  No server with that name
   4  The server is not available
+  7  The daemon cannot be used, or is from another build
 
 Errors go to standard error. With --json, standard output also gets
 {\"schema\": 1, \"error\": {\"code\": ..., \"message\": ..., \"hint\": ...}}.
@@ -60,6 +64,9 @@ enum Command {
     /// Add, check, list and remove servers
     #[command(subcommand, after_help = CONFIGURATION_HELP)]
     Server(ServerCommand),
+    /// Manage the background process that keeps running between commands
+    #[command(subcommand, after_help = DAEMON_HELP)]
+    Daemon(DaemonCommand),
     #[command(hide = true)]
     Serve(ServeArguments),
 }
@@ -119,6 +126,7 @@ pub fn run() -> ExitCode {
     };
     let result = match cli.command {
         Command::Server(command) => block_on(server::execute(command, cli.json)).map(Some),
+        Command::Daemon(command) => block_on(daemon::execute(command)).map(Some),
         Command::Serve(arguments) => serve(&arguments).map(|()| None),
     };
     let printed = match result {

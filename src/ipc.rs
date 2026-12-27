@@ -1,0 +1,158 @@
+//! The control socket, through which commands talk to the client daemon.
+//!
+//! It is a named pipe on Windows and a Unix socket elsewhere. Both sides send lines of JSON. The
+//! daemon starts with a [`Greeting`], and then answers one [`Request`] after another.
+//!
+//! The endpoint file, the greeting and [`Request::Stop`] must stay the same in every build, so
+//! that a command can replace a daemon from any other build.
+//!
+//! Only the current user can connect to the daemon. In the other direction, another user could
+//! wait for the daemon to crash and then create a pipe with the same name. The daemon therefore
+//! writes a new secret to the endpoint file, which only the current user can read, and repeats it
+//! in the greeting. A command sends nothing until it has compared the two.
+
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::Path,
+};
+
+use futures_util::{SinkExt, StreamExt};
+use interprocess::local_socket::{
+    GenericFilePath, ListenerOptions, ToFsName, tokio::Listener, tokio::Stream,
+    traits::tokio::Listener as _,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::codec::{Framed, LinesCodec};
+
+#[cfg(unix)]
+#[path = "ipc/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "ipc/windows.rs"]
+mod platform;
+#[cfg(test)]
+mod tests;
+
+pub use platform::ClientStream;
+
+/// Bounds the memory that a program which only pretends to be the daemon can make a command use.
+const MAX_LINE_LENGTH: usize = 1024 * 1024;
+
+/// Where the daemon listens, and how it proves that it is the daemon.
+#[derive(Serialize, Deserialize)]
+pub struct Endpoint {
+    address: String,
+    secret: String,
+}
+
+/// The first line that the daemon sends on a connection.
+#[derive(Serialize, Deserialize)]
+pub struct Greeting {
+    secret: String,
+    /// The daemon's [`crate::BUILD`].
+    pub build: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Request {
+    /// Asks for the daemon's [`Status`].
+    Status,
+    /// Ends the daemon. The connection closes when the next daemon can start.
+    Stop,
+}
+
+/// What the daemon says about itself.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Status {
+    pub process_id: u32,
+    pub uptime_seconds: u64,
+}
+
+impl Endpoint {
+    /// Chooses an address in the state directory, or a random one where addresses are global.
+    pub fn new(state_directory: &Path) -> io::Result<Self> {
+        Ok(Self {
+            address: platform::address(state_directory)?,
+            secret: random_hex()?,
+        })
+    }
+
+    /// Reads the file that the last daemon wrote.
+    pub fn read(path: &Path) -> io::Result<Self> {
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    /// Writes the file, which must not exist yet. It must be in a directory that only the current
+    /// user can access.
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        // Another account could still have an older file open.
+        File::create_new(path)?.write_all(&serde_json::to_vec(self)?)
+    }
+
+    /// Starts to listen. Only the current user can connect.
+    pub fn listen(&self) -> io::Result<Listener> {
+        let name = self.address.as_str().to_fs_name::<GenericFilePath>()?;
+        platform::restrict(ListenerOptions::new().name(name))?.create_tokio()
+    }
+
+    pub fn greeting(&self) -> Greeting {
+        Greeting {
+            secret: self.secret.clone(),
+            build: crate::BUILD.to_owned(),
+        }
+    }
+
+    /// Connects to the daemon that wrote the endpoint file, and returns the build in its greeting.
+    ///
+    /// The wait has no time limit, so the caller sets one.
+    pub async fn connect(&self) -> io::Result<(Connection<ClientStream>, String)> {
+        let mut connection = Connection::new(platform::connect(&self.address).await?);
+        let greeting: Greeting = connection
+            .receive()
+            .await?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        if greeting.secret == self.secret {
+            Ok((connection, greeting.build))
+        } else {
+            Err(io::Error::other("another program answered"))
+        }
+    }
+}
+
+/// Waits for the next command.
+pub async fn accept(listener: &Listener) -> io::Result<Connection<Stream>> {
+    listener.accept().await.map(Connection::new)
+}
+
+/// One end of a connection between a command and the daemon.
+pub struct Connection<S>(Framed<S, LinesCodec>);
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
+    fn new(stream: S) -> Self {
+        let codec = LinesCodec::new_with_max_length(MAX_LINE_LENGTH);
+        Self(Framed::new(stream, codec))
+    }
+
+    pub async fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
+        let line = serde_json::to_string(message)?;
+        self.0.send(line).await.map_err(io::Error::other)
+    }
+
+    /// Waits for the next message. It returns `None` when the other side has closed the connection.
+    pub async fn receive<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
+        let Some(line) = self.0.next().await else {
+            return Ok(None);
+        };
+        let line = line.map_err(io::Error::other)?;
+        Ok(Some(serde_json::from_str(&line)?))
+    }
+}
+
+fn random_hex() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
+}
