@@ -1,19 +1,19 @@
 use std::{fs, path::PathBuf};
 
 use cap_std::ambient_authority;
-use tempfile::TempDir;
 
 use super::*;
+use crate::test_directory::TestDirectory;
 
 /// A directory that holds `tree`, which the tests delete, beside `outside`, which must not change.
 struct Place {
-    directory: TempDir,
+    directory: TestDirectory,
 }
 
 impl Place {
     fn new() -> Self {
         let place = Self {
-            directory: tempfile::tempdir().unwrap(),
+            directory: TestDirectory::new(),
         };
         fs::create_dir_all(place.path("root/tree")).unwrap();
         fs::create_dir(place.path("outside")).unwrap();
@@ -136,6 +136,7 @@ mod on_a_server {
         place.expect_removed();
         let mode = fs::metadata(place.path("outside")).unwrap().mode();
         assert_eq!(mode & 0o777, 0o500);
+        set_mode(&place.path("outside"), 0o700);
     }
 
     /// Another process can put a link in the place of a directory while we delete the tree.

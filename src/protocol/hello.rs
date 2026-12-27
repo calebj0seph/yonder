@@ -29,7 +29,7 @@ mod tests;
 
 /// The version of everything that both sides must agree on. Raise it when the encoding or the
 /// meaning of any message changes.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Marks the start of a hello. Text never starts with a NUL byte, and the newline exposes a
 /// connection that rewrites line endings.

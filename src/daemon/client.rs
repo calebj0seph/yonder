@@ -130,6 +130,16 @@ impl Daemon {
         reply.ok().flatten().ok_or(DaemonError::Stopped)
     }
 
+    /// Tells the daemon that this command has the answer to its request.
+    pub async fn confirm(&mut self) {
+        let confirmed = async {
+            self.0.send(&Request::Received).await?;
+            self.0.receive::<()>().await
+        };
+        // Without it, the next flush only repeats what this one says.
+        let _ = timeout(TIME_LIMIT, confirmed).await;
+    }
+
     /// Returns the answer to a request about syncs. The wait has no time limit, because deleting many
     /// files can take long. It ends when the daemon does.
     pub async fn ask<T: DeserializeOwned>(&mut self, request: SyncRequest) -> Result<T, CliError> {

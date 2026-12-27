@@ -1,0 +1,187 @@
+use std::sync::Arc;
+
+use super::*;
+use crate::sync::{
+    ignore::Patterns,
+    index::ContentId,
+    scan::{LeftOut, Reason},
+};
+
+fn path(path: &str) -> WirePath {
+    path.to_owned().try_into().unwrap()
+}
+
+/// Returns an index with these paths. That of a directory ends with `/`.
+fn index(paths: &[(&str, &str)]) -> Index {
+    let entries = paths
+        .iter()
+        .map(|(text, content)| match text.strip_suffix('/') {
+            Some(directory) => (path(directory), Entry::Directory),
+            None => (path(text), Entry::file(ContentId::of(content.as_bytes()))),
+        });
+    entries.collect()
+}
+
+/// The client's directory after the scan.
+#[derive(Default)]
+struct Now {
+    existing: Vec<&'static str>,
+    unreadable: Vec<&'static str>,
+    /// Whether the file system finds a file under every capitalisation of its name.
+    ignores_case: bool,
+}
+
+impl Client for Now {
+    fn find(&self, path: &WirePath) -> Option<bool> {
+        self.existing.contains(&path.as_str()).then_some(true)
+    }
+
+    fn has_other_name(&self, _path: &WirePath) -> bool {
+        self.ignores_case
+    }
+
+    fn read_error(&self, path: &WirePath) -> Option<String> {
+        let is_unreadable = self.unreadable.contains(&path.as_str());
+        is_unreadable.then(|| "locked".to_owned())
+    }
+}
+
+fn scan(index: Index) -> Scan {
+    Scan {
+        index: Arc::new(index),
+        size: 0,
+        left_out: Vec::new(),
+        patterns: None,
+    }
+}
+
+fn removed(plan: &Plan) -> Vec<&str> {
+    let removals = plan.removals.iter();
+    removals.map(|removal| removal.path().as_str()).collect()
+}
+
+fn put(plan: &Plan) -> Vec<(&str, bool)> {
+    let puts = plan.puts.iter();
+    puts.map(|put| (put.path.as_str(), put.replaces_file))
+        .collect()
+}
+
+#[test]
+fn removes_first_what_changes_between_a_file_and_a_directory() {
+    let client = scan(index(&[
+        ("a", "new"),
+        ("b/", ""),
+        ("b/c", ""),
+        ("d", "new"),
+    ]));
+    let server = index(&[("a/", ""), ("a/x", ""), ("b", ""), ("d", "old")]);
+    let plan = Plan::new(&client, &server, &BTreeSet::new(), &Now::default());
+    assert_eq!(removed(&plan), ["b", "a/x", "a"]);
+    let expected = [("a", false), ("b", true), ("b/c", false), ("d", true)];
+    assert_eq!(put(&plan), expected);
+    assert_eq!(plan.kept, []);
+}
+
+/// The server would otherwise lose the directory and get nothing in its place.
+#[test]
+fn keeps_a_directory_whose_new_file_cannot_be_read() {
+    let client = scan(index(&[("a", "new"), ("ab", "")]));
+    let server = index(&[("a/", ""), ("a/x", ""), ("b", "")]);
+    let now = Now {
+        unreadable: vec!["a"],
+        ..Now::default()
+    };
+    let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
+    assert_eq!(plan.unread.len(), 1);
+    assert_eq!(plan.unread[0].0, path("a"));
+    assert_eq!(removed(&plan), ["b"]);
+    assert_eq!(put(&plan), [("ab", false)]);
+    let kept: BTreeSet<_> = plan.kept.into_iter().collect();
+    assert_eq!(kept, BTreeSet::from(["a", "a/x"].map(path)));
+}
+
+#[test]
+fn sends_a_drifted_file_again_if_the_client_has_it() {
+    let client = scan(index(&[("a", "")]));
+    let server = index(&[("a", ""), ("gone", "")]);
+    let drifted = BTreeSet::from(["a", "gone", "never-there"].map(path));
+    let plan = Plan::new(&client, &server, &drifted, &Now::default());
+    assert_eq!(put(&plan), [("a", true)]);
+    assert_eq!(removed(&plan), ["gone"]);
+}
+
+/// The scan can have missed it while another file took its place.
+#[test]
+fn removes_nothing_that_is_there_after_all() {
+    let client = scan(index(&[("other", "")]));
+    let server = index(&[("a/", ""), ("a/x", ""), ("gone", ""), ("other", "")]);
+    let now = Now {
+        existing: vec!["a", "a/x"],
+        ..Now::default()
+    };
+    let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
+    assert_eq!(removed(&plan), ["gone"]);
+    assert_eq!(plan.unread, [(path("a"), Unread::Changing)]);
+    assert_eq!(plan.kept, ["a", "a/x"].map(path));
+}
+
+/// The pattern leaves out only a directory, so nothing excuses the file on the server.
+#[test]
+fn removes_a_file_whose_place_an_ignored_directory_took() {
+    let mut client = scan(Index::new());
+    client.patterns = Some(Patterns::parse(b"a/\n").unwrap());
+    let now = Now {
+        existing: vec!["a"],
+        ..Now::default()
+    };
+    let plan = Plan::new(&client, &index(&[("a", "")]), &BTreeSet::new(), &now);
+    assert_eq!(removed(&plan), ["a"]);
+    assert_eq!(plan.unread, []);
+}
+
+/// Whoever renames a file only in its capitalisation still has it, so the server must not lose it before
+/// it gets the new one.
+mod another_capitalisation {
+    use super::*;
+
+    #[test]
+    fn keeps_a_file_that_the_scan_could_not_read() {
+        let mut client = scan(index(&[("other", "")]));
+        client.left_out.push(LeftOut {
+            path: "FILE".to_owned(),
+            reason: Reason::Unreadable,
+            message: "locked".to_owned(),
+        });
+        let server = index(&[("file", ""), ("gone", ""), ("other", "")]);
+        let mut now = Now {
+            ignores_case: true,
+            ..Now::default()
+        };
+        let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
+        assert_eq!(removed(&plan), ["gone"]);
+        assert_eq!(plan.kept, [path("file")]);
+        let reason = Unread::Unreadable("locked".to_owned());
+        assert_eq!(plan.unread, [(path("file"), reason)]);
+
+        // Otherwise they are two files, and one of them is gone.
+        now.ignores_case = false;
+        let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
+        assert_eq!(removed(&plan), ["gone", "file"]);
+    }
+
+    /// The scan can know the content from before a program locked the file.
+    #[test]
+    fn keeps_a_file_that_cannot_be_read_any_more() {
+        let client = scan(index(&[("Docs/", ""), ("Docs/a", ""), ("Docs/b", "")]));
+        let server = index(&[("docs/", ""), ("docs/a", ""), ("docs/b", "")]);
+        let now = Now {
+            unreadable: vec!["Docs/a"],
+            ignores_case: true,
+            ..Now::default()
+        };
+        let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
+        assert_eq!(removed(&plan), ["docs/b"]);
+        let kept: BTreeSet<_> = plan.kept.into_iter().collect();
+        assert_eq!(kept, BTreeSet::from(["docs", "docs/a"].map(path)));
+    }
+}

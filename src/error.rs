@@ -18,6 +18,9 @@ Add the server again under this name, or change its name back in the configurati
 is gone for good, run `yonder sync delete <NAME> --skip-unreachable` for each sync that uses \
 it. That also deletes the sync on its other servers.";
 
+/// What to do about a full disk on a server.
+pub const DISK_FULL_HINT: &str = "Free some space on the server's disk, and run the command again.";
+
 /// An error with a stable code for scripts, and a message and a hint for people. The daemon sends
 /// its errors to the command in this form.
 #[derive(Clone, Debug, Serialize, Deserialize)]

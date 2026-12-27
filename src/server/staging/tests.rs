@@ -1,6 +1,7 @@
 use cap_std::ambient_authority;
 
 use super::*;
+use crate::test_directory::TestDirectory;
 
 const CONTENT: &[u8] = b"content of a large file";
 
@@ -8,8 +9,8 @@ fn entry() -> Entry {
     Entry::file(ContentId::of(CONTENT))
 }
 
-fn private() -> (Dir, tempfile::TempDir) {
-    let directory = tempfile::tempdir().unwrap();
+fn private() -> (Dir, TestDirectory) {
+    let directory = TestDirectory::new();
     let handle = Dir::open_ambient_dir(directory.path(), ambient_authority()).unwrap();
     (handle, directory)
 }

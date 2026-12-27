@@ -83,12 +83,12 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
     let registry = Registry::open(path.clone())
         .map_err(|source| DaemonError::Registry { path, source })
         .inspect_err(|error| tracing::error!("{error}"))?;
-    let syncs = Syncs::new(
+    let syncs = Arc::new(Syncs::new(
         registry,
         config::default_path()?,
         directory.caches(),
         servers::dial_with_ssh(),
-    );
+    ));
 
     let endpoint = Endpoint::new(directory.path()).map_err(DaemonError::Start)?;
     let listener = endpoint.listen().map_err(DaemonError::Start)?;
@@ -108,9 +108,8 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
 }
 
 /// Answers commands until one asks the daemon to stop, and returns the connection of that command.
-async fn serve(listener: Listener, greeting: Greeting, syncs: Syncs) -> Connection<Stream> {
+async fn serve(listener: Listener, greeting: Greeting, syncs: Arc<Syncs>) -> Connection<Stream> {
     let greeting = Arc::new(greeting);
-    let syncs = Arc::new(syncs);
     let started = Instant::now();
     let (stop, mut stopped) = mpsc::channel(1);
     loop {
@@ -140,10 +139,11 @@ async fn answer(
     mut connection: Connection<Stream>,
     greeting: &Greeting,
     started: Instant,
-    syncs: &Syncs,
+    syncs: &Arc<Syncs>,
     stop: mpsc::Sender<Connection<Stream>>,
 ) -> io::Result<()> {
     connection.send(greeting).await?;
+    let mut flushed = None;
     while let Some(request) = connection.receive().await? {
         match request {
             Request::Status => {
@@ -153,10 +153,26 @@ async fn answer(
                 };
                 connection.send(&status).await?;
             }
+            Request::Sync(request) if request.only_reads() => {
+                let answer = tokio::select! {
+                    answer = syncs.answer(request) => answer,
+                    // The command sends nothing before the answer, so it has gone.
+                    _ = connection.receive::<Request>() => break,
+                };
+                connection.send_line(answer.text).await?;
+            }
             // Nothing cancels this when the command goes away, so a sync is never left half created
             // or half deleted because of that.
             Request::Sync(request) => {
-                connection.send_line(syncs.answer(request).await).await?;
+                let answer = syncs.answer(request).await;
+                flushed = answer.flushed;
+                connection.send_line(answer.text).await?;
+            }
+            Request::Received => {
+                if let Some(flushed) = flushed.take() {
+                    syncs.confirm(&flushed);
+                }
+                connection.send(&()).await?;
             }
             Request::Stop => {
                 // Sending fails only when another command has already stopped the daemon.

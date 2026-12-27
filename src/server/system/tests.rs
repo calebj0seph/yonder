@@ -1,13 +1,13 @@
 use std::fs;
 
 use cap_std::{ambient_authority, fs::Dir};
-use tempfile::TempDir;
 
 use super::*;
+use crate::test_directory::TestDirectory;
 
 /// A directory with the files `one` and `two`, which hold their names.
-fn place() -> (Dir, TempDir) {
-    let directory = tempfile::tempdir().unwrap();
+fn place() -> (Dir, TestDirectory) {
+    let directory = TestDirectory::new();
     for name in ["one", "two"] {
         fs::write(directory.path().join(name), name).unwrap();
     }

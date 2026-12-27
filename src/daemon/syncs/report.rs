@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Syncs, blocking, remote_path};
+use super::{Syncs, blocking, remote_path, turns::SyncTurns};
 use crate::{
     config::{Config, ServerName},
     daemon::registry::{self, Sync, SyncState},
@@ -46,7 +46,7 @@ impl Syncs {
 
         let mut reports = Vec::new();
         for (name, sync) in &after {
-            reports.push(report(name, sync, &answers).await);
+            reports.push(self.report_on(name, sync, &answers).await);
         }
         // A sync that is being created is in the registry only after the servers answered, and one
         // that is being deleted only before. Neither is an orphan.
@@ -61,7 +61,13 @@ impl Syncs {
         sync: &Sync,
     ) -> Result<SyncReport, CliError> {
         let answers = self.holdings(config, &sync.servers).await;
-        Ok(report(name, sync, &answers).await)
+        Ok(self.report_on(name, sync, &answers).await)
+    }
+
+    async fn report_on(&self, name: &SyncName, sync: &Sync, answers: &Answers) -> SyncReport {
+        let directory = sync.directory.clone();
+        let is_in_place = blocking(move || directory.is_in_place()).await;
+        report_with(name, sync, answers, is_in_place, &self.turns.of(name))
     }
 
     pub(super) async fn holdings(
@@ -79,18 +85,13 @@ impl Syncs {
     }
 }
 
-async fn report(name: &SyncName, sync: &Sync, answers: &Answers) -> SyncReport {
-    let directory = sync.directory.clone();
-    let is_in_place = blocking(move || directory.is_in_place()).await;
-    report_with(name, sync, answers, is_in_place)
-}
-
 /// Reports a sync. `is_in_place` says whether its directory on this machine is still there.
 pub(super) fn report_with(
     name: &SyncName,
     sync: &Sync,
     answers: &Answers,
     is_in_place: bool,
+    turns: &SyncTurns,
 ) -> SyncReport {
     let key = SyncKey {
         name: name.clone(),
@@ -98,9 +99,13 @@ pub(super) fn report_with(
     };
     let servers = sync.servers.iter().map(|server| {
         let holdings = answers.get(server).and_then(|answer| answer.as_ref().ok());
+        let state = match state(&key, sync.state, is_in_place, holdings) {
+            State::Connected if turns.copy(server).is_flushing() => State::Flushing,
+            state => state,
+        };
         ServerReport {
             server: server.clone(),
-            state: state(&key, sync.state, is_in_place, holdings),
+            state,
             path: holdings.and_then(|holdings| holdings.path(&key)),
             differences: None,
         }

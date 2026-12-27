@@ -48,6 +48,13 @@ impl LocalDirectory {
             .is_ok_and(|now| (now.file_id, now.created) == (self.file_id, self.created))
     }
 
+    /// Whether both are one directory, which can have been renamed only in its capitalisation.
+    pub fn is_same(&self, other: &Self) -> bool {
+        (self.file_id, self.created) == (other.file_id, other.created)
+            && place(self.path())
+                .is_ok_and(|ours| place(other.path()).is_ok_and(|other| ours == other))
+    }
+
     /// Returns the path in the form that this program should open.
     pub fn path(&self) -> &Path {
         self.path.as_ref()
@@ -58,6 +65,11 @@ impl LocalDirectory {
     pub fn overlaps(&self, other: &Self) -> bool {
         contains(self.path.as_ref(), other.path.as_ref())
             || contains(other.path.as_ref(), self.path.as_ref())
+    }
+
+    /// Whether a path is this directory or inside it.
+    pub fn holds(&self, path: &Path) -> bool {
+        contains(self.path.as_ref(), path)
     }
 
     /// Returns the path in the form that people and programs expect.

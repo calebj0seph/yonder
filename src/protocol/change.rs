@@ -77,6 +77,8 @@ pub struct FailedPath {
 pub enum FailureReason {
     /// Something that Yonder may not touch is in the way. It stays until someone moves it.
     Blocked(Failure),
+    /// The server's disk is full.
+    DiskFull(Failure),
     /// The change did not work for another reason.
     Failed(Failure),
 }

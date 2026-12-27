@@ -9,7 +9,7 @@
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use cap_std::{
@@ -19,9 +19,9 @@ use cap_std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    directory::SyncDirectory,
+    directory::{Steps, SyncDirectory},
     index::{self, IndexError, ServerIndex},
-    open_sync::OpenSync,
+    open_sync::{LargeFile, OpenSync},
     staging::{self, Staging},
     system::{flush_directory, is_disk_full},
     tree,
@@ -215,7 +215,7 @@ impl Records {
                     // This frees space that the index can need.
                     staging: Staging::open(&self.private, &key.id)?,
                     index: ServerIndex::open(&self.private, &key.id)?,
-                    incoming: None,
+                    incoming: LargeFile::None,
                 })
             }
             _ => Err(io::Error::other("the server does not have the sync").into()),
@@ -228,8 +228,8 @@ impl Records {
     }
 
     /// Opens the directory of a sync that the server has.
-    pub fn directory(&self, key: &SyncKey) -> io::Result<SyncDirectory> {
-        SyncDirectory::open(&self.root, &key.name)
+    pub fn directory(&self, key: &SyncKey, steps: &Arc<Steps>) -> io::Result<SyncDirectory> {
+        SyncDirectory::open(&self.root, &key.name, Arc::clone(steps))
     }
 
     /// Makes the data root belong to the client, unless it does already.

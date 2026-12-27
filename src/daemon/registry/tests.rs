@@ -1,9 +1,8 @@
-use tempfile::TempDir;
-
 use super::*;
+use crate::test_directory::TestDirectory;
 
-fn registry() -> (TempDir, Registry) {
-    let directory = tempfile::tempdir().unwrap();
+fn registry() -> (TestDirectory, Registry) {
+    let directory = TestDirectory::new();
     let registry = Registry::open(directory.path().join("syncs.json")).unwrap();
     (directory, registry)
 }
@@ -41,7 +40,7 @@ fn does_not_replace_a_damaged_file() {
 #[test]
 fn stays_the_same_when_the_disk_fails() {
     let (directory, mut registry) = registry();
-    directory.close().unwrap();
+    std::fs::remove_dir_all(directory.path()).unwrap();
     assert!(add_sync(&mut registry).is_err());
     assert!(registry.syncs().is_empty());
 }

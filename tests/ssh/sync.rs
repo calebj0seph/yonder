@@ -7,11 +7,11 @@ use super::*;
 impl Client {
     /// Returns a client that knows a server called `devbox`, and has a directory `my-project`. The
     /// data root is `~/<name>-<OS>`, because clients on two systems use the same server at once.
-    fn with_data_root(name: &str) -> Self {
+    pub fn with_data_root(name: &str) -> Self {
         Self::with_remote_command(name, "yonder")
     }
 
-    fn with_remote_command(name: &str, command: &str) -> Self {
+    pub fn with_remote_command(name: &str, command: &str) -> Self {
         let client = Self::new();
         let root = format!("~/{name}-{OS}");
         let options = ["--root", &root, "--remote-command", command];
@@ -21,7 +21,7 @@ impl Client {
         client
     }
 
-    fn json(&self, arguments: &[&str]) -> (i32, Value) {
+    pub fn json(&self, arguments: &[&str]) -> (i32, Value) {
         let mut command = self.command(arguments);
         let output = command.arg("--json").current_dir(self.directory.path());
         let output = output.output().unwrap();
@@ -31,29 +31,53 @@ impl Client {
     }
 
     #[track_caller]
-    fn succeed(&self, arguments: &[&str]) -> Value {
+    pub fn succeed(&self, arguments: &[&str]) -> Value {
         let (exit_code, document) = self.json(arguments);
         assert_eq!(exit_code, 0, "{document:#}");
         document
     }
 
-    fn create(&self) -> (i32, Value) {
+    pub fn create(&self) -> (i32, Value) {
         self.json(&["sync", "create", "my-project", "--server", "devbox"])
     }
 
     /// Returns the state of the only sync.
     #[track_caller]
-    fn state(&self) -> Value {
+    pub fn state(&self) -> Value {
         self.succeed(&["sync", "list"])["syncs"][0]["servers"][0]["state"].clone()
+    }
+
+    /// Runs every `yonder` command that a hint names. Each has to work in the state in which the hint
+    /// appears, or to ask only for a confirmation.
+    #[track_caller]
+    pub fn run_commands_in(&self, hint: &str) {
+        let commands = hint.split('`').skip(1).step_by(2);
+        for command in commands.filter_map(|command| command.strip_prefix("yonder ")) {
+            let words = command.split('"').enumerate().flat_map(|(index, part)| {
+                if index % 2 == 1 {
+                    vec![part]
+                } else {
+                    part.split_whitespace().collect()
+                }
+            });
+            let (exit_code, document) = self.json(&words.collect::<Vec<_>>());
+            let asks = document["error"]["code"] == "confirmation-required";
+            assert!(exit_code == 0 || asks, "`{command}`: {document:#}");
+        }
     }
 
     /// Runs a script on the server as `tester`, outside Yonder.
     pub fn on_server(&self, script: &str) -> String {
+        String::from_utf8(self.read_on_server(script)).unwrap()
+    }
+
+    /// Runs a script on the server, and returns the bytes that it prints.
+    pub fn read_on_server(&self, script: &str) -> Vec<u8> {
         let ssh = self.ssh(script);
         let output = Command::new(ssh.program).args(ssh.arguments).output();
         let output = output.unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
+        assert!(output.status.success(), "{script}: {output:?}");
+        output.stdout
     }
 }
 

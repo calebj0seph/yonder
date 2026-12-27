@@ -12,7 +12,7 @@ use redb::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::system::{self, flush_directory, status_of_open};
+use super::system::{self, Status, flush_directory, status_of_open};
 use crate::sync::{
     id::Id,
     index::{Digest, Digester, Entry},
@@ -59,6 +59,16 @@ pub struct Seen {
     /// The modification time in nanoseconds since 1970.
     pub modified: i128,
     pub inode: u64,
+}
+
+impl From<&Status> for Seen {
+    fn from(status: &Status) -> Self {
+        Self {
+            size: status.size,
+            modified: status.modified,
+            inode: status.inode,
+        }
+    }
 }
 
 /// An index that is open. Nobody else can open the file at the same time.

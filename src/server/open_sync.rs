@@ -25,8 +25,15 @@ pub struct OpenSync {
     pub key: SyncKey,
     pub index: ServerIndex,
     pub staging: Staging,
-    /// The large file that is on its way.
-    pub incoming: Option<Incoming>,
+    pub incoming: LargeFile,
+}
+
+/// The large file that is on its way.
+pub enum LargeFile {
+    None,
+    /// Something is in its way. The client can have sent parts of it before it learns that.
+    Refused,
+    Accepted(Box<Incoming>),
 }
 
 impl OpenSync {
@@ -35,6 +42,7 @@ impl OpenSync {
         &mut self,
         directory: &SyncDirectory,
         changes: &Changes,
+        overwritten: &mut Vec<WirePath>,
     ) -> Result<Applied, IndexError> {
         // The order makes sure that no path comes twice, and that directories come in time.
         let removals = changes.removals.iter().map(Removal::path);
@@ -50,6 +58,7 @@ impl OpenSync {
             &self.staging,
             &changes.removals,
             new,
+            overwritten,
         )?;
         applied.failed.append(&mut refused);
         Ok(applied)
@@ -106,13 +115,13 @@ impl OpenSync {
         path: WirePath,
         size: u64,
     ) -> Result<Applied, IndexError> {
-        if let Some(incoming) = self.incoming.take() {
-            self.staging.give_up(incoming);
-        }
+        self.give_up_file();
         let blocked = find_blocked(directory, &self.index, &path, size)?;
-        if blocked.is_none() {
-            self.incoming = Some(self.staging.receive(path, size)?);
-        }
+        self.incoming = if blocked.is_some() {
+            LargeFile::Refused
+        } else {
+            LargeFile::Accepted(Box::new(self.staging.receive(path, size)?))
+        };
         Ok(Applied {
             failed: blocked.into_iter().collect(),
             ..Applied::default()
@@ -121,8 +130,11 @@ impl OpenSync {
 
     pub fn add_to_file(&mut self, content: &Compressed) -> Result<Applied, IndexError> {
         let part = content.decompress().map_err(io::Error::other)?;
-        let incoming = self.incoming.as_mut().ok_or_else(no_file)?;
-        incoming.add(&part)?;
+        match &mut self.incoming {
+            LargeFile::None => return Err(no_file().into()),
+            LargeFile::Refused => {}
+            LargeFile::Accepted(incoming) => incoming.add(&part)?,
+        }
         Ok(Applied::default())
     }
 
@@ -131,11 +143,16 @@ impl OpenSync {
         &mut self,
         directory: &SyncDirectory,
         entry: Entry,
+        overwritten: &mut Vec<WirePath>,
     ) -> Result<Applied, IndexError> {
-        let incoming = self.incoming.take().ok_or_else(no_file)?;
+        let incoming = match self.take_incoming() {
+            LargeFile::None => return Err(no_file().into()),
+            LargeFile::Refused => return Ok(Applied::default()),
+            LargeFile::Accepted(incoming) => incoming,
+        };
         if let Err(reason) = incoming.check(&entry) {
             let failed = failed(&incoming.path, reason.to_owned());
-            self.staging.give_up(incoming);
+            self.staging.give_up(*incoming);
             return Ok(Applied {
                 failed: vec![failed],
                 ..Applied::default()
@@ -147,7 +164,25 @@ impl OpenSync {
             entry,
             staged: Some(staged),
         };
-        apply(directory, &self.index, &self.staging, &[], vec![new])
+        apply(
+            directory,
+            &self.index,
+            &self.staging,
+            &[],
+            vec![new],
+            overwritten,
+        )
+    }
+
+    /// Deletes a large file that did not come to its end.
+    pub fn give_up_file(&mut self) {
+        if let LargeFile::Accepted(incoming) = self.take_incoming() {
+            self.staging.give_up(*incoming);
+        }
+    }
+
+    fn take_incoming(&mut self) -> LargeFile {
+        std::mem::replace(&mut self.incoming, LargeFile::None)
     }
 }
 

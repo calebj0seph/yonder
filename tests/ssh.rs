@@ -15,13 +15,7 @@ use std::{
 
 use serde_json::Value;
 use tempfile::TempDir;
-use transport::remote::SshCommand;
-// The driver finds these at the root of its crate.
-use yonder::{protocol, sync, transport};
-
-#[allow(dead_code, reason = "the tests of the library use the rest")]
-#[path = "../src/server/tests/driver.rs"]
-mod driver;
+use yonder::transport::remote::SshCommand;
 
 #[cfg(windows)]
 #[path = "ssh/windows.rs"]

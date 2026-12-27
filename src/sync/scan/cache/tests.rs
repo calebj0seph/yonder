@@ -1,7 +1,6 @@
-use tempfile::TempDir;
-
 use super::*;
 use crate::sync::index::ContentId;
+use crate::test_directory::TestDirectory;
 
 const KNOWN: Known = Known {
     stat: Stat {
@@ -13,8 +12,8 @@ const KNOWN: Known = Known {
 };
 
 /// Returns a cache file that knows one file, and its directory.
-fn cache() -> (TempDir, PathBuf) {
-    let directory = tempfile::tempdir().unwrap();
+fn cache() -> (TestDirectory, PathBuf) {
+    let directory = TestDirectory::new();
     let path = directory.path().join("cache");
     Cache::open(&path).save([(file(), KNOWN)].iter());
     (directory, path)
@@ -55,7 +54,7 @@ fn starts_again_after_damage() {
 
 #[test]
 fn does_without_a_file_that_cannot_be_written() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = TestDirectory::new();
     fs::write(directory.path().join("file"), "").unwrap();
     let path = directory.path().join("file/cache");
     Cache::open(&path).save([(file(), KNOWN)].iter());

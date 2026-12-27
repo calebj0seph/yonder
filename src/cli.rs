@@ -11,10 +11,13 @@ use tokio::runtime;
 
 use crate::{error::CliError, transport::remote::DataRoot};
 use daemon::{DAEMON_HELP, DaemonCommand};
+use flush::{FlushArguments, VerifyArguments};
 use server::ServerCommand;
 use sync::{PathArguments, SyncCommand};
 
 mod daemon;
+mod flush;
+mod paths;
 mod server;
 mod sync;
 mod table;
@@ -28,7 +31,7 @@ Examples:
   yonder server check devbox
   yonder sync create ./my-project --server devbox
   yonder sync list --json
-  yonder sync status my-project
+  yonder flush my-project
   yonder path my-project
 
 Exit codes:
@@ -37,11 +40,13 @@ Exit codes:
   2  Wrong arguments, a name or a directory that is taken, or a configuration file that is not valid
   3  No server or sync with that name
   4  The server is not available
-  6  The sync is blocked, for example because its directory on this machine is missing
+  5  The time limit has passed
+  6  The sync needs attention, for example because a file is in the way or cannot be read
   7  The daemon cannot be used, or is from another build
 
 Errors go to standard error. With --json, standard output also gets
-{\"schema\": 1, \"error\": {\"code\": ..., \"message\": ..., \"hint\": ...}}.
+{\"schema\": 1, \"error\": {\"code\": ..., \"message\": ..., \"hint\": ...}}, next to what the
+command found out before it failed.
 The code is stable, so scripts can match it.";
 
 const CONFIGURATION_HELP: &str = "\
@@ -95,10 +100,25 @@ enum Command {
     Server(ServerCommand),
     /// Create, compare, list, stop, start and delete syncs
     ///
-    /// A sync joins a directory on this machine to a directory on one or more servers. This version
-    /// shows which files differ and does not copy them yet.
+    /// A sync joins a directory on this machine to a directory on one or more servers. `yonder flush`
+    /// copies the files, and nothing is copied without it.
     #[command(subcommand)]
     Sync(SyncCommand),
+    /// Copy every change to the servers, and return when they have it
+    ///
+    /// When the command succeeds, every change that was complete before it started is on every server that
+    /// it was for, and every file that Yonder put there is as on this machine. Yonder never replaces or
+    /// deletes anything else there. If something is in the way, the command names it and fails.
+    ///
+    /// The first flush of a sync copies everything, which can take long. The flush goes on in the
+    /// background when the command ends early, and the next flush of the sync continues from there. To
+    /// end a flush, run `yonder daemon restart`, which ends everything that the daemon does.
+    Flush(FlushArguments),
+    /// Read every file on both sides, and show what differs
+    ///
+    /// A flush trusts the size and the time of a file, and reads it only when one of them has changed.
+    /// This command reads everything, so it also finds a change that shows in neither.
+    Verify(VerifyArguments),
     /// Print a sync's directory on a server
     Path(PathArguments),
     /// Manage the background process that keeps running between commands
@@ -165,22 +185,38 @@ pub fn run() -> ExitCode {
         Err(error) => return report_usage(&error),
     };
     let result = match cli.command {
-        Command::Server(command) => block_on(server::execute(command, cli.json)).map(Some),
-        Command::Sync(command) => block_on(sync::execute(command)).map(Some),
-        Command::Path(arguments) => block_on(sync::path(arguments)).map(Some),
-        Command::Daemon(command) => block_on(daemon::execute(command)).map(Some),
-        Command::Serve(arguments) => serve(&arguments).map(|()| None),
+        Command::Server(command) => block_on(server::execute(command, cli.json)).map(succeeded),
+        Command::Sync(command) => block_on(sync::execute(command)).map(succeeded),
+        Command::Flush(arguments) => block_on(flush::flush(arguments)),
+        Command::Verify(arguments) => block_on(flush::verify(arguments)),
+        Command::Path(arguments) => block_on(sync::path(arguments)).map(succeeded),
+        Command::Daemon(command) => block_on(daemon::execute(command)).map(succeeded),
+        Command::Serve(arguments) => match serve(&arguments) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(error) => Err(error),
+        },
     };
-    let printed = match result {
-        Ok(None) => return ExitCode::SUCCESS,
-        Ok(Some(output)) if cli.json => print_json(output.json),
-        Ok(Some(output)) => writeln!(io::stdout(), "{}", output.text),
+    let (Output { text, mut json }, error) = match result {
+        Ok(result) => result,
         Err(error) => return report(&error, cli.json),
     };
-    match printed {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => report(&CliError::from(error), false),
+    let printed = if cli.json {
+        if let Some(error) = &error {
+            json["error"] = error.json();
+        }
+        print_json(json)
+    } else {
+        writeln!(io::stdout(), "{text}")
+    };
+    match (printed, error) {
+        (Ok(()), None) => ExitCode::SUCCESS,
+        (_, Some(error)) => report(&error, false),
+        (Err(error), None) => report(&CliError::from(error), false),
     }
+}
+
+fn succeeded(output: Output) -> (Output, Option<CliError>) {
+    (output, None)
 }
 
 /// Prepares the server before the event loop starts, because the sandbox covers only the calling

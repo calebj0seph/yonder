@@ -1,20 +1,19 @@
 use std::fs;
 
-use tempfile::TempDir;
-
 use super::*;
+use crate::test_directory::TestDirectory;
 
 /// A data root, with the client to which it belongs.
 struct Root {
     /// Windows deletes the directory only after these handles are closed, so they come first.
     records: Records,
     client: Id,
-    directory: TempDir,
+    directory: TestDirectory,
 }
 
 impl Root {
     fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = TestDirectory::new();
         fs::create_dir(directory.path().join(".yonder")).unwrap();
         Self {
             records: Records::open(directory.path()).unwrap(),
@@ -300,7 +299,7 @@ mod place {
 
     #[test]
     fn is_lost_when_the_content_moves_to_a_new_data_root() {
-        let place = tempfile::tempdir().unwrap();
+        let place = TestDirectory::new();
         let path = place.path().join("root");
         fs::create_dir_all(path.join(".yonder")).unwrap();
         let records = Records::open(&path).unwrap();

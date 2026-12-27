@@ -3,14 +3,13 @@ use std::{
     thread,
 };
 
-use tempfile::TempDir;
-
 use super::*;
 use crate::sandbox;
+use crate::test_directory::TestDirectory;
 
 /// Returns a directory that holds the home directory `user/home`.
-fn directory_with_home() -> (TempDir, PathBuf) {
-    let directory = tempfile::tempdir().unwrap();
+fn directory_with_home() -> (TestDirectory, PathBuf) {
+    let directory = TestDirectory::new();
     let home = directory.path().join("user/home");
     fs::create_dir_all(&home).unwrap();
     (directory, home)

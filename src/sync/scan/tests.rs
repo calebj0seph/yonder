@@ -1,16 +1,15 @@
 use std::path::PathBuf;
 
-use tempfile::TempDir;
-
 use super::*;
+use crate::test_directory::TestDirectory;
 
 /// A synced directory with a cache next to it.
-struct Place(TempDir);
+struct Place(TestDirectory);
 
 impl Place {
     /// Creates the directory with these files, whose content is their own path.
     fn new(files: &[&str]) -> Self {
-        let place = Self(tempfile::tempdir().unwrap());
+        let place = Self(TestDirectory::new());
         fs::create_dir(place.root()).unwrap();
         for file in files {
             place.write(file, file);
@@ -29,7 +28,12 @@ impl Place {
     }
 
     fn try_scan(&self) -> Result<Scan, ScanError> {
-        Scan::run(&self.root(), &self.cache())
+        Scan::run(
+            &self.root(),
+            &self.cache(),
+            Reads::Changed,
+            &CancellationToken::new(),
+        )
     }
 
     fn cache(&self) -> PathBuf {
@@ -93,7 +97,7 @@ mod index {
             (path("nested/directory"), Entry::Directory),
             file("nested/directory/file"),
         ];
-        assert_eq!(scan.index, Index::from(expected));
+        assert_eq!(*scan.index, Index::from(expected));
         assert_eq!(scan.size, 25);
         assert_eq!(scan.left_out, []);
     }
@@ -220,7 +224,13 @@ mod repeated {
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000);
         file.unwrap().set_modified(time).unwrap();
         let cache = Cache::open(&place.cache());
-        let Some(Found::File { path, known }) = visit(&place.root(), &listed, None, &cache) else {
+        let scan = Walk {
+            root: &place.root(),
+            patterns: None,
+            reads: Reads::Changed,
+            stop: &CancellationToken::new(),
+        };
+        let Some(Found::File { path, known }) = scan.visit(&listed, &cache) else {
             panic!("the file was not found");
         };
         cache.save([(path, known)].iter());
@@ -333,7 +343,9 @@ mod changing_patterns {
     fn scan_while_changing(place: &Place, contents: &[&str]) -> Result<Scan, ScanError> {
         let mut contents = contents.iter();
         Scan::with_stable_patterns(&place.root(), |patterns| {
-            let scan = Scan::with_patterns(&place.root(), &place.cache(), patterns);
+            let stop = CancellationToken::new();
+            let (root, cache) = (place.root(), place.cache());
+            let scan = Scan::with_patterns(&root, &cache, patterns, Reads::Changed, &stop);
             if let Some(content) = contents.next() {
                 place.write(".yonderignore", content);
             }
@@ -377,4 +389,127 @@ mod failure {
         let error = place.try_scan().err().unwrap();
         assert!(matches!(error, ScanError::IgnoreFile(_)));
     }
+}
+
+/// Some file systems leave a file out of a listing while another one takes its place. The tests cannot
+/// choose the file system, so they only look at what follows from a listing.
+#[cfg(unix)]
+mod incomplete_listing {
+    use super::*;
+
+    /// Whether the scan accepts what it found in a directory in which `file` appeared during the scan
+    /// without being found. The change is over long before the check.
+    fn is_complete(directory: &str, patterns: Option<&Patterns>) -> bool {
+        let place = Place::new(&["nested/other"]);
+        std::thread::sleep(Duration::from_millis(30));
+        let walk = Walk {
+            root: &place.root(),
+            patterns,
+            reads: Reads::Changed,
+            stop: &CancellationToken::new(),
+        };
+        let started = SystemTime::now();
+        let files = walk.find_all(&place.cache()).unwrap();
+        place.write(&format!("{directory}file"), "");
+        std::thread::sleep(Duration::from_millis(30));
+        let directories = vec![directory.to_owned()];
+        walk.find_incomplete(directories, started, &files)
+            .is_empty()
+    }
+
+    #[test]
+    fn is_noticed() {
+        assert!(!is_complete("", None));
+        assert!(!is_complete("nested/", None));
+    }
+
+    #[test]
+    fn may_lack_what_a_pattern_leaves_out() {
+        let patterns = Patterns::parse(b"file\n").unwrap();
+        assert!(is_complete("", Some(&patterns)));
+    }
+
+    /// Runs `check` while another thread creates and deletes files with these names all the time.
+    fn while_changing(names: fn(usize) -> String, check: impl FnOnce(&Place)) {
+        let place = Place::new(&["file", "nested/file"]);
+        place.write(".yonderignore", "*.tmp\n");
+        let stop = CancellationToken::new();
+        std::thread::scope(|scope| {
+            let _stops = stop.clone().drop_guard();
+            let (root, stop) = (place.root(), stop.clone());
+            scope.spawn(move || {
+                for number in 0.. {
+                    if stop.is_cancelled() {
+                        return;
+                    }
+                    for directory in [&root, &root.join("nested")] {
+                        fs::write(directory.join(names(number)), "").unwrap();
+                        if let Some(old) = number.checked_sub(3) {
+                            fs::remove_file(directory.join(names(old))).unwrap();
+                        }
+                    }
+                }
+            });
+            check(&place);
+        });
+    }
+
+    /// A build would otherwise make every flush fail.
+    #[test]
+    fn is_not_a_directory_in_which_only_ignored_files_come_and_go() {
+        while_changing(
+            |number| format!("{number}.tmp"),
+            |place| {
+                for _ in 0..5 {
+                    assert_eq!(left_out(&place.scan()), []);
+                }
+            },
+        );
+    }
+
+    /// The thread pauses now and then on a busy machine, and the scan can then be complete.
+    #[test]
+    fn names_a_directory_that_never_settles() {
+        while_changing(
+            |number| number.to_string(),
+            |place| {
+                let mut scans = (0..500).map(|_| place.scan());
+                let named = scans.any(|scan| {
+                    let left_out = left_out(&scan);
+                    left_out.iter().any(|(path, reason)| {
+                        [".", "nested"].contains(path) && *reason == Reason::Changing
+                    })
+                });
+                assert!(named);
+            },
+        );
+    }
+}
+
+#[test]
+fn reads_a_file_that_shows_no_change_only_when_it_reads_all() {
+    let place = Place::new(&[]);
+    let write = |content| {
+        place.write("file", content);
+        let file = File::options().write(true).open(place.root().join("file"));
+        file.unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    };
+    write("old");
+    let old = place.scan();
+    write("new");
+    assert_eq!(place.scan().index, old.index);
+    let stop = CancellationToken::new();
+    let all = Scan::run(&place.root(), &place.cache(), Reads::All, &stop).unwrap();
+    assert_ne!(all.index, old.index);
+    // What it learned replaces what the earlier scans believed.
+    assert_eq!(place.scan().index, all.index);
+}
+
+#[test]
+fn ends_when_nobody_waits_for_it() {
+    let place = Place::new(&["file"]);
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let scan = Scan::run(&place.root(), &place.cache(), Reads::Changed, &stop);
+    assert!(matches!(scan, Err(ScanError::Stopped)));
 }

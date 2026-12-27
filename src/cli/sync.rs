@@ -11,14 +11,16 @@ use status::status_text;
 use super::{Output, parse, table::table};
 use crate::{
     config::ServerName,
-    daemon::{self, directory::StateDirectory},
+    daemon::{self, Daemon, directory::StateDirectory},
     error::CliError,
-    ipc::sync::{Deletion, Reports, State, SyncReport, SyncRequest},
+    ipc::sync::{Creation, Deletion, Reports, State, SyncReport, SyncRequest},
     sync::name::SyncName,
     transport::escape_controls,
 };
 
 mod status;
+#[cfg(test)]
+mod tests;
 
 const CREATE_EXAMPLES: &str = "\
 Examples:
@@ -41,6 +43,8 @@ The list does not compare files, so `local_files` and `differences` in the JSON 
 
 States of a sync on a server:
   connected           The server answers and has the sync
+  flushing            As connected, and a flush runs or waits for its turn. If it never
+                      ends, `yonder daemon restart` ends it with everything else that the daemon does
   disconnected        The server cannot be reached, refuses this client or fails. The warning below
                       the list says why
   not-created         The server does not have the sync or its directory. Run `yonder sync create` again
@@ -48,8 +52,8 @@ States of a sync on a server:
   deleting            A deletion was interrupted. Run `yonder sync delete` again
   local-root-missing  The directory on this machine is gone, or another one took its place
   orphan              The server has the sync, and this machine does not know it
-  index-lost          The server has lost its list of the files that Yonder copied. Only
-                      `yonder sync status` finds this out
+  index-lost          The server has lost its list of the files that Yonder copied. `yonder sync
+                      status` and `yonder flush` find this out, and this list does not
 
 To clean up, look for local-root-missing and orphan.
 
@@ -58,18 +62,19 @@ Examples:
   yonder sync list --json";
 
 const STATUS_HELP: &str = "\
-What copying would do on a server:
+What `yonder flush` would do on a server:
   create  Yonder has not copied the file or directory there yet
   change  The file differs there, or it is a file on one side and a directory on the other
   remove  Yonder copied it, and it is gone from this machine, or something is in its place that
           Yonder cannot sync
   keep    Yonder copied it, and now a pattern leaves it out or it cannot be read here. It stays there,
-          with the directories that hold it, and does not count as different
+          with the directories that hold it, and does not count as different. A flush fails while
+          a file cannot be read
 
 The path of a directory ends with `/`. The text names files before directories.
 
 The command compares with Yonder's list of what it copied to a server, and does not look at the files
-there. Files that something else made there, such as build output, do not appear, even at a path that
+there. `yonder verify` does. Files that something else made there, such as build output, do not appear, even at a path that
 Yonder would create. Yonder never replaces or deletes them. Only a file that is already the same as the
 one here becomes Yonder's, as if Yonder had copied it.
 
@@ -137,7 +142,10 @@ pub enum SyncCommand {
     /// checks that every server answers, and creates nothing if one does not. If a server refuses or
     /// fails after that, the sync can exist on some servers only. The error says what to do.
     ///
-    /// Running the command again for a sync that exists changes nothing and succeeds.
+    /// The command copies nothing. `yonder flush` does.
+    ///
+    /// Running the command again for a sync that exists succeeds. It only creates what is missing on the
+    /// servers, and does not start a sync that is stopped.
     #[command(after_help = CREATE_EXAMPLES)]
     Create(CreateArguments),
     /// List every sync, with its state on each server
@@ -291,11 +299,29 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
         directory,
         servers: arguments.servers.into_iter().collect(),
     };
-    let report: SyncReport = ask(request).await?;
+    let created: Creation = ask(request).await?;
     Ok(Output {
-        text: format!("Created {}", sync_text(&report)),
-        json: json!({ "sync": report }),
+        text: creation_text(&created),
+        json: json!({ "sync": created.sync, "created": created.is_new }),
     })
+}
+
+fn creation_text(Creation { sync, is_new }: &Creation) -> String {
+    let (name, text) = (&sync.name, sync_text(sync));
+    if *is_new {
+        return format!(
+            "Created {text}\n\nNothing has been copied yet. `yonder flush {name}` copies the files."
+        );
+    }
+    let next = if sync.servers.iter().any(|on| on.state == State::Stopped) {
+        format!(
+            "It is stopped. After `yonder sync start {name}`, `yonder flush {name}` copies what its \
+             servers do not have."
+        )
+    } else {
+        format!("`yonder flush {name}` copies what its servers do not have.")
+    };
+    format!("This sync exists already:\n\n{text}\n\n{next}")
 }
 
 fn name_of(directory: &Path) -> Result<SyncName, CliError> {
@@ -343,10 +369,14 @@ async fn delete(arguments: DeleteArguments) -> Result<Output, CliError> {
     })
 }
 
-/// Asks the daemon, which is started if it is not running.
-async fn ask<T: DeserializeOwned>(request: SyncRequest) -> Result<T, CliError> {
+/// Connects to the daemon, which is started if it is not running.
+pub async fn connect() -> Result<Daemon, CliError> {
     let daemon = daemon::start(&StateDirectory::prepare()?).await?;
-    daemon.require_our_build()?.ask(request).await
+    Ok(daemon.require_our_build()?)
+}
+
+pub async fn ask<T: DeserializeOwned>(request: SyncRequest) -> Result<T, CliError> {
+    connect().await?.ask(request).await
 }
 
 fn list_text(reports: &Reports) -> String {

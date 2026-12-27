@@ -1,6 +1,5 @@
 use std::{future::pending, sync::Arc, time::Duration};
 
-use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, duplex, split},
     sync::Notify,
@@ -11,16 +10,12 @@ use tokio::{
 use super::*;
 use crate::{
     protocol::hello::{ClientDetails, Role, SessionId, greet_server},
+    test_directory::TestDirectory,
     transport::link::SILENCE_LIMIT,
 };
 
-mod convergence;
-mod driver;
-
-/// Returns a directory that its servers share, because Windows deletes it only after they have closed
-/// their handles.
-fn data_root() -> Arc<TempDir> {
-    Arc::new(tempfile::tempdir().unwrap())
+fn data_root() -> TestDirectory {
+    TestDirectory::new()
 }
 
 fn server_details(root: &Path) -> ServerDetails {
@@ -41,16 +36,16 @@ struct Client {
 }
 
 impl Client {
-    async fn connect(root: &Arc<TempDir>) -> Self {
+    async fn connect(root: &TestDirectory) -> Self {
         Self::connect_as(root, Id::random()).await
     }
 
-    async fn connect_as(root: &Arc<TempDir>, client: Id) -> Self {
+    async fn connect_as(root: &TestDirectory, client: Id) -> Self {
         let (stream, server) = duplex(1024);
         let (reader, writer) = split(server);
         let served = tokio::spawn({
-            let root = Arc::clone(root);
-            async move { serve(reader, writer, Ok(server_details(root.path()))).await }
+            let details = server_details(root.path());
+            async move { serve(reader, writer, Ok(details)).await }
         });
 
         let (reader, mut writer) = split(stream);

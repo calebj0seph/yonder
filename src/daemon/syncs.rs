@@ -1,14 +1,10 @@
 //! What the daemon does for the `yonder sync` commands.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use futures_util::future::join_all;
 use serde_json::json;
-use tokio::{sync::OwnedMutexGuard, task::spawn_blocking};
+use tokio::{sync::OwnedRwLockWriteGuard, task::spawn_blocking};
 
 use super::{
     primary::{Primary, ROOT_REPLACED},
@@ -18,17 +14,22 @@ use super::{
 use crate::{
     config::{Config, ConfigError, ServerName},
     error::{CliError, MISSING_SERVER_ADVICE},
-    ipc::sync::SyncRequest,
+    ipc::{flush::FlushReport, sync::SyncRequest},
     protocol::message::{RecordState, ServerSync, SyncKey},
     sync::name::SyncName,
 };
+use turns::Turns;
 
 mod create;
 mod delete;
+mod flush;
 mod report;
+mod scan;
 mod status;
 #[cfg(test)]
 mod tests;
+mod turns;
+mod verify;
 
 /// The syncs of this client and the servers that have them.
 pub struct Syncs {
@@ -38,8 +39,24 @@ pub struct Syncs {
     caches: PathBuf,
     registry: Arc<tokio::sync::Mutex<Registry>>,
     servers: Servers,
-    /// One lock for each name, with which commands for the same sync wait for each other.
-    turns: Mutex<BTreeMap<SyncName, Arc<tokio::sync::Mutex<()>>>>,
+    turns: Turns,
+}
+
+/// What the daemon sends to a command.
+pub struct Response {
+    /// A `Result` as JSON.
+    pub text: String,
+    /// What the command has to receive before [`Syncs::confirm`].
+    pub flushed: Option<FlushReport>,
+}
+
+impl From<String> for Response {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            flushed: None,
+        }
+    }
 }
 
 /// The result of asking one server.
@@ -52,12 +69,11 @@ impl Syncs {
             caches,
             servers: Servers::new(registry.client().clone(), dial),
             registry: Arc::new(tokio::sync::Mutex::new(registry)),
-            turns: Mutex::default(),
+            turns: Turns::default(),
         }
     }
 
-    /// Answers a command with a `Result` as JSON.
-    pub async fn answer(&self, request: SyncRequest) -> String {
+    pub async fn answer(self: &Arc<Self>, request: SyncRequest) -> Response {
         let answer = match request {
             SyncRequest::Create {
                 name,
@@ -68,7 +84,23 @@ impl Syncs {
             SyncRequest::Status { name } => {
                 // The answer can name every file, so writing it would stop the pings.
                 let status = self.status(name).await;
-                return blocking(move || json!(status).to_string()).await;
+                return blocking(move || json!(status).to_string().into()).await;
+            }
+            SyncRequest::Flush {
+                syncs,
+                servers,
+                time_limit,
+            } => {
+                let report = self.flush(syncs, servers, time_limit).await;
+                return blocking(move || Response {
+                    text: json!(report).to_string(),
+                    flushed: report.ok(),
+                })
+                .await;
+            }
+            SyncRequest::Verify { name, servers } => {
+                let verification = self.verify(&name, servers).await;
+                return blocking(move || json!(verification).to_string().into()).await;
             }
             SyncRequest::Stop { name } => json!(self.stop(&name).await),
             SyncRequest::Start { name } => json!(self.start(&name).await),
@@ -85,7 +117,7 @@ impl Syncs {
             SyncRequest::Path { name, server } => json!(self.path(&name, server).await),
             SyncRequest::ServerChanged { server } => json!(self.server_changed(&server).await),
         };
-        answer.to_string()
+        answer.to_string().into()
     }
 
     async fn stop(&self, name: &SyncName) -> Result<(), CliError> {
@@ -109,22 +141,23 @@ impl Syncs {
     async fn path(&self, name: &SyncName, server: Option<ServerName>) -> Result<String, CliError> {
         let sync = self.sync(name).await?;
         refuse_while_deleting(name, &sync)?;
-        let names = || join(&sync.servers);
         let server = match server {
-            Some(server) if sync.servers.contains(&server) => server,
             Some(server) => {
-                let message = format!("`{name}` is not on {server}. It is on {}", names());
-                return Err(CliError::usage(message));
+                refuse_other_server(name, &sync, &server)?;
+                server
             }
             None if sync.servers.len() == 1 => sync.servers.iter().next().cloned().unwrap(),
             None => {
-                let message = format!("`{name}` is on {}. Choose one with `--server`", names());
+                let message = format!(
+                    "`{name}` is on {}. Choose one with `--server`",
+                    join(&sync.servers)
+                );
                 return Err(CliError::usage(message));
             }
         };
         let key = SyncKey {
             name: name.clone(),
-            id: sync.id,
+            id: sync.id.clone(),
         };
         // Something else can have the name on a server that refused the sync.
         let created = ServerSync {
@@ -139,14 +172,7 @@ impl Syncs {
         if let Some(path) = self.ask_one(&config, &server, &find_path).await? {
             return Ok(path);
         }
-        Err(CliError::new(
-            "sync-not-created",
-            6,
-            format!("{server} does not have the sync `{name}` or its directory"),
-            "Run `yonder sync create` again with the same directory, name and servers. It creates \
-             the sync where it is missing, or says why it cannot."
-                .to_owned(),
-        ))
+        Err(not_created(name, &sync, &server))
     }
 
     /// Applies the configuration at once and not at the next command, and allows a new connection to
@@ -161,12 +187,8 @@ impl Syncs {
     }
 
     /// Waits until no other command works on the sync.
-    async fn turn(&self, name: &SyncName) -> OwnedMutexGuard<()> {
-        let turn = {
-            let mut turns = self.turns.lock().unwrap();
-            Arc::clone(turns.entry(name.clone()).or_default())
-        };
-        turn.lock_owned().await
+    async fn turn(&self, name: &SyncName) -> OwnedRwLockWriteGuard<()> {
+        self.turns.of(name).alone().await
     }
 
     fn config(&self) -> Result<Config, CliError> {
@@ -239,15 +261,24 @@ impl Syncs {
         server: &ServerName,
         ask: &impl Fn(Arc<Primary>) -> Asked,
     ) -> Result<T, CliError> {
-        if !config.servers.contains_key(server) {
-            return Err(missing_server(server));
-        }
-        match ask(self.servers.primary(config, server).await?).await {
+        match ask(self.primary(config, server).await?).await {
             Err(error) if error.code == ROOT_REPLACED => {
-                ask(self.servers.primary(config, server).await?).await
+                ask(self.primary(config, server).await?).await
             }
             answer => answer,
         }
+    }
+
+    /// Returns the connection to a server of a sync.
+    async fn primary(
+        &self,
+        config: &Config,
+        server: &ServerName,
+    ) -> Result<Arc<Primary>, CliError> {
+        if !config.servers.contains_key(server) {
+            return Err(missing_server(server));
+        }
+        self.servers.primary(config, server).await
     }
 }
 
@@ -297,12 +328,39 @@ fn refuse_while_deleting(name: &SyncName, sync: &Sync) -> Result<(), CliError> {
     Ok(())
 }
 
+fn refuse_other_server(name: &SyncName, sync: &Sync, server: &ServerName) -> Result<(), CliError> {
+    if sync.servers.contains(server) {
+        return Ok(());
+    }
+    let servers = join(&sync.servers);
+    let message = format!("`{name}` is not on {server}. It is on {servers}");
+    Err(CliError::usage(message))
+}
+
+fn not_created(name: &SyncName, sync: &Sync, server: &ServerName) -> CliError {
+    let servers = sync
+        .servers
+        .iter()
+        .map(|server| format!(" --server {server}"));
+    let directory = sync.directory.display_path();
+    CliError::new(
+        "sync-not-created",
+        6,
+        format!("{server} does not have the sync `{name}` or its directory"),
+        format!(
+            "Run `yonder sync create \"{directory}\" --name {name}{}`. It creates the sync where it is \
+             missing, or says why it cannot. The next flush copies the files again.",
+            servers.collect::<String>()
+        ),
+    )
+}
+
 fn being_deleted(name: &SyncName) -> CliError {
     CliError::new(
         "sync-being-deleted",
         2,
         format!("the deletion of `{name}` was interrupted"),
-        format!("Finish it with `yonder sync delete {name} --yes`."),
+        format!("`yonder sync delete {name}` shows what is left to delete, and how to finish it."),
     )
 }
 

@@ -24,6 +24,7 @@ use crate::{
 use crate::{sandbox, transport::remote::DataRoot};
 use lock::{LockError, RootLock};
 use records::Records;
+use system::is_disk_full;
 use worker::Workers;
 
 mod apply;
@@ -194,11 +195,17 @@ async fn answer(mut link: Link<Reply, Request>, root: &Path) -> Result<(), Serve
                     reply(Reply::RootOpened).await;
                 }
                 Err(error) => {
-                    reply(match error {
-                        ServeError::Lock(LockError::Held { process_id }) => {
-                            Reply::RootLocked { process_id }
-                        }
+                    reply(match &error {
+                        ServeError::Lock(LockError::Held { process_id }) => Reply::RootLocked {
+                            process_id: *process_id,
+                        },
                         ServeError::OtherClient => Reply::RootOfOtherClient,
+                        ServeError::Lock(LockError::Io { source, .. })
+                        | ServeError::Records(source)
+                            if is_disk_full(source) =>
+                        {
+                            Reply::DiskFull(Failure(error.to_string()))
+                        }
                         _ => Reply::Failed(Failure(error.to_string())),
                     })
                     .await;

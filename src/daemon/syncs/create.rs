@@ -10,7 +10,7 @@ use crate::{
         registry::{Direction, Sync, SyncState},
     },
     error::CliError,
-    ipc::sync::SyncReport,
+    ipc::sync::Creation,
     protocol::message::{CreationRefusal, SyncKey},
     sync::{id::Id, name::SyncName},
 };
@@ -27,7 +27,7 @@ impl Syncs {
         name: SyncName,
         directory: PathBuf,
         servers: BTreeSet<ServerName>,
-    ) -> Result<SyncReport, CliError> {
+    ) -> Result<Creation, CliError> {
         let _turn = self.turn(&name).await;
         let config = self.config()?;
         for server in &servers {
@@ -59,8 +59,8 @@ impl Syncs {
             "Or choose another name with `--name`.".to_owned()
         } else if is_new {
             format!(
-                "Then run the same command again. To use another name instead, delete this sync \
-                 with `yonder sync delete {name} --yes` first."
+                "Then run the same command again. To use another name instead, delete this sync first. \
+                 `yonder sync delete {name}` shows how."
             )
         } else {
             "Then run the same command again.".to_owned()
@@ -90,12 +90,15 @@ impl Syncs {
                 );
                 // Undoing an older sync would delete the files that it already has on a server.
                 if is_new {
-                    error.message += &format!(", or `yonder sync delete {name} --yes` to undo it");
+                    error.message += &format!(
+                        ". To undo it, delete the sync, for which `yonder sync delete {name}` shows how"
+                    );
                 }
             }
             return Err(error);
         }
-        self.report(&config, &name, &sync).await
+        let sync = self.report(&config, &name, &sync).await?;
+        Ok(Creation { sync, is_new })
     }
 
     /// Puts a new sync into the registry, and returns it with `true`. An equal sync that is there
@@ -124,13 +127,13 @@ impl Syncs {
                 if existing.state == SyncState::Deleting {
                     return Err(being_deleted(&name));
                 }
-                if existing.directory == directory && existing.servers == servers {
+                if existing.directory.is_same(&directory) && existing.servers == servers {
                     return Ok((existing.clone(), false));
                 }
                 if !existing.directory.is_in_place() {
                     return Err(local_root_missing(&name, existing));
                 }
-                let hint = if existing.directory == directory {
+                let hint = if existing.directory.is_same(&directory) {
                     format!(
                         "Use `{name}` as it is. The servers of a sync cannot change yet, and another \
                          name does not help, because a directory can be in one sync only."
@@ -186,6 +189,7 @@ impl Syncs {
     /// Removes a sync from the registry, with what this machine keeps for it.
     pub(super) async fn forget(&self, name: &SyncName) -> Result<(), CliError> {
         let cache = self.cache(&self.sync(name).await?);
+        self.turns.of(name).forget_copies();
         let name = name.clone();
         self.change(move |syncs| {
             syncs.remove(&name);

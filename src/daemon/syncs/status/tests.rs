@@ -7,7 +7,7 @@ use crate::{
         syncs::tests::{create, expect_error, name, network, replace_directory, states},
     },
     server::index::tests::{many_files, write},
-    sync::index::ContentId,
+    sync::index::{ContentId, Entry},
 };
 
 /// An index in which each file has its content.
@@ -20,7 +20,7 @@ fn index(files: &[(&str, &str)]) -> Index {
 }
 
 /// A network with the sync `my-project` on `devbox`, whose directory has the files `a` and `b`.
-async fn with_sync() -> (Network, Syncs) {
+async fn with_sync() -> (Network, Arc<Syncs>) {
     let network = network(&["devbox"]);
     for file in ["a", "b"] {
         fs::write(network.path("my-project").join(file), file).unwrap();

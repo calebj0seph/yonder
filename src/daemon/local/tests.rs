@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 
-use tempfile::TempDir;
-
 use super::*;
+use crate::test_directory::TestDirectory;
 
 /// Creates `a`, `a/b` and `ab` in a temporary directory.
-fn directories() -> (TempDir, impl Fn(&str) -> PathBuf) {
-    let parent = tempfile::tempdir().unwrap();
+fn directories() -> (TestDirectory, impl Fn(&str) -> PathBuf) {
+    let parent = TestDirectory::new();
     let path = parent.path().to_owned();
     fs::create_dir_all(path.join("a/b")).unwrap();
     fs::create_dir(path.join("ab")).unwrap();

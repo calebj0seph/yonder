@@ -1,0 +1,139 @@
+//! What keeps a server from being up to date, as the command shows it.
+
+use std::collections::BTreeSet;
+
+use super::outgoing::Unread;
+use crate::{
+    config::ServerName,
+    error::{CliError, DISK_FULL_HINT},
+    ipc::flush::FailedPath,
+    protocol::change::{self, FailureReason},
+    sync::{
+        name::SyncName,
+        path::WirePath,
+        scan::{LeftOut, Reason},
+    },
+    transport::escape_controls,
+};
+
+/// The number of paths that failed that we keep.
+pub const MAX_FAILED: usize = 1000;
+
+const UNREADABLE: &str = "file-unreadable";
+const CHANGING: &str = "file-changing";
+
+/// Describes a path at which the server did not do what we asked. The message and the hint are our own, and
+/// what the server says is apart from them.
+pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerName) -> FailedPath {
+    let place = format!("in the directory that `yonder path {name} --server {server}` prints");
+    let (code, message, reason, hint) = match &failed.reason {
+        FailureReason::Blocked(reason) => (
+            "path-blocked",
+            "something that Yonder did not put there is in the way on the server, or something is \
+             mounted there",
+            reason,
+            format!(
+                "Look at the path {place}. Move what is there somewhere else, or unmount it, and run the \
+                 command again."
+            ),
+        ),
+        FailureReason::DiskFull(reason) => (
+            "server-disk-full",
+            "the server's disk is full",
+            reason,
+            DISK_FULL_HINT.to_owned(),
+        ),
+        FailureReason::Failed(reason) => (
+            "path-failed",
+            "the server could not change it",
+            reason,
+            format!(
+                "Look at the path {place}, for example at who can write there, and run the command again."
+            ),
+        ),
+    };
+    FailedPath {
+        server_message: Some(reason.text()),
+        ..new(failed.path.as_str(), code, message.to_owned(), &hint)
+    }
+}
+
+/// Describes what could not be read during the scan, and the files that could not be read after it.
+pub fn unread(left_out: &[LeftOut], after_scan: Vec<(WirePath, Unread)>) -> Vec<FailedPath> {
+    let in_scan = left_out.iter().filter_map(|one| {
+        let code = match one.reason {
+            Reason::Unreadable => UNREADABLE,
+            Reason::Changing => CHANGING,
+            Reason::SpecialFile | Reason::Symlink | Reason::UnsupportedName => return None,
+        };
+        Some(new_unread(&one.path, code, one.message.clone()))
+    });
+    let after_scan = after_scan.into_iter().map(|(path, reason)| {
+        let (code, message) = match reason {
+            Unread::Unreadable(message) => (UNREADABLE, message),
+            Unread::Changing => (CHANGING, "it changed while Yonder read it".to_owned()),
+        };
+        new_unread(path.as_str(), code, message)
+    });
+    in_scan.chain(after_scan).collect()
+}
+
+pub fn is_unread(failed: &FailedPath) -> bool {
+    [UNREADABLE, CHANGING].contains(&&*failed.code)
+}
+
+fn new_unread(path: &str, code: &'static str, message: String) -> FailedPath {
+    let hint = if code == CHANGING {
+        "Run the command again when nothing writes there. If the server does not need it, leave it out \
+         with `.yonderignore`."
+    } else {
+        "Close the program that uses it, or change its permissions, and run the command again. If the \
+         server does not need it, leave it out with `.yonderignore`."
+    };
+    new(path, code, message, hint)
+}
+
+/// Describes files that something on the server changes again and again.
+pub fn changing_on_server(paths: &BTreeSet<WirePath>) -> Vec<FailedPath> {
+    let paths = paths.iter().take(MAX_FAILED).map(|path| {
+        new(
+            path.as_str(),
+            "server-file-changing",
+            "something on the server changes or deletes it as soon as Yonder has restored it"
+                .to_owned(),
+            "Stop the program on the server that does this, and run the command again. If that program \
+             makes the file, leave it out with `.yonderignore`.",
+        )
+    });
+    paths.collect()
+}
+
+fn new(path: &str, code: &'static str, message: String, hint: &str) -> FailedPath {
+    FailedPath {
+        path: path.to_owned(),
+        code: code.into(),
+        message,
+        server_message: None,
+        hint: hint.to_owned(),
+    }
+}
+
+/// Makes one error of the paths that failed, with the code and the hint of the first.
+pub fn error(name: &SyncName, server: &ServerName, failed: &[FailedPath]) -> Option<CliError> {
+    let first = failed.first()?;
+    let more = match failed.len() - 1 {
+        0 => String::new(),
+        1 => ", and 1 more path failed".to_owned(),
+        count => format!(", and {count} more paths failed"),
+    };
+    Some(CliError {
+        code: first.code.clone(),
+        message: format!(
+            "{server} does not have every change of `{name}`. `{}`: {}{more}",
+            escape_controls(&first.path),
+            first.text()
+        ),
+        hint: Some(first.hint.clone()),
+        exit_code: 6,
+    })
+}

@@ -1,4 +1,3 @@
-use tempfile::TempDir;
 use tokio::time::{Instant, timeout};
 
 use super::*;
@@ -9,11 +8,12 @@ use crate::{
         id::Id,
         index::{ContentId, Entry, Index},
     },
+    test_directory::TestDirectory,
 };
 
 /// A data root with an opened connection, and the end of the queue that takes the replies.
-async fn root() -> (Arc<OpenRoot>, TempDir) {
-    let directory = tempfile::tempdir().unwrap();
+async fn root() -> (Arc<OpenRoot>, TestDirectory) {
+    let directory = TestDirectory::new();
     let root = open_root(directory.path(), Id::random()).await.unwrap();
     (Arc::new(root), directory)
 }
@@ -114,7 +114,7 @@ mod life {
     use super::*;
 
     /// Creates syncs without the help of a worker.
-    async fn with_syncs(count: usize) -> (Workers, Vec<SyncKey>, Received, TempDir) {
+    async fn with_syncs(count: usize) -> (Workers, Vec<SyncKey>, Received, TestDirectory) {
         let (root, directory) = root().await;
         let keys: Vec<_> = (0..count)
             .map(|number| named(&format!("sync-{number}")))
@@ -192,7 +192,13 @@ mod life {
         };
         workers.send(&keys[0].name, frame(0, data)).unwrap();
         let answer = received.recv().await.unwrap().message;
-        assert_eq!(answer, Reply::Changed { failed: Vec::new() });
+        assert_eq!(
+            answer,
+            Reply::Changed {
+                failed: Vec::new(),
+                overwritten: Vec::new()
+            }
+        );
     }
 
     /// A worker ends after requests about a sync that does not exist. The next ones come a little later
@@ -216,6 +222,28 @@ mod life {
             }
         }
     }
+}
+
+/// A client gives up on a request about which it hears nothing.
+#[tokio::test(start_paused = true)]
+async fn a_client_hears_of_a_long_request_only_while_it_gets_further() {
+    let (root, _directory) = root().await;
+    let (replies, mut received) = mpsc::channel(10);
+    let workers = Workers::new(root, replies);
+    let run = Run {
+        name: key().name,
+        shared: Arc::clone(&workers.shared),
+        requests: mpsc::unbounded_channel().1,
+        unanswered: Arc::default(),
+    };
+    let work = sleep(6 * WORKING_INTERVAL - Duration::from_secs(1));
+    let mut steps = [true, false, true, false, false].into_iter();
+    run.report(7, work, || steps.next().unwrap()).await;
+    for _ in 0..2 {
+        let reply = received.try_recv().unwrap();
+        assert_eq!((reply.request_id, reply.message), (7, Reply::Working));
+    }
+    assert!(received.is_empty());
 }
 
 /// None of the requests waits for the reply to the one before.
@@ -250,7 +278,13 @@ async fn requests_about_one_sync_run_in_their_order() {
     }
     let had_directory = true;
     assert_eq!(answers[0], Reply::SyncCreated);
-    assert_eq!(answers[1], Reply::Changed { failed: Vec::new() });
+    assert_eq!(
+        answers[1],
+        Reply::Changed {
+            failed: Vec::new(),
+            overwritten: Vec::new()
+        }
+    );
     assert_eq!(answers[2], Reply::SyncDeleted { had_directory });
     assert!(matches!(answers[3], Reply::Failed(_)), "{answers:?}");
     assert_eq!(answers[4], Reply::SyncCreated);
@@ -271,13 +305,88 @@ async fn a_correction_that_failed_comes_before_the_next_request() {
 
     let path = "file".to_owned().try_into().unwrap();
     let mut worker = Worker {
-        root,
-        open: None,
         corrections: vec![(path, None)],
+        ..Worker::new(root)
     };
     let compare = compare(&key);
     assert_eq!(worker.answer(compare, &|_| true), Reply::IndexEqual);
     assert!(worker.corrections.is_empty());
+}
+
+/// A client that connects again waits only for the lock, and nobody else can open the index before it is
+/// closed.
+#[tokio::test]
+async fn an_index_is_closed_before_the_data_root_is_free() {
+    let directory = tempfile::tempdir().unwrap();
+    let client = Id::random();
+    let key = key();
+    for _ in 0..20 {
+        let root = open_root(directory.path(), client.clone()).await.unwrap();
+        root.records.create(&client, &key).unwrap().unwrap();
+        let mut worker = Worker::new(Arc::new(root));
+        assert_eq!(worker.answer(compare(&key), &|_| true), Reply::IndexEqual);
+        let ending = std::thread::spawn(move || drop(worker));
+        let lock = std::fs::File::open(directory.path().join(".yonder/lock")).unwrap();
+        while lock.try_lock().is_err() {}
+        let private = directory.path().join(".yonder/indexes");
+        for index in std::fs::read_dir(private).unwrap() {
+            redb::Database::open(index.unwrap().path()).unwrap();
+        }
+        drop(lock);
+        ending.join().unwrap();
+    }
+}
+
+/// The disk can be full after the server has deleted an edited file.
+#[tokio::test]
+async fn an_answer_names_what_a_failed_request_overwrote_before() {
+    let (root, _directory) = root().await;
+    let key = key();
+    root.records.create(&root.client, &key).unwrap().unwrap();
+    let path = || "file".to_owned().try_into().unwrap();
+    let mut worker = Worker {
+        overwritten: vec![path()],
+        ..Worker::new(root)
+    };
+    let fails = Request::FileData {
+        key: key.clone(),
+        content: content(),
+    };
+    let answer = worker.answer(fails, &|_| true);
+    assert!(matches!(answer, Reply::Failed(_)), "{answer:?}");
+    assert!(!worker.can_end());
+    let start = Request::StartFile {
+        key,
+        path: "other".to_owned().try_into().unwrap(),
+        size: 1,
+    };
+    let expected = Reply::Changed {
+        failed: Vec::new(),
+        overwritten: vec![path()],
+    };
+    assert_eq!(worker.answer(start, &|_| true), expected);
+    assert!(worker.can_end());
+}
+
+/// Many requests can fail one after the other, and their paths together would not fit into one answer.
+#[tokio::test]
+async fn what_failed_requests_overwrote_has_a_limit() {
+    let (root, _directory) = root().await;
+    let key = key();
+    root.records.create(&root.client, &key).unwrap().unwrap();
+    let paths = (0..100_000).map(|number| format!("file-{number}").try_into().unwrap());
+    let mut worker = Worker {
+        overwritten: paths.collect(),
+        ..Worker::new(root)
+    };
+    let fails = Request::FileData {
+        key: key.clone(),
+        content: content(),
+    };
+    worker.answer(fails, &|_| true);
+    let kept = worker.overwritten.iter().map(|path| path.as_str().len());
+    let length = kept.sum::<usize>();
+    assert!((1..=MAX_OVERWRITTEN_LENGTH).contains(&length), "{length}");
 }
 
 /// The server would otherwise go on with a file that is gone when the connection ends.
@@ -287,11 +396,7 @@ async fn an_index_that_someone_moves_or_replaces_is_lost_at_once() {
     let (root, directory) = root().await;
     let key = key();
     root.records.create(&root.client, &key).unwrap().unwrap();
-    let mut worker = Worker {
-        root,
-        open: None,
-        corrections: Vec::new(),
-    };
+    let mut worker = Worker::new(root);
     let compare = compare(&key);
     let index = format!(".yonder/indexes/{}.redb", key.id.as_str());
     let [index, moved] = [&index, "moved"].map(|path| directory.path().join(path));
@@ -369,11 +474,7 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
 
     // Each round has a worker of its own, as a new connection does.
     let drifts = |check| {
-        let mut worker = Worker {
-            root: Arc::clone(&root),
-            open: None,
-            corrections: Vec::new(),
-        };
+        let mut worker = Worker::new(Arc::clone(&root));
         let compare = Request::CompareIndex {
             key: key.clone(),
             digest: Digest::of(&index),
@@ -391,4 +492,50 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
     write("new");
     assert!(drifts(FileCheck::All));
     assert!(drifts(FileCheck::Changed));
+}
+
+/// A client gives up a file that changes while it reads it, and then goes on with others.
+#[tokio::test]
+async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
+    let (root, directory) = root().await;
+    let key = key();
+    root.records.create(&root.client, &key).unwrap().unwrap();
+    let mut worker = Worker::new(root);
+    let staging = directory
+        .path()
+        .join(".yonder/staging")
+        .join(key.id.as_str());
+    let staged = || std::fs::read_dir(&staging).unwrap().count();
+    let start = |worker: &mut Worker| {
+        let path = "large".to_owned().try_into().unwrap();
+        let (key, size) = (key.clone(), 1_000_000);
+        worker.answer(Request::StartFile { key, path, size }, &|_| true);
+    };
+    start(&mut worker);
+    assert_eq!(staged(), 1);
+    // `yonder sync status` can ask this in the middle of a flush.
+    worker.answer(compare(&key), &|_| true);
+    assert_eq!(staged(), 1);
+
+    let check = FileCheck::Changed;
+    let digest = Digest::of(&Index::new());
+    let changes = Changes {
+        removals: Vec::new(),
+        puts: Vec::new(),
+        contents: Compressed::new(b""),
+    };
+    let apply = Request::Apply {
+        key: key.clone(),
+        changes,
+    };
+    let flush = Request::CompareIndex {
+        key: key.clone(),
+        digest,
+        check,
+    };
+    for next in [apply, flush] {
+        start(&mut worker);
+        worker.answer(next, &|_| true);
+        assert_eq!(staged(), 0);
+    }
 }

@@ -1,13 +1,14 @@
 use std::fs;
 
 use cap_std::ambient_authority;
-use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::sync::{
     index::{ContentId, Index},
-    scan::Scan,
+    scan::{Reads, Scan},
 };
+use crate::test_directory::TestDirectory;
 
 /// Adds files to the index of a sync, without the files. `private` is the path of `.yonder`.
 pub fn write(private: &std::path::Path, id: &Id, files: &Index) {
@@ -36,13 +37,13 @@ pub fn many_files(count: usize) -> Index {
 struct Private {
     /// Windows deletes the directory only after this handle is closed, so it comes first.
     handle: Dir,
-    directory: TempDir,
+    directory: TestDirectory,
     id: Id,
 }
 
 impl Private {
     fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = TestDirectory::new();
         let handle = Dir::open_ambient_dir(directory.path(), ambient_authority()).unwrap();
         let id = Id::random();
         create(&handle, &id).unwrap();
@@ -139,12 +140,18 @@ mod loss {
     #[test]
     fn is_noticed_when_the_file_is_the_cache_of_a_client() {
         let private = Private::new();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = TestDirectory::new();
         let file = fs::File::create(directory.path().join("file")).unwrap();
         // A client keeps nothing about a file that is new.
         file.set_modified(std::time::UNIX_EPOCH).unwrap();
         fs::remove_file(private.file()).unwrap();
-        Scan::run(directory.path(), &private.file()).unwrap();
+        Scan::run(
+            directory.path(),
+            &private.file(),
+            Reads::Changed,
+            &CancellationToken::new(),
+        )
+        .unwrap();
         private.expect_lost();
     }
 

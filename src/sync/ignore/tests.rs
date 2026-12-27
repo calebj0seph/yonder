@@ -1,10 +1,9 @@
-use tempfile::TempDir;
-
 use super::*;
+use crate::test_directory::TestDirectory;
 
 /// Returns a synced directory whose `.yonderignore` has this content.
-fn root(content: impl AsRef<[u8]>) -> TempDir {
-    let root = tempfile::tempdir().unwrap();
+fn root(content: impl AsRef<[u8]>) -> TestDirectory {
+    let root = TestDirectory::new();
     fs::write(root.path().join(IGNORE_FILE), content).unwrap();
     root
 }
@@ -111,7 +110,7 @@ mod git {
 
     /// Returns the paths that git leaves out. Each case has a directory with its own ignore file.
     fn left_out_by_git(cases: &[(&str, &[&str])]) -> Vec<String> {
-        let repository = tempfile::tempdir().unwrap();
+        let repository = TestDirectory::new();
         let mut input = Vec::new();
         for (number, (patterns, paths)) in cases.iter().enumerate() {
             let root = repository.path().join(number.to_string());
@@ -186,7 +185,7 @@ mod file {
     #[cfg(unix)]
     #[test]
     fn cannot_be_a_link() {
-        let root = tempfile::tempdir().unwrap();
+        let root = TestDirectory::new();
         fs::write(root.path().join("patterns"), "target\n").unwrap();
         std::os::unix::fs::symlink("patterns", root.path().join(IGNORE_FILE)).unwrap();
         let error = read(root.path()).unwrap_err();
@@ -197,7 +196,7 @@ mod file {
     #[cfg(unix)]
     #[test]
     fn cannot_be_a_named_pipe() {
-        let root = tempfile::tempdir().unwrap();
+        let root = TestDirectory::new();
         let path = root.path().join(IGNORE_FILE);
         let made = std::process::Command::new("mkfifo").arg(path).status();
         assert!(made.unwrap().success());
@@ -207,7 +206,7 @@ mod file {
 
     #[test]
     fn can_be_missing() {
-        let root = tempfile::tempdir().unwrap();
+        let root = TestDirectory::new();
         assert!(read(root.path()).unwrap().is_none());
     }
 

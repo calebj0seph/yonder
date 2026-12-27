@@ -11,6 +11,8 @@ mod replace;
 mod sandbox;
 pub mod server;
 pub mod sync;
+#[cfg(test)]
+mod test_directory;
 pub mod transport;
 #[cfg(windows)]
 mod windows;

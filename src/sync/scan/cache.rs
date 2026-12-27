@@ -13,7 +13,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::sync::{index::Entry, path::WirePath};
+use crate::sync::{index::Entry, path::WirePath, source::Stat};
 
 #[cfg(test)]
 mod tests;
@@ -26,14 +26,6 @@ const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("known_files");
 pub struct Known {
     pub stat: Stat,
     pub entry: Entry,
-}
-
-/// What shows without reading a file that its content is probably the same.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Stat {
-    pub size: u64,
-    /// The modification time in nanoseconds since 1970.
-    pub modified: i128,
 }
 
 pub struct Cache {

@@ -1,6 +1,6 @@
 //! What commands ask about syncs, and what the daemon answers.
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,11 +14,11 @@ use crate::{
 /// A request about syncs. The daemon answers with a `Result`, whose value depends on the request
 /// and whose error is a [`CliError`].
 ///
-/// The daemon finishes a request even when the command goes away in the middle.
+/// The daemon finishes a request that changes something even when the command goes away in the middle.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SyncRequest {
-    /// Returns a [`SyncReport`].
+    /// Returns a [`Creation`].
     Create {
         name: SyncName,
         /// An absolute path, because the daemon has another working directory.
@@ -29,6 +29,20 @@ pub enum SyncRequest {
     List,
     /// Compares the files of one sync with those on its servers. Returns [`Reports`] with that sync.
     Status { name: SyncName },
+    /// Makes the copies on the servers equal to the directories. Returns a
+    /// [`FlushReport`](super::flush::FlushReport), also when a server is not up to date.
+    Flush {
+        syncs: FlushedSyncs,
+        /// The servers to flush to, or none for all servers of each sync.
+        servers: BTreeSet<ServerName>,
+        /// The longest wait for the result. The flush goes on after it.
+        time_limit: Option<Duration>,
+    },
+    /// Reads every file on both sides. Returns a [`Verification`](super::flush::Verification).
+    Verify {
+        name: SyncName,
+        servers: BTreeSet<ServerName>,
+    },
     /// Returns nothing.
     Stop { name: SyncName },
     /// Returns nothing.
@@ -55,6 +69,40 @@ pub enum SyncRequest {
     /// then forgets a failure to connect, and closes the connection to a removed server. Returns
     /// the names of the syncs that use the server.
     ServerChanged { server: ServerName },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Creation {
+    pub sync: SyncReport,
+    /// Whether the sync did not exist before.
+    pub is_new: bool,
+}
+
+/// The syncs that a flush is for.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FlushedSyncs {
+    Named(BTreeSet<SyncName>),
+    /// The one whose directory holds this absolute path.
+    Around(PathBuf),
+    /// All that are started.
+    All,
+}
+
+impl SyncRequest {
+    /// Whether nobody needs the request any more when the command has gone.
+    pub fn only_reads(&self) -> bool {
+        match self {
+            Self::List | Self::Status { .. } | Self::Path { .. } | Self::Verify { .. } => true,
+            Self::Create { .. }
+            | Self::Flush { .. }
+            | Self::Stop { .. }
+            | Self::Start { .. }
+            | Self::Delete { .. }
+            | Self::DeleteOrphan { .. }
+            | Self::ServerChanged { .. } => false,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -122,6 +170,8 @@ pub struct DifferentPaths {
 pub enum State {
     /// The server has the sync.
     Connected,
+    /// As [`Connected`](Self::Connected), and a flush runs or waits for its turn.
+    Flushing,
     Disconnected,
     /// The server answers and does not have the sync or its directory.
     NotCreated,

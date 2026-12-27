@@ -1,15 +1,17 @@
-use std::{fs, path::PathBuf};
-
-use tempfile::TempDir;
+use std::{fs, path::PathBuf, sync::Arc};
 
 use super::*;
+use crate::test_directory::TestDirectory;
 use crate::{
     protocol::{
         change::{Changes, Put},
         content::Compressed,
         message::SyncKey,
     },
-    server::{open_sync::OpenSync, records::Records},
+    server::{
+        open_sync::{LargeFile, OpenSync},
+        records::Records,
+    },
     sync::{
         id::Id,
         index::{ContentId, Index},
@@ -21,7 +23,7 @@ pub struct Place {
     /// Windows deletes the directory only after these handles are closed, so they come first.
     pub sync: OpenSync,
     records: Records,
-    root: TempDir,
+    root: TestDirectory,
 }
 
 #[derive(Clone, Copy)]
@@ -35,7 +37,7 @@ use Wanted::{Directory, File};
 
 impl Place {
     pub fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = TestDirectory::new();
         fs::create_dir(root.path().join(".yonder")).unwrap();
         let records = Records::open(root.path()).unwrap();
         let key = SyncKey {
@@ -62,7 +64,9 @@ impl Place {
     }
 
     pub fn directory(&self) -> SyncDirectory {
-        self.records.directory(&self.sync.key).unwrap()
+        self.records
+            .directory(&self.sync.key, &Arc::default())
+            .unwrap()
     }
 
     pub fn write(&self, path: &str, content: &str) {
@@ -80,7 +84,9 @@ impl Place {
 
     /// Makes changes, and returns the paths that failed.
     fn apply(&mut self, removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Vec<FailedPath> {
-        let applied = self.sync.apply(&self.directory(), &changes(removals, new));
+        let applied = self
+            .sync
+            .apply(&self.directory(), &changes(removals, new), &mut Vec::new());
         let applied = applied.unwrap();
         self.sync.index.set_all(&applied.corrections).unwrap();
         applied.failed
@@ -303,8 +309,11 @@ mod other_paths {
                     entry,
                     staged,
                 },
-                placement: Placement::Create,
-                previous: None,
+                decision: Decision {
+                    placement: Placement::Create,
+                    previous: None,
+                    is_undoing: false,
+                },
             };
             let directory = place.directory();
             let staging = &place.sync.staging;
@@ -381,7 +390,10 @@ mod failures {
         let mut place = Place::new();
         let mut changes = changes(&[], &[("a", File("new")), ("b", File("new"))]);
         changes.puts[0].entry = Entry::file(ContentId::of(b"other"));
-        let applied = place.sync.apply(&place.directory(), &changes).unwrap();
+        let applied = place
+            .sync
+            .apply(&place.directory(), &changes, &mut Vec::new())
+            .unwrap();
         assert_eq!(applied.failed[0].path, path("a"));
         assert!(!place.path("a").exists());
         assert_eq!(place.indexed(), ["b"]);
@@ -402,10 +414,32 @@ mod failures {
             too_short,
             too_long,
         ] {
-            assert!(place.sync.apply(&place.directory(), &changes).is_err());
+            assert!(
+                place
+                    .sync
+                    .apply(&place.directory(), &changes, &mut Vec::new())
+                    .is_err()
+            );
             assert_eq!(place.read("b"), "old");
         }
     }
+}
+
+/// The client tells the user that these are gone.
+#[test]
+fn only_what_is_replaced_counts_as_overwritten() {
+    let mut place = Place::with(&[("kept", File("ours")), ("replaced", File("ours"))]);
+    fs::remove_file(place.path("kept")).unwrap();
+    fs::create_dir(place.path("kept")).unwrap();
+    place.write("kept/file", "someone's");
+    place.write("replaced", "someone's");
+    let changes = changes(&[], &[("kept", File("new")), ("replaced", File("new"))]);
+    let mut overwritten = Vec::new();
+    let applied = place
+        .sync
+        .apply(&place.directory(), &changes, &mut overwritten);
+    assert_eq!(applied.unwrap().failed[0].path, path("kept"));
+    assert_eq!(overwritten, [path("replaced")]);
 }
 
 mod large_files {
@@ -421,7 +455,8 @@ mod large_files {
         let is_blocked = |name: &str, place: &mut Place| {
             let started = place.sync.start_file(&directory, path(name), 9);
             let failed = started.unwrap().failed;
-            assert_eq!(place.sync.incoming.is_some(), failed.is_empty());
+            let is_accepted = matches!(place.sync.incoming, LargeFile::Accepted(_));
+            assert_eq!(is_accepted, failed.is_empty());
             !failed.is_empty()
         };
         assert!(is_blocked("other-size", &mut place));
@@ -429,6 +464,37 @@ mod large_files {
         assert!(!is_blocked("same-size", &mut place));
         assert!(!is_blocked("new", &mut place));
         assert!(!is_blocked("ours", &mut place));
+    }
+
+    /// The client can have sent them before it learns that the file is blocked.
+    #[test]
+    fn that_are_blocked_can_still_arrive() {
+        let mut place = Place::new();
+        place.write("file", "someone's");
+        let directory = place.directory();
+        let started = place.sync.start_file(&directory, path("file"), 3).unwrap();
+        assert_eq!(started.failed.len(), 1);
+        for _ in 0..2 {
+            let added = place.sync.add_to_file(&Compressed::new(b"new")).unwrap();
+            assert_eq!(added.failed, []);
+        }
+        let entry = Entry::file(ContentId::of(b"new"));
+        assert_eq!(
+            place
+                .sync
+                .end_file(&directory, entry, &mut Vec::new())
+                .unwrap()
+                .failed,
+            []
+        );
+        assert_eq!(place.read("file"), "someone's");
+        assert_eq!(place.indexed(), [""; 0]);
+        assert!(
+            place
+                .sync
+                .end_file(&directory, entry, &mut Vec::new())
+                .is_err()
+        );
     }
 
     #[test]
@@ -446,7 +512,14 @@ mod large_files {
                 .unwrap();
         }
         let entry = Entry::file(ContentId::of(b"last"));
-        assert_eq!(place.sync.end_file(&directory, entry).unwrap().failed, []);
+        assert_eq!(
+            place
+                .sync
+                .end_file(&directory, entry, &mut Vec::new())
+                .unwrap()
+                .failed,
+            []
+        );
         assert_eq!(place.read("file"), "last");
         assert_eq!(place.sync.staging.directory.entries().unwrap().count(), 0);
     }
@@ -458,7 +531,11 @@ mod large_files {
         place.sync.start_file(&directory, path("file"), 3).unwrap();
         place.sync.add_to_file(&Compressed::new(b"new")).unwrap();
         let entry = Entry::file(ContentId::of(b"other"));
-        let failed = place.sync.end_file(&directory, entry).unwrap().failed;
+        let failed = place
+            .sync
+            .end_file(&directory, entry, &mut Vec::new())
+            .unwrap()
+            .failed;
         assert_eq!(failed[0].path, path("file"));
         assert_eq!(place.read("file"), "old");
         assert_eq!(place.sync.staging.directory.entries().unwrap().count(), 0);

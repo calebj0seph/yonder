@@ -4,25 +4,29 @@
 //! [`cache`], so it reads only the files that can have changed.
 
 use std::{
-    fs::{self, File, Metadata},
-    io,
+    fs::{self, File},
+    io::{self, Read},
     path::Path,
-    sync::mpsc,
+    sync::{Arc, mpsc},
+    thread,
     time::{Duration, SystemTime},
 };
 
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     compare::Absence,
     ignore::{self as ignore_file, IgnoreFileError, Patterns},
     index::{ContentId, Entry, Index},
     path::WirePath,
+    source::{self, Opened, Stat, nanoseconds},
 };
-use cache::{Cache, Known, Stat};
+use cache::{Cache, Known};
 
 mod cache;
+mod listing;
 #[cfg(test)]
 mod tests;
 
@@ -30,12 +34,21 @@ mod tests;
 /// of FAT.
 const TIME_RESOLUTION: Duration = Duration::from_secs(2);
 
-/// The number of scans after which we give up on a `.yonderignore` that keeps changing.
+/// The number of scans after which we give up on a `.yonderignore` or a directory that keeps changing.
 const MAX_ATTEMPTS: usize = 3;
+
+/// Which files a scan reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reads {
+    /// Those that can have changed since an earlier scan, as far as their size and modification time show.
+    Changed,
+    All,
+}
 
 /// The files and directories in a synced directory at one moment.
 pub struct Scan {
-    pub index: Index,
+    /// Shared, because it is also what a server has after a flush.
+    pub index: Arc<Index>,
     /// The size of all files in the index together, in bytes.
     pub size: u64,
     pub left_out: Vec<LeftOut>,
@@ -85,6 +98,9 @@ pub enum ScanError {
     IgnoreFile(#[from] IgnoreFileError),
     #[error("{0}")]
     Root(String),
+    /// Nobody waits for the scan any more.
+    #[error("the scan was stopped")]
+    Stopped,
 }
 
 /// What one of the scan's threads found at a path.
@@ -101,9 +117,39 @@ enum Found {
 }
 
 impl Scan {
-    /// Scans the directory `root`. The file `cache` keeps what the scan learns for the next one.
-    pub fn run(root: &Path, cache: &Path) -> Result<Self, ScanError> {
-        Self::with_stable_patterns(root, |patterns| Self::with_patterns(root, cache, patterns))
+    /// Scans the directory `root`. The file `cache` keeps what the scan learns for the next one. The scan
+    /// ends early after `stop` is cancelled.
+    pub fn run(
+        root: &Path,
+        cache: &Path,
+        reads: Reads,
+        stop: &CancellationToken,
+    ) -> Result<Self, ScanError> {
+        Self::with_stable_patterns(root, |patterns| {
+            Self::with_patterns(root, cache, patterns, reads, stop)
+        })
+    }
+
+    fn with_patterns(
+        root: &Path,
+        cache: &Path,
+        patterns: Option<Patterns>,
+        reads: Reads,
+        stop: &CancellationToken,
+    ) -> Result<Self, ScanError> {
+        let walk = Walk {
+            root,
+            patterns: patterns.as_ref(),
+            reads,
+            stop,
+        };
+        let files = walk.repeat_until_complete(cache)?;
+        Ok(Self {
+            index: Arc::new(files.index),
+            size: files.size,
+            left_out: files.left_out,
+            patterns,
+        })
     }
 
     /// Repeats a scan until `.yonderignore` was the same before and after it. Otherwise the index could
@@ -124,46 +170,16 @@ impl Scan {
         Err(IgnoreFileError::Changing.into())
     }
 
-    fn with_patterns(
-        root: &Path,
-        cache: &Path,
-        patterns: Option<Patterns>,
-    ) -> Result<Self, ScanError> {
-        let started = SystemTime::now();
-        let cache = Cache::open(cache);
-
-        let mut files = Vec::new();
-        let mut left_out = Vec::new();
-        let mut index = Index::new();
-        for found in walk(root, patterns.as_ref(), &cache) {
-            match found {
-                Found::File { path, known } => files.push((path, known)),
-                Found::Directory(path) => {
-                    index.insert(path, Entry::Directory);
-                }
-                Found::LeftOut(one) => left_out.push(one),
-                Found::Failed(error) => return Err(ScanError::Root(error)),
-            }
-        }
-        left_out.sort();
-        files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-
-        let size = files.iter().map(|(_, known)| known.stat.size).sum();
-        // A file could change again without a new modification time while that time lasts. The next
-        // scan therefore reads a file that was this young again.
-        let settled = nanoseconds(started - TIME_RESOLUTION);
-        cache.save(
-            files
-                .iter()
-                .filter(|(_, known)| known.stat.modified < settled),
-        );
-        index.extend(files.into_iter().map(|(path, known)| (path, known.entry)));
-        Ok(Self {
-            index,
-            size,
-            left_out,
-            patterns,
-        })
+    /// Whether there is a reason that the index lacks a file or a directory which the client has.
+    pub fn leaves_out(&self, path: &WirePath, is_directory: bool) -> bool {
+        let left_out = &self.left_out;
+        let patterns = self.patterns.as_ref();
+        left_out
+            .binary_search_by(|one| one.path.as_str().cmp(path.as_str()))
+            .is_ok()
+            || patterns.is_some_and(|patterns| {
+                patterns.leaves_out_entry(path.as_str().as_ref(), is_directory)
+            })
     }
 
     /// Returns the reason that the index lacks a path. `entry` is what the other side has there.
@@ -190,117 +206,293 @@ impl Scan {
     }
 }
 
-/// Lists the directory with several threads, which also read the files that can have changed.
-fn walk(root: &Path, patterns: Option<&Patterns>, cache: &Cache) -> mpsc::Receiver<Found> {
-    let (sender, found) = mpsc::channel();
-    let mut walk = WalkBuilder::new(root);
-    // Turns off the rules of git and of similar tools, which are not ours.
-    walk.standard_filters(false);
-    walk.build_parallel().run(|| {
-        let sender = sender.clone();
-        Box::new(move |entry| {
-            let found = match entry {
-                // The root.
-                Ok(entry) if entry.depth() == 0 => return WalkState::Continue,
-                Ok(entry) => visit(root, &entry, patterns, cache),
-                Err(error) => describe_error(root, &error),
-            };
-            let is_entered = matches!(found, Some(Found::Directory(_)));
-            if let Some(found) = found {
-                sender.send(found).expect("the receiver outlives the walk");
+/// What one pass over the directory found.
+struct Files {
+    index: Index,
+    size: u64,
+    left_out: Vec<LeftOut>,
+    /// The directories in which something can be that we did not find. The root is an empty path.
+    incomplete: Vec<String>,
+}
+
+struct Walk<'a> {
+    root: &'a Path,
+    patterns: Option<&'a Patterns>,
+    reads: Reads,
+    stop: &'a CancellationToken,
+}
+
+impl Walk<'_> {
+    fn repeat_until_complete(&self, cache: &Path) -> Result<Files, ScanError> {
+        let mut attempt = 1;
+        loop {
+            let mut files = self.find_all(cache)?;
+            if files.incomplete.is_empty() {
+                return Ok(files);
             }
-            if is_entered {
-                WalkState::Continue
-            } else {
-                WalkState::Skip
+            if attempt == MAX_ATTEMPTS {
+                let left_out = files.incomplete.drain(..).map(|path| LeftOut {
+                    path: if path.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        path
+                    },
+                    reason: Reason::Changing,
+                    message: "files in this directory come and go all the time".to_owned(),
+                });
+                files.left_out.extend(left_out);
+                files.left_out.sort();
+                return Ok(files);
             }
+            attempt += 1;
+        }
+    }
+
+    fn find_all(&self, cache: &Path) -> Result<Files, ScanError> {
+        let started = SystemTime::now();
+        let cache = Cache::open(cache);
+        let mut directories = vec![String::new()];
+
+        let mut files = Vec::new();
+        let mut left_out = Vec::new();
+        let mut index = Index::new();
+        for found in self.start(&cache) {
+            match found {
+                Found::File { path, known } => files.push((path, known)),
+                Found::Directory(path) => {
+                    directories.push(path.as_str().to_owned());
+                    index.insert(path, Entry::Directory);
+                }
+                Found::LeftOut(one) => left_out.push(one),
+                Found::Failed(error) => return Err(ScanError::Root(error)),
+            }
+        }
+        if self.stop.is_cancelled() {
+            return Err(ScanError::Stopped);
+        }
+        left_out.sort();
+        files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+
+        let size = files.iter().map(|(_, known)| known.stat.size).sum();
+        // A file could change again without a new modification time while that time lasts. The next
+        // scan therefore reads a file that was this young again.
+        let settled = nanoseconds(started - TIME_RESOLUTION);
+        cache.save(
+            files
+                .iter()
+                .filter(|(_, known)| known.stat.modified < settled),
+        );
+        index.extend(files.into_iter().map(|(path, known)| (path, known.entry)));
+        let mut files = Files {
+            index,
+            size,
+            left_out,
+            incomplete: Vec::new(),
+        };
+        files.incomplete = self.find_incomplete(directories, started, &files);
+        Ok(files)
+    }
+
+    /// Returns the directories in which we missed something that Yonder syncs.
+    ///
+    /// The walk listed each of them after `started`, so nothing is missing in one that has not changed
+    /// since. We list the others again, until a list is certainly complete. In a directory that never
+    /// settles, for example because a build creates ignored files in it, several lists have to agree that
+    /// nothing is missing.
+    fn find_incomplete(
+        &self,
+        mut directories: Vec<String>,
+        started: SystemTime,
+        files: &Files,
+    ) -> Vec<String> {
+        const MAX_LISTS: usize = 5;
+
+        let mut incomplete = Vec::new();
+        let started = nanoseconds(started - listing::TIME_STEP);
+        let place = |directory: &String| self.root.join(directory);
+        directories.retain(|directory| {
+            // One that is gone is no part of the sync, and the walk has reported an error.
+            listing::changed(&place(directory)).is_ok_and(|changed| changed >= started)
+        });
+        for list in 0..MAX_LISTS {
+            if directories.is_empty() {
+                break;
+            }
+            if list > 0 {
+                thread::sleep(listing::TIME_STEP);
+            }
+            directories.retain(|directory| {
+                let Ok(listing) = listing::list(&place(directory)) else {
+                    return false;
+                };
+                let mut names = listing.names.iter();
+                if names.any(|name| self.is_missed(&Path::new(directory).join(name), files)) {
+                    incomplete.push(directory.clone());
+                    return false;
+                }
+                !listing.is_complete
+            });
+        }
+        incomplete
+    }
+
+    /// Whether something is at a path that the walk had to find and did not.
+    fn is_missed(&self, path: &Path, files: &Files) -> bool {
+        let text = wire_text(path);
+        let left_out = &files.left_out;
+        if left_out.binary_search_by(|one| one.path.cmp(&text)).is_ok()
+            || WirePath::try_from(text).is_ok_and(|path| files.index.contains_key(&path))
+        {
+            return false;
+        }
+        fs::symlink_metadata(self.root.join(path)).is_ok_and(|found| {
+            self.patterns
+                .is_none_or(|patterns| !patterns.leaves_out_entry(path, found.is_dir()))
         })
-    });
-    drop(sender);
-    found
+    }
+
+    /// Lists everything with several threads, which also read the files that can have changed.
+    fn start(&self, cache: &Cache) -> mpsc::Receiver<Found> {
+        let (sender, found) = mpsc::channel();
+        let mut walk = WalkBuilder::new(self.root);
+        // Turns off the rules of git and of similar tools, which are not ours.
+        walk.standard_filters(false);
+        walk.build_parallel().run(|| {
+            let sender = sender.clone();
+            Box::new(move |entry| {
+                if self.stop.is_cancelled() {
+                    return WalkState::Quit;
+                }
+                let found = match entry {
+                    // The root.
+                    Ok(entry) if entry.depth() == 0 => return WalkState::Continue,
+                    Ok(entry) => self.visit(&entry, cache),
+                    Err(error) => describe_error(self.root, &error),
+                };
+                let is_entered = matches!(found, Some(Found::Directory(_)));
+                if let Some(found) = found {
+                    sender.send(found).expect("the receiver outlives the walk");
+                }
+                if is_entered {
+                    WalkState::Continue
+                } else {
+                    WalkState::Skip
+                }
+            })
+        });
+        drop(sender);
+        found
+    }
+
+    /// Finds out what is at an entry of a directory. Returns `None` when a pattern leaves it out or when
+    /// it has gone meanwhile.
+    fn visit(&self, entry: &DirEntry, cache: &Cache) -> Option<Found> {
+        let relative = relative(self.root, entry.path());
+        let text = wire_text(relative);
+        let kind = entry.file_type().expect("only standard input has no type");
+        if self
+            .patterns
+            .is_some_and(|patterns| patterns.leaves_out_entry(relative, kind.is_dir()))
+        {
+            return None;
+        }
+        let left_out = |reason, message: &str| {
+            Some(Found::LeftOut(LeftOut {
+                path: text.clone(),
+                reason,
+                message: message.to_owned(),
+            }))
+        };
+        if relative.to_str().is_none() {
+            return left_out(Reason::UnsupportedName, "its name is not valid Unicode");
+        }
+        let path = match WirePath::try_from(text.clone()) {
+            Ok(path) => path,
+            Err(error) => return left_out(Reason::UnsupportedName, &error.to_string()),
+        };
+        if kind.is_dir() {
+            return Some(Found::Directory(path));
+        }
+        if !kind.is_file() && !kind.is_symlink() {
+            let message = "it is a socket, a named pipe or a device";
+            return left_out(Reason::SpecialFile, message);
+        }
+        if kind.is_symlink() && cfg!(windows) {
+            let message = "it is a link, which Yonder does not sync from Windows";
+            return left_out(Reason::Symlink, message);
+        }
+
+        // On Windows this comes from the listing of the directory.
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => return describe_error(self.root, &error),
+        };
+        let known = Stat::of(&metadata).and_then(|stat| {
+            let known = match self.reads {
+                Reads::Changed => cache.get(&path, stat, kind.is_symlink()),
+                Reads::All => None,
+            };
+            match known {
+                Some(known) => Ok(Some(known)),
+                None => self.read(entry.path(), kind.is_symlink()),
+            }
+        });
+        match known {
+            Ok(Some(known)) => Some(Found::File { path, known }),
+            Ok(None) => left_out(Reason::Changing, "it changed while Yonder read it"),
+            Err(error) if source::is_gone(&error) => None,
+            Err(error) => left_out(Reason::Unreadable, &error.to_string()),
+        }
+    }
+
+    /// Reads a file or a link and hashes its content. Returns `None` when it changed meanwhile.
+    ///
+    /// The size and the time are those of what we read, and not those in the listing, because another
+    /// file can be in its place by now. The next scan then finds that they differ, and reads the file
+    /// again.
+    fn read(&self, path: &Path, is_symlink: bool) -> io::Result<Option<Known>> {
+        let (stat, entry, after) = if is_symlink {
+            let before = fs::symlink_metadata(path)?;
+            let target = match fs::read_link(path) {
+                // Something else is there now.
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(None),
+                target => target?,
+            };
+            let entry = Entry::Symlink(ContentId::of(target.as_os_str().as_encoded_bytes()));
+            (Stat::of(&before)?, entry, fs::symlink_metadata(path)?)
+        } else {
+            let (file, before) = match source::open(path)? {
+                Opened::File(file, before) => (file, before),
+                Opened::Gone => return Err(io::ErrorKind::NotFound.into()),
+                Opened::OtherKind => return Ok(None),
+            };
+            let mut file = Stoppable {
+                file,
+                stop: self.stop,
+            };
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(&mut file)?;
+            let entry = Entry::file(ContentId(hasher.finalize().into()));
+            (before, entry, file.file.metadata()?)
+        };
+        let is_unchanged = Stat::of(&after)? == stat;
+        Ok(is_unchanged.then_some(Known { stat, entry }))
+    }
 }
 
-/// Finds out what is at an entry of a directory. Returns `None` when a pattern leaves it out or when it
-/// has gone meanwhile.
-fn visit(
-    root: &Path,
-    entry: &DirEntry,
-    patterns: Option<&Patterns>,
-    cache: &Cache,
-) -> Option<Found> {
-    let relative = relative(root, entry.path());
-    let text = wire_text(relative);
-    let kind = entry.file_type().expect("only standard input has no type");
-    if patterns.is_some_and(|patterns| patterns.leaves_out_entry(relative, kind.is_dir())) {
-        return None;
-    }
-    let left_out = |reason, message: &str| {
-        Some(Found::LeftOut(LeftOut {
-            path: text.clone(),
-            reason,
-            message: message.to_owned(),
-        }))
-    };
-    if relative.to_str().is_none() {
-        return left_out(Reason::UnsupportedName, "its name is not valid Unicode");
-    }
-    let path = match WirePath::try_from(text.clone()) {
-        Ok(path) => path,
-        Err(error) => return left_out(Reason::UnsupportedName, &error.to_string()),
-    };
-    if kind.is_dir() {
-        return Some(Found::Directory(path));
-    }
-    if !kind.is_file() && !kind.is_symlink() {
-        let message = "it is a socket, a named pipe or a device";
-        return left_out(Reason::SpecialFile, message);
-    }
-    if kind.is_symlink() && cfg!(windows) {
-        let message = "it is a link, which Yonder does not sync from Windows";
-        return left_out(Reason::Symlink, message);
-    }
-
-    // On Windows this comes from the listing of the directory.
-    let metadata = match entry.metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => return describe_error(root, &error),
-    };
-    let known = match stat(&metadata) {
-        Ok(stat) => cache.get(&path, stat, kind.is_symlink()).map_or_else(
-            || read(entry.path(), kind.is_symlink()),
-            |known| Ok(Some(known)),
-        ),
-        Err(error) => Err(error),
-    };
-    match known {
-        Ok(Some(known)) => Some(Found::File { path, known }),
-        Ok(None) => left_out(Reason::Changing, "it changed while Yonder read it"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => left_out(Reason::Unreadable, &error.to_string()),
-    }
+/// A file whose reading ends with an error when nobody waits for the scan any more.
+struct Stoppable<'a> {
+    file: File,
+    stop: &'a CancellationToken,
 }
 
-/// Reads a file or a link and hashes its content. Returns `None` when it changed meanwhile.
-///
-/// The size and the time are those of what we read, and not those in the listing, because another file
-/// can be in its place by now. The next scan then finds that they differ, and reads the file again.
-fn read(path: &Path, is_symlink: bool) -> io::Result<Option<Known>> {
-    let (before, entry, after) = if is_symlink {
-        let before = fs::symlink_metadata(path)?;
-        let target = fs::read_link(path)?;
-        let entry = Entry::Symlink(ContentId::of(target.as_os_str().as_encoded_bytes()));
-        (before, entry, fs::symlink_metadata(path)?)
-    } else {
-        let file = File::open(path)?;
-        let before = file.metadata()?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update_reader(&file)?;
-        let entry = Entry::file(ContentId(hasher.finalize().into()));
-        (before, entry, file.metadata()?)
-    };
-    let stat = stat(&before)?;
-    let is_unchanged = self::stat(&after)? == stat;
-    Ok(is_unchanged.then_some(Known { stat, entry }))
+impl Read for Stoppable<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.stop.is_cancelled() {
+            return Err(io::Error::other("the scan was stopped"));
+        }
+        self.file.read(buffer)
+    }
 }
 
 /// Describes a path that could not be listed. Returns `None` when it has gone meanwhile.
@@ -341,21 +533,5 @@ fn wire_text(path: &Path) -> String {
         text.replace('\\', "/")
     } else {
         text.into_owned()
-    }
-}
-
-fn stat(metadata: &Metadata) -> io::Result<Stat> {
-    Ok(Stat {
-        size: metadata.len(),
-        modified: nanoseconds(metadata.modified()?),
-    })
-}
-
-/// Returns the time since 1970, which is negative for an earlier time.
-fn nanoseconds(time: SystemTime) -> i128 {
-    let nanoseconds = |duration: Duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX);
-    match time.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(after) => nanoseconds(after),
-        Err(before) => -nanoseconds(before.duration()),
     }
 }

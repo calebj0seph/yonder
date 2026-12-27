@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     daemon::registry::Direction,
-    ipc::sync::{ServerReport, State},
+    ipc::sync::{LocalFiles, ServerReport, State},
     sync::{
         id::Id,
         scan::{LeftOut, Reason},
@@ -60,7 +60,7 @@ On devbox:
   remove  old\\n
   keep    ignored
 
-This version of Yonder does not copy files yet.
+`yonder flush my-project` makes the servers equal.
 
 Left out on this machine:
   socket: it is a socket",
@@ -79,4 +79,18 @@ fn tells_equal_files_from_files_that_were_not_compared() {
     };
     assert_eq!(row(Some(DifferentPaths::default())), "0");
     assert_eq!(row(None), "-");
+}
+
+/// A flush of a stopped sync fails.
+#[test]
+fn says_to_start_a_stopped_sync_before_a_flush() {
+    let differences = DifferentPaths {
+        create: vec!["new".to_owned()],
+        ..DifferentPaths::default()
+    };
+    let mut report = report(Some(differences));
+    report.servers[0].state = State::Stopped;
+    let text = status_text(&report);
+    let start = text.find("`yonder sync start my-project`").unwrap();
+    assert!(start < text.find("`yonder flush my-project`").unwrap());
 }

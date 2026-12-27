@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_directory::TestDirectory;
 
 fn read(log: &LogFile) -> [String; 2] {
     let old = log.path.with_added_extension("old");
@@ -7,7 +8,7 @@ fn read(log: &LogFile) -> [String; 2] {
 
 #[test]
 fn keeps_only_the_latest_messages() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = TestDirectory::new();
     let mut log = LogFile::create(directory.path().join("daemon.log"), 20).unwrap();
     for number in 0..5 {
         writeln!(log, "message {number}").unwrap();
@@ -17,7 +18,7 @@ fn keeps_only_the_latest_messages() {
 
 #[test]
 fn keeps_the_log_of_the_previous_daemon() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = TestDirectory::new();
     let path = directory.path().join("daemon.log");
     let mut previous = LogFile::create(path.clone(), 20).unwrap();
     writeln!(previous, "previous").unwrap();

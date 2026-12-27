@@ -7,9 +7,9 @@ use std::{
 
 use super::{
     apply::Correction,
-    directory::{self, Obstacle, ObstacleKind, Place, Position, SyncDirectory},
+    directory::{Obstacle, ObstacleKind, Position, SyncDirectory},
     index::{IndexError, PART_SIZE, Record, Seen, ServerIndex},
-    system::{Kind, Status},
+    system::Kind,
 };
 use crate::sync::{
     index::{Digest, Digester, Entry},
@@ -103,11 +103,7 @@ fn look(
         let message = format!("could not check `{}`: {error}", path.as_str());
         io::Error::new(error.kind(), message)
     };
-    let Place {
-        parent,
-        found,
-        is_mount_point,
-    } = match position.find(path) {
+    let place = match position.find(path) {
         Ok(place) => place,
         Err(Obstacle { kind, .. }) => match kind {
             ObstacleKind::Error(source) if source.kind() != ErrorKind::PermissionDenied => {
@@ -122,21 +118,21 @@ fn look(
         Entry::Symlink(_) => Kind::Symlink,
         Entry::Directory => Kind::Directory,
     };
-    let Some(found) = found.filter(|found| found.kind == expected) else {
+    let Some(found) = place.found.filter(|found| found.kind == expected) else {
         return Ok(None);
     };
     if expected == Kind::Directory {
         return Ok(Some(None));
     }
-    if is_mount_point {
+    if place.is_mount_point {
         return Ok(None);
     }
-    if !reads_all && record.seen == Some(seen(&found)) {
+    if !reads_all && record.seen == Some((&found).into()) {
         return Ok(Some(record.seen));
     }
-    match directory::read(parent, path.name(), expected) {
+    match place.read(path.name(), expected) {
         Ok(Some((entry, before))) if entry.has_content_of(&record.entry) => {
-            Ok(Some(Some(seen(&before))))
+            Ok(Some(Some((&before).into())))
         }
         Ok(_) => Ok(None),
         Err(source) => match source.kind() {
@@ -144,13 +140,5 @@ fn look(
             ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput => Ok(None),
             _ => Err(error(source)),
         },
-    }
-}
-
-fn seen(status: &Status) -> Seen {
-    Seen {
-        size: status.size,
-        modified: status.modified,
-        inode: status.inode,
     }
 }

@@ -1,12 +1,11 @@
 use std::{io::Read, thread};
 
-use tempfile::TempDir;
-
 use super::*;
+use crate::test_directory::TestDirectory;
 
 /// A configuration file in a temporary directory.
 struct Fixture {
-    _directory: TempDir,
+    _directory: TestDirectory,
     path: PathBuf,
 }
 
@@ -19,7 +18,7 @@ impl Fixture {
     }
 
     fn without_file() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = TestDirectory::new();
         Self {
             path: directory.path().join("yonder").join("config.toml"),
             _directory: directory,

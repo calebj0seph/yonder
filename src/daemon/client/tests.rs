@@ -1,16 +1,16 @@
 use std::fs::{self, File};
 
-use tempfile::TempDir;
 use tokio::time;
 
 use super::*;
 use crate::{
     daemon::{fake::Network, serve},
     ipc,
+    test_directory::TestDirectory,
 };
 
-fn directory() -> (TempDir, StateDirectory) {
-    let parent = tempfile::tempdir().unwrap();
+fn directory() -> (TestDirectory, StateDirectory) {
+    let parent = TestDirectory::new();
     let directory = StateDirectory::at(parent.path().join("yonder")).unwrap();
     (parent, directory)
 }
@@ -52,7 +52,7 @@ mod silence {
     /// Turns a wait without a limit into a failure.
     const FAR_TOO_LONG: Duration = Duration::from_secs(3600);
 
-    async fn pretending() -> (TempDir, StateDirectory, Option<File>, Endpoint) {
+    async fn pretending() -> (TestDirectory, StateDirectory, Option<File>, Endpoint) {
         let (parent, directory) = directory();
         let lock = directory.lock().await.unwrap();
         let endpoint = Endpoint::new(directory.path()).unwrap();

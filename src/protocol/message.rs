@@ -3,7 +3,8 @@
 //! Each side chooses the IDs of the requests that it sends. A reply repeats the ID of its request,
 //! so several requests can be in progress at once. The server handles the requests that name the same
 //! sync one after the other, in the order in which it receives them. Other replies can arrive in
-//! another order than their requests. Only [`Request::CompareIndex`] can have several replies.
+//! another order than their requests. Several replies come only to
+//! [`Request::CompareIndex`], and [`Reply::Working`] can come before the reply to any request about a sync.
 //!
 //! Raise [`PROTOCOL_VERSION`](super::hello::PROTOCOL_VERSION) with every change here. A side that
 //! receives a message that it does not know ends the connection.
@@ -75,10 +76,13 @@ pub enum Request {
     /// Changes files and directories. The server answers with [`Reply::Changed`].
     Apply { key: SyncKey, changes: Changes },
     /// Starts to send a file that is too large for [`Apply`](Self::Apply). The server answers with
-    /// [`Reply::Changed`], which already names the path when something is in the way.
+    /// [`Reply::Changed`], which already names the path when something is in the way. The client does not
+    /// have to wait for that, because the server then takes the parts and the end of the file without
+    /// storing anything, and names no other failure for them.
     ///
-    /// Only one such file of a sync can be on its way. Another request like this one gives up the
-    /// file before it. The server also gives a file up after a minute without a request about the sync.
+    /// Only one such file of a sync can be on its way. The next request of the flush that is no part of
+    /// the file gives it up, as [`gives_up_file`](Self::gives_up_file) says. The server also gives a file
+    /// up after a minute without a request about the sync.
     StartFile {
         key: SyncKey,
         path: WirePath,
@@ -100,6 +104,21 @@ pub const MAX_UNANSWERED: usize = 8 * 1024 * 1024;
 pub const MAX_ALL_UNANSWERED: usize = 64 * 1024 * 1024;
 
 impl Request {
+    /// Whether a flush sends the request only after the end of a large file, or when it has given the file
+    /// up. Another command can ask for a comparison without a check in the middle of a flush.
+    pub fn gives_up_file(&self) -> bool {
+        match self {
+            Self::Apply { .. } | Self::StartFile { .. } => true,
+            Self::CompareIndex { check, .. } => *check != FileCheck::None,
+            Self::FileData { .. }
+            | Self::EndFile { .. }
+            | Self::OpenRoot { .. }
+            | Self::ListSyncs
+            | Self::CreateSync(_)
+            | Self::DeleteSync(_) => false,
+        }
+    }
+
     /// Returns the sync that the request is about.
     pub fn key(&self) -> Option<&SyncKey> {
         match self {
@@ -168,6 +187,9 @@ pub enum Reply {
     /// not done what the request asks. It ends the connection after this reply. A new connection
     /// uses the directory that is there now.
     RootReplaced,
+    /// The server still works on the request, and has got further since the last such reply. More replies
+    /// to the same request follow.
+    Working,
     Syncs(Vec<ServerSync>),
     SyncCreated,
     CreationRefused(CreationRefusal),
@@ -188,7 +210,14 @@ pub enum Reply {
     /// The server has done what a request to change files asks, except at the paths in `failed`.
     Changed {
         failed: Vec<FailedPath>,
+        /// Paths at which something else had changed or deleted what Yonder put there. The request has
+        /// replaced it, created it again or deleted it, whatever happened at other paths. The list also
+        /// has those of an earlier request that got no such answer.
+        overwritten: Vec<WirePath>,
     },
+    /// The server could not do what the request asks, because its disk is full. Otherwise this is like
+    /// [`Failed`](Self::Failed).
+    DiskFull(Failure),
     /// The server could not do what the request asks, for a reason that only a person can use.
     /// It can have done a part of it, and it has given up a file that was on its way.
     Failed(Failure),
@@ -224,8 +253,24 @@ pub enum CreationRefusal {
     BeingDeleted,
 }
 
-/// The server's explanation of a failure. Displaying it escapes control characters, because the
-/// server chooses the text.
+/// The server's explanation of a failure. A server can choose any text, and the reader can be a program
+/// that follows what it reads. Show it through [`quoted`](Self::quoted), next to words of our own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[error("{}", escape_controls(.0))]
+#[error("{}", self.quoted())]
 pub struct Failure(pub String);
+
+/// The most characters of an explanation that we show.
+const MAX_EXPLANATION_LENGTH: usize = 500;
+
+impl Failure {
+    /// Returns the start of the text on one line, without control characters.
+    pub fn text(&self) -> String {
+        let start: String = self.0.chars().take(MAX_EXPLANATION_LENGTH).collect();
+        escape_controls(&start)
+    }
+
+    /// Returns the text as something that the server says.
+    pub fn quoted(&self) -> String {
+        format!("The server says: \"{}\"", self.text().replace('"', "'"))
+    }
+}

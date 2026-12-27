@@ -1,8 +1,9 @@
 use super::*;
+use crate::test_directory::TestDirectory;
 
 #[tokio::test]
 async fn a_command_sends_nothing_to_a_program_that_does_not_know_the_secret() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = TestDirectory::new();
     let endpoint = Endpoint::new(directory.path()).unwrap();
     let other = Endpoint::new(directory.path()).unwrap();
     let listener = endpoint.listen().unwrap();
@@ -20,7 +21,7 @@ async fn a_command_sends_nothing_to_a_program_that_does_not_know_the_secret() {
 /// The names of many files take more than the limit before the greeting.
 #[tokio::test]
 async fn a_command_receives_a_long_answer_of_the_daemon() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = TestDirectory::new();
     let endpoint = Endpoint::new(directory.path()).unwrap();
     let listener = endpoint.listen().unwrap();
     let answer = "a".repeat(2 * MAX_LINE_LENGTH);
@@ -39,7 +40,7 @@ async fn a_command_receives_a_long_answer_of_the_daemon() {
 
 #[test]
 fn an_endpoint_never_goes_into_an_older_file() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = TestDirectory::new();
     let path = directory.path().join("daemon.json");
     fs::write(&path, "older").unwrap();
     let endpoint = Endpoint::new(directory.path()).unwrap();

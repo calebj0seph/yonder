@@ -21,10 +21,10 @@ use std::{
 use cap_std::fs::Dir;
 
 use super::{
-    directory::{self, Obstacle, ObstacleKind, Place, Position, SyncDirectory},
+    directory::{Obstacle, ObstacleKind, Place, Position, SyncDirectory},
     index::{Entries, IndexError, Record, ServerIndex},
     staging::{Staged, Staging},
-    system::{self, Kind, Status, explain, flush_directory},
+    system::{self, Kind, Status, flush_directory, is_disk_full},
 };
 use crate::{
     protocol::{
@@ -69,9 +69,15 @@ pub type Correction = (WirePath, Option<Record>);
 /// A new entry that is allowed, and what to do with it after the index has it.
 struct Planned {
     new: New,
+    decision: Decision,
+}
+
+struct Decision {
     placement: Placement,
     /// The record to go back to if the placement fails.
     previous: Option<Record>,
+    /// Whether the placement undoes what something else than Yonder did there.
+    is_undoing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +92,9 @@ enum Placement {
 
 /// Makes the changes. `removals` come in descending order of the paths, and `new` in ascending order.
 ///
+/// `overwritten` gets the paths at which this undid what something else than Yonder did, also before an
+/// error or a failure at another path.
+///
 /// An error means that the index cannot be used or that the disk fails. The index then has either all
 /// of the changes or none.
 pub fn apply(
@@ -94,6 +103,7 @@ pub fn apply(
     staging: &Staging,
     removals: &[Removal],
     new: Vec<New>,
+    overwritten: &mut Vec<WirePath>,
 ) -> Result<Applied, IndexError> {
     let mut failures = Failures::default();
     let planned = index.change(|entries| {
@@ -101,7 +111,7 @@ pub fn apply(
         // A position keeps the directories on its way open, so each one ends before the next starts.
         let mut position = directory.position();
         for removal in removals {
-            match remove(&mut position, entries, removal)? {
+            match remove(&mut position, entries, removal, overwritten)? {
                 Ok(true) => deleted.push(removal.path().clone()),
                 Ok(false) => {}
                 Err(failure) => failures.add(failure),
@@ -117,14 +127,17 @@ pub fn apply(
                 discard(staging, new.staged.as_ref());
                 continue;
             }
-            match plan(&mut position, entries, &new, staging, &mut deleted)? {
-                Ok((placement, previous)) => {
+            match plan(
+                &mut position,
+                entries,
+                &new,
+                staging,
+                &mut deleted,
+                overwritten,
+            )? {
+                Ok(decision) => {
                     entries.set(&new.path, Some(&Record::unread(new.entry)))?;
-                    planned.push(Planned {
-                        new,
-                        placement,
-                        previous,
-                    });
+                    planned.push(Planned { new, decision });
                 }
                 Err(failure) => {
                     discard(staging, new.staged.as_ref());
@@ -142,12 +155,17 @@ pub fn apply(
     for one in planned {
         if !failures.cover(&one.new.path) {
             match place(&mut position, staging, &one) {
-                Ok(()) => continue,
+                Ok(()) => {
+                    if one.decision.is_undoing {
+                        overwritten.push(one.new.path);
+                    }
+                    continue;
+                }
                 Err(failure) => failures.add(failure),
             }
         }
         discard(staging, one.new.staged.as_ref());
-        corrections.push((one.new.path, one.previous));
+        corrections.push((one.new.path, one.decision.previous));
     }
     Ok(Applied {
         failed: failures.failed,
@@ -186,18 +204,19 @@ fn remove(
     position: &mut Position<'_>,
     entries: &mut Entries<'_>,
     removal: &Removal,
+    overwritten: &mut Vec<WirePath>,
 ) -> Result<Result<bool, FailedPath>, IndexError> {
     let path = removal.path();
-    if entries.get(path)?.is_none() {
+    let Some(record) = entries.get(path)? else {
         // What is there, if anything, is not ours.
         return Ok(Ok(false));
-    }
+    };
     if entries.has_any_in(path)? {
         let reason = "the directory still holds files of the sync";
         return Ok(Err(failed(path, reason.to_owned())));
     }
     let deleted = match removal {
-        Removal::Remove(_) => delete(position, path),
+        Removal::Remove(_) => delete(position, path, &record, overwritten),
         Removal::Forget(_) => Ok(false),
     };
     if deleted.is_ok() {
@@ -208,7 +227,12 @@ fn remove(
 
 /// Deletes what is at one of our paths. A directory stays when something is in it or mounted on it.
 /// Returns whether this deleted something.
-fn delete(position: &mut Position<'_>, path: &WirePath) -> Result<bool, FailedPath> {
+fn delete(
+    position: &mut Position<'_>,
+    path: &WirePath,
+    record: &Record,
+    overwritten: &mut Vec<WirePath>,
+) -> Result<bool, FailedPath> {
     let place = match position.find(path) {
         Ok(place) => place,
         // Whoever replaced the directory of the path has also taken away what was in it.
@@ -221,10 +245,21 @@ fn delete(position: &mut Position<'_>, path: &WirePath) -> Result<bool, FailedPa
     match place.found {
         None => Ok(false),
         Some(found) if found.kind == Kind::Directory => {
-            Ok(!place.is_mount_point && delete_empty(place.parent, path)?)
+            let is_deleted = !place.is_mount_point && delete_empty(place.parent, path)?;
+            if is_deleted && record.entry != Entry::Directory {
+                overwritten.push(path.clone());
+            }
+            Ok(is_deleted)
         }
         Some(_) if place.is_mount_point => Err(blocked(path, MOUNT_IN_THE_WAY)),
-        Some(_) => delete_file(place.parent, path).map(|()| true),
+        Some(found) => {
+            let is_changed = has_changed(&place, path, &found, record);
+            delete_file(place.parent, path)?;
+            if is_changed {
+                overwritten.push(path.clone());
+            }
+            Ok(true)
+        }
     }
 }
 
@@ -278,7 +313,8 @@ fn plan(
     new: &New,
     staging: &Staging,
     deleted: &mut Vec<WirePath>,
-) -> Result<Result<(Placement, Option<Record>), FailedPath>, IndexError> {
+    overwritten: &mut Vec<WirePath>,
+) -> Result<Result<Decision, FailedPath>, IndexError> {
     let New { path, entry, .. } = new;
     if let Some(parent) = path.parent()
         && entries.get(&parent)?.map(|record| record.entry) != Some(Entry::Directory)
@@ -294,50 +330,64 @@ fn plan(
     }
 
     let is_ours = previous.is_some();
-    let placement_of_nothing = if is_ours {
-        Placement::Replace { mode: None }
-    } else {
-        Placement::Create
+    let nothing_there = Decision {
+        placement: if is_ours {
+            Placement::Replace { mode: None }
+        } else {
+            Placement::Create
+        },
+        previous,
+        is_undoing: is_ours,
     };
-    let Place {
-        parent,
-        found,
-        is_mount_point,
-    } = match position.find(path) {
+    let place = match position.find(path) {
         Ok(place) => place,
         // The last step makes the directory first. If it does not, it fails for this path too.
         Err(Obstacle {
             kind: ObstacleKind::Missing,
             ..
-        }) => return Ok(Ok((placement_of_nothing, previous))),
+        }) => return Ok(Ok(nothing_there)),
         Err(obstacle) => return Ok(Err(obstacle.into())),
     };
-    let Some(found) = found else {
-        return Ok(Ok((placement_of_nothing, previous)));
+    let Some(found) = place.found else {
+        return Ok(Ok(nothing_there));
     };
+    let parent = place.parent;
     let is_directory = found.kind == Kind::Directory;
     if is_directory && *entry == Entry::Directory {
-        return Ok(Ok((Placement::Adopt, previous)));
+        return Ok(Ok(Decision {
+            placement: Placement::Adopt,
+            previous,
+            is_undoing: false,
+        }));
     }
-    if is_mount_point {
+    if place.is_mount_point {
         return Ok(Err(blocked(path, MOUNT_IN_THE_WAY)));
     }
-    if !is_ours {
-        return Ok(match is_same(parent, &found, new) {
+    let Some(record) = previous else {
+        return Ok(match is_same(&place, &found, new) {
             Ok(true) => {
                 discard(staging, new.staged.as_ref());
-                Ok((Placement::Adopt, None))
+                Ok(Decision {
+                    placement: Placement::Adopt,
+                    previous: None,
+                    is_undoing: false,
+                })
             }
             Ok(false) if is_directory => Err(blocked(path, DIRECTORY_IN_THE_WAY)),
             Ok(false) => Err(blocked(path, FILE_IN_THE_WAY)),
             Err(failure) => Err(failure),
         });
-    }
+    };
+    let is_undoing = has_changed(&place, path, &found, &record);
     if !is_directory && *entry != Entry::Directory {
         let are_files = found.kind == Kind::File && matches!(entry, Entry::File { .. });
         // Yonder has to read the file later, to see whether something changed it.
         let mode = are_files.then_some(found.mode | 0o400);
-        return Ok(Ok((Placement::Replace { mode }, previous)));
+        return Ok(Ok(Decision {
+            placement: Placement::Replace { mode },
+            previous,
+            is_undoing,
+        }));
     }
 
     // A rename cannot put a file in the place of a directory, or a directory in the place of a file.
@@ -352,19 +402,41 @@ fn plan(
     };
     Ok(removed.map(|()| {
         deleted.push(path.clone());
+        if is_undoing {
+            overwritten.push(path.clone());
+        }
         // Nothing of ours is there any more.
-        (Placement::Create, None)
+        Decision {
+            placement: Placement::Create,
+            previous: None,
+            is_undoing: false,
+        }
     }))
 }
 
+/// Whether something else than Yonder has changed what is at one of our paths, as far as we can tell. This
+/// reads a file only when its size, time or inode is not the one that the last check saw.
+fn has_changed(place: &Place<'_>, path: &WirePath, found: &Status, record: &Record) -> bool {
+    let is_kind = match record.entry {
+        Entry::File { .. } => found.kind == Kind::File,
+        Entry::Symlink(_) => found.kind == Kind::Symlink,
+        Entry::Directory => return found.kind != Kind::Directory,
+    };
+    if is_kind && record.seen == Some(found.into()) {
+        return false;
+    }
+    let read = place.read(path.name(), found.kind);
+    !read.is_ok_and(|read| read.is_some_and(|(entry, _)| entry.has_content_of(&record.entry)))
+}
+
 /// Whether someone else's file has the content of the new one.
-fn is_same(parent: &Dir, found: &Status, new: &New) -> Result<bool, FailedPath> {
+fn is_same(place: &Place<'_>, found: &Status, new: &New) -> Result<bool, FailedPath> {
     let path = &new.path;
     let is_same_size = |staged: &Staged| found.kind != Kind::File || staged.size == found.size;
     if !new.staged.as_ref().is_some_and(is_same_size) {
         return Ok(false);
     }
-    match directory::read(parent, path.name(), found.kind) {
+    match place.read(path.name(), found.kind) {
         Ok(read) => Ok(read.is_some_and(|(entry, _)| entry.has_content_of(&new.entry))),
         // Without reading it, we cannot tell that it is the same.
         Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(false),
@@ -378,7 +450,10 @@ fn place(
     staging: &Staging,
     planned: &Planned,
 ) -> Result<(), FailedPath> {
-    let Planned { new, placement, .. } = planned;
+    let Planned {
+        new,
+        decision: Decision { placement, .. },
+    } = planned;
     let New { path, staged, .. } = new;
     let (Placement::Create | Placement::Replace { .. }) = placement else {
         return Ok(());
@@ -404,7 +479,11 @@ fn place(
         ErrorKind::AlreadyExists | ErrorKind::NotADirectory => blocked(path, FILE_IN_THE_WAY),
         ErrorKind::IsADirectory => blocked(path, DIRECTORY_IN_THE_WAY),
         ErrorKind::CrossesDevices | ErrorKind::ResourceBusy => blocked(path, MOUNT_IN_THE_WAY),
-        _ => failed(path, format!("could not create it: {}", explain(&error))),
+        _ if is_disk_full(&error) => FailedPath {
+            path: path.clone(),
+            reason: FailureReason::DiskFull(Failure(format!("could not create it: {error}"))),
+        },
+        _ => failed(path, format!("could not create it: {error}")),
     })
 }
 

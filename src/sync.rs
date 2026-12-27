@@ -7,3 +7,4 @@ pub mod index;
 pub mod name;
 pub mod path;
 pub mod scan;
+pub mod source;

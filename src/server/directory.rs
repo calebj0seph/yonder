@@ -4,7 +4,14 @@
 //! therefore open each directory by its name in its parent, and only use it when it is a real
 //! directory in the mount that holds the data root.
 
-use std::io;
+use std::{
+    fs::File,
+    io::{self, Read},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use cap_std::fs::Dir;
 
@@ -15,14 +22,30 @@ use crate::sync::{
     path::WirePath,
 };
 
+/// Counts the steps of the work in a directory. As long as the number grows, a request that takes long
+/// is not stuck, for example on a disk that does not answer.
+#[derive(Default)]
+pub struct Steps(AtomicU64);
+
+impl Steps {
+    fn add(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 pub struct SyncDirectory {
     directory: Dir,
+    steps: Arc<Steps>,
     /// The mount that holds the data root.
     mount: u64,
 }
 
 impl SyncDirectory {
-    pub fn open(root: &Dir, name: &SyncName) -> io::Result<Self> {
+    pub fn open(root: &Dir, name: &SyncName, steps: Arc<Steps>) -> io::Result<Self> {
         let mount = system::mount_of(root).map_err(|error| {
             let message = format!("{error}. Without that, Yonder does not change files there");
             io::Error::new(error.kind(), message)
@@ -48,7 +71,11 @@ impl SyncDirectory {
                  changes what is mounted. Unmount it on the server, and run the same command again"
             )));
         }
-        Ok(Self { directory, mount })
+        Ok(Self {
+            directory,
+            steps,
+            mount,
+        })
     }
 
     /// Returns a position in the directory. One that visits the paths in order opens each directory
@@ -70,6 +97,7 @@ pub struct Position<'a> {
 /// What a path leads to.
 pub struct Place<'a> {
     pub parent: &'a Dir,
+    steps: &'a Steps,
     /// `None` when nothing has the name.
     pub found: Option<Status>,
     /// Whether something is mounted on what was found.
@@ -94,7 +122,8 @@ pub enum ObstacleKind {
 impl Position<'_> {
     /// Finds out what is at a path, whose last part can be anything.
     pub fn find(&mut self, path: &WirePath) -> Result<Place<'_>, Obstacle> {
-        let mount = self.sync.mount;
+        let SyncDirectory { mount, steps, .. } = self.sync;
+        steps.add();
         let parent = self.enter_parent(path)?;
         let found = system::status(parent, path.name()).map_err(|error| Obstacle {
             path: path.clone(),
@@ -102,8 +131,9 @@ impl Position<'_> {
         })?;
         Ok(Place {
             parent,
+            steps,
             found,
-            is_mount_point: found.is_some_and(|found| found.mount != mount),
+            is_mount_point: found.is_some_and(|found| found.mount != *mount),
         })
     }
 
@@ -146,29 +176,48 @@ impl Position<'_> {
     }
 }
 
-/// Reads what has a name, and returns its entry together with the status that it had before that.
-/// Returns `None` for something that Yonder never makes, such as a socket.
-pub fn read(directory: &Dir, name: &str, kind: Kind) -> io::Result<Option<(Entry, Status)>> {
-    match kind {
-        Kind::File => {
-            let file = system::open_file(directory, name)?;
-            let before = system::status_of_open(&file)?;
-            // Another program can have put something else there.
-            if before.kind != Kind::File {
-                return Ok(None);
+impl Place<'_> {
+    /// Reads what is there as something of this kind, and returns its entry together with the status that
+    /// it had before that. `name` is the last part of the path. Returns `None` for something that Yonder
+    /// never makes, such as a socket.
+    pub fn read(&self, name: &str, kind: Kind) -> io::Result<Option<(Entry, Status)>> {
+        match kind {
+            Kind::File => {
+                let file = system::open_file(self.parent, name)?;
+                let before = system::status_of_open(&file)?;
+                // Another program can have put something else there.
+                if before.kind != Kind::File {
+                    return Ok(None);
+                }
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_reader(Counted {
+                    file,
+                    steps: self.steps,
+                })?;
+                let content = ContentId(hasher.finalize().into());
+                Ok(Some((Entry::file(content), before)))
             }
-            let mut hasher = blake3::Hasher::new();
-            hasher.update_reader(&file)?;
-            let content = ContentId(hasher.finalize().into());
-            Ok(Some((Entry::file(content), before)))
+            Kind::Symlink => {
+                let Some(before) = system::status(self.parent, name)? else {
+                    return Ok(None);
+                };
+                let content = ContentId::of(&system::read_link(self.parent, name)?);
+                Ok(Some((Entry::Symlink(content), before)))
+            }
+            Kind::Directory | Kind::Special => Ok(None),
         }
-        Kind::Symlink => {
-            let Some(before) = system::status(directory, name)? else {
-                return Ok(None);
-            };
-            let content = ContentId::of(&system::read_link(directory, name)?);
-            Ok(Some((Entry::Symlink(content), before)))
-        }
-        Kind::Directory | Kind::Special => Ok(None),
+    }
+}
+
+/// A file of which each part that is read counts as a step.
+struct Counted<'a> {
+    file: File,
+    steps: &'a Steps,
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.steps.add();
+        self.file.read(buffer)
     }
 }

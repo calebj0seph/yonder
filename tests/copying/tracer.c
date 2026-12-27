@@ -99,8 +99,9 @@ int main(int count, char **arguments) {
       if (info.op == PTRACE_SYSCALL_INFO_ENTRY && is_change((long)info.entry.nr, info.entry.args) &&
           ++seen == wanted) {
         if (path[0] == '\0') {
-          kill(program, SIGKILL);
+          // The client notices the end at once, and the test then reads this.
           dprintf(2, "tracer: killed\n");
+          kill(program, SIGKILL);
           while (waitpid(-1, &status, __WALL) > 0) {}
           return 0;
         }

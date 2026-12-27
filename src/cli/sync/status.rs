@@ -2,16 +2,16 @@
 
 use super::state_text;
 use crate::{
-    cli::table::table,
-    ipc::sync::{DifferentPaths, LocalFiles, SyncReport},
+    cli::{
+        paths::{is_directory, left_out_text, path_lines},
+        table::table,
+    },
+    ipc::sync::{DifferentPaths, State, SyncReport},
     transport::escape_controls,
 };
 
 #[cfg(test)]
 mod tests;
-
-/// The number of paths of each kind that the text names.
-const MAX_PATHS: usize = 10;
 
 pub fn status_text(sync: &SyncReport) -> String {
     let directory = sync.directory.as_deref().unwrap_or("-");
@@ -58,15 +58,19 @@ pub fn status_text(sync: &SyncReport) -> String {
     }
     let mut compared = sync.servers.iter().filter_map(|on| on.differences.as_ref());
     if compared.any(|differences| difference_count(differences) != (0, 0)) {
-        text += "\n\nThis version of Yonder does not copy files yet.";
+        let mut servers = sync.servers.iter();
+        let name = &sync.name;
+        text += &if servers.any(|on| on.state == State::Stopped) {
+            format!(
+                "\n\nThe sync is stopped. After `yonder sync start {name}`, `yonder flush {name}` makes \
+                 the servers equal."
+            )
+        } else {
+            format!("\n\n`yonder flush {name}` makes the servers equal.")
+        };
     }
-    if let Some(files) = &sync.local_files
-        && !files.left_out.is_empty()
-    {
-        text += &format!(
-            "\n\nLeft out on this machine:\n{}",
-            left_out_lines(files).join("\n")
-        );
+    if let Some(files) = &sync.local_files {
+        text += &left_out_text(&files.left_out);
     }
     text
 }
@@ -94,10 +98,6 @@ fn difference_text(differences: &DifferentPaths) -> String {
     }
 }
 
-fn is_directory(path: &str) -> bool {
-    path.ends_with('/')
-}
-
 fn difference_lines(differences: &DifferentPaths) -> Vec<String> {
     let DifferentPaths {
         create,
@@ -105,40 +105,12 @@ fn difference_lines(differences: &DifferentPaths) -> Vec<String> {
         remove,
         keep,
     } = differences;
-    let kinds = [
+    path_lines([
         ("create", create),
         ("change", change),
         ("remove", remove),
         ("keep", keep),
-    ];
-    let lines = kinds.into_iter().flat_map(|(kind, paths)| {
-        // The files say more, and many directories exist only because of them.
-        let mut paths: Vec<_> = paths.iter().collect();
-        paths.sort_by_key(|path| is_directory(path));
-        let lines = shorten(&paths, |path| escape_controls(path));
-        lines
-            .into_iter()
-            .map(move |line| format!("  {kind:6}  {line}"))
-    });
-    lines.collect()
-}
-
-fn left_out_lines(files: &LocalFiles) -> Vec<String> {
-    let lines = shorten(&files.left_out, |one| {
-        let path = escape_controls(&one.path);
-        format!("{path}: {}", escape_controls(&one.message))
-    });
-    lines.into_iter().map(|line| format!("  {line}")).collect()
-}
-
-/// Returns the lines of the first items, and one that counts the others.
-fn shorten<T>(items: &[T], line: impl Fn(&T) -> String) -> Vec<String> {
-    let mut lines: Vec<_> = items.iter().take(MAX_PATHS).map(line).collect();
-    if items.len() > MAX_PATHS {
-        let count = items.len() - MAX_PATHS;
-        lines.push(format!("({count} more, which --json lists)"));
-    }
-    lines
+    ])
 }
 
 fn size_text(bytes: u64) -> String {

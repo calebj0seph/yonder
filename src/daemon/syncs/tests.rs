@@ -30,7 +30,8 @@ pub async fn create(
 ) -> Result<SyncReport, CliError> {
     let servers: BTreeSet<_> = servers.iter().map(|name| server(name)).collect();
     let path = network.path(directory);
-    syncs.create(name(directory), path, servers).await
+    let created = syncs.create(name(directory), path, servers).await;
+    created.map(|created| created.sync)
 }
 
 /// Returns each sync's name, server and state.
@@ -77,6 +78,34 @@ mod create {
         let first = create(&network, &syncs, "my-project", &["devbox"]).await;
         let second = create(&network, &syncs, "my-project", &["devbox"]).await;
         assert_eq!(first.unwrap().id, second.unwrap().id);
+    }
+
+    #[tokio::test]
+    async fn says_whether_the_sync_is_new() {
+        let network = network(&["devbox"]);
+        let syncs = network.syncs();
+        for is_new in [true, false] {
+            let servers = BTreeSet::from([server("devbox")]);
+            let path = network.path("my-project");
+            let created = syncs.create(name("my-project"), path, servers).await;
+            assert_eq!(created.unwrap().is_new, is_new);
+        }
+    }
+
+    /// The hint for a missing copy says to run this command, also after such a change.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn knows_a_directory_under_another_capitalisation() {
+        let network = network(&["devbox"]);
+        let syncs = network.syncs();
+        let create = async |directory: &str| {
+            let servers = BTreeSet::from([server("devbox")]);
+            let created = syncs.create(name("my-project"), network.path(directory), servers);
+            created.await
+        };
+        create("my-project").await.unwrap();
+        fs::rename(network.path("my-project"), network.path("My-Project")).unwrap();
+        create("My-Project").await.unwrap();
     }
 
     #[tokio::test]
@@ -534,7 +563,7 @@ mod delete {
     }
 
     /// Creates a sync on `buildbox` and `devbox`, and restarts the daemon without `devbox`.
-    async fn with_unreachable_devbox() -> (Network, Syncs) {
+    async fn with_unreachable_devbox() -> (Network, Arc<Syncs>) {
         let network = network(&["buildbox", "devbox"]);
         let servers = ["buildbox", "devbox"];
         create(&network, &network.syncs(), "my-project", &servers)
@@ -648,7 +677,7 @@ mod server_change {
         network.configure(&["buildbox"]);
         let server = server("devbox");
         let answer = syncs.answer(SyncRequest::ServerChanged { server }).await;
-        assert_eq!(answer, r#"{"Ok":["my-project"]}"#);
+        assert_eq!(answer.text, r#"{"Ok":["my-project"]}"#);
     }
 }
 
@@ -659,7 +688,7 @@ mod replaced_data_root {
     use super::*;
 
     /// Returns a network with a sync, whose data root is replaced by an empty one.
-    async fn replaced() -> (Network, Syncs) {
+    async fn replaced() -> (Network, Arc<Syncs>) {
         let network = network(&["devbox"]);
         let syncs = network.syncs();
         create(&network, &syncs, "my-project", &["devbox"])

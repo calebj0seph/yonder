@@ -40,15 +40,6 @@ pub enum Kind {
     Special,
 }
 
-/// Describes an error, with what to do about a full disk.
-pub fn explain(error: &io::Error) -> String {
-    if is_disk_full(error) {
-        format!("{error}. Free some space on the server, and run the same command again")
-    } else {
-        error.to_string()
-    }
-}
-
 /// Whether an error says that there is no space left, or none that the user may still use.
 pub fn is_disk_full(error: &io::Error) -> bool {
     matches!(

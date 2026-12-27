@@ -1,116 +1,197 @@
-//! Tests that copy files to a server in its sandbox, with the driver of the server's own tests.
+//! Tests that copy files with `yonder flush` to a server in its sandbox.
 
-use std::env::consts::OS;
+use std::{collections::BTreeMap, env::consts::OS, process::Child};
 
-use tokio::runtime::Runtime;
+use super::*;
 
-use super::{
-    driver::{Driver, FlushError, Flushed, Wire},
-    protocol::{
-        hello::{ClientDetails, Role, SessionId},
-        message::{FileCheck, Reply, Request, SyncKey},
-    },
-    sync::id::Id,
-    transport::{self, Connection},
-    *,
-};
+/// The files, links and directories at each path. A directory has no content.
+type Tree = BTreeMap<String, Option<Vec<u8>>>;
 
-/// A sync `my-project` on the server, over a connection that stays open.
+/// A client with a sync `my-project`, whose data root is `~/<name>-<OS>`.
 struct Copy {
-    wire: Wire,
-    driver: Driver,
-    runtime: Runtime,
+    client: Client,
     /// The data root on the server.
     root: String,
-    /// Dropping it ends `ssh`, and its directory is that of the driver.
-    _connection: (Client, Option<tokio::process::Child>),
 }
 
 impl Copy {
-    /// Creates the sync in the data root `~/<name>-<OS>`, which can exist already.
-    fn new(name: &str, command: &str) -> Self {
-        let client = Client::new();
-        let root = format!("/home/tester/{name}-{OS}");
-        let ssh = client.ssh(&format!("{command} serve --stdio --root {root}"));
-        let details = ClientDetails {
-            role: Role::Primary,
-            session: SessionId::random(),
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let data_root = root.clone().try_into().unwrap();
-        let connection = runtime.block_on(transport::connect(&ssh, &data_root, &details));
-        let Connection { link, ssh, .. } = connection.unwrap();
-        let driver = Driver {
-            directory: client.directory.path().join("my-project"),
-            cache: client.directory.path().join("cache"),
-            key: SyncKey {
-                name: "my-project".to_owned().try_into().unwrap(),
-                id: Id::random(),
-            },
-        };
-        fs::create_dir(&driver.directory).unwrap();
-        let mut copy = Self {
-            wire: Wire::new(link),
-            driver,
-            runtime,
-            root,
-            _connection: (client, ssh),
-        };
-        let client = Id::random();
-        assert_eq!(
-            copy.request(Request::OpenRoot { client }),
-            Reply::RootOpened
-        );
-        let create = Request::CreateSync(copy.driver.key.clone());
-        assert_eq!(copy.request(create), Reply::SyncCreated);
-        copy
+    fn new(name: &str) -> Self {
+        Self::with_remote_command(name, "yonder")
     }
 
-    fn request(&mut self, request: Request) -> Reply {
-        let replies = self.runtime.block_on(self.wire.request(request));
-        replies.unwrap().pop().unwrap()
+    fn with_remote_command(name: &str, command: &str) -> Self {
+        let client = Client::with_remote_command(name, command);
+        let (exit_code, document) = client.create();
+        assert_eq!(exit_code, 0, "{document:#}");
+        Self {
+            client,
+            root: format!("/home/tester/{name}-{OS}"),
+        }
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.client.directory.path().join("my-project").join(path)
     }
 
     fn write(&self, path: &str, content: &[u8]) {
-        let path = self.driver.directory.join(path);
+        let path = self.path(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
     }
 
-    fn flush(&mut self) -> Result<Flushed, FlushError> {
-        self.runtime
-            .block_on(self.driver.flush(&mut self.wire, FileCheck::Changed))
+    fn flush(&self) -> (i32, Value) {
+        self.client.json(&["flush", "my-project"])
+    }
+
+    /// Flushes with success, and returns the result for the server.
+    #[track_caller]
+    fn expect_success(&self) -> Value {
+        let (exit_code, document) = self.flush();
+        assert_eq!(exit_code, 0, "{document:#}");
+        let copy = document["syncs"][0]["servers"][0].clone();
+        assert_eq!(copy["up_to_date"], true, "{document:#}");
+        copy
+    }
+
+    /// Checks that a flush fails like this, and returns the document.
+    #[track_caller]
+    fn expect_failure(&self, code: &str, expected_exit_code: i32, hint: &str) -> Value {
+        let (exit_code, document) = self.flush();
+        let error = &document["error"];
+        assert_eq!(error["code"], code, "{document:#}");
+        assert_eq!(exit_code, expected_exit_code);
+        let actual = error["hint"].as_str().unwrap();
+        assert!(actual.contains(hint), "{actual}");
+        self.client.run_commands_in(actual);
+        document
+    }
+
+    /// Checks that both sides have the same bytes, apart from the files in `others` on the server.
+    #[track_caller]
+    fn expect_equal(&self, others: &[&str]) {
+        let mut copy = self.read_copy();
+        for path in others {
+            let content = copy.remove(*path).flatten();
+            assert_eq!(content.as_deref(), Some(&b"someone's"[..]), "{path}");
+        }
+        let ours = read_tree(&self.path(""));
+        assert!(
+            ours.keys().eq(copy.keys()),
+            "{:?} and {:?}",
+            ours.keys(),
+            copy.keys()
+        );
+        for (path, content) in &ours {
+            assert!(copy[path] == *content, "{path} differs");
+        }
+    }
+
+    /// Reads everything on the server without Yonder.
+    fn read_copy(&self) -> Tree {
+        let script = format!(
+            r"cd {}/my-project && find . -mindepth 1 \
+              -type d -printf 'd%P\0' -o \
+              -type l -printf 'l%P\0%l\0' -o \
+              -type f -printf 'f%P\0%s\0' -exec cat {{}} \;",
+            self.root
+        );
+        let output = self.client.read_on_server(&script);
+        let mut rest = output.as_slice();
+        let mut tree = Tree::new();
+        while !rest.is_empty() {
+            let field = next_field(&mut rest);
+            let (kind, path) = field.split_at(1);
+            let content = match kind {
+                "d" => None,
+                "l" => Some(next_field(&mut rest).into_bytes()),
+                _ => {
+                    let size = next_field(&mut rest).parse().unwrap();
+                    Some(rest.split_off(..size).unwrap().to_vec())
+                }
+            };
+            tree.insert(path.to_owned(), content);
+        }
+        tree
     }
 }
 
-/// Changes files in every way inside the sandbox. The server reads all of them again at the end.
+/// Takes the text before the next NUL.
+fn next_field(rest: &mut &[u8]) -> String {
+    let end = rest.iter().position(|byte| *byte == 0).unwrap();
+    let field = String::from_utf8(rest[..end].to_vec()).unwrap();
+    *rest = &rest[end + 1..];
+    field
+}
+
+fn read_tree(root: &Path) -> Tree {
+    let mut tree = Tree::new();
+    let mut directories = vec![root.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let kind = fs::symlink_metadata(&path).unwrap().file_type();
+            let content = if kind.is_dir() {
+                directories.push(path.clone());
+                None
+            } else if kind.is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                Some(target.into_os_string().into_encoded_bytes())
+            } else {
+                Some(fs::read(&path).unwrap())
+            };
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            tree.insert(name.replace('\\', "/"), content);
+        }
+    }
+    tree
+}
+
+/// Changes files in every way, and compares both sides after each flush.
 fn expect_copy(name: &str, command: &str) {
-    let mut copy = Copy::new(name, command);
-    copy.write("source/main.rs", b"old");
+    let copy = Copy::with_remote_command(name, command);
+    let mut noise = vec![0; 3 * 1024 * 1024];
+    getrandom::fill(&mut noise).unwrap();
+    copy.write("source/main.rs", b"old\r\n");
+    copy.write("source/a name with an umlaut ä.txt", b"text");
+    copy.write(".hidden/empty", b"");
     copy.write("removed/file", b"old");
-    copy.write("large", &b"content".repeat(100_000));
-    copy.flush().unwrap();
+    copy.write("large", &noise);
+    copy.write("just-small", &noise[..64 * 1024]);
+    copy.write("just-large", &noise[..64 * 1024 + 1]);
+    for number in 0..300 {
+        let content = format!("content {number}\n").repeat(number);
+        copy.write(&format!("many/{number}"), content.as_bytes());
+    }
+    fs::create_dir(copy.path("empty-directory")).unwrap();
+    let first = copy.expect_success();
+    let count = read_tree(&copy.path("")).len();
+    assert_eq!(first["changes"]["copied"]["count"], count);
+    copy.expect_equal(&[]);
+    // A file with the same content on both sides needs no message at all.
+    assert_eq!(copy.expect_success()["changes"]["copied"]["count"], 0);
+
+    let place = format!("{}/my-project", copy.root);
+    copy.client.on_server(&format!(
+        "cd {place} && printf \"someone's\" > build && echo changed > many/7 && rm many/8"
+    ));
+    noise.reverse();
+    copy.write("large", &noise);
     copy.write("source/main.rs", b"new");
-    fs::remove_dir_all(copy.driver.directory.join("removed")).unwrap();
+    fs::remove_dir_all(copy.path("removed")).unwrap();
     copy.write("removed", b"a file now");
     #[cfg(unix)]
-    std::os::unix::fs::symlink("source", copy.driver.directory.join("link")).unwrap();
-    copy.flush().unwrap();
-    let check = copy.driver.flush(&mut copy.wire, FileCheck::All);
-    let again = copy.runtime.block_on(check).unwrap();
-    assert_eq!(again.change_count, 0);
+    std::os::unix::fs::symlink("source", copy.path("link")).unwrap();
+    let changes = copy.expect_success()["changes"].clone();
+    let restored = serde_json::json!(["many/7", "many/8"]);
+    assert_eq!(changes["restored"]["paths"], restored, "{changes:#}");
+    let changed = serde_json::json!(["large", "removed", "source/main.rs"]);
+    assert_eq!(changes["changed"]["paths"], changed, "{changes:#}");
+    copy.expect_equal(&["build"]);
+    copy.client.succeed(&["verify", "my-project"]);
 
     let root = &copy.root;
-    let (client, _) = &copy._connection;
-    let source = client.on_server(&format!(
-        "cd {root}/my-project && cat source/main.rs removed"
-    ));
-    assert_eq!(source, "newa file now");
-    let staged = client.on_server(&format!("find {root}/.yonder/staging -type f"));
-    assert_eq!(staged, "");
+    let staged = format!("find {root}/.yonder/staging -type f");
+    assert_eq!(copy.client.on_server(&staged), "");
 }
 
 #[test]
@@ -125,13 +206,170 @@ fn works_without_a_sandbox() {
     expect_copy("bare-copied", "yonder-without-sandbox");
 }
 
+/// The size and the time of both files stay the same, so only `verify` finds the changes.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn finds_a_change_that_does_not_show_only_in_a_verification() {
+    let copy = Copy::new("verified");
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let write = |path: &str, content: &[u8]| {
+        copy.write(path, content);
+        let file = fs::File::options().write(true).open(copy.path(path));
+        file.unwrap().set_modified(old).unwrap();
+    };
+    write("here", b"old");
+    write("there", b"old");
+    // The second flush lets the server see the files a while after it wrote them.
+    copy.expect_success();
+    copy.client.on_server("sleep 3");
+    copy.expect_success();
+    write("here", b"new");
+    copy.client.on_server(&format!(
+        "cd {}/my-project && cp -p there /tmp/there-{OS} && printf new > there && \
+         touch -r /tmp/there-{OS} there",
+        copy.root
+    ));
+    assert_eq!(copy.expect_success()["changes"]["restored"]["count"], 0);
+
+    let (exit_code, document) = copy.client.json(&["verify", "my-project"]);
+    assert_eq!(document["error"]["code"], "files-differ", "{document:#}");
+    assert_eq!(exit_code, 6);
+    let hint = document["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("`yonder flush my-project`"), "{hint}");
+    let one = ["verify", "my-project", "--server", "devbox"];
+    let (_, document_of_one) = copy.client.json(&one);
+    let hint = document_of_one["error"]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("`yonder flush my-project --server devbox`"),
+        "{hint}"
+    );
+    let found = &document["servers"][0];
+    let here = serde_json::json!(["here"]);
+    let there = serde_json::json!(["there"]);
+    assert_eq!(found["differences"]["change"], here, "{document:#}");
+    assert_eq!(found["changed_on_server"], there, "{document:#}");
+
+    let changes = copy.expect_success()["changes"].clone();
+    assert_eq!(changes["changed"]["paths"], here, "{changes:#}");
+    assert_eq!(changes["restored"]["paths"], there, "{changes:#}");
+    copy.expect_equal(&[]);
+}
+
+mod failure {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn names_a_file_that_is_in_the_way() {
+        let copy = Copy::new("blocked");
+        copy.write("a/file", b"ours");
+        copy.write("b", b"ours");
+        let place = format!("{}/my-project", copy.root);
+        copy.client
+            .on_server(&format!("printf \"someone's\" > {place}/a"));
+        let document = copy.expect_failure(
+            "path-blocked",
+            6,
+            "`yonder path my-project --server devbox`",
+        );
+        let copied = &document["syncs"][0]["servers"][0];
+        assert_eq!(copied["failed"][0]["path"], "a", "{document:#}");
+        assert_eq!(
+            copied["changes"]["copied"]["paths"],
+            serde_json::json!(["b"])
+        );
+        copy.client.on_server(&format!("rm {place}/a"));
+        copy.expect_success();
+        copy.expect_equal(&[]);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn says_how_to_create_the_directory_on_the_server_again() {
+        let copy = Copy::new("gone");
+        copy.write("file", b"content");
+        copy.expect_success();
+        let place = format!("{}/my-project", copy.root);
+        copy.client.on_server(&format!("rm -r {place}"));
+        copy.expect_failure("sync-not-created", 6, "`yonder sync create");
+        assert_eq!(copy.client.create().0, 0);
+        let restored = copy.expect_success();
+        assert_eq!(restored["changes"]["restored"]["count"], 1);
+        copy.expect_equal(&[]);
+
+        copy.client.on_server(&format!("rm -r {}", copy.root));
+        copy.expect_failure("sync-not-created", 6, "`yonder sync create");
+        assert_eq!(copy.client.create().0, 0);
+        copy.expect_success();
+        copy.expect_equal(&[]);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn says_what_to_do_about_a_lost_index() {
+        let copy = Copy::new("lost");
+        copy.write("file", b"content");
+        copy.expect_success();
+        let index = format!("rm {}/.yonder/indexes/*.redb", copy.root);
+        copy.client.on_server(&index);
+        copy.expect_failure("index-lost", 6, "first save the files");
+    }
+
+    /// A stopped process answers no ping, as after a lost network. The daemon tries once more, and the
+    /// new server process waits for the lock that the stopped one holds.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn ends_when_the_server_goes_silent() {
+        let copy = Copy::new("silent");
+        copy.write("file", b"content");
+        copy.expect_success();
+        // The server writes the ID of its process into the lock.
+        let process = format!("cat {}/.yonder/lock", copy.root);
+        let process = copy.client.on_server(&process);
+        copy.client.on_server(&format!("kill -STOP {process}"));
+        let (exit_code, document) = copy.flush();
+        copy.client.on_server(&format!("kill -KILL {process}"));
+        assert_eq!(exit_code, 4, "{document:#}");
+        let hint = document["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("yonder server check devbox"), "{hint}");
+        copy.client.succeed(&["server", "check", "devbox"]);
+        copy.expect_success();
+    }
+
+    /// A flush goes on when its command stops waiting or is killed, and the next one waits for it.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn goes_on_after_the_time_limit() {
+        let copy = Copy::new("limited-time");
+        let mut noise = vec![0; 40 * 1024 * 1024];
+        getrandom::fill(&mut noise).unwrap();
+        copy.write("large", &noise);
+        let (exit_code, document) = copy
+            .client
+            .json(&["flush", "my-project", "--timeout", "0s"]);
+        assert_eq!(document["error"]["code"], "flush-timed-out", "{document:#}");
+        assert_eq!(exit_code, 5);
+        assert_eq!(copy.client.state(), "flushing");
+
+        // A command that is killed does not end the flush either.
+        let mut killed: Child = copy
+            .client
+            .command(&["flush", "my-project"])
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+        copy.expect_success();
+        copy.expect_equal(&[]);
+        assert_eq!(copy.client.state(), "connected");
+    }
+}
+
 /// Only `root` can mount, which the tests are in a container.
 #[cfg(unix)]
 mod mounts {
-    use super::{
-        protocol::change::{FailedPath, FailureReason},
-        *,
-    };
+    use super::*;
 
     fn run(program: &str, arguments: &[&str]) {
         let output = Command::new(program).args(arguments).output().unwrap();
@@ -156,21 +394,17 @@ mod mounts {
     }
 
     #[track_caller]
-    fn expect_blocked(flushed: Result<Flushed, FlushError>, expected: &str) {
-        let Err(FlushError::Paths(failed)) = flushed else {
-            panic!("{flushed:?}");
-        };
-        for FailedPath { path, reason } in failed {
-            assert_eq!(path.as_str(), expected);
-            let FailureReason::Blocked(reason) = reason else {
-                panic!("{reason:?}");
-            };
-            assert!(reason.to_string().contains("Unmount it"), "{reason}");
-        }
+    fn expect_blocked(copy: &Copy, path: &str) {
+        let document = copy.expect_failure("path-blocked", 6, "run the command again");
+        let failed = &document["syncs"][0]["servers"][0]["failed"];
+        assert_eq!(failed.as_array().unwrap().len(), 1, "{document:#}");
+        assert_eq!(failed[0]["path"], path);
+        let message = failed[0]["server_message"].as_str().unwrap();
+        assert!(message.contains("Unmount it"), "{message}");
     }
 
     fn expect_untouched(name: &str, command: &str) {
-        let mut copy = Copy::new(name, command);
+        let copy = Copy::with_remote_command(name, command);
         let place = format!("{}/my-project", copy.root);
         let outside = format!("/home/tester/{name}-outside");
         fs::create_dir(&outside).unwrap();
@@ -179,28 +413,28 @@ mod mounts {
         run("chown", &["-R", "tester", &outside]);
         copy.write("a/file", b"old");
         copy.write("b", b"old");
-        copy.flush().unwrap();
+        copy.expect_success();
 
         {
             let _mount = Mount::new(&["--bind", &outside], &format!("{place}/a"));
             // The files of the sync are hidden, so both sides are not equal.
-            expect_blocked(copy.flush(), "a");
+            expect_blocked(&copy, "a");
             copy.write("a/file", b"new");
-            expect_blocked(copy.flush(), "a");
-            fs::remove_dir_all(copy.driver.directory.join("a")).unwrap();
-            expect_blocked(copy.flush(), "a");
+            expect_blocked(&copy, "a");
+            fs::remove_dir_all(copy.path("a")).unwrap();
+            expect_blocked(&copy, "a");
         }
-        copy.flush().unwrap();
+        copy.expect_success();
         assert!(!Path::new(&place).join("a").exists());
 
         {
             let file = format!("{outside}/file");
             let _mount = Mount::new(&["--bind", &file], &format!("{place}/b"));
-            expect_blocked(copy.flush(), "b");
-            fs::remove_file(copy.driver.directory.join("b")).unwrap();
-            expect_blocked(copy.flush(), "b");
+            expect_blocked(&copy, "b");
+            fs::remove_file(copy.path("b")).unwrap();
+            expect_blocked(&copy, "b");
         }
-        copy.flush().unwrap();
+        copy.expect_success();
         assert!(!Path::new(&place).join("b").exists());
         assert_eq!(
             fs::read_to_string(format!("{outside}/file")).unwrap(),
@@ -208,12 +442,12 @@ mod mounts {
         );
 
         // A mount on an empty directory hides nothing.
-        fs::create_dir(copy.driver.directory.join("c")).unwrap();
-        copy.flush().unwrap();
+        fs::create_dir(copy.path("c")).unwrap();
+        copy.expect_success();
         let _mount = Mount::new(&["--bind", &outside], &format!("{place}/c"));
-        copy.flush().unwrap();
-        fs::remove_dir(copy.driver.directory.join("c")).unwrap();
-        copy.flush().unwrap();
+        copy.expect_success();
+        fs::remove_dir(copy.path("c")).unwrap();
+        copy.expect_success();
         assert_eq!(
             fs::read_to_string(format!("{outside}/file")).unwrap(),
             "someone's"
@@ -253,28 +487,33 @@ mod mounts {
         path
     }
 
+    const DISK_FULL_HINT: &str = "Free some space";
+
     /// Flushes changes with more and more space, so that the disk is full at one step after another.
     /// `change` makes the changes of a round. Returns the errors.
     fn flush_on_full_disks(name: &str, change: impl Fn(&Copy, u64)) -> String {
         let (_mount, root) = small_disk(name, "size=8m");
-        let mut copy = Copy::new(name, "yonder");
+        let copy = Copy::new(name);
         let someones = Path::new(&root).join("my-project/build");
         fs::write(&someones, "someone's").unwrap();
         let mut errors = String::new();
         for round in 0..100 {
             change(&copy, round);
             let filler = fill(&root, round * 4096);
-            let flushed = copy.flush();
+            let (exit_code, document) = copy.flush();
             fs::remove_file(filler).unwrap();
-            if let Err(error) = flushed {
-                let error = format!("{error:?}");
-                assert!(error.contains("No space left"), "{round}: {error}");
-                errors += &error;
-                let again = copy.flush();
-                again.unwrap_or_else(|error| panic!("{round}: {error:?}"));
+            if exit_code != 0 {
+                let error = &document["error"];
+                assert_eq!(error["code"], "server-disk-full", "{round}: {document:#}");
+                assert_eq!(exit_code, 6);
+                let hint = error["hint"].as_str().unwrap();
+                assert!(hint.contains(DISK_FULL_HINT), "{hint}");
+                errors += error["message"].as_str().unwrap();
+                copy.expect_success();
             }
             assert_eq!(fs::read_to_string(&someones).unwrap(), "someone's");
         }
+        copy.expect_equal(&["build"]);
         errors
     }
 
@@ -288,7 +527,7 @@ mod mounts {
             }
             copy.write("large", round.to_string().repeat(100_000).as_bytes());
             let old = ((round + 1) % 3).to_string();
-            let _ = fs::remove_dir_all(copy.driver.directory.join(old));
+            let _ = fs::remove_dir_all(copy.path(&old));
         });
         assert!(errors.contains("could not change the files"), "{errors}");
         assert!(errors.contains("could not receive a file"), "{errors}");
@@ -302,9 +541,9 @@ mod mounts {
             let long = "directory".repeat(20);
             for number in 0..200 {
                 let path = |round| format!("{round}-{number}-{long}");
-                fs::create_dir(copy.driver.directory.join(path(round))).unwrap();
+                fs::create_dir(copy.path(&path(round))).unwrap();
                 if round > 0 {
-                    fs::remove_dir(copy.driver.directory.join(path(round - 1))).unwrap();
+                    fs::remove_dir(copy.path(&path(round - 1))).unwrap();
                 }
             }
         });
@@ -316,25 +555,31 @@ mod mounts {
     #[ignore = "needs tests/ssh/run.sh"]
     fn of_a_full_disk_say_how_to_create_a_sync() {
         let (_mount, root) = small_disk("full-created", "size=8m");
-        let mut copy = Copy::new("full-created", "yonder");
+        let client = Client::with_data_root("full-created");
+        let filler = fill(&root, 0);
+        let (exit_code, document) = client.create();
+        fs::remove_file(filler).unwrap();
+        // The server could not even lock the data root.
+        assert_eq!(
+            document["error"]["code"], "server-disk-full",
+            "{document:#}"
+        );
+        assert_eq!(exit_code, 6);
+        client.succeed(&["server", "check", "devbox"]);
+        client.succeed(&["sync", "list"]);
         let mut errors = String::new();
         for left in 0..40 {
-            let key = SyncKey {
-                name: format!("sync-{left}").try_into().unwrap(),
-                id: Id::random(),
-            };
             let filler = fill(&root, left * 4096);
-            let created = copy.request(Request::CreateSync(key.clone()));
+            let (exit_code, document) = client.create();
             fs::remove_file(filler).unwrap();
-            if let Reply::Failed(failure) = created {
-                assert!(
-                    failure.to_string().contains("Free some space"),
-                    "{left}: {failure}"
-                );
-                errors += &failure.to_string();
+            if exit_code != 0 {
+                let error = &document["error"];
+                assert_eq!(error["code"], "server-disk-full", "{left}: {document:#}");
+                let hint = error["hint"].as_str().unwrap();
+                assert!(hint.contains(DISK_FULL_HINT), "{left}: {hint}");
+                errors += error["message"].as_str().unwrap();
             }
-            let deleted = copy.request(Request::DeleteSync(key));
-            assert!(matches!(deleted, Reply::SyncDeleted { .. }), "{deleted:?}");
+            client.succeed(&["sync", "delete", "my-project", "--yes"]);
         }
         assert!(errors.contains(".yonder/indexes/"), "{errors}");
     }
@@ -344,54 +589,45 @@ mod mounts {
     #[ignore = "needs tests/ssh/run.sh"]
     fn without_room_for_a_directory_lead_to_a_repair_later() {
         let (_mount, root) = small_disk("few-files", "size=64m,nr_inodes=60");
-        let mut copy = Copy::new("few-files", "yonder");
+        let copy = Copy::new("few-files");
         copy.write("z/file", b"content");
-        copy.flush().unwrap();
+        copy.expect_success();
         // A file is in the place of the directory. Yonder deletes it, and another directory takes its
         // place on the disk first.
         let place = Path::new(&root).join("my-project/z");
         fs::remove_dir_all(&place).unwrap();
         fs::write(&place, "someone's").unwrap();
         for number in 0..100 {
-            let name = format!("a-{number}");
-            fs::create_dir(copy.driver.directory.join(name)).unwrap();
+            fs::create_dir(copy.path(&format!("a-{number}"))).unwrap();
         }
-        let Err(FlushError::Paths(failed)) = copy.flush() else {
-            panic!("the disk had enough room");
-        };
-        assert!(
-            failed.iter().any(|failed| failed.path.as_str() == "z"),
-            "{failed:?}"
-        );
-        for FailedPath { path, reason } in failed {
-            let FailureReason::Failed(reason) = reason else {
-                panic!("{path:?}: {reason:?}");
-            };
-            assert!(reason.to_string().contains("Free some space"), "{reason}");
+        let document = copy.expect_failure("server-disk-full", 6, DISK_FULL_HINT);
+        let failed = &document["syncs"][0]["servers"][0]["failed"];
+        for one in failed.as_array().unwrap() {
+            assert_eq!(one["code"], "server-disk-full", "{one:#}");
         }
+        assert!(!place.join("file").exists());
         for number in 0..100 {
-            let name = format!("a-{number}");
-            fs::remove_dir(copy.driver.directory.join(name)).unwrap();
+            fs::remove_dir(copy.path(&format!("a-{number}"))).unwrap();
         }
-        copy.flush().unwrap();
-        assert_eq!(fs::read_to_string(place.join("file")).unwrap(), "content");
+        copy.expect_success();
+        copy.expect_equal(&[]);
     }
 
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn of_a_full_disk_do_not_stop_a_deletion() {
         let (_mount, root) = small_disk("full-deleted", "size=8m");
-        let mut copy = Copy::new("full-deleted", "yonder");
+        let copy = Copy::new("full-deleted");
         copy.write("file", b"content");
-        copy.flush().unwrap();
+        copy.expect_success();
         fill(&root, 0);
-        let delete = Request::DeleteSync(copy.driver.key.clone());
-        let deleted = Reply::SyncDeleted {
-            had_directory: true,
-        };
-        assert_eq!(copy.request(delete), deleted);
+        copy.client
+            .succeed(&["sync", "delete", "my-project", "--yes"]);
         assert!(!Path::new(&root).join("my-project").exists());
-        assert_eq!(copy.request(Request::ListSyncs), Reply::Syncs(Vec::new()));
+        assert_eq!(
+            copy.client.succeed(&["sync", "list"])["syncs"],
+            serde_json::json!([])
+        );
         for left in ["indexes", "staging", "syncs"] {
             let directory = Path::new(&root).join(".yonder").join(left);
             assert_eq!(fs::read_dir(directory).unwrap().count(), 0, "{left}");
