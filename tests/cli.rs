@@ -114,6 +114,13 @@ mod errors {
         expect("servers = 1", &["server", "list"], "config-invalid", 2);
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn reports_that_the_server_runs_only_on_linux() {
+        let serve = ["serve", "--stdio", "--root", "~/yonder"];
+        expect("", &serve, "serve-unsupported", 1);
+    }
+
     #[test]
     fn reports_an_ssh_program_that_does_not_exist() {
         let config = format!("ssh = 'no-such-ssh'\n{DEVBOX}");

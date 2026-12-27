@@ -1,9 +1,14 @@
-//! The ways in which a connection can fail before the server's hello.
+//! The ways in which connecting to a server can fail.
 
 use std::{io, path::PathBuf};
 
-use super::{HELLO_TIME_LIMIT, destination::Destination, output::SshOutput};
-use crate::protocol::hello::HelloError;
+use super::{
+    HELLO_TIME_LIMIT,
+    destination::Destination,
+    output::{SshOutput, escape_controls},
+    remote::DataRoot,
+};
+use crate::protocol::hello::{HelloError, Refusal};
 
 #[cfg(test)]
 mod tests;
@@ -28,6 +33,16 @@ pub enum ConnectError {
     OutputCorrupt(#[source] HelloError),
     #[error(transparent)]
     VersionMismatch(HelloError),
+    #[error("yonder on the server refused to start: {}", escape_controls(&.0.to_string()))]
+    Refused(Refusal),
+    #[error(
+        "the server uses the data root `{}`, and this client expects `{}`",
+        escape_controls(.actual), .configured.as_str()
+    )]
+    RootMismatch {
+        configured: DataRoot,
+        actual: String,
+    },
     #[error("the connection ended before yonder answered{0}")]
     Closed(SshOutput),
     #[error("yonder did not answer within {limit} seconds{0}", limit = HELLO_TIME_LIMIT.as_secs())]
@@ -42,6 +57,9 @@ impl ConnectError {
             Self::BinaryMissing(_) => "server-binary-missing",
             Self::OutputCorrupt(_) => "server-output-corrupt",
             Self::VersionMismatch(_) => "server-version-mismatch",
+            Self::Refused(Refusal::SandboxUnavailable(_)) => "server-sandbox-unavailable",
+            Self::Refused(Refusal::RootUnusable(_)) => "server-root-unusable",
+            Self::RootMismatch { .. } => "server-root-mismatch",
             Self::Start { .. }
             | Self::UnknownHostKey(_)
             | Self::ChangedHostKey(_)
@@ -86,6 +104,23 @@ impl ConnectError {
             Self::VersionMismatch(_) => {
                 "Install the same version of Yonder on this machine and on the server.".to_owned()
             }
+            Self::Refused(Refusal::SandboxUnavailable(_)) => {
+                "The server needs Linux 6.2 or later with Landlock enabled. If it cannot have \
+                 that, its administrator can turn off the sandbox. `yonder serve --help` on the \
+                 server explains how, under `--no-sandbox`."
+                    .to_owned()
+            }
+            Self::Refused(Refusal::RootUnusable(_)) => {
+                "Correct the directory on the server. To use another one, name it with `--root` \
+                 when you add the server, or with `root` in the configuration file. If the login \
+                 has a forced command, that command names the directory instead."
+                    .to_owned()
+            }
+            Self::RootMismatch { .. } => {
+                "A command on the server fixes the data root for this login. Name the same path with \
+                 `--root` when you add the server, or with `root` in the configuration file."
+                    .to_owned()
+            }
             Self::Closed(_) | Self::NoAnswer(_) => format!(
                 "Check that `ssh {destination}` connects. If logins failed recently, the server \
                  may refuse your address for a few minutes."
@@ -105,7 +140,9 @@ impl ConnectError {
             | Self::ChangedHostKey(_)
             | Self::BinaryMissing(_)
             | Self::OutputCorrupt(_)
-            | Self::VersionMismatch(_) => false,
+            | Self::VersionMismatch(_)
+            | Self::Refused(_)
+            | Self::RootMismatch { .. } => false,
         }
     }
 }

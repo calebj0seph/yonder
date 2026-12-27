@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::{destination::Destination, program::SshProgram};
+use crate::protocol::hello::ServerDetails;
 
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,26 @@ pub struct DataRoot(String);
 impl DataRoot {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Returns the absolute path, or `None` when that needs a home directory and there is none.
+    pub fn expand(&self, home: Option<&str>) -> Option<String> {
+        match self.0.strip_prefix("~/") {
+            Some(rest) => home.map(|home| format!("{home}/{rest}")),
+            None => Some(self.0.clone()),
+        }
+    }
+
+    /// Whether this is the root that a server reports.
+    ///
+    /// The comparison ignores repeated and trailing slashes. It does not know about symlinks,
+    /// because only the server can resolve them.
+    pub fn matches(&self, server: &ServerDetails) -> bool {
+        fn components(path: &str) -> impl Iterator<Item = &str> {
+            path.split('/').filter(|component| !component.is_empty())
+        }
+        self.expand(server.home.as_deref())
+            .is_some_and(|path| components(&path).eq(components(&server.root)))
     }
 }
 

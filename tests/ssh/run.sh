@@ -4,31 +4,56 @@
 # Usage: bash tests/ssh/run.sh
 #
 # It needs Docker. It starts an SSH server in one Ubuntu and one Fedora container and runs the
-# tests inside each. On Windows it then runs the tests on Windows too, with Windows' own ssh.exe
-# against the Ubuntu container. It never uses your own SSH keys, configuration or agent.
+# tests inside each. A second Ubuntu container blocks Landlock's system calls, as if the kernel had
+# no Landlock. On Windows it also runs the tests on Windows, with Windows' own ssh.exe against the
+# first Ubuntu container. It never uses your own SSH keys, configuration or agent.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 export MSYS_NO_PATHCONV=1
 
 temporary=$(mktemp -d)
 clean_up() {
-  docker rm -f "yonder-ssh-ubuntu-$$" "yonder-ssh-fedora-$$" >/dev/null 2>&1
+  # A job that is still building would start its container after the clean-up.
+  wait
+  docker rm -f "yonder-ssh-ubuntu-$$" "yonder-ssh-fedora-$$" "yonder-ssh-no-landlock-$$" \
+    >/dev/null 2>&1
   rm -r "$temporary"
 }
 trap clean_up EXIT
 
+# Starts a container, and waits until its SSH server answers.
+start() { # <distribution> <container> [option...]
+  docker run -d --name "yonder-ssh-$2-$$" -p 127.0.0.1::22 "${@:3}" "yonder-ssh-test-$1" &&
+    docker exec "yonder-ssh-$2-$$" bash -c \
+      'until ssh-keyscan 127.0.0.1 2>/dev/null | grep -q .; do sleep 0.1; done'
+}
+
 build() { # <distribution> <base image>
   git ls-files -z --cached --others --exclude-standard |
     tar --null --files-from - --create |
-    docker build -q -t "yonder-ssh-test-$1" -f tests/ssh/Dockerfile --build-arg "BASE=$2" - &&
-    docker run -d --name "yonder-ssh-$1-$$" -p 127.0.0.1::22 "yonder-ssh-test-$1"
+    docker build -q -t "yonder-ssh-test-$1" -f tests/ssh/Dockerfile --build-arg "BASE=$2" -
 }
 
-test_in_container() { # <distribution> <base image>
-  build "$1" "$2" || return 1
-  docker exec "yonder-ssh-$1-$$" bash -c '
-    until ssh-keyscan 127.0.0.1 2>/dev/null | grep -q .; do sleep 0.1; done
-    YONDER_TEST_KEYS=/keys YONDER_TEST_PORT=22 ssh-tests --ignored'
+run_tests() { # <container> <test argument>...
+  docker exec -e YONDER_TEST_KEYS=/keys -e YONDER_TEST_PORT=22 "yonder-ssh-$1-$$" \
+    ssh-tests --ignored "${@:2}"
+}
+
+start_ubuntu() {
+  build ubuntu ubuntu:26.04 && start ubuntu ubuntu &&
+    start ubuntu no-landlock --security-opt seccomp=tests/ssh/without-landlock.json
+}
+
+test_on_ubuntu() {
+  run_tests ubuntu --skip without_landlock
+}
+
+test_without_landlock() {
+  run_tests no-landlock without_landlock
+}
+
+test_on_fedora() {
+  build fedora fedora:45 && start fedora fedora && run_tests fedora --skip without_landlock
 }
 
 test_on_windows() {
@@ -39,22 +64,27 @@ test_on_windows() {
   # `ssh.exe` refuses a key that another account can read.
   icacls "$(cygpath -w "$temporary/key")" /inheritance:r /grant:r "$USERNAME:F" >/dev/null || return 1
   YONDER_TEST_KEYS=$(cygpath -m "$temporary") YONDER_TEST_PORT=${address##*:} \
-    cargo test --locked --test ssh -- --ignored
+    cargo test --locked --test ssh -- --ignored --skip without_landlock
 }
 
-status=0
-test_in_container ubuntu ubuntu:26.04 > "$temporary/ubuntu" 2>&1 & ubuntu=$!
-test_in_container fedora fedora:45 > "$temporary/fedora" 2>&1 & fedora=$!
-wait $ubuntu || status=1
-wait $fedora || status=1
-for distribution in ubuntu fedora; do
-  echo "== $distribution"
-  cat "$temporary/$distribution"
-done
+in_background() { # <function>
+  "$1" > "$temporary/$1" 2>&1 &
+  names+=("$1")
+  processes+=($!)
+}
+
+in_background test_on_fedora
+start_ubuntu > /dev/null || exit 1
+in_background test_on_ubuntu
+in_background test_without_landlock
 case $(uname) in
-  MINGW* | MSYS*)
-    echo "== windows"
-    test_on_windows || status=1
-    ;;
+  MINGW* | MSYS*) in_background test_on_windows ;;
 esac
+
+status=0
+for index in "${!names[@]}"; do
+  wait "${processes[index]}" || status=1
+  echo "== ${names[index]}"
+  cat "$temporary/${names[index]}"
+done
 exit $status

@@ -6,9 +6,12 @@ ln -s /target/debug/yonder /usr/local/bin/yonder
 
 # `stranger` never gets an authorised key. The password `*` matches nothing, and unlike the
 # default it does not lock the account. `limited` may try one key, which is not authorised.
-for user in tester noisy stranger limited; do
+# The SSH server forces a command for the group of `grouped`, and for the key of `keyed`.
+for user in tester noisy stranger limited grouped keyed; do
   useradd --create-home --shell /bin/bash --password '*' "$user"
 done
+groupadd yonder-only
+usermod --append --groups yonder-only grouped
 echo 'echo "Welcome to the server"' > /home/noisy/.bashrc
 
 mkdir -p "/opt/it's a \"\$HOME\" \\ copy" /home/tester/bin
@@ -30,7 +33,19 @@ cat > /usr/local/bin/yonder-without-agent <<'SCRIPT'
 [ -z "$SSH_AUTH_SOCK" ] || { echo 'found a forwarded agent' >&2; exit 1; }
 exec yonder "$@"
 SCRIPT
+cat > /usr/local/bin/yonder-without-sandbox <<'SCRIPT'
+#!/bin/sh
+exec yonder "$@" --no-sandbox
+SCRIPT
 chmod +x /usr/local/bin/yonder-*
+mkdir --mode 0777 /srv/of-another-user
+
+# `stranger` leads `tester` to a directory that only `tester` can use.
+install --directory --mode 0700 --owner tester /home/tester/private
+mkdir /srv/of-stranger /srv/links
+ln -s /home/tester/private /srv/of-stranger/link
+ln -s /home/tester/private /srv/links/of-stranger
+chown --no-dereference stranger /srv/of-stranger /srv/links/of-stranger
 
 mkdir -p /run/sshd /etc/ssh/authorized_keys
 cat > /etc/ssh/sshd_config <<'CONFIG'
@@ -44,4 +59,9 @@ PerSourcePenalties no
 MaxStartups 100:30:100
 Match User limited
   MaxAuthTries 1
+Match Group yonder-only
+  ForceCommand /usr/local/bin/yonder serve --stdio --root ~/forced
+  DisableForwarding yes
+  PermitTTY no
+  PermitUserRC no
 CONFIG

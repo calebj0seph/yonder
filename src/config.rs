@@ -229,13 +229,21 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
 /// Moves a file to the place of another file, which may be open in another program.
 fn move_over(new: &Path, old: &Path) -> io::Result<()> {
     // Unlike `rename`, `ReplaceFile` keeps the old file's access rules. It fails when there is no
-    // old file, and on some file systems. It can also fail after it has removed the old file, and
-    // `rename` then still puts the new one in place.
+    // old file, and it can fail after it has removed the old file. Only then is `rename` safe.
     #[cfg(windows)]
-    if let (Some(new), Some(old)) = (new.to_str(), old.to_str())
-        && winsafe::ReplaceFile(old, new, None, winsafe::co::REPLACEFILE::default()).is_ok()
     {
-        return Ok(());
+        let replaced = match (new.to_str(), old.to_str()) {
+            (Some(new), Some(old)) => {
+                winsafe::ReplaceFile(old, new, None, winsafe::co::REPLACEFILE::default())
+                    .map_err(|error| io::Error::from_raw_os_error(error.raw().cast_signed()))
+            }
+            _ => Err(io::Error::other("the path is not valid Unicode")),
+        };
+        match replaced {
+            Ok(()) => return Ok(()),
+            Err(error) if old.try_exists()? => return Err(error),
+            Err(_) => {}
+        }
     }
     fs::rename(new, old)
 }

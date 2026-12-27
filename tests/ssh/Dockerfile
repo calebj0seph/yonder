@@ -7,6 +7,8 @@ COPY . .
 RUN --mount=type=cache,id=yonder-ssh-test-target,target=/target \
     --mount=type=cache,id=yonder-ssh-test-registry,target=/usr/local/cargo/registry \
     export CARGO_TARGET_DIR=/target \
+    # Cargo compares times, and the cache can hold a newer build of other sources.
+    && find src tests -name '*.rs' -exec touch {} + \
     && cargo test --locked --no-run --test ssh 2>&1 | tee /tmp/log \
     && mkdir /built \
     && cp /target/debug/yonder /built/yonder \

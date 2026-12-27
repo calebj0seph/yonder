@@ -16,11 +16,26 @@ const CLIENT: ClientDetails = ClientDetails {
     session: SessionId([7; 16]),
 };
 
+fn server_details() -> ServerDetails {
+    ServerDetails {
+        root: "/srv/yonder".to_owned(),
+        home: Some("/home/user".to_owned()),
+        is_sandboxed: true,
+    }
+}
+
+/// Returns what a server sends after its versions when it accepts a client.
+fn accepted() -> Vec<u8> {
+    postcard::to_stdvec(&Ok::<_, Refusal>(server_details())).unwrap()
+}
+
 /// Ends a test whose two sides wait for each other. The paused clock makes this immediate.
 const TIME_LIMIT: Duration = Duration::from_secs(1);
 
 /// Gives a server's bytes to a client, and then ends the stream.
-async fn greet_server_that_sends(bytes: &[u8]) -> Result<Greeting<(), &[u8], ()>, HelloError> {
+async fn greet_server_that_sends(
+    bytes: &[u8],
+) -> Result<Greeting<ServerDetails, &[u8], ()>, HelloError> {
     greet_server(bytes, &mut sink(), &CLIENT).await
 }
 
@@ -47,7 +62,7 @@ mod exchange {
             TIME_LIMIT,
             future::try_join(
                 greet_server::<_, _, ()>(client_reader, &mut client_writer, &CLIENT),
-                greet_client::<_, _, ()>(server_reader, &mut server_writer),
+                greet_client::<_, _, ()>(server_reader, &mut server_writer, &server_details()),
             ),
         )
         .await
@@ -56,11 +71,12 @@ mod exchange {
         assert_eq!(from_server.software_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(from_client.software_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(from_client.details, CLIENT);
+        assert_eq!(from_server.details, server_details());
     }
 
     #[tokio::test]
     async fn accepts_a_hello_that_arrives_in_two_parts() {
-        let bytes = hello(1, "0.1.0", &[]);
+        let bytes = hello(1, "0.1.0", &accepted());
         for middle in 1..bytes.len() {
             let (start, end) = bytes.split_at(middle);
             let greeting =
@@ -77,7 +93,7 @@ mod exchange {
             request_id: 5,
             message: "first".to_owned(),
         };
-        let mut writer = FramedWrite::new(hello(1, "0.1.0", &[]), FrameCodec::new());
+        let mut writer = FramedWrite::new(hello(1, "0.1.0", &accepted()), FrameCodec::new());
         writer.send(frame.clone()).await.unwrap();
 
         let bytes = writer.into_inner();
@@ -85,6 +101,15 @@ mod exchange {
             .await
             .unwrap();
         assert_eq!(greeting.frames.next().await.unwrap().unwrap(), frame);
+    }
+
+    #[tokio::test]
+    async fn reports_the_reason_for_a_refusal() {
+        let refusal = Refusal::SandboxUnavailable("reason".to_owned());
+        let mut sent = Vec::new();
+        refuse_client(&mut sent, &refusal).await.unwrap();
+        let error = greet_server_that_sends(&sent).await.unwrap_err();
+        assert!(matches!(error, HelloError::Refused(received) if received == refusal));
     }
 
     #[tokio::test]
@@ -129,9 +154,9 @@ mod versions {
     async fn answers_a_client_with_another_version() {
         let mut sent = Vec::new();
         let newer = hello(2, "9.0.0", &[]);
-        let result = greet_client::<_, _, ()>(&newer[..], &mut sent).await;
+        let result = greet_client::<_, _, ()>(&newer[..], &mut sent, &server_details()).await;
         assert!(matches!(result, Err(HelloError::VersionMismatch { .. })));
-        assert_eq!(sent, encode(&()).unwrap());
+        assert_eq!(sent, hello(1, env!("CARGO_PKG_VERSION"), &accepted()));
     }
 }
 

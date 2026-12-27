@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::{Output, error::CliError, parse};
 use crate::{
     config::{self, Config, Server, ServerName},
-    protocol::hello::{ClientDetails, PROTOCOL_VERSION, Role, SessionId},
+    protocol::hello::{ClientDetails, PROTOCOL_VERSION, Role, ServerDetails, SessionId},
     transport::{
         self,
         destination::Destination,
@@ -24,6 +24,11 @@ use crate::{
 };
 
 const OUR_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const NO_SANDBOX_WARNING: &str = "
+
+warning: Yonder runs without a sandbox on this server, because a command there passes
+`--no-sandbox`. A flaw in Yonder could reach everything that the server's user can reach.";
 
 const ADD_EXAMPLES: &str = "\
 Examples:
@@ -40,11 +45,14 @@ Examples:
   yonder server check devbox --json
 
 Error codes (exit code 4):
-  server-auth-failed       The SSH server refused the login. Do not retry it unchanged
-  server-binary-missing    The server has no `yonder` command
-  server-version-mismatch  The two sides run different protocol versions
-  server-output-corrupt    Something else, such as a startup file, printed text first
-  server-unreachable       Any other failure, with the last lines that `ssh` printed";
+  server-auth-failed          The SSH server refused the login. Do not retry it unchanged
+  server-binary-missing       The server has no `yonder` command
+  server-version-mismatch     The two sides run different protocol versions
+  server-output-corrupt       Something else, such as a startup file, printed text first
+  server-sandbox-unavailable  The server's kernel cannot provide the sandbox
+  server-root-unusable        The server cannot use the data root, or refuses to
+  server-root-mismatch        The server uses another data root than the configured one
+  server-unreachable          Any other failure, with the last lines that `ssh` printed";
 
 const LIST_EXAMPLES: &str = "\
 Examples:
@@ -60,14 +68,20 @@ pub enum ServerCommand {
     /// Check a server, and add it to the configuration
     ///
     /// Yonder connects with your `ssh` program, so your SSH configuration, keys and agent apply.
-    /// Install `yonder` on the server first. When the check fails, nothing is added.
+    /// Install `yonder` on the server first. The check creates the data root there when it is
+    /// missing. When the check fails, nothing is added to the configuration.
     ///
     /// If your known hosts file does not have the server's host key, and you run this command in
     /// a terminal without --json, then `ssh` asks you to approve the key. Otherwise the check
     /// fails and the hint says how to approve it.
     #[command(after_help = ADD_EXAMPLES)]
     Add(AddArguments),
-    /// Connect to a server, and report the version of Yonder there
+    /// Connect to a server, and report its version, data root and sandbox
+    ///
+    /// The sandbox keeps Yonder on the server from opening or changing the content of files outside
+    /// the data root, and from starting programs. The command prints a warning, and
+    /// `"sandboxed": false` in JSON, when the server runs without it. The server creates the data
+    /// root when it is missing.
     ///
     /// The command waits at most 15 seconds for the server. On Windows it can try twice, which
     /// takes at most 30 seconds.
@@ -170,6 +184,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
 /// What a successful connection says about a server.
 struct Check {
     server_version: String,
+    server: ServerDetails,
     connect_time: Duration,
 }
 
@@ -179,20 +194,27 @@ async fn check(config: &Config, server: &Server) -> Result<Check, ConnectError> 
         session: SessionId::random(),
     };
     let start = Instant::now();
-    let connection = transport::connect::<()>(&config.serve_command(server), &details).await?;
+    let ssh = config.serve_command(server);
+    let connection = transport::connect::<()>(&ssh, &server.root, &details).await?;
     Ok(Check {
         connect_time: start.elapsed(),
         server_version: connection.software_version,
+        server: connection.server,
     })
 }
 
 impl Check {
     fn text(&self, server: &Server) -> String {
+        let (sandbox, warning) = if self.server.is_sandboxed {
+            ("active", "")
+        } else {
+            ("none", NO_SANDBOX_WARNING)
+        };
         format!(
-            "  destination     {}\n  data root       {}\n  server version  {}\n  \
-             client version  {OUR_VERSION}\n  connected in    {} ms",
+            "  destination     {}\n  data root       {}\n  sandbox         {sandbox}\n  \
+             server version  {}\n  client version  {OUR_VERSION}\n  connected in    {} ms{warning}",
             server.destination,
-            server.root.as_str(),
+            escape_controls(&self.server.root),
             escape_controls(&self.server_version),
             self.connect_time.as_millis(),
         )
@@ -202,6 +224,8 @@ impl Check {
         json!({
             "server": server_json(name, server),
             "server_version": self.server_version,
+            "server_root": self.server.root,
+            "sandboxed": self.server.is_sandboxed,
             "client_version": OUR_VERSION,
             "protocol_version": PROTOCOL_VERSION,
             "connect_ms": u64::try_from(self.connect_time.as_millis()).unwrap_or(u64::MAX),

@@ -76,3 +76,32 @@ mod validation {
         assert_eq!(command, Err(InvalidRemotePath::Empty));
     }
 }
+
+mod comparison {
+    use super::*;
+
+    fn matches(configured: &str, server_root: &str, home: Option<&str>) -> bool {
+        root(configured).unwrap().matches(&ServerDetails {
+            root: server_root.to_owned(),
+            home: home.map(str::to_owned),
+            is_sandboxed: true,
+        })
+    }
+
+    #[test]
+    fn expands_the_home_directory_of_the_servers_user() {
+        let home = Some("/home/user");
+        assert!(matches("~/yonder", "/home/user/yonder", home));
+        assert!(!matches("~/yonder", "/home/other/yonder", home));
+    }
+
+    #[test]
+    fn ignores_extra_slashes() {
+        assert!(matches("/srv//yonder/", "/srv/yonder", None));
+    }
+
+    #[test]
+    fn finds_no_match_for_a_home_directory_that_the_server_does_not_know() {
+        assert!(!matches("~/yonder", "/yonder", None));
+    }
+}

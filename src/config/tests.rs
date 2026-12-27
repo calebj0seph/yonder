@@ -204,17 +204,20 @@ mod replacing_the_file {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    /// Runs `icacls`, which shows and changes the access rules of a file.
+    #[cfg(windows)]
+    fn icacls(arguments: &[&str]) -> String {
+        let output = std::process::Command::new("icacls")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
     #[cfg(windows)]
     #[test]
     fn keeps_the_access_rules() {
-        let icacls = |arguments: &[&str]| {
-            let output = std::process::Command::new("icacls")
-                .args(arguments)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8_lossy(&output.stdout).into_owned()
-        };
         let fixture = Fixture::new(TWO_SERVERS);
         let path = fixture.path.to_str().unwrap();
         // Removes the rules that come from the directory, and leaves one for the file's owner.
@@ -222,6 +225,29 @@ mod replacing_the_file {
         let before = icacls(&[path]);
         add_server(&fixture.path, &name("new"), &server()).unwrap();
         assert_eq!(icacls(&[path]), before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn leaves_the_old_file_when_it_cannot_keep_the_access_rules() {
+        let fixture = Fixture::new(TWO_SERVERS);
+        let path = fixture.path.to_str().unwrap();
+        icacls(&[path, "/inheritance:r", "/grant:r", "*S-1-3-4:F"]);
+        let before = icacls(&[path]);
+        // A new file here can be renamed, and its owner cannot change its access rules.
+        let directory = fixture.path.parent().unwrap();
+        let rule = "*S-1-3-4:(OI)(CI)M";
+        icacls(&[
+            directory.to_str().unwrap(),
+            "/inheritance:r",
+            "/grant:r",
+            rule,
+        ]);
+
+        let error = add_server(&fixture.path, &name("new"), &server()).unwrap_err();
+        assert!(matches!(error, ConfigError::Io { .. }), "{error}");
+        assert_eq!(icacls(&[path]), before);
+        assert_eq!(fs::read_to_string(&fixture.path).unwrap(), TWO_SERVERS);
     }
 
     #[cfg(unix)]

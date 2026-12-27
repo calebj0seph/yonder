@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use tokio::runtime;
 
-use crate::{server::serve, transport::remote::DataRoot};
+use crate::transport::remote::DataRoot;
 use error::CliError;
 use server::ServerCommand;
 
@@ -68,15 +68,41 @@ enum Command {
 ///
 /// `yonder` runs this command on a server through SSH, so there is no need to run it by hand. It
 /// exits when its input closes. An administrator can name it in `ForceCommand` in `sshd_config`,
-/// or in `command="..."` in `authorized_keys`.
+/// or in `command="..."` in `authorized_keys`. The login then uses the data root in that command,
+/// whatever the client asks for.
+///
+/// Before it reads anything from the client, the command enters a sandbox. It can then no longer
+/// read, write, create, rename or delete anything outside the data root, start programs or, from
+/// Linux 6.7, use TCP. It can still change the mode of a file outside, which Landlock does not
+/// cover. The sandbox needs Linux 6.2 or later with Landlock enabled.
 #[derive(Debug, Args)]
 struct ServeArguments {
     /// Talk to the client on standard input and output, which is the only way so far
     #[arg(long, required = true)]
     stdio: bool,
     /// The directory that holds every sync, as an absolute path or one that starts with `~/`
+    ///
+    /// The command creates a missing directory with mode 0700. It refuses a directory that belongs
+    /// to another user or that other users can access. It also refuses the home directory and any
+    /// directory above it, because startup files there could run programs outside the sandbox.
+    ///
+    /// Every directory and symlink on the way must belong to the user or root. Other users must not
+    /// be able to write to those directories, unless they have the sticky bit, as `/tmp` does.
     #[arg(long, value_parser = parse::<DataRoot>)]
     root: DataRoot,
+    /// Run without the sandbox, for a server that cannot provide it
+    ///
+    /// A flaw in Yonder could then reach everything that the user can reach. Clients never pass
+    /// this option, so it has to be in a command on the server.
+    ///
+    /// For a login with a forced command, add it to that command. A client of that login cannot
+    /// add it, because the SSH server ignores the command that the client asks for.
+    ///
+    /// For a login with a shell, install a script that runs `yonder "$@" --no-sandbox`, and name
+    /// the script with `--remote-command` when you add the server. Any client of that login can do
+    /// the same, and gains nothing by it, because the shell already runs any command as the user.
+    #[arg(long)]
+    no_sandbox: bool,
 }
 
 /// What a command prints when it succeeds.
@@ -91,14 +117,10 @@ pub fn run() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return report_usage(&error),
     };
-    let runtime = runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the operating system can start an event loop");
-    let result = runtime.block_on(execute(cli.command, cli.json));
-    // A read from standard input that is still waiting would keep the process alive.
-    runtime.shutdown_background();
-
+    let result = match cli.command {
+        Command::Server(command) => block_on(server::execute(command, cli.json)).map(Some),
+        Command::Serve(arguments) => serve(&arguments).map(|()| None),
+    };
     let printed = match result {
         Ok(None) => return ExitCode::SUCCESS,
         Ok(Some(output)) if cli.json => print_json(output.json),
@@ -111,14 +133,32 @@ pub fn run() -> ExitCode {
     }
 }
 
-async fn execute(command: Command, is_json: bool) -> Result<Option<Output>, CliError> {
-    match command {
-        Command::Server(command) => server::execute(command, is_json).await.map(Some),
-        Command::Serve(_) => {
-            serve(tokio::io::stdin(), tokio::io::stdout()).await?;
-            Ok(None)
-        }
-    }
+/// Prepares the server before the event loop starts, because the sandbox covers only the calling
+/// thread and the threads that start after it.
+#[cfg(target_os = "linux")]
+fn serve(arguments: &ServeArguments) -> Result<(), CliError> {
+    let prepared = crate::server::prepare(&arguments.root, !arguments.no_sandbox);
+    let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
+    Ok(block_on(crate::server::serve(stdin, stdout, prepared))?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn serve(_: &ServeArguments) -> Result<(), CliError> {
+    Err(CliError::unexpected(
+        "serve-unsupported",
+        "`yonder serve` runs only on Linux for now".to_owned(),
+    ))
+}
+
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    let runtime = runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the operating system can start an event loop");
+    let result = runtime.block_on(future);
+    // A read from standard input that is still waiting would keep the process alive.
+    runtime.shutdown_background();
+    result
 }
 
 fn report(error: &CliError, is_json: bool) -> ExitCode {

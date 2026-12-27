@@ -81,6 +81,26 @@ impl SessionId {
     }
 }
 
+/// What a server says about itself when it accepts a connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerDetails {
+    /// The absolute path of the data root that the server uses, which a forced command can fix.
+    pub root: String,
+    /// The home directory of the server's user, with which the client expands a leading `~/`. It
+    /// is missing when the user has none, or when the path is not valid Unicode.
+    pub home: Option<String>,
+    pub is_sandboxed: bool,
+}
+
+/// The reason that a server does not serve a client, which it sends in place of its details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum Refusal {
+    #[error("{0}")]
+    SandboxUnavailable(String),
+    #[error("{0}")]
+    RootUnusable(String),
+}
+
 /// The result of exchanging hellos with a side that runs the same protocol version.
 #[derive(Debug)]
 pub struct Greeting<D, R, M> {
@@ -109,6 +129,9 @@ pub enum HelloError {
         .ours.protocol, .ours.software, .theirs.protocol, .theirs.software.escape_debug()
     )]
     VersionMismatch { ours: Versions, theirs: Versions },
+    /// The server runs the same protocol version, and cannot serve the client.
+    #[error(transparent)]
+    Refused(Refusal),
     #[error("could not encode or decode a hello: {0}")]
     Encoding(#[from] postcard::Error),
 }
@@ -120,12 +143,17 @@ pub async fn greet_server<R, W, M>(
     reader: R,
     writer: &mut W,
     details: &ClientDetails,
-) -> Result<Greeting<(), R, M>, HelloError>
+) -> Result<Greeting<ServerDetails, R, M>, HelloError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    exchange(reader, writer, details).await
+    let greeting: Greeting<Result<_, _>, _, _> = exchange(reader, writer, details).await?;
+    Ok(Greeting {
+        software_version: greeting.software_version,
+        details: greeting.details.map_err(HelloError::Refused)?,
+        frames: greeting.frames,
+    })
 }
 
 /// Exchanges hellos with a client, as the server.
@@ -134,12 +162,21 @@ where
 pub async fn greet_client<R, W, M>(
     reader: R,
     writer: &mut W,
+    details: &ServerDetails,
 ) -> Result<Greeting<ClientDetails, R, M>, HelloError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    exchange(reader, writer, &()).await
+    exchange(reader, writer, &Ok::<_, Refusal>(details)).await
+}
+
+/// Sends a hello that refuses the client, without reading anything from it.
+pub async fn refuse_client<W>(writer: &mut W, refusal: &Refusal) -> Result<(), HelloError>
+where
+    W: AsyncWrite + Unpin,
+{
+    send(writer, &Err::<ServerDetails, _>(refusal)).await
 }
 
 async fn exchange<R, W, M, Ours, Theirs>(
@@ -154,8 +191,7 @@ where
     Theirs: DeserializeOwned,
 {
     // Our hello goes out before we judge theirs, so that both sides can report a mismatch.
-    writer.write_all(&encode(our_details)?).await?;
-    writer.flush().await?;
+    send(writer, our_details).await?;
 
     let mut hellos = FramedRead::new(reader, HelloDecoder(PhantomData));
     let (software_version, details) = hellos.next().await.ok_or(HelloError::Closed)??;
@@ -164,6 +200,15 @@ where
         details,
         frames: hellos.map_decoder(|_| FrameCodec::new()),
     })
+}
+
+async fn send<W>(writer: &mut W, details: &impl Serialize) -> Result<(), HelloError>
+where
+    W: AsyncWrite + Unpin,
+{
+    writer.write_all(&encode(details)?).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 fn encode(details: &impl Serialize) -> Result<Vec<u8>, postcard::Error> {

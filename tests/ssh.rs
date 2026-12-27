@@ -139,6 +139,13 @@ impl Client {
         document["error"]["message"].as_str().unwrap().to_owned()
     }
 
+    /// Checks the server called `devbox`, and returns the text output.
+    fn check_text(&self) -> String {
+        let output = self.run(&["server", "check", "devbox"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
     fn server_names(&self) -> Vec<String> {
         let output = self.run(&["server", "list", "--json"]);
         let document: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -188,10 +195,42 @@ mod success {
     fn checks_a_server_from_the_configuration() {
         let client = Client::new();
         client.add("tester@devbox", &[]);
-        let output = client.run(&["server", "check", "devbox"]);
-        let text = String::from_utf8(output.stdout).unwrap();
+        let text = client.check_text();
         assert!(text.starts_with("devbox answered\n"), "{text}");
-        assert!(output.status.success());
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn shows_the_data_root_of_a_sandboxed_server() {
+        let client = Client::new();
+        let (_, document) = client.add("tester@devbox", &[]);
+        assert_eq!(document["server_root"], "/home/tester/yonder");
+        assert_eq!(document["sandboxed"], true);
+
+        let text = client.check_text();
+        assert!(
+            text.contains("data root       /home/tester/yonder\n"),
+            "{text}"
+        );
+        assert!(text.contains("sandbox         active\n"), "{text}");
+        assert!(!text.contains("warning"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn warns_about_a_server_without_a_sandbox() {
+        let client = Client::new();
+        let options = ["--remote-command", "yonder-without-sandbox"];
+        let (exit_code, document) = client.add("tester@devbox", &options);
+        assert_eq!(exit_code, 0, "{document:#}");
+        assert_eq!(document["sandboxed"], false);
+
+        let text = client.check_text();
+        assert!(text.contains("sandbox         none\n"), "{text}");
+        assert!(
+            text.contains("\nwarning: Yonder runs without a sandbox"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -280,8 +319,98 @@ mod success {
     }
 }
 
+/// Tests of logins for which the SSH server runs its own command, whatever the client asks for.
+mod forced_command {
+    use super::*;
+
+    /// One login for each way to force a command, with the data root in that command.
+    const LOGINS: [(&str, &str); 2] = [
+        ("grouped@devbox", "/home/grouped/forced"),
+        ("keyed@devbox", "/home/keyed/forced"),
+    ];
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn keeps_the_sandbox_when_the_client_asks_for_none() {
+        let options = [
+            "--root",
+            "~/forced",
+            "--remote-command",
+            "yonder-without-sandbox",
+        ];
+        for (login, root) in LOGINS {
+            let (exit_code, document) = Client::new().add(login, &options);
+            assert_eq!(exit_code, 0, "{document:#}");
+            assert_eq!(document["server_root"], root);
+            assert_eq!(document["sandboxed"], true);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_another_root_than_the_client_asked_for() {
+        let options = ["--root", "~/other"];
+        for (login, root) in LOGINS {
+            let message = Client::new().expect_failure("server-root-mismatch", login, &options);
+            assert!(message.contains(root), "{message}");
+            assert!(message.contains("~/other"), "{message}");
+        }
+    }
+}
+
+/// Tests of a server whose kernel has no Landlock.
+mod without_landlock {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_that_the_server_has_no_sandbox() {
+        let (exit_code, document) = Client::new().add("tester@devbox", &[]);
+        let error = &document["error"];
+        assert_eq!(error["code"], "server-sandbox-unavailable", "{document:#}");
+        assert_eq!(exit_code, 4);
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("version 3 of Landlock"), "{message}");
+        let hint = error["hint"].as_str().unwrap();
+        assert!(hint.contains("Linux 6.2 or later"), "{hint}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn connects_when_the_server_turns_off_the_sandbox() {
+        let options = ["--remote-command", "yonder-without-sandbox"];
+        let (exit_code, document) = Client::new().add("tester@devbox", &options);
+        assert_eq!(exit_code, 0, "{document:#}");
+        assert_eq!(document["sandboxed"], false);
+    }
+}
+
 mod failure {
     use super::*;
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_a_data_root_of_another_user() {
+        let options = ["--root", "/srv/of-another-user"];
+        let message =
+            Client::new().expect_failure("server-root-unusable", "tester@devbox", &options);
+        assert!(message.contains("belongs to another user"), "{message}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_another_user_who_controls_the_way_to_the_data_root() {
+        for (root, controlled) in [
+            ("/srv/of-stranger/link", "`/srv/of-stranger`"),
+            ("/srv/links/of-stranger", "`/srv/links/of-stranger`"),
+        ] {
+            let options = ["--root", root];
+            let message =
+                Client::new().expect_failure("server-root-unusable", "tester@devbox", &options);
+            assert!(message.contains(controlled), "{message}");
+            assert!(message.contains("belongs to another user"), "{message}");
+        }
+    }
 
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
