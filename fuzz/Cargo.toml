@@ -1,0 +1,31 @@
+# Run a target on Linux with `cargo +nightly fuzz run <target>`.
+[package]
+name = "yonder-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own keeps this package, which needs nightly Rust, out of normal builds.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+tokio-util = { version = "0.7.20", features = ["codec"] }
+yonder = { path = ".." }
+
+[[bin]]
+name = "frame_decoder"
+path = "fuzz_targets/frame_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_parser"
+path = "fuzz_targets/path_parser.rs"
+test = false
+doc = false
+bench = false

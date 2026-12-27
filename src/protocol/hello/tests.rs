@@ -1,0 +1,178 @@
+use std::time::Duration;
+
+use futures_util::{SinkExt, future};
+use proptest::prelude::*;
+use tokio::{
+    io::{AsyncReadExt, BufWriter, duplex, sink, split},
+    time::timeout,
+};
+use tokio_util::codec::FramedWrite;
+
+use super::*;
+use crate::protocol::frame::Frame;
+
+const CLIENT: ClientDetails = ClientDetails {
+    role: Role::Bulk,
+    session: SessionId([7; 16]),
+};
+
+/// Ends a test whose two sides wait for each other. The paused clock makes this immediate.
+const TIME_LIMIT: Duration = Duration::from_secs(1);
+
+/// Gives a server's bytes to a client, and then ends the stream.
+async fn greet_server_that_sends(bytes: &[u8]) -> Result<Greeting<(), &[u8], ()>, HelloError> {
+    greet_server(bytes, &mut sink(), &CLIENT).await
+}
+
+/// Builds a hello from the documented layout.
+fn hello(protocol: u8, software: &str, details: &[u8]) -> Vec<u8> {
+    let software_length = u8::try_from(software.len()).unwrap();
+    let body = [&[protocol, software_length], software.as_bytes(), details].concat();
+    let length = u8::try_from(body.len()).unwrap();
+    [b"\0yonder\n\0", &[length][..], &body].concat()
+}
+
+mod exchange {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn tells_each_side_about_the_other() {
+        let (client, server) = duplex(1024);
+        let (client_reader, client_writer) = split(client);
+        let (server_reader, server_writer) = split(server);
+        // A buffered writer holds a hello back until it is flushed.
+        let mut client_writer = BufWriter::new(client_writer);
+        let mut server_writer = BufWriter::new(server_writer);
+        let (from_server, from_client) = timeout(
+            TIME_LIMIT,
+            future::try_join(
+                greet_server::<_, _, ()>(client_reader, &mut client_writer, &CLIENT),
+                greet_client::<_, _, ()>(server_reader, &mut server_writer),
+            ),
+        )
+        .await
+        .expect("each side waits for the other")
+        .unwrap();
+        assert_eq!(from_server.software_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(from_client.software_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(from_client.details, CLIENT);
+    }
+
+    #[tokio::test]
+    async fn accepts_a_hello_that_arrives_in_two_parts() {
+        let bytes = hello(1, "0.1.0", &[]);
+        for middle in 1..bytes.len() {
+            let (start, end) = bytes.split_at(middle);
+            let greeting =
+                greet_server::<_, _, ()>(AsyncReadExt::chain(start, end), &mut sink(), &CLIENT)
+                    .await
+                    .unwrap();
+            assert_eq!(greeting.software_version, "0.1.0");
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_a_frame_that_arrives_with_the_hello() {
+        let frame = Frame {
+            request_id: 5,
+            message: "first".to_owned(),
+        };
+        let mut writer = FramedWrite::new(hello(1, "0.1.0", &[]), FrameCodec::new());
+        writer.send(frame.clone()).await.unwrap();
+
+        let bytes = writer.into_inner();
+        let mut greeting = greet_server(&bytes[..], &mut sink(), &CLIENT)
+            .await
+            .unwrap();
+        assert_eq!(greeting.frames.next().await.unwrap().unwrap(), frame);
+    }
+
+    #[tokio::test]
+    async fn reports_a_connection_that_closes_first() {
+        let error = greet_server_that_sends(b"").await.unwrap_err();
+        assert!(matches!(error, HelloError::Closed));
+    }
+
+    #[tokio::test]
+    async fn rejects_details_meant_for_the_other_side() {
+        let from_client = encode(&CLIENT).unwrap();
+        let error = greet_server_that_sends(&from_client).await.unwrap_err();
+        assert!(matches!(error, HelloError::Encoding(_)));
+    }
+}
+
+mod versions {
+    use super::*;
+
+    #[test]
+    fn keeps_the_encoding_that_every_version_reads() {
+        let details = [&[1][..], &[7; 16]].concat();
+        let expected = hello(1, env!("CARGO_PKG_VERSION"), &details);
+        assert_eq!(encode(&CLIENT).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn reports_both_versions_when_the_details_are_unknown() {
+        let newer = hello(2, "9.0.0\x1b", b"details from a later version");
+        let error = greet_server_that_sends(&newer).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the protocol versions differ: this side has 1 (yonder {}), \
+                 and the other side has 2 (yonder 9.0.0\\u{{1b}})",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_a_client_with_another_version() {
+        let mut sent = Vec::new();
+        let newer = hello(2, "9.0.0", &[]);
+        let result = greet_client::<_, _, ()>(&newer[..], &mut sent).await;
+        assert!(matches!(result, Err(HelloError::VersionMismatch { .. })));
+        assert_eq!(sent, encode(&()).unwrap());
+    }
+}
+
+mod other_output {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_short_text_while_the_connection_stays_open() {
+        let (client, mut server) = duplex(1024);
+        server.write_all(b"hi\n").await.unwrap();
+        let (reader, mut writer) = split(client);
+        let result = timeout(
+            TIME_LIMIT,
+            greet_server::<_, _, ()>(reader, &mut writer, &CLIENT),
+        )
+        .await
+        .expect("the client waits for more output");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            r#"expected a hello and received "hi\n""#
+        );
+    }
+
+    #[tokio::test]
+    async fn limits_the_sample() {
+        let text = [b'x'; 1000];
+        let error = greet_server_that_sends(&text).await.unwrap_err();
+        assert!(matches!(error, HelloError::NotHello { sample } if sample == [b'x'; 256]));
+    }
+
+    proptest! {
+        #[test]
+        fn never_panics(content in prop::collection::vec(any::<u8>(), 0..64)) {
+            let length = u16::try_from(content.len()).unwrap().to_be_bytes();
+            for bytes in [
+                [&MAGIC[..], &content].concat(),
+                [&MAGIC[..], &length, &content].concat(),
+            ] {
+                let mut decoder = HelloDecoder::<ClientDetails>(PhantomData);
+                let _ = decoder.decode(&mut BytesMut::from(&bytes[..]));
+            }
+        }
+    }
+}
