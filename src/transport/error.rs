@@ -3,12 +3,15 @@
 use std::{io, path::PathBuf};
 
 use super::{
-    HELLO_TIME_LIMIT,
+    CONNECT_TIME_LIMIT,
     destination::Destination,
     output::{SshOutput, escape_controls},
     remote::DataRoot,
 };
-use crate::protocol::hello::{HelloError, Refusal};
+use crate::protocol::{
+    frame::FrameError,
+    hello::{HelloError, Refusal},
+};
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +36,8 @@ pub enum ConnectError {
     OutputCorrupt(#[source] HelloError),
     #[error(transparent)]
     VersionMismatch(HelloError),
+    #[error("the server runs another build of the same protocol version: {0}")]
+    UnknownMessage(FrameError),
     #[error("yonder on the server refused to start: {}", escape_controls(&.0.to_string()))]
     Refused(Refusal),
     #[error(
@@ -45,8 +50,14 @@ pub enum ConnectError {
     },
     #[error("the connection ended before yonder answered{0}")]
     Closed(SshOutput),
-    #[error("yonder did not answer within {limit} seconds{0}", limit = HELLO_TIME_LIMIT.as_secs())]
+    #[error("yonder did not answer within {limit} seconds{0}", limit = CONNECT_TIME_LIMIT.as_secs())]
     NoAnswer(SshOutput),
+    #[error(
+        "yonder started on the server but did not answer a ping, so nothing that this machine sends \
+         seems to reach it. The login and the ping together can take {limit} seconds{0}",
+        limit = CONNECT_TIME_LIMIT.as_secs()
+    )]
+    NoReply(SshOutput),
 }
 
 impl ConnectError {
@@ -56,7 +67,7 @@ impl ConnectError {
             Self::LoginFailed(_) => "server-auth-failed",
             Self::BinaryMissing(_) => "server-binary-missing",
             Self::OutputCorrupt(_) => "server-output-corrupt",
-            Self::VersionMismatch(_) => "server-version-mismatch",
+            Self::VersionMismatch(_) | Self::UnknownMessage(_) => "server-version-mismatch",
             Self::Refused(Refusal::SandboxUnavailable(_)) => "server-sandbox-unavailable",
             Self::Refused(Refusal::RootUnusable(_)) => "server-root-unusable",
             Self::RootMismatch { .. } => "server-root-mismatch",
@@ -64,7 +75,8 @@ impl ConnectError {
             | Self::UnknownHostKey(_)
             | Self::ChangedHostKey(_)
             | Self::Closed(_)
-            | Self::NoAnswer(_) => "server-unreachable",
+            | Self::NoAnswer(_)
+            | Self::NoReply(_) => "server-unreachable",
         }
     }
 
@@ -101,7 +113,7 @@ impl ConnectError {
                  the shell is not interactive."
                     .to_owned()
             }
-            Self::VersionMismatch(_) => {
+            Self::VersionMismatch(_) | Self::UnknownMessage(_) => {
                 "Install the same version of Yonder on this machine and on the server.".to_owned()
             }
             Self::Refused(Refusal::SandboxUnavailable(_)) => {
@@ -121,6 +133,11 @@ impl ConnectError {
                  `--root` when you add the server, or with `root` in the configuration file."
                     .to_owned()
             }
+            Self::NoReply(_) => {
+                "Commands and shell startup files on the server must leave standard input to \
+                 Yonder. Look for one that reads it, such as a script around `yonder`."
+                    .to_owned()
+            }
             Self::Closed(_) | Self::NoAnswer(_) => format!(
                 "Check that `ssh {destination}` connects. If logins failed recently, the server \
                  may refuse your address for a few minutes."
@@ -134,13 +151,16 @@ impl ConnectError {
     pub(super) fn could_be_caused_by_pipes(&self) -> bool {
         match self {
             Self::Start { .. } => true,
-            Self::Closed(output) | Self::NoAnswer(output) => output.is_empty(),
+            Self::Closed(output) | Self::NoAnswer(output) | Self::NoReply(output) => {
+                output.is_empty()
+            }
             Self::LoginFailed(_)
             | Self::UnknownHostKey(_)
             | Self::ChangedHostKey(_)
             | Self::BinaryMissing(_)
             | Self::OutputCorrupt(_)
             | Self::VersionMismatch(_)
+            | Self::UnknownMessage(_)
             | Self::Refused(_)
             | Self::RootMismatch { .. } => false,
         }
@@ -153,7 +173,7 @@ pub(super) enum Ending {
     /// The output ended. The exit code is missing when a signal ended `ssh`, or when `ssh` did
     /// not exit in time.
     Closed { exit_code: Option<i32> },
-    /// No hello came within [`HELLO_TIME_LIMIT`].
+    /// No hello came within [`CONNECT_TIME_LIMIT`].
     TimedOut,
 }
 

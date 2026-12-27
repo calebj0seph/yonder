@@ -1,6 +1,8 @@
 //! Tests of the `yonder` command through a real SSH server. `tests/ssh/run.sh` starts the server
 //! and runs them.
 
+#[cfg(unix)]
+use std::process::Stdio;
 use std::{
     fs,
     io::{Read, Write},
@@ -8,12 +10,12 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     thread,
+    time::Duration,
 };
-#[cfg(unix)]
-use std::{process::Stdio, time::Duration};
 
 use serde_json::Value;
 use tempfile::TempDir;
+use yonder::transport::remote::SshCommand;
 
 #[cfg(windows)]
 #[path = "ssh/windows.rs"]
@@ -97,6 +99,21 @@ impl Client {
             ("YONDER_TEST_SSH_CONFIG", self.ssh_config()),
             ("YONDER_TEST_CONNECTIONS", self.connections()),
         ]
+    }
+
+    /// Returns an `ssh` that runs a command as `tester`, for tests that use the library itself.
+    fn ssh(&self, remote: &str) -> SshCommand {
+        let program = if cfg!(windows) {
+            Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\OpenSSH\ssh.exe")
+        } else {
+            "ssh".into()
+        };
+        let config = self.ssh_config().to_str().unwrap().to_owned();
+        let arguments = ["-F", &config, "-T", "tester@devbox", remote];
+        SshCommand {
+            program,
+            arguments: arguments.map(str::to_owned).to_vec(),
+        }
     }
 
     fn command(&self, arguments: &[&str]) -> Command {
@@ -186,6 +203,7 @@ mod success {
         let (exit_code, document) = client.add("tester@devbox", &[]);
         assert_eq!(exit_code, 0, "{document:#}");
         assert_eq!(document["server_version"], env!("CARGO_PKG_VERSION"));
+        assert!(document["round_trip_ms"].is_number(), "{document:#}");
         assert_eq!(client.server_names(), ["devbox"]);
         assert_eq!(client.connection_count(), 1);
     }
@@ -385,6 +403,89 @@ mod daemon {
     }
 }
 
+/// Tests of clients that use the library itself, because no command keeps a connection open.
+mod connection {
+    use tokio::time::{Instant, timeout};
+    use tokio_util::codec::FramedRead;
+    use yonder::{
+        protocol::{
+            frame::{Frame, FrameCodec},
+            hello::{ClientDetails, Role, SessionId, greet_server},
+            message::{Message, Reply, Request},
+        },
+        transport::{
+            self, Connection,
+            process::{Pipes, SshProcess},
+            remote::DataRoot,
+        },
+    };
+
+    use super::*;
+
+    fn details() -> ClientDetails {
+        ClientDetails {
+            role: Role::Primary,
+            session: SessionId::random(),
+        }
+    }
+
+    /// Connects to a server with the data root `~/locked`, and asks for the lock on it.
+    async fn ask_for_root(client: &Client) -> Connection {
+        let ssh = client.ssh("yonder serve --stdio --root ~/locked");
+        let root = DataRoot::try_from("~/locked".to_owned()).unwrap();
+        let connection = transport::connect(&ssh, &root, &details()).await.unwrap();
+        assert!(connection.server.is_sandboxed);
+        let request = Frame {
+            request_id: 1,
+            message: Request::OpenRoot,
+        };
+        connection.link.outgoing.send(request).await.unwrap();
+        connection
+    }
+
+    async fn expect_root(connection: &mut Connection) {
+        let reply = connection.link.incoming.recv().await.unwrap();
+        assert_eq!(reply.message, Reply::RootOpened);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    async fn locks_the_data_root_until_it_ends() {
+        let client = Client::new();
+        let mut first = ask_for_root(&client).await;
+        expect_root(&mut first).await;
+
+        let (exit_code, document) = client.add("tester@devbox", &["--root", "~/locked"]);
+        assert_eq!(exit_code, 0, "a check waits for the lock: {document:#}");
+
+        let mut second = ask_for_root(&client).await;
+        let early = timeout(Duration::from_millis(500), second.link.incoming.recv()).await;
+        assert!(early.is_err(), "two clients hold the lock: {early:?}");
+        drop(first);
+        expect_root(&mut second).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    async fn loses_its_server_process_when_the_client_is_frozen() {
+        let client = Client::new();
+        let ssh = client.ssh("yonder serve --stdio --root ~/frozen");
+        let mut process = SshProcess::start(&ssh, Pipes::Ordinary).await.unwrap();
+        let details = details();
+        let greeting = greet_server(process.stdout, &mut process.stdin, &details);
+        let greeting = greeting.await.unwrap();
+        let started = Instant::now();
+        // From here the client neither reads nor writes, and `ssh` still runs.
+        let _frames: FramedRead<_, FrameCodec<Message<Reply>>> = greeting.frames;
+        let status = timeout(Duration::from_secs(20), process.child.wait()).await;
+        let status = status.expect("the server process still runs").unwrap();
+        assert_eq!(status.code(), Some(1));
+        assert!(started.elapsed() > Duration::from_secs(14));
+        let output = process.stderr.finish().await.to_string();
+        assert!(output.contains("was silent for 15 seconds"), "{output}");
+    }
+}
+
 /// Tests of logins for which the SSH server runs its own command, whatever the client asks for.
 mod forced_command {
     use super::*;
@@ -507,6 +608,15 @@ mod failure {
 
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_a_message_that_the_client_does_not_know() {
+        let options = ["--remote-command", "yonder-other-build"];
+        let message =
+            Client::new().expect_failure("server-version-mismatch", "tester@devbox", &options);
+        assert!(message.contains("starts with \"\\t\""), "{message}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
     fn reports_a_startup_file_that_prints_text() {
         let message = Client::new().expect_failure("server-output-corrupt", "noisy@devbox", &[]);
         assert!(message.contains("Welcome to the server"), "{message}");
@@ -614,5 +724,13 @@ mod failure {
         let options = ["--remote-command", "yonder-silent"];
         let message = Client::new().expect_failure("server-unreachable", "tester@devbox", &options);
         assert!(message.contains("within 15 seconds"), "{message}");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_a_server_that_the_input_never_reaches() {
+        let options = ["--remote-command", "yonder-deaf"];
+        let message = Client::new().expect_failure("server-unreachable", "tester@devbox", &options);
+        assert!(message.contains("did not answer a ping"), "{message}");
     }
 }

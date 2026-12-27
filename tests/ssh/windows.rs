@@ -1,12 +1,9 @@
 //! Tests of Windows' own `ssh.exe`.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use yonder::transport::{
-    process::{Pipes, SshProcess},
-    remote::SshCommand,
-};
+use yonder::transport::process::{Pipes, SshProcess};
 
 use super::*;
 
@@ -14,14 +11,7 @@ use super::*;
 /// how long that took.
 async fn echo(pipes: Pipes, length: usize) -> Duration {
     let client = Client::new();
-    let config = client.ssh_config().to_str().unwrap().to_owned();
-    let windows = std::env::var("SystemRoot").unwrap();
-    let ssh = SshCommand {
-        program: format!(r"{windows}\System32\OpenSSH\ssh.exe").into(),
-        arguments: ["-F", &config, "-T", "tester@devbox", "cat"]
-            .map(str::to_owned)
-            .to_vec(),
-    };
+    let ssh = client.ssh("cat");
     let mut process = SshProcess::start(&ssh, pipes).await.unwrap();
 
     // One byte shows that the login is over, so that the measurement leaves it out.

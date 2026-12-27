@@ -5,10 +5,11 @@ use proptest::prelude::*;
 use tokio_util::codec::{FramedRead, FramedWrite};
 
 use super::*;
+use crate::protocol::message::{Message, Request};
 
-type Message = (String, Vec<u8>);
+type Content = (String, Vec<u8>);
 
-fn decode(bytes: &[u8]) -> Result<Option<Frame<Message>>, FrameError> {
+fn decode(bytes: &[u8]) -> Result<Option<Frame<Content>>, FrameError> {
     FrameCodec::new().decode(&mut BytesMut::from(bytes))
 }
 
@@ -18,7 +19,7 @@ mod round_trip {
     proptest! {
         #[test]
         fn returns_every_frame_in_order(
-            messages in prop::collection::vec(any::<(u64, Message)>(), 0..8),
+            messages in prop::collection::vec(any::<(u64, Content)>(), 0..8),
             pipe_size in 1..64_usize,
         ) {
             let frames: Vec<_> = messages
@@ -26,7 +27,7 @@ mod round_trip {
                 .map(|(request_id, message)| Frame { request_id, message })
                 .collect();
             let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-            let received: Vec<Frame<Message>> = runtime.block_on(async {
+            let received: Vec<Frame<Content>> = runtime.block_on(async {
                 let (near, far) = tokio::io::duplex(pipe_size);
                 let send = async {
                     let mut writer = FramedWrite::new(near, FrameCodec::new());
@@ -47,7 +48,7 @@ mod size_limit {
     /// The bytes around the data: a request ID, an empty string and a 3-byte data length.
     const OVERHEAD: usize = 5;
 
-    fn frame_with_data(length: usize) -> Frame<Message> {
+    fn frame_with_data(length: usize) -> Frame<Content> {
         Frame {
             request_id: 1,
             message: (String::new(), vec![0; length]),
@@ -78,7 +79,7 @@ mod size_limit {
     fn rejects_a_longer_frame_before_allocating_memory_for_it() {
         let length = u32::try_from(MAX_FRAME_LENGTH + 1).unwrap();
         let mut buffer = BytesMut::from(&length.to_be_bytes()[..]);
-        let error = FrameCodec::<Message>::new()
+        let error = FrameCodec::<Content>::new()
             .decode(&mut buffer)
             .unwrap_err();
         assert!(matches!(error, FrameError::Io(e) if e.kind() == ErrorKind::InvalidData));
@@ -93,14 +94,28 @@ mod hostile_input {
     fn rejects_bytes_after_the_message() {
         // A request ID, an empty string, empty data and one byte too many.
         let error = decode(&[0, 0, 0, 4, 1, 0, 0, 9]).unwrap_err();
-        assert!(matches!(error, FrameError::Encoding(_)));
+        assert!(matches!(error, FrameError::UnknownMessage { .. }));
+    }
+
+    #[test]
+    fn names_a_message_that_this_version_does_not_know() {
+        // The request ID 7, and the tenth kind of message with one byte of data.
+        let bytes = [0, 0, 0, 3, 7, 9, b'x'];
+        let error = FrameCodec::<Message<Request>>::new()
+            .decode(&mut BytesMut::from(&bytes[..]))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "received a message that this version of Yonder does not know. \
+             It has the ID 7 and starts with \"\\tx\""
+        );
     }
 
     #[tokio::test]
     async fn reports_a_stream_that_ends_inside_a_frame() {
         let frame = [0, 0, 0, 4, 1, 0, 1, 9];
         for end in 1..frame.len() {
-            let mut frames = FramedRead::new(&frame[..end], FrameCodec::<Message>::new());
+            let mut frames = FramedRead::new(&frame[..end], FrameCodec::<Content>::new());
             let result = frames.next().await;
             assert!(
                 matches!(&result, Some(Err(FrameError::Io(e))) if e.kind() == ErrorKind::UnexpectedEof),

@@ -99,7 +99,7 @@ enum Command {
 /// Answer one client on standard input and output
 ///
 /// `yonder` runs this command on a server through SSH, so there is no need to run it by hand. It
-/// exits when its input closes.
+/// exits when its input closes, or when the client falls silent for 15 seconds.
 ///
 /// Before it reads anything from the client, the command enters a sandbox. It can then no longer
 /// read, write, create, rename or delete anything outside the data root, change the mode, owner or

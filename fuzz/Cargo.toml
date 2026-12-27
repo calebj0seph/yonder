@@ -13,6 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+serde = "1.0.230"
 tokio-util = { version = "0.7.20", features = ["codec"] }
 yonder = { path = ".." }
 

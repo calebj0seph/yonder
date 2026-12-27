@@ -29,6 +29,10 @@ fn accepted() -> Vec<u8> {
     postcard::to_stdvec(&Ok::<_, Refusal>(server_details())).unwrap()
 }
 
+/// Our protocol version, which takes one byte.
+const OURS: u8 = PROTOCOL_VERSION as u8;
+const OTHER: u8 = OURS + 1;
+
 /// Ends a test whose two sides wait for each other. The paused clock makes this immediate.
 const TIME_LIMIT: Duration = Duration::from_secs(1);
 
@@ -76,7 +80,7 @@ mod exchange {
 
     #[tokio::test]
     async fn accepts_a_hello_that_arrives_in_two_parts() {
-        let bytes = hello(1, "0.1.0", &accepted());
+        let bytes = hello(OURS, "0.1.0", &accepted());
         for middle in 1..bytes.len() {
             let (start, end) = bytes.split_at(middle);
             let greeting =
@@ -93,7 +97,7 @@ mod exchange {
             request_id: 5,
             message: "first".to_owned(),
         };
-        let mut writer = FramedWrite::new(hello(1, "0.1.0", &accepted()), FrameCodec::new());
+        let mut writer = FramedWrite::new(hello(OURS, "0.1.0", &accepted()), FrameCodec::new());
         writer.send(frame.clone()).await.unwrap();
 
         let bytes = writer.into_inner();
@@ -132,19 +136,19 @@ mod versions {
     #[test]
     fn keeps_the_encoding_that_every_version_reads() {
         let details = [&[1][..], &[7; 16]].concat();
-        let expected = hello(1, env!("CARGO_PKG_VERSION"), &details);
+        let expected = hello(OURS, env!("CARGO_PKG_VERSION"), &details);
         assert_eq!(encode(&CLIENT).unwrap(), expected);
     }
 
     #[tokio::test]
     async fn reports_both_versions_when_the_details_are_unknown() {
-        let newer = hello(2, "9.0.0\x1b", b"details from a later version");
+        let newer = hello(OTHER, "9.0.0\x1b", b"details from a later version");
         let error = greet_server_that_sends(&newer).await.unwrap_err();
         assert_eq!(
             error.to_string(),
             format!(
-                "the protocol versions differ: this side has 1 (yonder {}), \
-                 and the other side has 2 (yonder 9.0.0\\u{{1b}})",
+                "the protocol versions differ: this side has {OURS} (yonder {}), \
+                 and the other side has {OTHER} (yonder 9.0.0\\u{{1b}})",
                 env!("CARGO_PKG_VERSION")
             )
         );
@@ -153,10 +157,10 @@ mod versions {
     #[tokio::test]
     async fn answers_a_client_with_another_version() {
         let mut sent = Vec::new();
-        let newer = hello(2, "9.0.0", &[]);
+        let newer = hello(OTHER, "9.0.0", &[]);
         let result = greet_client::<_, _, ()>(&newer[..], &mut sent, &server_details()).await;
         assert!(matches!(result, Err(HelloError::VersionMismatch { .. })));
-        assert_eq!(sent, hello(1, env!("CARGO_PKG_VERSION"), &accepted()));
+        assert_eq!(sent, hello(OURS, env!("CARGO_PKG_VERSION"), &accepted()));
     }
 }
 

@@ -47,7 +47,7 @@ Examples:
 Error codes (exit code 4):
   server-auth-failed          The SSH server refused the login. Do not retry it unchanged
   server-binary-missing       The server has no `yonder` command
-  server-version-mismatch     The two sides run different protocol versions
+  server-version-mismatch     The two sides run different versions or builds of Yonder
   server-output-corrupt       Something else, such as a startup file, printed text first
   server-sandbox-unavailable  The server's kernel cannot provide the sandbox
   server-root-unusable        The server cannot use the data root, or refuses to
@@ -76,7 +76,10 @@ pub enum ServerCommand {
     /// fails and the hint says how to approve it.
     #[command(after_help = ADD_EXAMPLES)]
     Add(AddArguments),
-    /// Connect to a server, and report its version, data root and sandbox
+    /// Connect to a server, and report its version, data root, sandbox and round trip time
+    ///
+    /// The check succeeds once the server has answered a ping. It also works while another client uses
+    /// the server.
     ///
     /// The sandbox keeps Yonder on the server from opening or changing files outside the data root,
     /// starting programs and opening network connections. The command prints a warning, and
@@ -186,6 +189,7 @@ struct Check {
     server_version: String,
     server: ServerDetails,
     connect_time: Duration,
+    round_trip: Duration,
 }
 
 async fn check(config: &Config, server: &Server) -> Result<Check, ConnectError> {
@@ -195,9 +199,10 @@ async fn check(config: &Config, server: &Server) -> Result<Check, ConnectError> 
     };
     let start = Instant::now();
     let ssh = config.serve_command(server);
-    let connection = transport::connect::<()>(&ssh, &server.root, &details).await?;
+    let connection = transport::connect(&ssh, &server.root, &details).await?;
     Ok(Check {
         connect_time: start.elapsed(),
+        round_trip: connection.round_trip,
         server_version: connection.software_version,
         server: connection.server,
     })
@@ -212,11 +217,13 @@ impl Check {
         };
         format!(
             "  destination     {}\n  data root       {}\n  sandbox         {sandbox}\n  \
-             server version  {}\n  client version  {OUR_VERSION}\n  connected in    {} ms{warning}",
+             server version  {}\n  client version  {OUR_VERSION}\n  connected in    {} ms\n  \
+             round trip      {:.1} ms{warning}",
             server.destination,
             escape_controls(&self.server.root),
             escape_controls(&self.server_version),
             self.connect_time.as_millis(),
+            milliseconds(self.round_trip),
         )
     }
 
@@ -229,8 +236,14 @@ impl Check {
             "client_version": OUR_VERSION,
             "protocol_version": PROTOCOL_VERSION,
             "connect_ms": u64::try_from(self.connect_time.as_millis()).unwrap_or(u64::MAX),
+            "round_trip_ms": milliseconds(self.round_trip),
         })
     }
+}
+
+/// Returns the milliseconds with one decimal, because a server nearby answers within one.
+fn milliseconds(duration: Duration) -> f64 {
+    (duration.as_secs_f64() * 10_000.0).round() / 10.0
 }
 
 /// Lets `ssh` ask the user to approve the host key. `ssh` asks on the terminal, whatever its

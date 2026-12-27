@@ -1,11 +1,12 @@
 //! The protocol that a client and a server speak over one connection.
 //!
-//! Each side first sends a [`hello`], and every later message travels in a [`frame`].
+//! Each side first sends a [`hello`], and every later [`message`] travels in a [`frame`].
 
 use serde::de::DeserializeOwned;
 
 pub mod frame;
 pub mod hello;
+pub mod message;
 
 /// Decodes a value that must fill `bytes` exactly, because [`postcard::from_bytes`] ignores
 /// any bytes after the value.

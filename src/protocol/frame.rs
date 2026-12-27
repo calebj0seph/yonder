@@ -18,6 +18,8 @@ mod tests;
 /// The largest encoded frame that either side accepts, in bytes and without the length.
 pub const MAX_FRAME_LENGTH: usize = 1024 * 1024;
 
+const MAX_SAMPLE_LENGTH: usize = 16;
+
 /// A message, with the ID that matches a reply to its request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame<M> {
@@ -34,6 +36,16 @@ pub enum FrameError {
     Io(#[from] io::Error),
     #[error("could not encode or decode a frame: {0}")]
     Encoding(#[from] postcard::Error),
+    #[error(
+        "received a message that this version of Yonder does not know. It has the ID {request_id} \
+         and starts with \"{}\"",
+        .start.escape_ascii()
+    )]
+    UnknownMessage {
+        request_id: u64,
+        /// The first bytes of the message, at most 16.
+        start: Vec<u8>,
+    },
 }
 
 /// Encodes and decodes frames whose message type is `M`.
@@ -78,7 +90,15 @@ impl<M: DeserializeOwned> Decoder for FrameCodec<M> {
             return Ok(None);
         };
         self.is_inside_frame = false;
-        Ok(Some(decode_exact(&encoded)?))
+        let (request_id, encoded) = postcard::take_from_bytes(&encoded)?;
+        let message = decode_exact(encoded).map_err(|_| FrameError::UnknownMessage {
+            request_id,
+            start: encoded[..encoded.len().min(MAX_SAMPLE_LENGTH)].to_vec(),
+        })?;
+        Ok(Some(Frame {
+            request_id,
+            message,
+        }))
     }
 
     /// Reports a stream that ends inside a frame. The default method checks only for unread

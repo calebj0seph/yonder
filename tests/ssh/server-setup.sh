@@ -18,15 +18,28 @@ mkdir -p "/opt/it's a \"\$HOME\" \\ copy" /home/tester/bin
 ln -s /target/debug/yonder "/opt/it's a \"\$HOME\" \\ copy/yonder"
 ln -s /target/debug/yonder /home/tester/bin/yonder-at-home
 
-# A hello from protocol version 2: the length of the rest, the version, and "9.0.0".
+# A hello from protocol version 99: the length of the rest, the version, and "9.0.0".
 cat > /usr/local/bin/yonder-newer <<'SCRIPT'
 #!/bin/sh
-printf '\000yonder\n\000\007\002\0059.0.0'
+printf '\000yonder\n\000\007\143\0059.0.0'
+cat > /dev/null
+SCRIPT
+# A hello from our own protocol version, which is 2, that accepts the client. The message after it
+# has the ID 7 and a kind that does not exist.
+cat > /usr/local/bin/yonder-other-build <<'SCRIPT'
+#!/bin/sh
+printf '\000yonder\n\000\014\002\0050.1.0\000\001/\000\001'
+printf '\000\000\000\002\007\011'
 cat > /dev/null
 SCRIPT
 cat > /usr/local/bin/yonder-silent <<'SCRIPT'
 #!/bin/sh
 cat > /dev/null
+SCRIPT
+# Something else takes the input, so that nothing from the client reaches Yonder.
+cat > /usr/local/bin/yonder-deaf <<'SCRIPT'
+#!/bin/sh
+sleep 30 | yonder "$@"
 SCRIPT
 cat > /usr/local/bin/yonder-without-agent <<'SCRIPT'
 #!/bin/sh
