@@ -107,7 +107,8 @@ pub struct ServerReport {
 }
 
 /// The paths that differ, as [`compare`](crate::sync::compare) describes them. Those of directories end
-/// with `/`. In `change`, that says what the path is on the client.
+/// with `/`. In `change`, that says what the path is on the client. `keep` has everything that stays on
+/// the server, with the directories that hold it.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DifferentPaths {
     pub create: Vec<String>,

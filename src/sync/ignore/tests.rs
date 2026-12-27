@@ -13,13 +13,20 @@ fn parse(content: impl AsRef<[u8]>) -> Result<Patterns, IgnoreFileError> {
     Patterns::parse(content.as_ref())
 }
 
+/// Whether the patterns leave out a path or a directory that holds it, as a scan finds out from the top
+/// down. As in git, no later pattern brings back a file in a directory that is left out.
+fn leaves_out(patterns: &Patterns, path: &str, is_directory: bool) -> bool {
+    let mut ends = path.match_indices('/').map(|(end, _)| end);
+    ends.any(|end| patterns.leaves_out_entry(path[..end].as_ref(), true))
+        || patterns.leaves_out_entry(path.as_ref(), is_directory)
+}
+
 /// Checks which of two files the patterns leave out.
 #[track_caller]
 fn expect(content: &str, left_out: &str, synced: &str) {
     let patterns = parse(content).unwrap();
-    let leaves_out = |path: &str| patterns.leaves_out(&path.to_owned().try_into().unwrap(), false);
-    assert!(leaves_out(left_out), "{left_out}");
-    assert!(!leaves_out(synced), "{synced}");
+    assert!(leaves_out(&patterns, left_out, false), "{left_out}");
+    assert!(!leaves_out(&patterns, synced, false), "{synced}");
 }
 
 mod patterns {
@@ -150,8 +157,7 @@ mod git {
                     Some(name) => (name, true),
                     None => (*path, false),
                 };
-                let name = name.to_owned().try_into().unwrap();
-                if patterns.leaves_out(&name, is_directory) {
+                if leaves_out(&patterns, name, is_directory) {
                     left_out.push(format!("{number}/{}", path.trim_end_matches('/')));
                 }
             }
@@ -218,6 +224,7 @@ mod file {
     fn is_refused_quickly_when_no_class_has_an_end() {
         let started = std::time::Instant::now();
         assert!(parse("[".repeat(1024 * 1024)).is_err());
+        assert!(parse("[[:".to_owned() + &"[:".repeat(512 * 1024 - 2)).is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
@@ -225,7 +232,13 @@ mod file {
     /// to leave out.
     #[test]
     fn cannot_have_a_backslash_that_git_reads_in_another_way() {
-        for pattern in [r"secrets[\-_.]*", r"[!\]]", r"**\.env", r"a/**\b"] {
+        for pattern in [
+            r"secrets[\-_.]*",
+            r"[!\]]",
+            r"file[[:alnum:]\-_].txt",
+            r"**\.env",
+            r"a/**\b",
+        ] {
             let error = parse(format!("target\n{pattern}\n")).err().unwrap();
             assert!(
                 matches!(error, IgnoreFileError::Backslash { line: 2 }),

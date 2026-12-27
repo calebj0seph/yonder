@@ -61,15 +61,17 @@ const STATUS_HELP: &str = "\
 What copying would do on a server:
   create  Yonder has not copied the file or directory there yet
   change  The file differs there, or it is a file on one side and a directory on the other
-  remove  Yonder copied it, and it is gone from this machine
-  keep    Yonder copied it, and now leaves it out or cannot read it here. It stays there, with the
-          directories that hold it, and does not count as different
+  remove  Yonder copied it, and it is gone from this machine, or something is in its place that
+          Yonder cannot sync
+  keep    Yonder copied it, and now a pattern leaves it out or it cannot be read here. It stays there,
+          with the directories that hold it, and does not count as different
 
 The path of a directory ends with `/`. The text names files before directories.
 
 The command compares with Yonder's list of what it copied to a server, and does not look at the files
 there. Files that something else made there, such as build output, do not appear, even at a path that
-Yonder would create. Yonder never replaces or deletes them.
+Yonder would create. Yonder never replaces or deletes them. Only a file that is already the same as the
+one here becomes Yonder's, as if Yonder had copied it.
 
 The .yonderignore file:
   Yonder syncs everything except what the file `.yonderignore` at the root of the directory leaves

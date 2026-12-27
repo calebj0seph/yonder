@@ -59,9 +59,9 @@ fn directories(scan: &Scan) -> Vec<&str> {
     directories.map(|(path, _)| path.as_str()).collect()
 }
 
-/// Whether the scan explains why a file is not in the index.
-fn leaves_out_file(scan: &Scan, file: &str) -> bool {
-    scan.leaves_out(&path(file), &Entry::File(ContentId([0; 32])))
+/// Returns the reason that a file is not in the index.
+fn absence(scan: &Scan, file: &str) -> Absence {
+    scan.absence(&path(file), &Entry::file(ContentId([0; 32])))
 }
 
 /// Returns each path that the scan left out, with the reason.
@@ -85,7 +85,7 @@ mod index {
         let scan = place.scan();
         let file = |file: &str| {
             let content = ContentId(blake3::hash(file.as_bytes()).into());
-            (path(file), Entry::File(content))
+            (path(file), Entry::file(content))
         };
         let expected = [
             file("file"),
@@ -227,7 +227,7 @@ mod repeated {
 
         write_old(&place, "old");
         let old = ContentId(blake3::hash(b"old").into());
-        assert_eq!(place.scan().index[&super::path("file")], Entry::File(old));
+        assert_eq!(place.scan().index[&super::path("file")], Entry::file(old));
     }
 }
 
@@ -239,11 +239,12 @@ mod left_out {
         let place = Place::new(&["file"]);
         place.write(".yonderignore", "target/\n");
         let scan = place.scan();
-        assert!(leaves_out_file(&scan, "target/file"));
-        assert!(!leaves_out_file(&scan, "gone"));
+        assert_eq!(absence(&scan, "target/file"), Absence::LeftOut);
+        assert_eq!(absence(&scan, "gone"), Absence::Gone);
         // The pattern is about directories only.
-        assert!(scan.leaves_out(&path("target"), &Entry::Directory));
-        assert!(!leaves_out_file(&scan, "target"));
+        let directory = scan.absence(&path("target"), &Entry::Directory);
+        assert_eq!(directory, Absence::LeftOut);
+        assert_eq!(absence(&scan, "target"), Absence::Gone);
     }
 
     #[cfg(windows)]
@@ -257,7 +258,7 @@ mod left_out {
         let scan = place.scan();
         assert_eq!(files(&scan), ["directory/file"]);
         assert_eq!(left_out(&scan), [("link", Reason::Symlink)]);
-        assert!(leaves_out_file(&scan, "link/file"));
+        assert_eq!(absence(&scan, "link/file"), Absence::Gone);
     }
 
     #[cfg(windows)]
@@ -267,15 +268,22 @@ mod left_out {
 
         let place = Place::new(&["file", "locked"]);
         let mut options = fs::OpenOptions::new();
-        let locked = options
-            .read(true)
-            .share_mode(0)
-            .open(place.root().join("locked"));
+        options.read(true).share_mode(0);
+        let locked = options.open(place.root().join("locked"));
         let scan = place.scan();
         drop(locked.unwrap());
         assert_eq!(files(&scan), ["file"]);
         assert_eq!(left_out(&scan), [("locked", Reason::Unreadable)]);
-        assert!(leaves_out_file(&scan, "locked"));
+        assert_eq!(absence(&scan, "locked"), Absence::Unread);
+
+        // The pattern is about the directory that a server still has, and not about the file.
+        place.write(".yonderignore", "locked/\n");
+        let locked = options.open(place.root().join("locked"));
+        let scan = place.scan();
+        drop(locked.unwrap());
+        let directory = scan.absence(&path("locked"), &Entry::Directory);
+        assert_eq!(directory, Absence::Unread);
+        assert_eq!(absence(&scan, "locked/file"), Absence::Unread);
     }
 
     #[cfg(unix)]
@@ -293,6 +301,7 @@ mod left_out {
             ("\u{fffd}", Reason::UnsupportedName),
         ];
         assert_eq!(left_out(&scan), expected);
+        assert_eq!(absence(&scan, "socket"), Absence::Gone);
     }
 
     /// `root` can read everything, so it cannot run this test.
@@ -313,7 +322,7 @@ mod left_out {
         assert_eq!(files(&scan), ["file"]);
         assert_eq!(directories(&scan), ["closed"]);
         assert_eq!(left_out(&scan), [("closed", Reason::Unreadable)]);
-        assert!(leaves_out_file(&scan, "closed/file"));
+        assert_eq!(absence(&scan, "closed/file"), Absence::Unread);
     }
 }
 

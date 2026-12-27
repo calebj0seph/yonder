@@ -14,7 +14,7 @@ use crate::{
 fn index(files: &[(&str, &str)]) -> Index {
     let files = files.iter().map(|&(path, content)| {
         let content = ContentId(blake3::hash(content.as_bytes()).into());
-        (path.to_owned().try_into().unwrap(), Entry::File(content))
+        (path.to_owned().try_into().unwrap(), Entry::file(content))
     });
     files.collect()
 }
@@ -115,6 +115,22 @@ mod differences {
         fs::write(network.path("my-project/.yonderignore"), "/b\n").unwrap();
         let expected = [vec![".yonderignore"], vec![], vec![], vec!["b"]];
         assert_eq!(paths(&status(&syncs).await), expected);
+    }
+
+    /// Yonder cannot delete a directory whose content stays.
+    #[tokio::test]
+    async fn keep_the_directory_of_a_file_that_is_ignored_now() {
+        let (network, syncs) = with_sync().await;
+        let mut files = index(&[("a", "a"), ("b", "b"), ("old/ignored", ""), ("old/x", "")]);
+        for directory in ["empty", "old"] {
+            files.insert(directory.to_owned().try_into().unwrap(), Entry::Directory);
+        }
+        write_on_server(&network, &syncs, &files).await;
+        fs::write(network.path("my-project/.yonderignore"), "ignored\n").unwrap();
+        let reports = status(&syncs).await;
+        let [_, _, remove, keep] = paths(&reports);
+        assert_eq!(remove, ["empty/", "old/x"]);
+        assert_eq!(keep, ["old/", "old/ignored"]);
     }
 
     #[tokio::test]

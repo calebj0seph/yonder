@@ -1,0 +1,122 @@
+//! The operations as the server uses them.
+
+use std::{fs::File, io, os::fd::AsFd};
+
+use cap_std::fs::Dir;
+use rustix::{
+    fs::{
+        AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags, fchmod, openat, readlinkat,
+        renameat_with, statx, symlinkat,
+    },
+    io::Errno,
+    path::Arg,
+};
+
+use super::{Kind, Status};
+
+/// Returns `None` when nothing has the name.
+pub fn status(directory: &Dir, name: &str) -> io::Result<Option<Status>> {
+    match read_status(directory, name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        status => status.map(Some),
+    }
+}
+
+pub fn status_of_open(file: &File) -> io::Result<Status> {
+    read_status(file, "")
+}
+
+/// Returns the ID of the mount that holds a file. An empty name stands for the open file itself.
+///
+/// The device number would not do, because a bind mount can come from the same file system.
+pub fn mount_id(directory: impl AsFd, name: impl Arg) -> io::Result<u64> {
+    Ok(read_status(directory, name)?.mount)
+}
+
+/// Returns the ID of the mount that holds a directory.
+pub fn mount_of(directory: &Dir) -> io::Result<u64> {
+    mount_id(directory, "")
+}
+
+/// Reads the status of a name in a directory, or of the open file itself when the name is empty.
+fn read_status(directory: impl AsFd, name: impl Arg) -> io::Result<Status> {
+    let flags = AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
+    let wanted = StatxFlags::BASIC_STATS | StatxFlags::MNT_ID;
+    let status = match statx(directory, name, flags, wanted) {
+        Ok(status) if status.stx_mask & StatxFlags::MNT_ID.bits() != 0 => status,
+        // Without the sandbox, the kernel can be too old.
+        Ok(_) | Err(Errno::NOSYS) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the server's kernel does not say what is mounted, which Linux does since 5.8",
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mode = u32::from(status.stx_mode);
+    let seconds = i128::from(status.stx_mtime.tv_sec);
+    Ok(Status {
+        kind: match FileType::from_raw_mode(mode) {
+            FileType::RegularFile => Kind::File,
+            FileType::Directory => Kind::Directory,
+            FileType::Symlink => Kind::Symlink,
+            _ => Kind::Special,
+        },
+        size: status.stx_size,
+        modified: seconds * 1_000_000_000 + i128::from(status.stx_mtime.tv_nsec),
+        inode: status.stx_ino,
+        mode: mode & 0o777,
+        mount: status.stx_mnt_id,
+    })
+}
+
+/// Opens a directory. Anything else gives [`NotADirectory`](io::ErrorKind::NotADirectory), even a link
+/// to a directory.
+pub fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = openat(parent, name, flags, Mode::empty())?;
+    Ok(Dir::from_std_file(directory.into()))
+}
+
+/// Opens a file for reading, and does not wait for the other end of a named pipe. A link gives
+/// [`NotFound`](io::ErrorKind::NotFound), because the file is not there.
+pub fn open_file(directory: &Dir, name: &str) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match openat(directory, name, flags, Mode::empty()) {
+        Err(Errno::LOOP) => Err(io::ErrorKind::NotFound.into()),
+        file => Ok(file?.into()),
+    }
+}
+
+/// Creates a file for writing, where nothing has the name yet.
+pub fn create_file(directory: &Dir, name: &str) -> io::Result<File> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    Ok(openat(directory, name, flags, Mode::from_raw_mode(0o644))?.into())
+}
+
+/// Changes the permissions of a file through an open handle, which the sandbox demands.
+pub fn set_mode(directory: &Dir, name: &str, mode: u32) -> io::Result<()> {
+    Ok(fchmod(
+        open_file(directory, name)?,
+        Mode::from_raw_mode(mode),
+    )?)
+}
+
+pub fn create_symlink(target: &[u8], directory: &Dir, name: &str) -> io::Result<()> {
+    Ok(symlinkat(target, directory, name)?)
+}
+
+pub fn read_link(directory: &Dir, name: &str) -> io::Result<Vec<u8>> {
+    Ok(readlinkat(directory, name, Vec::new())?.into_bytes())
+}
+
+/// Moves a file to a name that nothing has, and otherwise gives
+/// [`AlreadyExists`](io::ErrorKind::AlreadyExists). The kernel does both in one step.
+pub fn rename_new(from: &Dir, old: &str, to: &Dir, new: &str) -> io::Result<()> {
+    Ok(renameat_with(from, old, to, new, RenameFlags::NOREPLACE)?)
+}
+
+/// Writes the names in a directory to the disk.
+pub fn flush_directory(directory: &Dir) -> io::Result<()> {
+    directory.open(".")?.sync_all()
+}

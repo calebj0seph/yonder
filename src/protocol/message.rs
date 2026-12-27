@@ -1,14 +1,19 @@
 //! The messages that travel in frames after the hello.
 //!
 //! Each side chooses the IDs of the requests that it sends. A reply repeats the ID of its request,
-//! so several requests can be in progress at once. Replies can arrive in another order than their
-//! requests. Only [`Request::CompareIndex`] can have several replies.
+//! so several requests can be in progress at once. The server handles the requests that name the same
+//! sync one after the other, in the order in which it receives them. Other replies can arrive in
+//! another order than their requests. Only [`Request::CompareIndex`] can have several replies.
 //!
 //! Raise [`PROTOCOL_VERSION`](super::hello::PROTOCOL_VERSION) with every change here. A side that
 //! receives a message that it does not know ends the connection.
 
 use serde::{Deserialize, Serialize};
 
+use super::{
+    change::{Changes, FailedPath, Removal},
+    content::Compressed,
+};
 use crate::{
     sync::{
         id::Id,
@@ -57,11 +62,87 @@ pub enum Request {
     /// Asks for the server's index of a sync, unless it is equal to the client's. The server answers
     /// with [`Reply::IndexEqual`], or with a [`Reply::IndexPart`] for each part and then
     /// [`Reply::IndexEnd`].
+    ///
+    /// The index says what Yonder wrote, and something else can have changed the files since. With a
+    /// `check`, a [`Reply::Drifted`] for each part of the paths where that happened comes first. Both
+    /// sides are equal only when the server answers [`Reply::IndexEqual`] and nothing before it.
     CompareIndex {
         key: SyncKey,
         /// The digest of the client's index.
         digest: Digest,
+        check: FileCheck,
     },
+    /// Changes files and directories. The server answers with [`Reply::Changed`].
+    Apply { key: SyncKey, changes: Changes },
+    /// Starts to send a file that is too large for [`Apply`](Self::Apply). The server answers with
+    /// [`Reply::Changed`], which already names the path when something is in the way.
+    ///
+    /// Only one such file of a sync can be on its way. Another request like this one gives up the
+    /// file before it. The server also gives a file up after a minute without a request about the sync.
+    StartFile {
+        key: SyncKey,
+        path: WirePath,
+        size: u64,
+    },
+    /// Sends the next part of the file. The server answers with [`Reply::Changed`] when the part is
+    /// stored.
+    FileData { key: SyncKey, content: Compressed },
+    /// Puts the file into its place, if it has the size and the content that the client announced. The
+    /// server answers with [`Reply::Changed`].
+    EndFile { key: SyncKey, entry: Entry },
+}
+
+/// How many bytes of requests about one sync can wait for an answer, as [`Request::weight`] counts
+/// them. The server ends the connection when a client goes beyond this.
+pub const MAX_UNANSWERED: usize = 8 * 1024 * 1024;
+
+/// How many bytes of requests about all syncs together can wait for an answer.
+pub const MAX_ALL_UNANSWERED: usize = 64 * 1024 * 1024;
+
+impl Request {
+    /// Returns the sync that the request is about.
+    pub fn key(&self) -> Option<&SyncKey> {
+        match self {
+            Self::OpenRoot { .. } | Self::ListSyncs => None,
+            Self::CreateSync(key)
+            | Self::DeleteSync(key)
+            | Self::CompareIndex { key, .. }
+            | Self::Apply { key, .. }
+            | Self::StartFile { key, .. }
+            | Self::FileData { key, .. }
+            | Self::EndFile { key, .. } => Some(key),
+        }
+    }
+
+    /// Returns about how many bytes the request takes up while it waits. Both sides must count the
+    /// same, so the size of a type does not matter.
+    pub fn weight(&self) -> usize {
+        const REQUEST: usize = 1024;
+        const CHANGE: usize = 128;
+        let content = match self {
+            Self::Apply { changes, .. } => {
+                let removed = changes.removals.iter().map(Removal::path);
+                let paths = removed.chain(changes.puts.iter().map(|put| &put.path));
+                let paths = paths.map(|path| CHANGE + path.as_str().len());
+                changes.contents.compressed_length() + paths.sum::<usize>()
+            }
+            Self::FileData { content, .. } => content.compressed_length(),
+            _ => 0,
+        };
+        REQUEST + content
+    }
+}
+
+/// How the server compares its files with its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileCheck {
+    /// It does not look at the files.
+    None,
+    /// It reads the files that something can have changed, as far as their size, modification time
+    /// and inode show.
+    Changed,
+    /// It reads every file.
+    All,
 }
 
 /// Identifies a sync. The server never touches the directory of a sync that has the same name and
@@ -94,6 +175,9 @@ pub enum Reply {
         /// Whether this request deleted a directory. An earlier one can have done it already.
         had_directory: bool,
     },
+    /// Paths where the server has something else than its index says, and at least one. More replies to
+    /// the same request follow.
+    Drifted(Vec<WirePath>),
     IndexEqual,
     /// Some entries of the server's index, and at least one. More replies to the same request follow.
     IndexPart(Vec<(WirePath, Entry)>),
@@ -101,7 +185,12 @@ pub enum Reply {
     /// The server's index of a sync is missing or damaged, although the sync has had one since its
     /// creation. This can also follow an [`IndexPart`](Self::IndexPart).
     IndexLost(Failure),
+    /// The server has done what a request to change files asks, except at the paths in `failed`.
+    Changed {
+        failed: Vec<FailedPath>,
+    },
     /// The server could not do what the request asks, for a reason that only a person can use.
+    /// It can have done a part of it, and it has given up a file that was on its way.
     Failed(Failure),
 }
 

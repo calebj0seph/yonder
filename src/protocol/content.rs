@@ -1,0 +1,61 @@
+//! The contents of files, which cross the connection compressed.
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+mod tests;
+
+/// The most content that one message can hold before compression, in bytes.
+pub const MAX_CONTENT_LENGTH: usize = 256 * 1024;
+
+const LEVEL: i32 = 3;
+
+/// Content that is one `zstd` frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compressed {
+    /// The length before compression, as the sender declares it.
+    length: u32,
+    data: Vec<u8>,
+}
+
+/// The reason that content cannot be decompressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ContentError {
+    #[error("a message has more than {} KiB of content", MAX_CONTENT_LENGTH / 1024)]
+    TooLong,
+    #[error("the compressed content of a message is damaged")]
+    Damaged,
+}
+
+impl Compressed {
+    /// Compresses at most [`MAX_CONTENT_LENGTH`] bytes.
+    pub fn new(content: &[u8]) -> Self {
+        assert!(
+            content.len() <= MAX_CONTENT_LENGTH,
+            "too much for a message"
+        );
+        Self {
+            length: content.len() as u32,
+            data: zstd::bulk::compress(content, LEVEL).expect("compressing in memory works"),
+        }
+    }
+
+    /// Returns the content. A frame that holds more than it declares is refused without
+    /// decompressing the rest.
+    pub fn decompress(&self) -> Result<Vec<u8>, ContentError> {
+        let length = self.length as usize;
+        if length > MAX_CONTENT_LENGTH {
+            return Err(ContentError::TooLong);
+        }
+        let content =
+            zstd::bulk::decompress(&self.data, length).map_err(|_| ContentError::Damaged)?;
+        if content.len() != length {
+            return Err(ContentError::Damaged);
+        }
+        Ok(content)
+    }
+
+    pub fn compressed_length(&self) -> usize {
+        self.data.len()
+    }
+}

@@ -9,7 +9,7 @@ const KNOWN: Known = Known {
         // Before 1970, as the zero of a Windows file time is.
         modified: -1,
     },
-    entry: Entry::File(ContentId([7; 32])),
+    entry: Entry::file(ContentId([7; 32])),
 };
 
 /// Returns a cache file that knows one file, and its directory.

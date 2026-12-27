@@ -15,6 +15,7 @@ use ignore::{DirEntry, WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
 
 use super::{
+    compare::Absence,
     ignore::{self as ignore_file, IgnoreFileError, Patterns},
     index::{ContentId, Entry, Index},
     path::WirePath,
@@ -65,6 +66,16 @@ pub enum Reason {
     Unreadable,
     /// A name that cannot be sent to a server or stored there.
     UnsupportedName,
+}
+
+impl Reason {
+    /// Whether the path can hold something that Yonder syncs, which we could not read.
+    pub fn is_unread(self) -> bool {
+        match self {
+            Self::Changing | Self::Unreadable => true,
+            Self::SpecialFile | Self::Symlink | Self::UnsupportedName => false,
+        }
+    }
 }
 
 /// The reason that a scan found nothing out.
@@ -155,20 +166,27 @@ impl Scan {
         })
     }
 
-    /// Whether the index can lack a path for another reason than that the path is gone. That is so
-    /// for everything that a pattern or Yonder leaves out, and for everything in such a directory.
-    /// `entry` is what the other side has at the path.
-    pub fn leaves_out(&self, path: &WirePath, entry: &Entry) -> bool {
-        let is_left_out = |part: &str| {
+    /// Returns the reason that the index lacks a path. `entry` is what the other side has there.
+    pub fn absence(&self, path: &WirePath, entry: &Entry) -> Absence {
+        let is_directory = *entry == Entry::Directory;
+        for part in path.with_parents() {
             let found = self
                 .left_out
                 .binary_search_by(|one| one.path.as_str().cmp(part));
-            found.is_ok()
-        };
-        let patterns = self.patterns.as_ref();
-        let is_directory = *entry == Entry::Directory;
-        path.with_parents().any(is_left_out)
-            || patterns.is_some_and(|patterns| patterns.leaves_out(path, is_directory))
+            // This comes first, because no pattern leaves out what the client has there now. One can
+            // still leave out what the server has, when that is a directory and the other is a file.
+            if found.is_ok_and(|index| self.left_out[index].reason.is_unread()) {
+                return Absence::Unread;
+            }
+            let is_directory = is_directory || part.len() < path.as_str().len();
+            let patterns = self.patterns.as_ref();
+            if patterns
+                .is_some_and(|patterns| patterns.leaves_out_entry(part.as_ref(), is_directory))
+            {
+                return Absence::LeftOut;
+            }
+        }
+        Absence::Gone
     }
 }
 
@@ -270,15 +288,14 @@ fn read(path: &Path, is_symlink: bool) -> io::Result<Option<Known>> {
     let (before, entry, after) = if is_symlink {
         let before = fs::symlink_metadata(path)?;
         let target = fs::read_link(path)?;
-        let hash = blake3::hash(target.as_os_str().as_encoded_bytes());
-        let entry = Entry::Symlink(ContentId(hash.into()));
+        let entry = Entry::Symlink(ContentId::of(target.as_os_str().as_encoded_bytes()));
         (before, entry, fs::symlink_metadata(path)?)
     } else {
         let file = File::open(path)?;
         let before = file.metadata()?;
         let mut hasher = blake3::Hasher::new();
         hasher.update_reader(&file)?;
-        let entry = Entry::File(ContentId(hasher.finalize().into()));
+        let entry = Entry::file(ContentId(hasher.finalize().into()));
         (before, entry, file.metadata()?)
     };
     let stat = stat(&before)?;

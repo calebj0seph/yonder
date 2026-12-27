@@ -12,7 +12,7 @@ use crate::{
     error::CliError,
     protocol::{
         frame::Frame,
-        message::{CreationRefusal, Failure, Reply, Request, ServerSync, SyncKey},
+        message::{CreationRefusal, Failure, FileCheck, Reply, Request, ServerSync, SyncKey},
     },
     sync::{
         id::Id,
@@ -173,7 +173,12 @@ impl Primary {
         key: SyncKey,
         digest: Digest,
     ) -> Result<Comparison, CliError> {
-        let mut replies = self.send(Request::CompareIndex { key, digest }).await?;
+        let request = Request::CompareIndex {
+            key,
+            digest,
+            check: FileCheck::None,
+        };
+        let mut replies = self.send(request).await?;
         let mut index = ReceivedIndex::default();
         loop {
             match self.receive(&mut replies).await? {

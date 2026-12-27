@@ -1,6 +1,6 @@
 //! Comparing the files of a sync with those on its servers.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 use super::{
     Syncs, blocking,
@@ -152,21 +152,29 @@ impl From<Scan> for Scanned {
 }
 
 fn different_paths(scan: &Scan, server: &Index) -> DifferentPaths {
-    let differences = compare(&scan.index, server, |path, entry| {
-        scan.leaves_out(path, entry)
-    });
+    let differences = compare(&scan.index, server, |path, entry| scan.absence(path, entry));
+    let mut keep = differences.forget;
+    keep.extend(differences.keep);
+    // Yonder cannot delete a directory in which something stays.
+    let occupied: HashSet<_> = keep.iter().flat_map(WirePath::with_parents).collect();
+    let (stays, remove): (Vec<_>, _) = differences
+        .remove
+        .into_iter()
+        .partition(|path| occupied.contains(path.as_str()));
+    keep.extend(stays);
+    keep.sort();
     let texts = |paths: Vec<WirePath>, index: &Index| {
         let texts = paths.iter().map(|path| match index[path] {
             Entry::Directory => format!("{}/", path.as_str()),
-            Entry::File(_) | Entry::Symlink(_) => path.as_str().to_owned(),
+            Entry::File { .. } | Entry::Symlink(_) => path.as_str().to_owned(),
         });
         texts.collect()
     };
     DifferentPaths {
         create: texts(differences.create, &scan.index),
         change: texts(differences.change, &scan.index),
-        remove: texts(differences.remove, server),
-        keep: texts(differences.keep, server),
+        remove: texts(remove, server),
+        keep: texts(keep, server),
     }
 }
 

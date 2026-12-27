@@ -24,11 +24,11 @@ cat > /usr/local/bin/yonder-newer <<'SCRIPT'
 printf '\000yonder\n\000\007\143\0059.0.0'
 cat > /dev/null
 SCRIPT
-# A hello from our own protocol version, which is 4, that accepts the client. The message after it
+# A hello from our own protocol version, which is 5, that accepts the client. The message after it
 # has the ID 7 and a kind that does not exist.
 cat > /usr/local/bin/yonder-other-build <<'SCRIPT'
 #!/bin/sh
-printf '\000yonder\n\000\014\004\0050.1.0\000\001/\000\001'
+printf '\000yonder\n\000\014\005\0050.1.0\000\001/\000\001'
 printf '\000\000\000\002\007\011'
 cat > /dev/null
 SCRIPT

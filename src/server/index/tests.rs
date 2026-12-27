@@ -1,7 +1,6 @@
 use std::fs;
 
 use cap_std::ambient_authority;
-use redb::Database;
 use tempfile::TempDir;
 
 use super::*;
@@ -10,18 +9,17 @@ use crate::sync::{
     scan::Scan,
 };
 
-/// Adds files to the index of a sync, as a transfer will do. `private` is the path of `.yonder`.
+/// Adds files to the index of a sync, without the files. `private` is the path of `.yonder`.
 pub fn write(private: &std::path::Path, id: &Id, files: &Index) {
-    let database = Database::open(private.join(path(id))).unwrap();
-    let transaction = database.begin_write().unwrap();
-    {
-        let mut table = transaction.open_table(ENTRIES).unwrap();
-        for (path, entry) in files {
-            let entry = postcard::to_stdvec(entry).unwrap();
-            table.insert(path.as_str(), entry.as_slice()).unwrap();
-        }
-    }
-    transaction.commit().unwrap();
+    let private = Dir::open_ambient_dir(private, ambient_authority()).unwrap();
+    let index = ServerIndex::open(&private, id).unwrap();
+    index.set_all(&records(files)).unwrap();
+}
+
+fn records(files: &Index) -> Vec<(WirePath, Option<Record>)> {
+    let files = files.iter();
+    let records = files.map(|(path, entry)| (path.clone(), Some(Record::unread(*entry))));
+    records.collect()
 }
 
 /// Returns an index with this number of files, whose paths are 1,000 bytes long.
@@ -29,7 +27,7 @@ pub fn many_files(count: usize) -> Index {
     let long = "directory/".repeat(99);
     let files = (0..count).map(|number| {
         let path = format!("{long}{number:010}").try_into().unwrap();
-        (path, Entry::File(ContentId([7; 32])))
+        (path, Entry::file(ContentId([7; 32])))
     });
     files.collect()
 }
@@ -198,4 +196,130 @@ fn creation_replaces_what_an_interrupted_one_left() {
     create(&private.handle, &private.id).unwrap();
     let digest = private.open().unwrap().digest().unwrap();
     assert_eq!(digest, Digest::of(&Index::new()));
+}
+
+/// Windows does not let us copy the file while it is open.
+#[cfg(unix)]
+mod after_a_crash {
+    use super::*;
+
+    /// Makes the changes one after the other. A copy of the file while it is open is what a crash leaves.
+    fn crash_after(changes: &[Index]) -> Private {
+        let private = Private::new();
+        let index = private.open().unwrap();
+        for files in changes {
+            index.set_all(&records(files)).unwrap();
+        }
+        let left = fs::read(private.file()).unwrap();
+        drop(index);
+        fs::write(private.file(), left).unwrap();
+        private
+    }
+
+    #[test]
+    fn the_index_has_every_change_that_was_made() {
+        let files = many_files(40);
+        let changes: Vec<_> = files
+            .clone()
+            .into_iter()
+            .map(|file| Index::from([file]))
+            .collect();
+        let private = crash_after(&changes);
+        let digest = private.open().unwrap().digest().unwrap();
+        assert_eq!(digest, Digest::of(&files));
+    }
+
+    /// `redb` could take the damage for a change that the crash interrupted, and go back to an older
+    /// state.
+    #[test]
+    fn a_damaged_index_does_not_go_back_to_an_older_state() {
+        let files = many_files(40);
+        let changes: Vec<_> = files
+            .clone()
+            .into_iter()
+            .map(|file| Index::from([file]))
+            .collect();
+        let private = crash_after(&changes);
+        let left = fs::read(private.file()).unwrap();
+        let mut lost_count = 0;
+        // The first page has the magic number, so damage there is always noticed.
+        for start in (4096..left.len()).step_by(4096) {
+            let mut damaged = left.clone();
+            for byte in &mut damaged[start..start + 4096] {
+                *byte = !*byte;
+            }
+            fs::write(private.file(), damaged).unwrap();
+            match private.open().and_then(|index| index.digest()) {
+                // The part was not in use.
+                Ok(digest) => assert_eq!(digest, Digest::of(&files), "{start}"),
+                Err(IndexError::Lost(_)) => lost_count += 1,
+                Err(error) => panic!("{start}: {error:?}"),
+            }
+        }
+        assert!(lost_count > 0);
+    }
+}
+
+mod change {
+    use super::*;
+
+    fn path(path: &str) -> WirePath {
+        path.to_owned().try_into().unwrap()
+    }
+
+    #[test]
+    fn that_fails_leaves_the_index_as_it_was() {
+        let files = many_files(3);
+        let index = Private::with(&files);
+        let index = index.open().unwrap();
+        let failed = index.change(|entries| {
+            for path in files.keys() {
+                entries.set(path, None)?;
+            }
+            Err::<(), _>(io::Error::other("failed").into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(index.digest().unwrap(), Digest::of(&files));
+    }
+
+    /// Files without their directory would otherwise stay in the index.
+    #[test]
+    fn that_takes_back_a_directory_also_takes_back_what_is_in_it() {
+        let private = Private::new();
+        let index = private.open().unwrap();
+        let record = Some(Record::unread(Entry::Directory));
+        let paths = ["a", "a-b", "a/b", "a/c"].map(path);
+        let records = paths.clone().map(|path| (path, record));
+        index.set_all(&records).unwrap();
+        let [a, _, _, c] = paths;
+        index.set_all(&[(a, None), (c, record)]).unwrap();
+        let mut left = Vec::new();
+        index
+            .for_each(|path, _| {
+                left.push(path);
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(left, [path("a-b")]);
+    }
+
+    #[test]
+    fn finds_what_is_in_a_directory() {
+        let private = Private::new();
+        let index = private.open().unwrap();
+        let record = Record::unread(Entry::Directory);
+        index
+            .change(|entries| {
+                for other in ["a", "a-b", "a0", "b/c"] {
+                    entries.set(&path(other), Some(&record))?;
+                }
+                assert!(!entries.has_any_in(&path("a"))?);
+                entries.set(&path("a/b/c"), Some(&record))?;
+                assert!(entries.has_any_in(&path("a"))?);
+                entries.set(&path("a/b/c"), None)?;
+                assert!(!entries.has_any_in(&path("a"))?);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

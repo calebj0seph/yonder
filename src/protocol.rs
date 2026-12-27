@@ -4,6 +4,8 @@
 
 use serde::de::DeserializeOwned;
 
+pub mod change;
+pub mod content;
 pub mod frame;
 pub mod hello;
 pub mod message;

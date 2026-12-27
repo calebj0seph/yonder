@@ -33,6 +33,17 @@ impl WirePath {
         let ends = self.0.match_indices('/').map(|(end, _)| end);
         ends.chain([self.0.len()]).map(|end| &self.0[..end])
     }
+
+    /// Returns the directory that holds the path, or `None` when that is the root.
+    pub fn parent(&self) -> Option<Self> {
+        let (parent, _) = self.0.rsplit_once('/')?;
+        Some(Self(parent.to_owned()))
+    }
+
+    /// Returns the last component.
+    pub fn name(&self) -> &str {
+        self.0.rsplit_once('/').map_or(&self.0, |(_, name)| name)
+    }
 }
 
 /// The reason that a string is not a [`WirePath`].

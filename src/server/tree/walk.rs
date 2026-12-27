@@ -12,14 +12,13 @@ use std::{
 };
 
 use cap_std::fs::Dir;
-use rustix::{
-    fs::{AtFlags, Mode, OFlags, StatxFlags, openat, statx},
-    io::Errno,
-};
+use rustix::fs::{Mode, OFlags, openat};
+
+use crate::server::system::mount_id;
 
 /// Deletes a directory. The first pass finds everything that would stop the second one halfway.
 pub fn remove(parent: &Dir, name: &Path) -> io::Result<()> {
-    let walk = Walk::new(parent)?;
+    let walk = Walk::new(parent).map_err(|error| explain(name, &error))?;
     walk.visit(parent, name, name, Pass::Check)?;
     walk.visit(parent, name, name, Pass::Delete)
 }
@@ -104,23 +103,6 @@ fn entries(directory: &Dir) -> io::Result<Vec<(OsString, bool)>> {
     entries.collect()
 }
 
-/// Returns the ID of the mount that holds a file. An empty name stands for the directory itself.
-///
-/// The device number would not do, because a bind mount can come from the same file system.
-fn mount_id(directory: impl AsFd, name: &Path) -> io::Result<u64> {
-    let flags = AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
-    match statx(directory, name, flags, StatxFlags::MNT_ID) {
-        Ok(status) if status.stx_mask & StatxFlags::MNT_ID.bits() != 0 => Ok(status.stx_mnt_id),
-        // Without the sandbox, the kernel can be too old. We cannot see mounts then.
-        Ok(_) | Err(Errno::NOSYS) => Err(io::Error::other(
-            "the server's kernel does not say what is mounted, which Linux does since 5.8. Check \
-             that nothing is mounted in the directory, delete it on the server by hand, and run the \
-             same command again",
-        )),
-        Err(error) => Err(error.into()),
-    }
-}
-
 /// Names the directory that holds `path` when the user may not delete it, because the rules of that
 /// directory decide it. Deleting `path` by hand would lead to the same error for the next file.
 fn explain_removal(path: &Path, error: &io::Error) -> io::Error {
@@ -134,12 +116,18 @@ fn explain_removal(path: &Path, error: &io::Error) -> io::Error {
 }
 
 fn explain(path: &Path, error: &io::Error) -> io::Error {
-    let advice = if error.kind() == io::ErrorKind::PermissionDenied {
-        ". The user who runs Yonder on the server cannot delete it. Check that nothing is \
-         mounted in it, delete it in the data root by hand, for example with `sudo rm -r`, and run \
-         the same command again"
-    } else {
-        ""
+    let advice = match error.kind() {
+        io::ErrorKind::PermissionDenied => {
+            ". The user who runs Yonder on the server cannot delete it. Check that nothing is \
+             mounted in it, delete it in the data root by hand, for example with `sudo rm -r`, and \
+             run the same command again"
+        }
+        // The kernel cannot tell us about mounts.
+        io::ErrorKind::Unsupported => {
+            ". Check that nothing is mounted in the directory, delete it on the server by hand, and \
+             run the same command again"
+        }
+        _ => "",
     };
     let message = format!("`{}`: {error}{advice}", path.display());
     io::Error::new(error.kind(), message)

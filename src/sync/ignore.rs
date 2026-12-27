@@ -8,8 +8,6 @@ use std::{
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
-use super::path::WirePath;
-
 #[cfg(test)]
 mod tests;
 
@@ -119,15 +117,6 @@ impl Patterns {
     pub fn leaves_out_entry(&self, path: &Path, is_directory: bool) -> bool {
         self.0.matched(path, is_directory).is_ignore()
     }
-
-    /// Whether a pattern leaves out a path or a directory that holds it. As in git, no later pattern
-    /// brings back a file in a directory that is left out.
-    pub fn leaves_out(&self, path: &WirePath, is_directory: bool) -> bool {
-        path.with_parents().any(|part| {
-            let is_directory = is_directory || part.len() < path.as_str().len();
-            self.leaves_out_entry(part.as_ref(), is_directory)
-        })
-    }
 }
 
 /// Rewrites a pattern so that the `ignore` crate gives it the meaning that it has in git.
@@ -167,8 +156,18 @@ fn class_length(pattern: &str) -> Option<usize> {
     let content = &pattern[1..];
     let content = content.strip_prefix(['!', '^']).unwrap_or(content);
     let start = pattern.len() - content.len();
-    // A bracket at the start of the class is part of its content.
-    let first = content.chars().next()?.len_utf8();
-    let end = content[first..].find(']')?;
-    Some(start + first + end + 1)
+    // A closing bracket at the start of the class is part of its content.
+    let mut end = start + usize::from(content.starts_with(']'));
+    // In `[[:digit:]_]`, the first `:]` ends only the name of a group of characters.
+    while let Some(group) = pattern[end..].find("[:") {
+        if pattern[end..end + group].contains(']') {
+            break;
+        }
+        let name = end + group + 2;
+        let Some(length) = pattern[name..].find(":]") else {
+            break;
+        };
+        end = name + length + 2;
+    }
+    Some(end + pattern[end..].find(']')? + 1)
 }

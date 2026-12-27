@@ -1,0 +1,112 @@
+//! What a client asks a server to change in the directory of a sync.
+
+use std::{fmt, marker::PhantomData};
+
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error, SeqAccess, Visitor},
+};
+
+use super::{content::Compressed, message::Failure};
+use crate::sync::{index::Entry, path::WirePath};
+
+#[cfg(test)]
+mod tests;
+
+/// The most removals, and the most new entries, that one message can have.
+pub const MAX_CHANGES: usize = 1000;
+
+/// The most bytes that the paths in one message can have together. The answer can name all of them
+/// again, and must also fit into a frame.
+pub const MAX_PATHS_LENGTH: usize = 256 * 1024;
+
+/// Several changes, which the server makes in this order. One that fails does not stop the others.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Changes {
+    /// In descending order of the paths, in which what is in a directory comes before the directory.
+    #[serde(deserialize_with = "at_most_max_changes")]
+    pub removals: Vec<Removal>,
+    /// In ascending order of the paths, in which a directory comes before what is in it.
+    #[serde(deserialize_with = "at_most_max_changes")]
+    pub puts: Vec<Put>,
+    /// The contents of `puts`, one after the other.
+    pub contents: Compressed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Removal {
+    /// Deletes what is at the path. A directory in which something else is left stays, and is not
+    /// part of the sync any more.
+    Remove(WirePath),
+    /// Leaves what is at the path there, and makes it something that Yonder never touches.
+    Forget(WirePath),
+}
+
+impl Removal {
+    pub fn path(&self) -> &WirePath {
+        match self {
+            Self::Remove(path) | Self::Forget(path) => path,
+        }
+    }
+}
+
+/// A file, a link or a directory that the server gets, in place of what Yonder has there. A path that
+/// changes between a directory and something else needs a [`Removal`] first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Put {
+    pub path: WirePath,
+    pub entry: Entry,
+    /// The length of the file's content or of the link's target, in bytes. A directory has none.
+    pub length: u32,
+}
+
+/// A path at which the server did not do what a request asks. It has not created or replaced anything
+/// below the path either.
+///
+/// It can have deleted what was in the way at the path, and the request can have removed paths below
+/// it. The client therefore does not know what the server's index says about the path and everything
+/// below it until it compares again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedPath {
+    pub path: WirePath,
+    pub reason: FailureReason,
+}
+
+/// The explanations do not name the path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FailureReason {
+    /// Something that Yonder may not touch is in the way. It stays until someone moves it.
+    Blocked(Failure),
+    /// The change did not work for another reason.
+    Failed(Failure),
+}
+
+/// Reads a list, and stops at an item too many before it takes up memory.
+fn at_most_max_changes<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Items<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Items<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "at most {MAX_CHANGES} items")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Vec<T>, A::Error> {
+            let mut taken = Vec::new();
+            while let Some(item) = items.next_element()? {
+                if taken.len() == MAX_CHANGES {
+                    return Err(A::Error::invalid_length(MAX_CHANGES + 1, &self));
+                }
+                taken.push(item);
+            }
+            Ok(taken)
+        }
+    }
+
+    deserializer.deserialize_seq(Items(PhantomData))
+}

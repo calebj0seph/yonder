@@ -1,0 +1,94 @@
+use std::fs;
+
+use cap_std::{ambient_authority, fs::Dir};
+use tempfile::TempDir;
+
+use super::*;
+
+/// A directory with the files `one` and `two`, which hold their names.
+fn place() -> (Dir, TempDir) {
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["one", "two"] {
+        fs::write(directory.path().join(name), name).unwrap();
+    }
+    let handle = Dir::open_ambient_dir(directory.path(), ambient_authority()).unwrap();
+    (handle, directory)
+}
+
+#[test]
+fn a_new_name_does_not_replace_a_file() {
+    let (handle, directory) = place();
+    let error = rename_new(&handle, "one", &handle, "two").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    for name in ["one", "two"] {
+        assert_eq!(
+            fs::read(directory.path().join(name)).unwrap(),
+            name.as_bytes()
+        );
+    }
+    rename_new(&handle, "one", &handle, "three").unwrap();
+    assert_eq!(fs::read(directory.path().join("three")).unwrap(), b"one");
+}
+
+#[test]
+fn a_file_is_no_directory() {
+    let (handle, _directory) = place();
+    let error = open_directory(&handle, "one").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+}
+
+#[test]
+fn a_missing_name_has_no_status() {
+    let (handle, _directory) = place();
+    assert_eq!(status(&handle, "three").unwrap(), None);
+}
+
+#[cfg(has_server)]
+mod on_a_server {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use rustix::fs::{CWD, FileType, Mode, mknodat};
+
+    use super::*;
+
+    #[test]
+    fn a_link_is_neither_opened_as_a_directory_nor_as_a_file() {
+        let (handle, directory) = place();
+        fs::create_dir(directory.path().join("directory")).unwrap();
+        symlink("directory", directory.path().join("to-directory")).unwrap();
+        symlink("one", directory.path().join("to-file")).unwrap();
+        let error = open_directory(&handle, "to-directory").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+        let error = open_file(&handle, "to-file").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let found = status(&handle, "to-file").unwrap().unwrap();
+        assert_eq!(found.kind, Kind::Symlink);
+    }
+
+    #[test]
+    fn a_new_name_does_not_replace_a_broken_link() {
+        let (handle, directory) = place();
+        symlink("missing", directory.path().join("link")).unwrap();
+        let error = rename_new(&handle, "one", &handle, "link").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    /// Opening one for reading normally waits until someone writes to it.
+    #[test]
+    fn opening_a_named_pipe_does_not_wait() {
+        let (handle, directory) = place();
+        let pipe = directory.path().join("pipe");
+        mknodat(CWD, &pipe, FileType::Fifo, Mode::RWXU, 0).unwrap();
+        let file = open_file(&handle, "pipe").unwrap();
+        assert_eq!(status_of_open(&file).unwrap().kind, Kind::Special);
+    }
+
+    /// Yonder copies the mode of a file to the file that replaces it, which has another content.
+    #[test]
+    fn a_status_leaves_out_the_bits_that_run_a_program_as_another_user() {
+        let (handle, directory) = place();
+        let permissions = fs::Permissions::from_mode(0o6755);
+        fs::set_permissions(directory.path().join("one"), permissions).unwrap();
+        assert_eq!(status(&handle, "one").unwrap().unwrap().mode, 0o755);
+    }
+}

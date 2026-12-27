@@ -1,7 +1,5 @@
 //! The comparison of a sync's files and directories on the client with those on a server.
 
-use std::collections::HashSet;
-
 use super::{
     index::{Entry, Index},
     path::WirePath,
@@ -16,20 +14,32 @@ mod tests;
 pub struct Differences {
     pub create: Vec<WirePath>,
     /// Includes a file that is now a directory, and a directory that is now a file. What was in such a
-    /// directory is in [`remove`](Self::remove) or [`keep`](Self::keep).
+    /// directory is in one of the lists below.
     pub change: Vec<WirePath>,
     pub remove: Vec<WirePath>,
-    /// Paths that only the server has and that stay there, because Yonder does not sync them any more
-    /// or cannot tell whether the client still has them. The directories that hold them stay too.
+    /// Paths that stay on the server, and that Yonder does not sync any more.
+    pub forget: Vec<WirePath>,
+    /// Paths about which the server must keep what it has, because we do not know what the client has.
+    /// Both sides cannot be equal before we do.
     pub keep: Vec<WirePath>,
 }
 
-/// Compares two indexes. `is_left_alone` says whether the client's index can lack a path for another
-/// reason than that the path is gone.
+/// The reason that the client's index lacks a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Absence {
+    /// It is gone, or something that Yonder cannot sync has taken its place.
+    Gone,
+    /// The user wants Yonder to leave it out.
+    LeftOut,
+    /// It could not be read, so it can be there.
+    Unread,
+}
+
+/// Compares two indexes. `absence` says why the client's index lacks a path of the server's.
 pub fn compare(
     client: &Index,
     server: &Index,
-    is_left_alone: impl Fn(&WirePath, &Entry) -> bool,
+    absence: impl Fn(&WirePath, &Entry) -> Absence,
 ) -> Differences {
     let mut differences = Differences::default();
     for (path, entry) in client {
@@ -39,20 +49,16 @@ pub fn compare(
             Some(_) => {}
         }
     }
-    let mut occupied = HashSet::new();
-    // From the end, what is in a directory comes before the directory.
-    for (path, entry) in server.iter().rev() {
+    for (path, entry) in server {
         if client.contains_key(path) {
             continue;
         }
-        if is_left_alone(path, entry) || occupied.contains(path.as_str()) {
-            occupied.extend(path.with_parents());
-            differences.keep.push(path.clone());
-        } else {
-            differences.remove.push(path.clone());
-        }
+        let list = match absence(path, entry) {
+            Absence::Gone => &mut differences.remove,
+            Absence::LeftOut => &mut differences.forget,
+            Absence::Unread => &mut differences.keep,
+        };
+        list.push(path.clone());
     }
-    differences.keep.reverse();
-    differences.remove.reverse();
     differences
 }

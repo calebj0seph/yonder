@@ -19,7 +19,11 @@ use cap_std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
+    directory::SyncDirectory,
     index::{self, IndexError, ServerIndex},
+    open_sync::OpenSync,
+    staging::{self, Staging},
+    system::{flush_directory, is_disk_full},
     tree,
 };
 use crate::{
@@ -158,6 +162,8 @@ impl Records {
                 && self.root.read_dir(name)?.next().is_none())
         {
             if record.is_some() {
+                staging::remove(&self.private, &key.id)?;
+                index::remove(&self.private, &key.id)?;
                 self.remove(name)?;
             }
             return Ok(Err(CreationRefusal::DirectoryExists));
@@ -170,6 +176,8 @@ impl Records {
         }
         flush_directory(&self.root)?;
         index::create(&self.private, &key.id)?;
+        // A comparison on a full disk could not create it.
+        Staging::open(&self.private, &key.id)?;
         self.write(key, RecordState::Created)?;
         Ok(Ok(()))
     }
@@ -181,7 +189,14 @@ impl Records {
             Some(record) if record.id == key.id => {}
             _ => return Ok(false),
         }
-        self.write(key, RecordState::Deleting)?;
+        let recorded = self.write(key, RecordState::Deleting);
+        staging::remove(&self.private, &key.id)?;
+        match recorded {
+            // A user can delete a sync to get space, so this must work without any. A sync that has
+            // lost its index is as unusable as one with the state, and the client has to delete it.
+            Err(error) if is_disk_full(&error) => index::remove(&self.private, &key.id)?,
+            recorded => recorded?,
+        }
         let had_directory = tree::remove(&self.root, key.name.as_ref())?;
         // Without its record, a directory that came back after a power cut would look like someone
         // else's.
@@ -191,13 +206,30 @@ impl Records {
         Ok(had_directory)
     }
 
-    pub fn index(&self, key: &SyncKey) -> Result<ServerIndex, IndexError> {
+    /// Opens the index of a sync, and empties its staging directory.
+    pub fn open_sync(&self, key: &SyncKey) -> Result<OpenSync, IndexError> {
         match self.read(&key.name)? {
             Some(record) if record.id == key.id && record.state == RecordState::Created => {
-                ServerIndex::open(&self.private, &key.id)
+                Ok(OpenSync {
+                    key: key.clone(),
+                    // This frees space that the index can need.
+                    staging: Staging::open(&self.private, &key.id)?,
+                    index: ServerIndex::open(&self.private, &key.id)?,
+                    incoming: None,
+                })
             }
             _ => Err(io::Error::other("the server does not have the sync").into()),
         }
+    }
+
+    /// Whether an open sync still has the ID and the index file with which it was opened.
+    pub fn is_current(&self, sync: &OpenSync, key: &SyncKey) -> bool {
+        sync.key == *key && sync.index.is_in_place(&self.private)
+    }
+
+    /// Opens the directory of a sync that the server has.
+    pub fn directory(&self, key: &SyncKey) -> io::Result<SyncDirectory> {
+        SyncDirectory::open(&self.root, &key.name)
     }
 
     /// Makes the data root belong to the client, unless it does already.
@@ -264,18 +296,16 @@ fn read<T: for<'a> Deserialize<'a>>(
 /// Replaces a file in one step, and returns when the change would survive a power cut.
 fn write(directory: &Dir, file: &str, value: &impl Serialize) -> io::Result<()> {
     let new = format!("{file}.new");
-    let mut content = directory.create(&new)?;
-    content.write_all(&serde_json::to_vec(value)?)?;
-    content.sync_all()?;
-    drop(content);
+    let write = || {
+        let mut content = directory.create(&new)?;
+        content.write_all(&serde_json::to_vec(value)?)?;
+        content.sync_all()
+    };
+    if let Err(error) = write() {
+        // Without this, a full disk would leave the file there for good.
+        let _ = directory.remove_file(&new);
+        return Err(error);
+    }
     directory.rename(&new, directory, file)?;
     flush_directory(directory)
-}
-
-/// Writes the names in a directory to the disk. Windows, where only tests use this, cannot do it.
-pub(super) fn flush_directory(directory: &Dir) -> io::Result<()> {
-    if cfg!(unix) {
-        directory.open(".")?.sync_all()?;
-    }
-    Ok(())
 }

@@ -12,9 +12,9 @@ use crate::{
     protocol::{
         frame::Frame,
         hello::{HelloError, Refusal, ServerDetails, greet_client, refuse_client},
-        message::{Failure, Reply, Request, SyncKey},
+        message::{Failure, Reply, Request},
     },
-    sync::{id::Id, index::Digest},
+    sync::id::Id,
     transport::{
         CONNECT_TIME_LIMIT,
         link::{Link, LinkError, link},
@@ -22,21 +22,32 @@ use crate::{
 };
 #[cfg(has_server)]
 use crate::{sandbox, transport::remote::DataRoot};
-use index::IndexError;
 use lock::{LockError, RootLock};
 use records::Records;
+use worker::Workers;
 
+mod apply;
+mod check;
+mod directory;
 pub(crate) mod index;
 mod lock;
+mod open_sync;
 mod records;
 #[cfg(has_server)]
 mod root;
+mod staging;
+mod system;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod worker;
 
-/// The number of requests that are in progress at once.
+/// The number of requests about no particular sync that are in progress at once.
 const MAX_RUNNING: usize = 16;
+
+/// The number of syncs that can have requests in progress at once. It limits the memory that a client
+/// can fill when it does not take its replies.
+const MAX_WORKERS: usize = 1000;
 
 /// The reason that `yonder serve` stopped before the client closed the connection.
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +66,8 @@ pub enum ServeError {
     OtherClient,
     #[error("the data root was deleted or replaced")]
     RootReplaced,
+    #[error("the client sent too much without waiting for an answer")]
+    TooMuchUnanswered,
     #[error("could not use `.yonder` in the data root: {0}")]
     Records(#[from] io::Error),
 }
@@ -135,17 +148,23 @@ where
     answered
 }
 
-/// Answers a client's requests, several at once, because one that deletes many files takes long.
-///
-/// The client does not send a request about a sync while another one about it is in progress.
+/// Answers a client's requests. Those about different syncs run at the same time, because one can take
+/// long.
 async fn answer(mut link: Link<Reply, Request>, root: &Path) -> Result<(), ServeError> {
-    let mut opened = None;
+    let mut opened: Option<(Arc<OpenRoot>, Workers)> = None;
     let mut running = JoinSet::new();
     loop {
+        let worker_count = opened.as_ref().map_or(0, |(_, workers)| workers.count());
+        let can_start = running.len() < MAX_RUNNING && worker_count < MAX_WORKERS;
+        let ended = async { opened.as_mut()?.1.ended().await };
         let frame = tokio::select! {
-            frame = link.incoming.recv(), if running.len() < MAX_RUNNING => frame,
+            frame = link.incoming.recv(), if can_start => frame,
             Some(finished) = running.join_next() => {
-                finished.expect("a request does not panic");
+                finished.expect("a request does not panic")?;
+                continue;
+            }
+            Some(ended) = ended => {
+                ended?;
                 continue;
             }
         };
@@ -166,10 +185,12 @@ async fn answer(mut link: Link<Reply, Request>, root: &Path) -> Result<(), Serve
                 })
                 .await;
         };
-        match (message, &opened) {
+        match (message, &mut opened) {
             (Request::OpenRoot { client }, None) => match open_root(root, client).await {
                 Ok(root) => {
-                    opened = Some(Arc::new(root));
+                    let root = Arc::new(root);
+                    let workers = Workers::new(Arc::clone(&root), link.outgoing.clone());
+                    opened = Some((root, workers));
                     reply(Reply::RootOpened).await;
                 }
                 Err(error) => {
@@ -184,28 +205,32 @@ async fn answer(mut link: Link<Reply, Request>, root: &Path) -> Result<(), Serve
                     return Err(error);
                 }
             },
-            (request, Some(root)) => {
-                let current = Arc::clone(root);
-                let is_in_place = spawn_blocking(move || current.records.is_in_place()).await;
-                if !is_in_place.expect("the check does not panic") {
-                    reply(Reply::RootReplaced).await;
-                    return Err(ServeError::RootReplaced);
-                }
-                let root = Arc::clone(root);
-                let outgoing = link.outgoing.clone();
-                // Waits for a client that reads slowly, so that only a few parts are in memory.
-                let send = move |message| {
-                    let frame = Frame {
+            (request, Some((root, workers))) => match request.key() {
+                Some(key) => {
+                    let name = key.name.clone();
+                    let request = Frame {
                         request_id,
-                        message,
+                        message: request,
                     };
-                    outgoing.blocking_send(frame).is_ok()
-                };
-                running.spawn(async move {
-                    let answered = spawn_blocking(move || root.answer(&request, &send)).await;
-                    reply(answered.expect("a request does not panic")).await;
-                });
-            }
+                    if let Err(error) = workers.send(&name, request) {
+                        reply(Reply::Failed(Failure(error.to_string()))).await;
+                        return Err(error);
+                    }
+                }
+                None => {
+                    let root = Arc::clone(root);
+                    running.spawn(async move {
+                        let answered = spawn_blocking(move || root.answer(&request)).await;
+                        let answer = answered.expect("a request does not panic");
+                        let is_replaced = answer == Reply::RootReplaced;
+                        reply(answer).await;
+                        if is_replaced {
+                            return Err(ServeError::RootReplaced);
+                        }
+                        Ok(())
+                    });
+                }
+            },
             (_, None) => {
                 let message = "the client has not opened the data root";
                 reply(Reply::Failed(Failure(message.to_owned()))).await;
@@ -228,49 +253,18 @@ async fn open_root(root: &Path, client: Id) -> Result<OpenRoot, ServeError> {
 }
 
 impl OpenRoot {
-    /// Returns the last reply to a request. Earlier ones go through `send`, which returns false when
-    /// the client has gone.
-    fn answer(&self, request: &Request, send: &dyn Fn(Reply) -> bool) -> Reply {
-        let failed = |action: String, error: io::Error| {
-            Reply::Failed(Failure(format!("could not {action}: {error}")))
-        };
+    /// Answers a request that is about no particular sync.
+    fn answer(&self, request: &Request) -> Reply {
+        if !self.records.is_in_place() {
+            return Reply::RootReplaced;
+        }
         match request {
-            Request::OpenRoot { .. } => Reply::RootOpened,
             Request::ListSyncs => match self.records.list() {
                 Ok(syncs) => Reply::Syncs(syncs),
-                Err(error) => failed("list the syncs".to_owned(), error),
+                Err(error) => Reply::Failed(Failure(format!("could not list the syncs: {error}"))),
             },
-            Request::CreateSync(key) => match self.records.create(&self.client, key) {
-                Ok(Ok(())) => Reply::SyncCreated,
-                Ok(Err(refusal)) => Reply::CreationRefused(refusal),
-                Err(error) => failed(format!("create `{}`", key.name), error),
-            },
-            Request::DeleteSync(key) => match self.records.delete(key) {
-                Ok(had_directory) => Reply::SyncDeleted { had_directory },
-                Err(error) => failed(format!("delete `{}`", key.name), error),
-            },
-            Request::CompareIndex { key, digest } => match self.compare(key, digest, send) {
-                Ok(reply) => reply,
-                Err(IndexError::Lost(reason)) => Reply::IndexLost(Failure(reason)),
-                Err(IndexError::Io(error)) => {
-                    failed(format!("compare the files of `{}`", key.name), error)
-                }
-            },
+            // The client has done this already.
+            _ => Reply::RootOpened,
         }
-    }
-
-    /// Sends every part of an index that differs from the client's, and returns the last reply.
-    fn compare(
-        &self,
-        key: &SyncKey,
-        digest: &Digest,
-        send: &dyn Fn(Reply) -> bool,
-    ) -> Result<Reply, IndexError> {
-        let index = self.records.index(key)?;
-        if index.digest()? == *digest {
-            return Ok(Reply::IndexEqual);
-        }
-        index.send_parts(|part| send(Reply::IndexPart(part)))?;
-        Ok(Reply::IndexEnd)
     }
 }

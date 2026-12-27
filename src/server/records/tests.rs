@@ -42,7 +42,7 @@ impl Root {
 
     /// Whether the sync has an index that can be used.
     fn has_index(&self, key: &SyncKey) -> bool {
-        self.records.index(key).is_ok()
+        self.records.open_sync(key).is_ok()
     }
 
     fn path(&self, path: &str) -> std::path::PathBuf {
@@ -180,11 +180,14 @@ mod interrupted_creation {
     #[test]
     fn refuses_a_directory_that_someone_else_has_filled() {
         let (root, key) = (Root::new(), key("my-project"));
+        root.create(&key).unwrap();
         root.interrupt(&key, RecordState::Creating);
-        fs::create_dir(root.path("my-project")).unwrap();
         fs::write(root.path("my-project/file"), "").unwrap();
         assert_eq!(root.create(&key), Err(CreationRefusal::DirectoryExists));
         assert_eq!(root.state(&key), None);
+        for left in [".yonder/indexes", ".yonder/staging"] {
+            assert_eq!(fs::read_dir(root.path(left)).unwrap().count(), 0);
+        }
         assert!(root.path("my-project/file").exists());
     }
 
@@ -205,7 +208,7 @@ mod index {
     fn belongs_to_one_sync_only() {
         let (root, first) = (Root::new(), key("my-project"));
         root.create(&first).unwrap();
-        let other = root.records.index(&key("my-project"));
+        let other = root.records.open_sync(&key("my-project"));
         // The other sync has not lost an index, because it does not exist.
         assert!(matches!(other, Err(IndexError::Io(_))));
     }

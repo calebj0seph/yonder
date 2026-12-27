@@ -48,7 +48,7 @@ impl Client {
     }
 
     /// Runs a script on the server as `tester`, outside Yonder.
-    fn on_server(&self, script: &str) -> String {
+    pub fn on_server(&self, script: &str) -> String {
         let ssh = self.ssh(script);
         let output = Command::new(ssh.program).args(ssh.arguments).output();
         let output = output.unwrap();
@@ -120,8 +120,14 @@ fn report_the_files_that_differ_until_the_index_is_lost() {
     // Both sides have no files now, so the server answers without its index.
     assert_eq!(differences["create"], serde_json::json!([]), "{document:#}");
 
-    let index = format!("~/compared-{OS}/.yonder/indexes/*.redb");
-    for damage in [format!("truncate -s 5000 {index}"), format!("rm {index}")] {
+    // The server reads the whole index only when it opens it.
+    client.run(&["daemon", "stop"]);
+    let private = format!("~/compared-{OS}/.yonder");
+    let index = format!("{private}/indexes/*.redb");
+    for damage in [
+        format!("flock {private}/lock truncate -s 5000 {index}"),
+        format!("rm {index}"),
+    ] {
         client.on_server(&damage);
         let (document, differences) = status();
         let state = &document["syncs"][0]["servers"][0]["state"];

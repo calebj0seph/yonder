@@ -3,13 +3,16 @@
 //! Nothing else tells those files from others in the same directory. We therefore never replace an
 //! index that is missing or damaged by an empty one.
 
-use std::io;
+use std::{fmt::Display, io};
 
 use cap_std::fs::{Dir, OpenOptions};
 use redb::{
-    Builder, ReadOnlyTable, ReadableDatabase, ReadableTable, TableDefinition, backends::FileBackend,
+    Builder, Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction,
+    backends::FileBackend,
 };
+use serde::{Deserialize, Serialize};
 
+use super::system::{self, flush_directory, status_of_open};
 use crate::sync::{
     id::Id,
     index::{Digest, Digester, Entry},
@@ -22,22 +25,50 @@ pub mod tests;
 /// The directory in `.yonder` with a file for each sync.
 const DIRECTORY: &str = "indexes";
 
-/// Each path with its [`Entry`], encoded with `postcard`. The table has another name than that in a
+/// Each path with its [`Record`], encoded with `postcard`. The table has another name than that in a
 /// client's cache, so that neither file can be taken for the other.
 const ENTRIES: TableDefinition<&str, &[u8]> = TableDefinition::new("entries");
 
-/// The memory that reading an index can take, however large the index is.
+/// The memory that an open index can take, however large the index is.
 const CACHE_SIZE: usize = 16 * 1024 * 1024;
 
 /// The size after which a part is complete. It leaves room for one more path within
 /// [`MAX_FRAME_LENGTH`](crate::protocol::frame::MAX_FRAME_LENGTH).
-const PART_SIZE: usize = 256 * 1024;
+pub const PART_SIZE: usize = 256 * 1024;
 
-/// An index that is open for reading.
+/// What the server knows about a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub entry: Entry,
+    /// How a file or a link looked when we last read it and found what the entry says. `None` for a
+    /// directory, and when a change since then may not show.
+    pub seen: Option<Seen>,
+}
+
+impl Record {
+    /// Returns the record of something that nobody has read since Yonder wrote it.
+    pub fn unread(entry: Entry) -> Self {
+        Self { entry, seen: None }
+    }
+}
+
+/// What changes when another program changes a file. A client never gets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub size: u64,
+    /// The modification time in nanoseconds since 1970.
+    pub modified: i128,
+    pub inode: u64,
+}
+
+/// An index that is open. Nobody else can open the file at the same time.
+///
+/// After an error, `redb` refuses every other operation. Drop the index then, and open it again.
 pub struct ServerIndex {
     /// The place of the file in `.yonder`.
     place: String,
-    files: ReadOnlyTable<&'static str, &'static [u8]>,
+    inode: u64,
+    database: Database,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -56,20 +87,26 @@ pub fn create(private: &Dir, id: &Id) -> io::Result<()> {
     let file = private.open_with(path(id), &options)?.into_std();
     let write = || -> Result<(), redb::Error> {
         let database = Builder::new().create_with_backend(FileBackend::new(file))?;
-        let transaction = database.begin_write()?;
+        let transaction = begin_write(&database)?;
         transaction.open_table(ENTRIES)?;
         transaction.commit()?;
         Ok(database.close()?)
     };
-    write().map_err(io::Error::other)?;
-    super::records::flush_directory(&private.open_dir(DIRECTORY)?)
+    write().map_err(|error| match unusable(&path(id), error) {
+        IndexError::Io(error) => error,
+        IndexError::Lost(reason) => io::Error::other(reason),
+    })?;
+    flush_directory(&private.open_dir(DIRECTORY)?)
 }
 
-/// Deletes the index of a sync that has no files any more.
+/// Deletes the index of a sync that is being deleted.
 pub fn remove(private: &Dir, id: &Id) -> io::Result<()> {
     match private.remove_file(path(id)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        removed => removed,
+        removed => {
+            removed?;
+            flush_directory(&private.open_dir(DIRECTORY)?)
+        }
     }
 }
 
@@ -77,10 +114,23 @@ fn path(id: &Id) -> String {
     format!("{DIRECTORY}/{}.redb", id.as_str())
 }
 
+/// Starts a change that `redb` writes to the disk before it marks it as valid.
+///
+/// By default `redb` does both at once. When it finds a damaged state later, it then takes that for a
+/// change that a crash interrupted, and goes back to the state before it without saying so. We would
+/// lose the records of files that Yonder wrote. This way it reports the damage.
+fn begin_write(database: &Database) -> Result<WriteTransaction, redb::Error> {
+    let mut transaction = database.begin_write()?;
+    transaction.set_two_phase_commit(true);
+    Ok(transaction)
+}
+
 impl ServerIndex {
     pub fn open(private: &Dir, id: &Id) -> Result<Self, IndexError> {
         let place = path(id);
-        let file = match private.open(&place) {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let file = match private.open_with(&place, &options) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let message = format!("the file `.yonder/{place}` in the data root is missing");
                 return Err(IndexError::Lost(message));
@@ -90,25 +140,95 @@ impl ServerIndex {
                 io::Error::new(error.kind(), message)
             })?,
         };
+        let file = file.into_std();
+        let inode = status_of_open(&file)?.inode;
         let open = || -> Result<_, redb::Error> {
             let database = Builder::new()
                 .set_cache_size(CACHE_SIZE)
                 // Without the check, a damaged file can cause a panic.
                 .set_check_integrity_on_open(true)
-                .open_read_only_with_backend(FileBackend::new(file.into_std()))?;
-            Ok(database.begin_read()?.open_table(ENTRIES)?)
+                .create_with_backend(FileBackend::new(file))?;
+            // `redb` makes a new database out of an empty file, which does not have the table.
+            database.begin_read()?.open_table(ENTRIES)?;
+            Ok(database)
         };
         match open() {
-            Ok(files) => Ok(Self { place, files }),
+            Ok(database) => Ok(Self {
+                place,
+                inode,
+                database,
+            }),
             Err(error) => Err(unusable(&place, error)),
         }
     }
 
+    /// Whether the path still leads to the file that we opened. Records in a file that someone has
+    /// deleted would be gone with the connection.
+    pub fn is_in_place(&self, private: &Dir) -> bool {
+        let (directory, name) = self.place.split_once('/').expect("it is in a directory");
+        let directory = private.open_dir(directory);
+        let found = directory.and_then(|directory| system::status(&directory, name));
+        found.is_ok_and(|found| found.is_some_and(|found| found.inode == self.inode))
+    }
+
+    /// Makes several changes in one step, and returns when they would survive a power cut. When
+    /// `change` fails, nothing changes.
+    pub fn change<T>(
+        &self,
+        change: impl FnOnce(&mut Entries<'_>) -> Result<T, IndexError>,
+    ) -> Result<T, IndexError> {
+        let unusable = |error| unusable(&self.place, error);
+        let transaction = begin_write(&self.database).map_err(unusable)?;
+        let changed = {
+            let table = transaction.open_table(ENTRIES);
+            let mut entries = Entries {
+                place: &self.place,
+                table: table.map_err(|error| unusable(error.into()))?,
+            };
+            change(&mut entries)?
+        };
+        transaction
+            .commit()
+            .map_err(|error| unusable(error.into()))?;
+        Ok(changed)
+    }
+
+    /// Sets the records of several paths, which come in their order. A path with `None` loses its record
+    /// and those of everything below it.
+    pub fn set_all(&self, records: &[(WirePath, Option<Record>)]) -> Result<(), IndexError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.change(|entries| {
+            // From the end, what is in a directory comes before the directory.
+            for (path, record) in records.iter().rev() {
+                entries.set(path, record.as_ref())?;
+                if record.is_none() {
+                    entries.remove_all_in(path)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn get(&self, path: &WirePath) -> Result<Option<Record>, IndexError> {
+        let read = || -> Result<_, redb::Error> {
+            let table = self.database.begin_read()?.open_table(ENTRIES)?;
+            Ok(table
+                .get(path.as_str())?
+                .map(|record| record.value().to_vec()))
+        };
+        let record = read().map_err(|error| unusable(&self.place, error))?;
+        record
+            .map(|record| decode(&self.place, &record))
+            .transpose()
+    }
+
     pub fn digest(&self) -> Result<Digest, IndexError> {
         let mut digester = Digester::default();
-        self.for_each(|path, entry| {
-            digester.add(&path, &entry);
-            true
+        self.for_each(|path, record| {
+            digester.add(&path, &record.entry);
+            Ok(true)
         })?;
         Ok(digester.finish())
     }
@@ -120,14 +240,14 @@ impl ServerIndex {
     ) -> Result<(), IndexError> {
         let mut part = Vec::new();
         let mut size = 0;
-        self.for_each(|path, entry| {
+        self.for_each(|path, record| {
             size += path.as_str().len() + size_of::<Entry>();
-            part.push((path, entry));
+            part.push((path, record.entry));
             if size < PART_SIZE {
-                return true;
+                return Ok(true);
             }
             size = 0;
-            send(std::mem::take(&mut part))
+            Ok(send(std::mem::take(&mut part)))
         })?;
         if !part.is_empty() {
             send(part);
@@ -135,16 +255,20 @@ impl ServerIndex {
         Ok(())
     }
 
-    /// Visits the entries in the order of their paths, until `visit` returns false.
-    fn for_each(&self, mut visit: impl FnMut(WirePath, Entry) -> bool) -> Result<(), IndexError> {
-        let unusable = |error: redb::StorageError| unusable(&self.place, error.into());
-        for file in self.files.iter().map_err(unusable)? {
-            let (path, entry) = file.map_err(unusable)?;
+    /// Visits the paths in their order, until `visit` returns false.
+    pub fn for_each(
+        &self,
+        mut visit: impl FnMut(WirePath, Record) -> Result<bool, IndexError>,
+    ) -> Result<(), IndexError> {
+        let unusable = |error| unusable(&self.place, error);
+        let read =
+            || -> Result<_, redb::Error> { Ok(self.database.begin_read()?.open_table(ENTRIES)?) };
+        let table = read().map_err(unusable)?;
+        for item in table.iter().map_err(|error| unusable(error.into()))? {
+            let (path, record) = item.map_err(|error| unusable(error.into()))?;
             let path = WirePath::try_from(path.value().to_owned())
                 .map_err(|error| damaged(&self.place, &error))?;
-            let entry = postcard::from_bytes(entry.value())
-                .map_err(|error| damaged(&self.place, &error))?;
-            if !visit(path, entry) {
+            if !visit(path, decode(&self.place, record.value())?)? {
                 break;
             }
         }
@@ -152,7 +276,66 @@ impl ServerIndex {
     }
 }
 
-/// Tells an index that is lost from one that cannot be read now, for example because the disk fails.
+/// The records of an index during a change.
+pub struct Entries<'a> {
+    place: &'a str,
+    table: Table<'a, &'static str, &'static [u8]>,
+}
+
+impl Entries<'_> {
+    pub fn get(&self, path: &WirePath) -> Result<Option<Record>, IndexError> {
+        let record = self.table.get(path.as_str());
+        let record = record.map_err(|error| unusable(self.place, error.into()))?;
+        record
+            .map(|record| decode(self.place, record.value()))
+            .transpose()
+    }
+
+    /// Whether a directory holds a path that has a record.
+    pub fn has_any_in(&self, directory: &WirePath) -> Result<bool, IndexError> {
+        let [start, end] = inside(directory);
+        let mut range = self
+            .table
+            .range(start.as_str()..end.as_str())
+            .map_err(|error| unusable(self.place, error.into()))?;
+        let first = range.next().transpose();
+        Ok(first
+            .map_err(|error| unusable(self.place, error.into()))?
+            .is_some())
+    }
+
+    fn remove_all_in(&mut self, directory: &WirePath) -> Result<(), IndexError> {
+        let [start, end] = inside(directory);
+        self.table
+            .retain_in(start.as_str()..end.as_str(), |_, _| false)
+            .map_err(|error| unusable(self.place, error.into()))
+    }
+
+    pub fn set(&mut self, path: &WirePath, record: Option<&Record>) -> Result<(), IndexError> {
+        let changed = match record {
+            Some(record) => {
+                let record = postcard::to_stdvec(record).expect("the value has a fixed shape");
+                self.table
+                    .insert(path.as_str(), record.as_slice())
+                    .map(drop)
+            }
+            None => self.table.remove(path.as_str()).map(drop),
+        };
+        changed.map_err(|error| unusable(self.place, error.into()))
+    }
+}
+
+/// Returns the start and the end of the range that has every path in a directory.
+fn inside(directory: &WirePath) -> [String; 2] {
+    // `0` is the character after `/`.
+    ["/", "0"].map(|next| format!("{}{next}", directory.as_str()))
+}
+
+fn decode(place: &str, record: &[u8]) -> Result<Record, IndexError> {
+    postcard::from_bytes(record).map_err(|error| damaged(place, &error))
+}
+
+/// Tells an index that is lost from one that cannot be used now, for example because the disk is full.
 fn unusable(place: &str, error: redb::Error) -> IndexError {
     match error {
         redb::Error::Io(error)
@@ -161,14 +344,17 @@ fn unusable(place: &str, error: redb::Error) -> IndexError {
                 io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
             ) =>
         {
-            let message = format!("could not read `.yonder/{place}`: {error}");
+            let message = format!("could not use `.yonder/{place}`: {error}");
             IndexError::Io(io::Error::new(error.kind(), message))
         }
+        redb::Error::PreviousIo | redb::Error::DatabaseAlreadyOpen => IndexError::Io(
+            io::Error::other(format!("could not use `.yonder/{place}`: {error}")),
+        ),
         error => damaged(place, &error),
     }
 }
 
-fn damaged(place: &str, error: &dyn std::error::Error) -> IndexError {
+fn damaged(place: &str, error: &dyn Display) -> IndexError {
     IndexError::Lost(format!(
         "the file `.yonder/{place}` in the data root is damaged ({error})"
     ))
