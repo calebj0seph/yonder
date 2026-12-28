@@ -23,7 +23,10 @@ use crate::{
         message::{Failure, Reply, Request},
     },
     sync::chunks::tests::noise,
-    transport::{error::ConnectError, link::link},
+    transport::{
+        error::ConnectError,
+        link::{QUEUE_LENGTH, link},
+    },
 };
 
 /// Ends a test that waits for something that never comes.
@@ -154,7 +157,11 @@ where
 {
     let (reader, writer) = split(stream);
     let reader = Box::pin(TimeoutReader::new(reader));
-    let (link, carry) = link(FramedRead::new(reader, FrameCodec::new()), writer);
+    let (link, carry) = link(
+        FramedRead::new(reader, FrameCodec::new()),
+        writer,
+        QUEUE_LENGTH,
+    );
     (link, tokio::spawn(carry))
 }
 

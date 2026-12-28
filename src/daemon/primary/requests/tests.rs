@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     protocol::{
         content::Compressed,
-        message::{Failure, MAX_ALL_UNANSWERED, MAX_UNANSWERED, SyncKey},
+        message::{Failure, FileCheck, MAX_ALL_UNANSWERED, MAX_UNANSWERED, SyncKey},
     },
     server::index::tests::many_files,
     sync::{id::Id, index::Digest},
@@ -27,22 +27,32 @@ impl Line {
     fn with_capacity(capacity: usize) -> Self {
         let (outgoing, sent) = mpsc::channel(capacity);
         Self {
-            requests: Arc::new(Requests::new("/srv/yonder".to_owned())),
+            requests: Arc::new(Requests::new(
+                "devbox".to_owned(),
+                "/srv/yonder".to_owned(),
+                Budget::default(),
+            )),
             outgoing,
             sent,
         }
     }
 
     async fn send(&self, request: Request) -> Result<Pending, CliError> {
-        self.requests.send(&self.outgoing, request).await
+        let sent = self.requests.send(&self.outgoing, request);
+        sent.await
     }
 
     fn reply(&self, request: &Pending, message: Reply) {
         let request_id = request.id;
-        self.requests.receive(Frame {
+        self.receive(Frame {
             request_id,
             message,
         });
+    }
+
+    fn receive(&self, reply: Frame<Reply>) {
+        // The error is also that of every request.
+        let _ = self.requests.receive(reply);
     }
 }
 
@@ -57,8 +67,13 @@ fn compare(name: &str) -> Request {
     Request::CompareIndex {
         key: key(name),
         digest: Digest::of(&Default::default()),
-        check: crate::protocol::message::FileCheck::None,
+        check: FileCheck::Changed,
     }
+}
+
+/// Returns paths that take up about 1 MiB.
+fn paths() -> Vec<WirePath> {
+    many_files(1000).into_keys().collect()
 }
 
 /// Returns a part of a file that takes up at least 200 KiB of a limit.
@@ -94,8 +109,10 @@ mod answer {
         line.reply(&request, Reply::IndexEnd);
         let (last, answer) = request.answer().await.unwrap();
         assert_eq!(last, Reply::IndexEnd);
-        assert_eq!(answer.drifted, [path]);
-        assert_eq!(answer.index, files);
+        let drifted = answer.drifted.into_iter().flat_map(|(paths, _)| paths);
+        assert!(drifted.eq([path]));
+        let index = answer.index.into_iter().flat_map(|(entries, _)| entries);
+        assert!(index.eq(files));
     }
 
     /// A server could otherwise fill the memory of this machine.
@@ -107,12 +124,12 @@ mod answer {
         for _ in 0..200 {
             line.reply(&request, Reply::IndexPart(part.clone()));
         }
-        assert_eq!(code(request.answer().await), "server-index-too-large");
+        assert_eq!(code(request.answer().await), "server-answer-too-large");
         let State::Open(open) = &*line.requests.lock() else {
             panic!("the connection has ended");
         };
         let waiting = open.waiting.first_key_value().unwrap().1;
-        assert!(waiting.answer.index.is_empty(), "the parts are still there");
+        assert!(waiting.asker.is_none(), "the parts are still there");
     }
 
     /// A server could otherwise send them for ever.
@@ -130,11 +147,47 @@ mod answer {
         }
     }
 
+    /// The part would take up memory, although nobody asked for it.
+    #[tokio::test]
+    async fn with_a_part_of_another_answer_ends_the_connection() {
+        let without_check = Request::CompareIndex {
+            key: key("a"),
+            digest: Digest::of(&Default::default()),
+            check: FileCheck::None,
+        };
+        let recipe = Request::AddToRecipe {
+            key: key("a"),
+            chunks: Vec::new(),
+        };
+        let mut chunks = ChunkSet::default();
+        chunks.insert(0);
+        let drifted = Reply::Drifted(paths());
+        let index = Reply::IndexPart(many_files(1).into_iter().collect());
+        let missing = Reply::Missing(chunks);
+        for (request, parts) in [
+            (without_check, vec![drifted.clone()]),
+            (compare("a"), vec![missing.clone()]),
+            (recipe.clone(), vec![index.clone()]),
+            (recipe, vec![missing.clone(), missing]),
+            (part("a"), vec![drifted]),
+            (Request::DeleteSync(key("a")), vec![index]),
+        ] {
+            let line = Line::new();
+            let mut pending = line.send(request.clone()).await.unwrap();
+            for part in parts {
+                assert!(line.requests.is_open(), "{request:?}");
+                line.reply(&pending, part);
+            }
+            assert!(!line.requests.is_open(), "{request:?}");
+            assert_eq!(code(pending.answer().await), "server-failed");
+        }
+    }
+
     #[tokio::test]
     async fn to_nothing_is_ignored() {
         let line = Line::new();
         let mut request = line.send(compare("a")).await.unwrap();
-        line.requests.receive(Frame {
+        line.receive(Frame {
             request_id: request.id + 1,
             message: Reply::IndexEqual,
         });
@@ -146,7 +199,7 @@ mod answer {
     async fn says_why_the_connection_ended() {
         let line = Line::new();
         let mut request = line.send(compare("a")).await.unwrap();
-        line.requests.end("the reason".to_owned());
+        line.requests.end("the reason");
         for error in [
             request.answer().await.err().unwrap(),
             line.send(compare("a")).await.err().unwrap(),
@@ -163,6 +216,115 @@ mod answer {
         line.reply(&request, Reply::RootReplaced);
         assert_eq!(code(request.answer().await), ROOT_REPLACED);
         assert!(!line.requests.is_open());
+    }
+}
+
+mod memory {
+    use super::*;
+
+    /// All answers together take up more than the budget in tests, which is 48 MiB. Each one takes up 4 MiB.
+    const REQUEST_COUNT: usize = 16;
+    const PARTS_EACH: usize = 4;
+
+    #[tokio::test]
+    async fn of_unfinished_answers_is_limited() {
+        let line = Line::new();
+        let mut requests = Vec::new();
+        for _ in 0..REQUEST_COUNT {
+            requests.push(line.send(compare("a")).await.unwrap());
+        }
+        for request in &requests {
+            for _ in 0..PARTS_EACH {
+                line.reply(request, Reply::Drifted(paths()));
+            }
+        }
+        let error = requests.last_mut().unwrap().answer().await.unwrap_err();
+        assert_eq!(error.code, "server-answer-too-large");
+        assert!(error.message.contains("devbox"), "{error:?}");
+        assert!(error.hint.unwrap().contains("yonder sync stop"));
+    }
+
+    #[tokio::test]
+    async fn of_answers_that_nobody_takes_is_limited() {
+        let line = Line::new();
+        let mut requests = Vec::new();
+        for _ in 0..REQUEST_COUNT * PARTS_EACH {
+            let request = line.send(part("a")).await.unwrap();
+            let last = Reply::Changed {
+                failed: Vec::new(),
+                overwritten: paths(),
+            };
+            line.reply(&request, last);
+            requests.push(request);
+        }
+        let last = requests.last_mut().unwrap();
+        assert_eq!(code(last.answer().await), "server-answer-too-large");
+    }
+
+    #[tokio::test]
+    async fn that_an_answer_lacks_leaves_the_other_requests_alone() {
+        let line = Line::new();
+        let mut small = line.send(compare("small")).await.unwrap();
+        let mut large = line.send(compare("large")).await.unwrap();
+        line.reply(&small, Reply::Drifted(paths()));
+        for _ in 0..REQUEST_COUNT * PARTS_EACH {
+            line.reply(&large, Reply::Drifted(paths()));
+        }
+        assert_eq!(code(large.answer().await), "server-answer-too-large");
+
+        // The room of the refused answer is free, although the server has not finished it.
+        for _ in 0..REQUEST_COUNT {
+            line.reply(&small, Reply::Drifted(paths()));
+        }
+        line.reply(&small, Reply::IndexEqual);
+        let (_, answer) = small.answer().await.unwrap();
+        assert_eq!(answer.drifted.len(), 1 + REQUEST_COUNT);
+    }
+
+    #[tokio::test]
+    async fn is_free_again_when_an_answer_is_taken() {
+        let line = Line::new();
+        for _ in 0..REQUEST_COUNT * PARTS_EACH {
+            let mut request = line.send(compare("a")).await.unwrap();
+            line.reply(&request, Reply::Drifted(paths()));
+            line.reply(&request, Reply::IndexEqual);
+            request.answer().await.unwrap();
+        }
+    }
+
+    /// The server can stop in the middle of an answer, and keep the connection open.
+    #[tokio::test]
+    async fn is_free_again_when_nobody_waits_for_the_rest() {
+        let line = Line::new();
+        let request = line.send(compare("a")).await.unwrap();
+        line.reply(&request, Reply::Drifted(paths()));
+        assert!(line.requests.budget.used() > 0);
+        drop(request);
+        assert_eq!(line.requests.budget.used(), 0);
+    }
+
+    /// A flush that is cancelled leaves its requests behind.
+    #[tokio::test]
+    async fn is_not_used_for_an_answer_that_nobody_waits_for() {
+        // Two such answers do not fit into the budget together.
+        const PART_COUNT: usize = 32;
+
+        let line = Line::new();
+        let abandoned = line.send(compare("a")).await.unwrap();
+        let request_id = abandoned.id;
+        drop(abandoned);
+        for _ in 0..PART_COUNT {
+            line.receive(Frame {
+                request_id,
+                message: Reply::Drifted(paths()),
+            });
+        }
+        let mut other = line.send(compare("a")).await.unwrap();
+        for _ in 0..PART_COUNT {
+            line.reply(&other, Reply::Drifted(paths()));
+        }
+        line.reply(&other, Reply::IndexEqual);
+        other.answer().await.unwrap();
     }
 }
 
@@ -257,7 +419,7 @@ mod room {
             failed: Vec::new(),
             overwritten: Vec::new(),
         };
-        line.requests.receive(Frame {
+        line.receive(Frame {
             request_id: id,
             message,
         });
@@ -287,13 +449,13 @@ mod time_limit {
         let work = async {
             for _ in 0..10 {
                 sleep(ALMOST).await;
-                line.requests.receive(Frame {
+                line.receive(Frame {
                     request_id: 1,
                     message: Reply::Working,
                 });
             }
             sleep(ALMOST).await;
-            line.requests.receive(Frame {
+            line.receive(Frame {
                 request_id: 1,
                 message: Reply::IndexEqual,
             });
@@ -325,7 +487,7 @@ mod time_limit {
                 );
             }
             sleep(ALMOST).await;
-            line.requests.receive(Frame {
+            line.receive(Frame {
                 request_id: id,
                 message: Reply::IndexEqual,
             });
@@ -403,7 +565,10 @@ mod time_limit {
         let sending = tokio::spawn({
             let (requests, outgoing) = (Arc::clone(&line.requests), line.outgoing.clone());
             let give_up = give_up.clone();
-            async move { requests.send(&outgoing, give_up).await.map(drop) }
+            async move {
+                let sent = requests.send(&outgoing, give_up);
+                sent.await.map(drop)
+            }
         });
         sleep(3 * RESPONSE_LIMIT).await;
         line.sent.try_recv().unwrap();
@@ -418,7 +583,7 @@ mod time_limit {
         let id = request.id;
         let server = async {
             advance(100 * RESPONSE_LIMIT).await;
-            line.requests.receive(Frame {
+            line.receive(Frame {
                 request_id: id,
                 message: Reply::Failed(Failure(String::new())),
             });
@@ -458,6 +623,6 @@ async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
         entry,
     };
     line.send(end).await.unwrap();
-    line.requests.end("reason".to_owned());
+    line.requests.end("reason");
     assert_eq!(line.requests.unfinished_changes(), [sync.name].into());
 }

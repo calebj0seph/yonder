@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use super::plan::{Plan, PlannedPut};
 use crate::{
     daemon::local::OpenDirectory,
+    daemon::primary::requests::memory::Counted,
     daemon::syncs::scan::Seen,
     protocol::{
         change::{Changes, MAX_CHANGES, MAX_PATHS_LENGTH, Put, Removal},
@@ -124,7 +125,7 @@ pub struct Sender {
     /// The number of the last large file that the server refused, which needs no more parts.
     refused: Arc<AtomicU64>,
     /// Gets the chunks that the server needs, once for each recipe.
-    missing: mpsc::Receiver<ChunkSet>,
+    missing: mpsc::Receiver<Counted<ChunkSet>>,
     /// Whether a part of the current large file has been sent.
     has_sent_data: bool,
     sent: Sent,
@@ -138,7 +139,7 @@ impl Sender {
         queue: mpsc::Sender<Outgoing>,
         last_file: Arc<AtomicU64>,
         refused: Arc<AtomicU64>,
-        missing: mpsc::Receiver<ChunkSet>,
+        missing: mpsc::Receiver<Counted<ChunkSet>>,
     ) -> Self {
         Self {
             opener: Opener::new(root.handle()),

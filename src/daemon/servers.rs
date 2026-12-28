@@ -14,7 +14,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use super::primary::Primary;
+use super::primary::{Primary, requests::memory::Budget};
 use crate::{
     config::{self, Config, ServerName},
     error::CliError,
@@ -85,6 +85,8 @@ struct Server {
     /// One for each login to the helper that can be in progress.
     helper_logins: Semaphore,
     state: Mutex<State>,
+    /// The memory of its answers, over all connections, because an index can outlast its connection.
+    budget: Budget,
     /// Wakes the automatic flushes that wait for the server, when a command has reached or tried it.
     reached: watch::Sender<()>,
 }
@@ -95,6 +97,7 @@ impl Default for Server {
             login: Default::default(),
             helper_logins: Semaphore::new(MAX_HELPER_LOGINS),
             state: Default::default(),
+            budget: Budget::default(),
             reached: Default::default(),
         }
     }
@@ -274,7 +277,10 @@ impl Servers {
             is_first
         };
 
-        let outcome = self.log_in(configured, ssh.clone(), name, caller).await;
+        let budget = server.budget.clone();
+        let outcome = self
+            .log_in(configured, ssh.clone(), name, caller, budget)
+            .await;
         let result = match &outcome {
             Outcome::NotTried => unreachable!("this has just tried"),
             Outcome::Connected(primary) => {
@@ -311,10 +317,11 @@ impl Servers {
         ssh: SshCommand,
         name: &ServerName,
         caller: Caller,
+        budget: Budget,
     ) -> Outcome {
         match (self.dial)(ssh, server.root.clone()).await {
             Ok(connection) => {
-                let primary = Primary::new(name.to_string(), connection);
+                let primary = Primary::new(name.to_string(), connection, budget);
                 match primary.open_root(self.client.clone()).await {
                     Ok(()) => Outcome::Connected(Arc::new(primary)),
                     Err(error) => Outcome::Failed(Failure::other(name, error, caller)),

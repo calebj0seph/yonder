@@ -6,7 +6,7 @@ use super::{
     CONNECT_TIME_LIMIT,
     error::ConnectError,
     greeted, limited,
-    link::{Link, LinkError, link},
+    link::{Link, LinkError, QUEUE_LENGTH, link},
     process::{Pipes, SshProcess},
     remote::SshCommand,
     start,
@@ -50,7 +50,7 @@ async fn attempt(ssh: &SshCommand, pipes: Pipes) -> Result<HelperConnection, Con
     let deadline = Instant::now() + CONNECT_TIME_LIMIT;
     let banner = receive_banner(limited(stdout));
     let (greeting, ssh, _) = greeted(child, stderr, deadline, banner).await?;
-    let (link, carry) = link(greeting.frames, stdin);
+    let (link, carry) = link(greeting.frames, stdin, QUEUE_LENGTH);
     Ok(HelperConnection {
         link,
         ended: tokio::spawn(carry),

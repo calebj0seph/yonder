@@ -27,7 +27,7 @@ use yonder::{
         message::{DirectoryId, SyncKey},
     },
     sync::id::Id,
-    transport::link::{Link, LinkError, link},
+    transport::link::{Link, LinkError, QUEUE_LENGTH, link},
 };
 
 /// The longest wait for processes to end. A program that ignores `SIGTERM` takes 5 seconds.
@@ -157,7 +157,7 @@ async fn connect(
 ) {
     let reader = Box::pin(tokio_io_timeout::TimeoutReader::new(stdout));
     let greeting = receive_banner(reader).await.unwrap();
-    let (link, carry) = link(greeting.frames, stdin);
+    let (link, carry) = link(greeting.frames, stdin, QUEUE_LENGTH);
     (link, tokio::spawn(carry))
 }
 

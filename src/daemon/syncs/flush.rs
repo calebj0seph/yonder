@@ -361,7 +361,7 @@ impl Syncs {
                     }
                 };
                 if let Some(index) = &progress.last {
-                    let index = Arc::clone(index);
+                    let index = index.clone();
                     let is_watched = sync.state == SyncState::Started;
                     self.turns
                         .keep(&server_copy, &mut known, &primary, index, is_watched);

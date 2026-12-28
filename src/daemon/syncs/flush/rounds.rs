@@ -32,7 +32,11 @@ use crate::{
     config::ServerName,
     daemon::{
         local::OpenDirectory,
-        primary::{Answer, Compared, Pending, Primary, index_lost, unexpected},
+        primary::{
+            ANSWER_TOO_LARGE, Answer, Compared, Pending, Primary, ServerIndex, index_lost,
+            requests::memory::{Counted, Reserved},
+            unexpected,
+        },
         registry::Sync,
         servers::Caller,
         syncs::{
@@ -108,9 +112,9 @@ pub async fn gives_way(caller: Caller, abandoned: &CancellationToken, lone_comma
 #[derive(Default)]
 pub struct Progress {
     /// The server's index at the start of the flush.
-    pub first: Option<Arc<Index>>,
+    pub first: Option<ServerIndex>,
     /// The server's index as its last answer said, or `None` while we do not know it.
-    pub last: Option<Arc<Index>>,
+    pub last: Option<ServerIndex>,
     /// Paths at which something had changed the server's copy, and at which the server has undone that.
     pub restored: BTreeSet<WirePath>,
     /// Paths that had drifted before a round without an end, so its connection broke. The server can have
@@ -139,6 +143,8 @@ pub struct Progress {
     pub to_postpone: PostponedFiles,
     /// The directory whose files the server has compared at the end of the last round.
     pub directory: Option<DirectoryId>,
+    /// The memory of the answers that have paths in `restored`.
+    memory: Vec<Reserved>,
 }
 
 /// The files that went to the server, also those that the server then refused.
@@ -197,14 +203,12 @@ impl SentContent {
 /// How a round ended.
 struct Round {
     /// The server's index after the round.
-    index: Arc<Index>,
+    index: ServerIndex,
     /// The paths where the server's files are not what its index says.
-    drifted: BTreeSet<WirePath>,
+    drifted: Counted<BTreeSet<WirePath>>,
     failed: Vec<FailedPath>,
     /// As in [`Progress`].
     more_failed: usize,
-    /// The paths that the server could not change for another reason than something in the way.
-    unchanged: HashSet<String>,
     /// Whether another round cannot do more.
     is_final: bool,
     /// Whether the round ended early, because `.yonderignore` has changed since the scan.
@@ -216,15 +220,14 @@ struct Round {
 pub async fn run(
     source: &Source<'_>,
     primary: &Primary,
-    known: Option<Arc<Index>>,
+    known: Option<ServerIndex>,
     progress: &mut Progress,
 ) -> Result<(), CliError> {
     let mut server = known;
-    let mut drifted = BTreeSet::new();
+    let mut drifted = Counted::default();
     let mut failures = Failures::default();
     let mut postponed = progress.postponed.clone();
     progress.to_postpone = PostponedFiles::default();
-    let mut unchanged = HashSet::new();
     let mut round = 1;
     let mut outdated_count = 0;
     loop {
@@ -242,16 +245,16 @@ pub async fn run(
                     () = source.gives_way() => return Err(interruption()),
                 };
                 drifted = compared.drifted;
-                let index = compared.index.map(Arc::new);
-                index.unwrap_or_else(|| Arc::clone(&scanned.scan.index))
+                let own = || Arc::clone(&scanned.scan.index).into();
+                compared.index.unwrap_or_else(own)
             }
         };
         if source.check() == FileCheck::None {
             // The server does not say that someone has deleted or replaced one of our directories. Without
             // it, nothing in it can be changed. The user can have undone the change since the last round.
-            drifted.extend(needed_directories(&scanned.scan.index, &index, &unchanged));
+            drifted.extend(needed_directories(&scanned.scan.index, &index, &failures));
         }
-        progress.first.get_or_insert_with(|| Arc::clone(&index));
+        progress.first.get_or_insert_with(|| index.clone());
         progress.last = None;
         progress.failed.clear();
         progress.more_failed = 0;
@@ -264,7 +267,7 @@ pub async fn run(
         let done = source
             .run_round(primary, &scanned, index, drifted, &mut failures, progress)
             .await?;
-        progress.last = Some(Arc::clone(&done.index));
+        progress.last = Some(done.index.clone());
         progress.sent_again = sent_before;
         progress.failed = done.failed;
         progress.more_failed = done.more_failed;
@@ -296,17 +299,20 @@ pub async fn run(
             sleep(UNREAD_DELAY).await;
         }
         drifted = done.drifted;
-        unchanged = done.unchanged;
         server = Some(done.index);
     }
     Ok(())
 }
 
-/// Returns the directories, at these paths or below them, that hold something which the server does not have
-/// yet. A removal needs no directory.
-fn needed_directories(ours: &Index, server: &Index, paths: &HashSet<String>) -> BTreeSet<WirePath> {
+/// Returns the directories that hold something which the server does not have yet, at the paths where another
+/// round can help or below them. A removal needs no directory.
+fn needed_directories(ours: &Index, server: &Index, failures: &Failures) -> BTreeSet<WirePath> {
+    let is_open = |path: &str| {
+        let failed = failures.paths.get(path);
+        failed.is_some_and(|failed| !failed.is_lasting)
+    };
     let mut needed = BTreeSet::new();
-    if paths.is_empty() {
+    if failures.paths.is_empty() {
         return needed;
     }
     let changed = ours
@@ -317,7 +323,7 @@ fn needed_directories(ours: &Index, server: &Index, paths: &HashSet<String>) -> 
         while let Some(directory) = parent {
             parent = directory.parent();
             if ours.get(&directory) == Some(&Entry::Directory)
-                && directory.with_parents().any(|part| paths.contains(part))
+                && directory.with_parents().any(is_open)
             {
                 needed.insert(directory);
             }
@@ -377,13 +383,13 @@ impl Source<'_> {
         &self,
         primary: &Primary,
         scanned: &Arc<Scanned>,
-        index: Arc<Index>,
-        drifted: BTreeSet<WirePath>,
+        index: ServerIndex,
+        drifted: Counted<BTreeSet<WirePath>>,
         failures: &mut Failures,
         progress: &mut Progress,
     ) -> Result<Round, CliError> {
         let root = Arc::clone(self.root);
-        let (scan, server) = (Arc::clone(scanned), Arc::clone(&index));
+        let (scan, server) = (Arc::clone(scanned), index.clone());
         let mut plan =
             blocking(move || Plan::new(&scan.scan, &server, &drifted, &Now::new(&root))).await;
         for removal in &plan.removals {
@@ -400,7 +406,7 @@ impl Source<'_> {
             // The user can have saved the file only once, and waits for the result.
             failures.changing.clear();
         }
-        failures.start_round(&mut plan, &scanned.scan, &index);
+        failures.start_round(&mut plan, &scanned.scan, index.clone());
         let mut unfinished = Unfinished::new(primary, self.key());
         let (mut sent, answers) = if plan.is_empty() {
             (Sent::default(), Answers::new())
@@ -428,15 +434,17 @@ impl Source<'_> {
         failures.changing.extend(std::mem::take(&mut sent.given_up));
         let is_outdated = sent.is_outdated;
         let scan = Arc::clone(scanned);
+        let server = index;
         let (expected, digest, unread) = blocking(move || {
             let Expectation { index, unread } =
-                Expectation::new(&scan.scan, &index, &kept, unread, sent);
+                Expectation::new(&scan.scan, &server, &kept, unread, sent);
             let (expected, digest) = match index {
                 Some(index) => {
                     let digest = Digest::of(&index);
-                    (Arc::new(index), digest)
+                    // It has entries of the server's index, so it takes the place of that in the budget.
+                    (server.map(|_| Arc::new(index)), digest)
                 }
-                None => (Arc::clone(&scan.scan.index), scan.digest),
+                None => (Arc::clone(&scan.scan.index).into(), scan.digest),
             };
             (expected, digest, unread)
         })
@@ -520,7 +528,9 @@ impl Source<'_> {
                             progress.sent.add(content);
                         }
                         Next::Answer(step, reply, answer) => {
-                            if let Err(error) = self.take_answer(step, reply, failures, progress) {
+                            if let Err(error) =
+                                self.take_answer(step, reply, answer.last, failures, progress)
+                            {
                                 return Ok(ControlFlow::Break(Some(error)));
                             }
                             if step == Step::EndRecipe {
@@ -528,6 +538,7 @@ impl Source<'_> {
                                 let _ = missing.send(answer.missing).await;
                             }
                         }
+                        Next::Refused(error) => return Ok(ControlFlow::Break(Some(error))),
                         Next::End => return Ok(ControlFlow::Break(None)),
                     }
                     Ok::<_, CliError>(ControlFlow::Continue(()))
@@ -572,11 +583,18 @@ impl Source<'_> {
         let mut result = Ok(());
         for (step, mut pending) in answers {
             match pending.answer().await {
-                Ok((reply, _)) => {
-                    result = result.and(self.take_answer(step, reply, failures, progress));
+                Ok((reply, answer)) => {
+                    let taken = self.take_answer(step, reply, answer.last, failures, progress);
+                    result = result.and(taken);
                 }
-                // The others do not come either.
-                Err(error) => return result.and(Err(error)),
+                Err(error) => {
+                    let is_refused = error.code == ANSWER_TOO_LARGE;
+                    result = result.and(Err(error));
+                    if !is_refused {
+                        // The others do not come either.
+                        return result;
+                    }
+                }
             }
         }
         result
@@ -587,6 +605,7 @@ impl Source<'_> {
         &self,
         step: Step,
         reply: Reply,
+        memory: Option<Reserved>,
         failures: &mut Failures,
         progress: &mut Progress,
     ) -> Result<(), CliError> {
@@ -599,6 +618,7 @@ impl Source<'_> {
                 overwritten,
             } => {
                 let known = overwritten.into_iter().filter(|path| failures.knows(path));
+                let restored_before = progress.restored.len();
                 progress.restored.extend(known);
                 let has_failed = !failed.is_empty();
                 match (&failures.receiving, step) {
@@ -615,7 +635,13 @@ impl Source<'_> {
                     }
                     _ => {}
                 }
-                failures.add(failed);
+                let has_added = failures.add(failed);
+                // An answer that adds no path is gone after this.
+                if progress.restored.len() > restored_before {
+                    progress.memory.extend(memory);
+                } else if has_added {
+                    failures.memory.extend(memory);
+                }
                 Ok(())
             }
             Reply::IndexLost(reason) => Err(index_lost(self.name, &reason)),
@@ -629,6 +655,8 @@ pub enum Next {
     Request(Outgoing),
     /// The answer to the oldest request, with what came before it.
     Answer(Step, Reply, Answer),
+    /// There was no room for the answer to the oldest request. The others still come.
+    Refused(CliError),
     /// Everything has been sent.
     End,
 }
@@ -648,8 +676,11 @@ pub async fn next(
         biased;
         Some(answered) = oldest => {
             let (step, _) = answers.pop_front().expect("the oldest request has an answer");
-            let (reply, answer) = answered?;
-            Ok(Next::Answer(step, reply, answer))
+            match answered {
+                Ok((reply, answer)) => Ok(Next::Answer(step, reply, answer)),
+                Err(error) if error.code == ANSWER_TOO_LARGE => Ok(Next::Refused(error)),
+                Err(error) => Err(error),
+            }
         }
         next = outgoing.recv() => Ok(next.map_or(Next::End, Next::Request)),
         error = primary.ended() => Err(error),
@@ -661,7 +692,7 @@ pub type Answers = VecDeque<(Step, Pending)>;
 
 impl Round {
     fn new(
-        expected: &Arc<Index>,
+        expected: &ServerIndex,
         compared: Compared,
         failures: &mut Failures,
         unread: Vec<FailedPath>,
@@ -672,16 +703,15 @@ impl Round {
             // The server has everything, whatever failed on the way.
             failures.paths.clear();
             return Self {
-                index: Arc::clone(expected),
+                index: expected.clone(),
                 drifted,
                 is_final: failures.has_skipped_all(&unread),
                 is_outdated: false,
                 failed: unread,
                 more_failed: 0,
-                unchanged: HashSet::new(),
             };
         }
-        let index = index.map_or_else(|| Arc::clone(expected), Arc::new);
+        let index = index.unwrap_or_else(|| expected.clone());
         // The rest decides about another round.
         let is_lasting = |path: &WirePath| failures.has_lasting(path);
         let is_final = failures.has_skipped_all(&unread)
@@ -694,12 +724,10 @@ impl Round {
                 .keys()
                 .filter(|path| !expected.contains_key(path))
                 .all(is_lasting);
-        let more_failed = failures.failed.len().saturating_sub(MAX_FAILED);
-        let on_server = failures.failed.iter().take(MAX_FAILED).map(describe);
-        let unchanged = failures.paths.iter();
-        let unchanged = unchanged.filter(|(_, is_lasting)| !**is_lasting);
+        let on_server = failures.first();
+        let more_failed = failures.paths.len() - on_server.len();
+        let on_server = on_server.iter().map(describe);
         Self {
-            unchanged: unchanged.map(|(path, _)| path.clone()).collect(),
             failed: on_server.chain(unread).collect(),
             more_failed,
             is_final,
@@ -829,21 +857,32 @@ impl Client for Now {
     }
 }
 
+/// Why the server did not do what we asked at a path.
+struct Failed {
+    /// The place in the order in which the failures came.
+    number: usize,
+    reason: FailureReason,
+    /// Whether another round of this flush cannot help. Only a person can change what is in the way, and space
+    /// only comes when other files or flushes make some.
+    is_lasting: bool,
+}
+
 /// The paths at which the server did not do what we asked.
 #[derive(Default)]
 struct Failures {
     /// All of them. Only the first [`MAX_FAILED`] have the text of the server.
-    failed: Vec<FailedPathOnServer>,
-    /// All of them, with whether another round of this flush cannot help. Only a person can change what is in
-    /// the way, and space only comes when other files or flushes make some.
-    paths: HashMap<String, bool>,
+    paths: HashMap<String, Failed>,
+    /// The number of paths that were added so far, over all rounds.
+    count: usize,
+    /// The memory of the answers that named the paths.
+    memory: Vec<Reserved>,
     /// The large files that changed while they were sent. An automatic flush does not try them again, whatever
     /// they have now, because it could send them in vain for ever. That of a command has a few rounds for them.
     changing: BTreeSet<WirePath>,
     /// Those in `changing` that this round would have to send.
     skipped: BTreeSet<WirePath>,
     /// The indexes of the client and of the server. A path in neither is none of ours.
-    known: [Arc<Index>; 2],
+    known: [ServerIndex; 2],
     /// The number of the last large file that the server refused, which the thread that reads also needs.
     refused: Arc<AtomicU64>,
     /// The number of the large file to which the next answers belong.
@@ -854,12 +893,17 @@ impl Failures {
     /// Returns the paths that failed, for the next automatic flushes to leave out. They have no text, whose
     /// memory nobody would count.
     fn to_postpone(&self) -> Vec<FailedPathOnServer> {
-        let failed = self.failed.iter().cloned();
-        let failed = failed.map(|mut one| {
-            one.reason.forget_text();
-            one
+        let mut all: Vec<_> = self.paths.iter().collect();
+        all.sort_unstable_by_key(|(_, failed)| failed.number);
+        let all = all.into_iter().map(|(path, failed)| {
+            let mut reason = failed.reason.clone();
+            reason.forget_text();
+            FailedPathOnServer {
+                path: path.clone().try_into().expect("it was a `WirePath`"),
+                reason,
+            }
         });
-        failed.collect()
+        all.collect()
     }
 
     /// Adds the paths that failed in an earlier flush, if the client still has the same there.
@@ -867,17 +911,16 @@ impl Failures {
         self.changing.extend(postponed.changing);
         for (failed, entry) in postponed.refused {
             if index.get(&failed.path) == Some(&entry) {
-                self.paths.insert(failed.path.as_str().to_owned(), true);
-                self.failed.push(failed);
+                self.insert(failed, true);
             }
         }
     }
 
     /// Forgets the failures at which this round tries again, or that the user has undone. Takes the others out
     /// of the plan, with everything below them.
-    fn start_round(&mut self, plan: &mut Plan, scan: &Scan, server: &Arc<Index>) {
-        let known = [&scan.index, server];
-        let [before, _] = std::mem::replace(&mut self.known, known.map(Arc::clone));
+    fn start_round(&mut self, plan: &mut Plan, scan: &Scan, server: ServerIndex) {
+        let known = [Arc::clone(&scan.index).into(), server];
+        let [before, _] = std::mem::replace(&mut self.known, known);
         self.receiving = None;
         // Something else at the path is another file. The first round knows nothing from before.
         let is_same = |path: &str| {
@@ -885,14 +928,15 @@ impl Failures {
             before.is_empty() || before.get(&path) == scan.index.get(&path)
         };
         self.paths
-            .retain(|path, is_lasting| *is_lasting && is_same(path));
+            .retain(|path, failed| failed.is_lasting && is_same(path));
         if !self.paths.is_empty() {
             let planned = plan.puts.iter().flat_map(|put| put.path.with_parents());
             let planned: HashSet<_> = planned.collect();
-            self.paths.retain(|path, _| planned.contains(path.as_str()));
+            self.paths.retain(|path, _| planned.contains(&**path));
         }
-        self.failed
-            .retain(|one| self.paths.contains_key(one.path.as_str()));
+        if self.paths.is_empty() {
+            self.memory.clear();
+        }
         plan.puts.retain(|put| !self.covers(&put.path));
         // A directory or a small file can have taken the place of one.
         let skipped = plan.puts.iter();
@@ -925,8 +969,10 @@ impl Failures {
                 .any(|part| self.paths.contains_key(part))
     }
 
-    fn add(&mut self, failed: Vec<FailedPathOnServer>) {
-        for mut one in failed {
+    /// Returns whether there is a new one.
+    fn add(&mut self, failed: Vec<FailedPathOnServer>) -> bool {
+        let count_before = self.count;
+        for one in failed {
             // Each later message with something below a path that failed names the path again.
             if !self.knows(&one.path) || self.covers(&one.path) {
                 continue;
@@ -937,13 +983,38 @@ impl Failures {
                 }
                 FailureReason::Failed(_) => false,
             };
-            self.paths.insert(one.path.as_str().to_owned(), is_lasting);
-            // The limit keeps a server from filling the memory of this machine with its reasons.
-            if self.failed.len() >= MAX_FAILED {
-                one.reason.forget_text();
-            }
-            self.failed.push(one);
+            self.insert(one, is_lasting);
         }
+        self.count > count_before
+    }
+
+    fn insert(&mut self, failed: FailedPathOnServer, is_lasting: bool) {
+        let FailedPathOnServer { path, mut reason } = failed;
+        // Nobody sees the texts of the others.
+        if self.paths.len() >= MAX_FAILED {
+            reason.forget_text();
+        }
+        let number = self.count;
+        self.count += 1;
+        let failed = Failed {
+            number,
+            reason,
+            is_lasting,
+        };
+        self.paths.insert(path.into_string(), failed);
+    }
+
+    /// Returns the first [`MAX_FAILED`], in the order in which they came.
+    fn first(&self) -> Vec<FailedPathOnServer> {
+        let mut all: Vec<_> = self.paths.iter().collect();
+        all.sort_unstable_by_key(|(_, failed)| failed.number);
+        all.into_iter()
+            .take(MAX_FAILED)
+            .map(|(path, failed)| FailedPathOnServer {
+                path: path.clone().try_into().expect("it was a `WirePath`"),
+                reason: failed.reason.clone(),
+            })
+            .collect()
     }
 
     fn knows(&self, path: &WirePath) -> bool {
@@ -953,8 +1024,9 @@ impl Failures {
     /// Whether another round cannot help the path or a directory that holds it.
     fn has_lasting(&self, path: &WirePath) -> bool {
         !self.paths.is_empty()
-            && path
-                .with_parents()
-                .any(|part| self.paths.get(part) == Some(&true))
+            && path.with_parents().any(|part| {
+                let failed = self.paths.get(part);
+                failed.is_some_and(|failed| failed.is_lasting)
+            })
     }
 }

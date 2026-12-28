@@ -25,12 +25,18 @@ use crate::{
     },
     transport::Connection,
 };
-use requests::Requests;
 pub use requests::{
-    Answer, CONNECTION_LOST, Pending, RESPONSE_LIMIT, ROOT_REPLACED, not_responding,
+    ANSWER_TOO_LARGE, Answer, CONNECTION_LOST, Pending, RESPONSE_LIMIT, ROOT_REPLACED,
+    not_responding,
+};
+use requests::{
+    Requests,
+    memory::{Budget, Counted},
 };
 
-mod requests;
+pub mod requests;
+#[cfg(test)]
+mod tests;
 
 /// The most automatic flushes that use a connection at once. The first flushes of many syncs can take long,
 /// and the rest of [`MAX_OPEN_SYNCS`] is always there for commands.
@@ -57,18 +63,21 @@ pub struct Primary {
     requests: Arc<Requests>,
 }
 
+/// What a server has. It counts for the server's budget, unless the client has the same index anyway.
+pub type ServerIndex = Counted<Arc<Index>>;
+
 /// What a server says when it compares its index of a sync with the client's.
 pub struct Compared {
     /// The directory whose files the server has compared, or `None` when it has not looked at them.
     pub directory: Option<DirectoryId>,
     /// The paths where the server has something else than its index says.
-    pub drifted: BTreeSet<WirePath>,
+    pub drifted: Counted<BTreeSet<WirePath>>,
     /// The server's index, or `None` when it is equal.
-    pub index: Option<Index>,
+    pub index: Option<ServerIndex>,
 }
 
 impl Primary {
-    pub fn new(name: String, connection: Connection) -> Self {
+    pub fn new(name: String, connection: Connection, budget: Budget) -> Self {
         let Connection {
             server,
             link,
@@ -76,20 +85,25 @@ impl Primary {
             ssh,
             ..
         } = connection;
-        let requests = Arc::new(Requests::new(server.root.clone()));
+        let requests = Arc::new(Requests::new(name.clone(), server.root.clone(), budget));
         let mut incoming = link.incoming;
         tokio::spawn({
             let requests = Arc::clone(&requests);
             async move {
                 while let Some(frame) = incoming.recv().await {
-                    requests.receive(frame);
+                    if let Err(error) = requests.receive(frame) {
+                        info!("closed the connection to {name}: {}", error.message);
+                        // The server could otherwise go on to send.
+                        ended.abort();
+                        return;
+                    }
                 }
                 let reason = match ended.await {
                     Ok(Err(error)) => error.to_string(),
                     _ => "it was closed".to_owned(),
                 };
                 info!("the connection to {name} ended: {reason}");
-                requests.end(reason);
+                requests.end(&reason);
                 drop(ssh);
             }
         });
@@ -102,6 +116,11 @@ impl Primary {
             outgoing: link.outgoing,
             requests,
         }
+    }
+
+    #[cfg(test)]
+    pub fn budget(&self) -> &Budget {
+        &self.requests.budget
     }
 
     pub fn is_open(&self) -> bool {
@@ -239,7 +258,11 @@ impl Primary {
         let name = key.name.clone();
         let request = Request::CompareIndex { key, digest, check };
         let pending = self.send(request).await?;
-        Ok(Comparison { name, pending })
+        Ok(Comparison {
+            name,
+            pending,
+            requests: Arc::clone(&self.requests),
+        })
     }
 
     /// Sends a request that changes files. The requests about one sync arrive in the order of the calls,
@@ -270,6 +293,7 @@ impl Primary {
 pub struct Comparison {
     name: SyncName,
     pending: Pending,
+    requests: Arc<Requests>,
 }
 
 impl Comparison {
@@ -281,13 +305,22 @@ impl Comparison {
             Reply::IndexLost(reason) => return Err(index_lost(&self.name, &reason)),
             reply => return Err(unexpected(&reply)),
         };
+        let budget = self.requests.budget.clone();
         // A large index takes long to sort, which must not stop the pings.
-        let compared = tokio::task::spawn_blocking(move || Compared {
-            directory: answer.directory,
-            drifted: answer.drifted.into_iter().collect(),
-            index: index.map(|entries| entries.into_iter().collect()),
+        let compared = tokio::task::spawn_blocking(move || {
+            let index = match index {
+                Some(parts) => Some(budget.sort::<_, Index>(parts)?.map(Arc::new)),
+                None => None,
+            };
+            let drifted = budget.sort(answer.drifted)?;
+            Some(Compared {
+                directory: answer.directory,
+                drifted,
+                index,
+            })
         });
-        Ok(compared.await.expect("sorting does not panic"))
+        let compared = compared.await.expect("sorting does not panic");
+        compared.ok_or_else(|| self.requests.no_room())
     }
 }
 

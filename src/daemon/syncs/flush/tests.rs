@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
@@ -25,9 +25,13 @@ use crate::{
     ipc::{flush::PathList, sync::State},
     protocol::{
         change::{self, FailureReason},
-        message::{Failure, MAX_OPEN_SYNCS, Reply, Request},
+        message::{Failure, FileCheck, MAX_OPEN_SYNCS, Reply, Request, SyncKey},
     },
-    sync::{id::Id, index::ContentId},
+    sync::{
+        id::Id,
+        index::{ContentId, Digest},
+        path::WirePath,
+    },
     test_directory::link_directory,
     test_moments::{self, Moment},
 };
@@ -1549,6 +1553,35 @@ mod strange_server {
         expect_failure(&copy, "server-failed", 1, "");
     }
 
+    /// A large file can have hundreds of thousands of parts.
+    #[tokio::test]
+    async fn that_names_a_large_file_with_each_part_adds_one_failure() {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        drop(syncs);
+        fs::write(network.path("my-project/file"), vec![7; 70_000]).unwrap();
+        let answer = |request: &Request| match request {
+            Request::CompareIndex { .. } => vec![Reply::IndexEnd],
+            _ => {
+                let failed = change::FailedPath {
+                    path: "file".to_owned().try_into().unwrap(),
+                    reason: FailureReason::Failed(Failure(String::new())),
+                };
+                vec![Reply::Changed {
+                    failed: vec![failed; 2],
+                    overwritten: Vec::new(),
+                }]
+            }
+        };
+        network.set("devbox", Condition::Answers(answer));
+        let syncs = network.syncs();
+        flush(&syncs).await;
+        let copy = syncs
+            .turns
+            .of(&key(&syncs, "my-project").await.unwrap().id)
+            .copy(&server("devbox"));
+        assert_eq!(copy.postponed.lock().unwrap().files().refused.len(), 1);
+    }
+
     /// The client reads only what its own scan found.
     #[tokio::test]
     async fn cannot_ask_for_files_outside_the_directory() {
@@ -1694,6 +1727,309 @@ mod strange_server {
         assert_eq!(copy.failed, []);
         assert_eq!(copy.changes, Some(CopyChanges::default()));
         expect_failure(&copy, "server-failed", 1, "");
+    }
+}
+
+/// The budget in tests is 48 MiB.
+mod memory_of_an_index {
+    use super::*;
+
+    thread_local!(static IS_STUCK: RefCell<bool> = const { RefCell::new(false) });
+
+    /// Answers with an index that takes up 12 MiB for `my-project` and 28 MiB for any other sync. The larger one
+    /// needs another 14 MiB while the client sorts it.
+    fn answer(request: &Request) -> Vec<Reply> {
+        match request {
+            Request::CompareIndex { key, .. } => {
+                let count = match key.name.to_string().as_str() {
+                    "my-project" => 80_000,
+                    _ => 230_000,
+                };
+                let entry = ("old".to_owned().try_into().unwrap(), Entry::Directory);
+                let parts = vec![entry; count];
+                let parts = parts.chunks(100_000);
+                let parts = parts.map(|part| Reply::IndexPart(part.to_vec()));
+                parts.chain([Reply::IndexEnd]).collect()
+            }
+            _ if IS_STUCK.with_borrow(|is_stuck| *is_stuck) => Vec::new(),
+            _ => vec![Reply::Changed {
+                failed: Vec::new(),
+                overwritten: Vec::new(),
+            }],
+        }
+    }
+
+    /// Creates the sync on an honest server, and replaces that by one with these answers.
+    async fn with_server(is_stuck: bool) -> (Network, Arc<Syncs>, Arc<Primary>) {
+        IS_STUCK.set(is_stuck);
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        drop(syncs);
+        network.set("devbox", Condition::Answers(answer));
+        let syncs = network.syncs();
+        let primary = command_connection(&syncs).await;
+        (network, syncs, primary)
+    }
+
+    async fn get_other_index(primary: &Primary) -> Result<(), String> {
+        let key = SyncKey {
+            name: name("other"),
+            id: Id::random(),
+        };
+        let digest = Digest::of(&Index::new());
+        let compared = primary.compare_index(key, digest, FileCheck::None).await;
+        compared.map(drop).map_err(|error| error.code.into_owned())
+    }
+
+    #[tokio::test]
+    async fn counts_while_a_flush_uses_it() {
+        let (network, syncs, primary) = with_server(true).await;
+        let sent_before = network.change_count("devbox");
+        let flush = tokio::spawn(async move { flush(&syncs).await });
+        while network.change_count("devbox") == sent_before {
+            tokio::task::yield_now().await;
+        }
+        let other = get_other_index(&primary).await;
+        assert_eq!(other, Err("server-answer-too-large".to_owned()));
+        assert!(!flush.is_finished(), "the flush has failed as well");
+    }
+
+    #[tokio::test]
+    async fn counts_as_long_as_it_is_kept_for_the_next_flush() {
+        let (_network, syncs, primary) = with_server(false).await;
+        // The server never agrees, so the last index that the client keeps is not its own.
+        assert_eq!(flush(&syncs).await.error.unwrap().code, SERVER_FAILED);
+        let other = get_other_index(&primary).await;
+        assert_eq!(other, Err("server-answer-too-large".to_owned()));
+
+        let turns = syncs.turns.of(&key(&syncs, "my-project").await.unwrap().id);
+        turns.start_empty(&server("devbox"));
+        assert_eq!(get_other_index(&primary).await, Ok(()));
+    }
+
+    /// The client then expects the server to keep the entry, and puts an index of its own together.
+    #[tokio::test]
+    async fn counts_with_an_entry_of_a_file_that_cannot_be_read() {
+        thread_local!(static HAS_COMPARED: Cell<bool> = const { Cell::new(false) });
+
+        for has_change in [false, true] {
+            HAS_COMPARED.set(false);
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            drop(syncs);
+            let root = network.path("my-project");
+            fs::write(root.join("old"), "content").unwrap();
+            if !has_change {
+                fs::remove_file(root.join("file")).unwrap();
+            }
+            let Some(_locked) = Locked::new(&root, "old".as_ref()) else {
+                return;
+            };
+            network.set(
+                "devbox",
+                Condition::Answers(|request| match request {
+                    Request::CompareIndex { .. } if HAS_COMPARED.replace(true) => {
+                        vec![Reply::IndexEqual]
+                    }
+                    Request::CompareIndex { .. } => {
+                        let path = "old".to_owned().try_into().unwrap();
+                        let entry = (path, Entry::file(ContentId::of(b"old")));
+                        vec![Reply::IndexPart(vec![entry; 10_000]), Reply::IndexEnd]
+                    }
+                    _ => vec![Reply::Changed {
+                        failed: Vec::new(),
+                        overwritten: Vec::new(),
+                    }],
+                }),
+            );
+            let syncs = network.syncs();
+            let primary = command_connection(&syncs).await;
+            expect_failure(&flush(&syncs).await, "file-unreadable", 6, "");
+            assert!(primary.budget().used() > 0, "{has_change}");
+        }
+    }
+}
+
+/// The server has made the changes all the same, and nobody else knows what they replaced.
+mod restored_paths_after_an_answer_without_room {
+    use super::*;
+    use crate::sync::chunks::tests::noise;
+
+    thread_local! {
+        static HAS_LARGE_FILE: Cell<bool> = const { Cell::new(false) };
+        static CHANGE_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The answer to the first change does not fit into the budget of 48 MiB. Those to the others say that the
+    /// change has replaced something at its first path.
+    fn answer(request: &Request) -> Vec<Reply> {
+        let (mut failed, mut overwritten) = (Vec::new(), Vec::new());
+        match request {
+            Request::CompareIndex { .. } if HAS_LARGE_FILE.get() => {
+                let path = "large".to_owned().try_into().unwrap();
+                let old = Entry::file(ContentId::of(b"old"));
+                return vec![Reply::IndexPart(vec![(path, old)]), Reply::IndexEnd];
+            }
+            Request::CompareIndex { .. } => return vec![Reply::IndexEnd],
+            Request::Apply { changes, .. } => {
+                CHANGE_COUNT.set(CHANGE_COUNT.get() + 1);
+                if CHANGE_COUNT.get() == 1 {
+                    let one = change::FailedPath {
+                        path: "a".to_owned().try_into().unwrap(),
+                        reason: FailureReason::NoRoom,
+                    };
+                    failed = vec![one; 300_000];
+                } else {
+                    overwritten.push(changes.puts[0].path.clone());
+                }
+            }
+            _ => {}
+        }
+        vec![Reply::Changed {
+            failed,
+            overwritten,
+        }]
+    }
+
+    async fn with_changes() -> (Network, Arc<Syncs>) {
+        CHANGE_COUNT.set(0);
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        drop(syncs);
+        let root = network.path("my-project");
+        // One message has room for the first four.
+        for (number, file) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+            fs::write(root.join(file), noise(number as u64, 60_000)).unwrap();
+        }
+        if HAS_LARGE_FILE.get() {
+            fs::write(root.join("large"), noise(9, 100_000)).unwrap();
+        }
+        network.set("devbox", Condition::Answers(answer));
+        // Everything is on its way before the first answer.
+        network.set_delay("devbox", Duration::from_secs(1));
+        let syncs = network.syncs();
+        (network, syncs)
+    }
+
+    async fn flush_changes() {
+        let (_network, syncs) = with_changes().await;
+        expect_failure(&flush(&syncs).await, "server-answer-too-large", 1, "");
+        expect_kept(&syncs).await;
+    }
+
+    async fn expect_kept(syncs: &Syncs) {
+        let copy = syncs
+            .turns
+            .of(&key(syncs, "my-project").await.unwrap().id)
+            .copy(&server("devbox"));
+        assert_eq!(copy.unseen.lock().unwrap().list().paths, ["e"]);
+    }
+
+    #[tokio::test]
+    async fn are_kept_for_the_next_flush() {
+        HAS_LARGE_FILE.set(false);
+        flush_changes().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn are_kept_when_the_flush_gives_way() {
+        HAS_LARGE_FILE.set(false);
+        let (network, syncs) = with_changes().await;
+        let sent_before = network.change_count("devbox");
+        let flush = tokio::spawn({
+            let syncs = Arc::clone(&syncs);
+            async move { flush(&syncs).await }
+        });
+        while network.change_count("devbox") < sent_before + 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The server has not got the changes yet.
+        assert_eq!(CHANGE_COUNT.get(), 0);
+        flush.abort();
+        syncs.stop(&name("my-project")).await.unwrap();
+        expect_kept(&syncs).await;
+    }
+
+    #[tokio::test]
+    async fn are_kept_when_a_large_file_waits_for_an_answer() {
+        HAS_LARGE_FILE.set(true);
+        flush_changes().await;
+    }
+}
+
+/// The budget in tests is 48 MiB.
+mod memory_of_failed_paths {
+    use super::*;
+
+    const PATH_LENGTH: usize = 200;
+
+    thread_local! {
+        static PATH_COUNT: Cell<usize> = const { Cell::new(0) };
+        static COMPARISON_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn long_path(number: usize) -> WirePath {
+        format!("{number:0PATH_LENGTH$}").try_into().unwrap()
+    }
+
+    /// Answers with an index of long paths that the client does not have, and deletes none of them. The second
+    /// comparison never ends.
+    fn answer(request: &Request) -> Vec<Reply> {
+        match request {
+            Request::CompareIndex { .. } => {
+                COMPARISON_COUNT.set(COMPARISON_COUNT.get() + 1);
+                if COMPARISON_COUNT.get() > 1 {
+                    return Vec::new();
+                }
+                let index =
+                    (0..PATH_COUNT.get()).map(|number| (long_path(number), Entry::Directory));
+                let index: Vec<_> = index.collect();
+                let parts = index.chunks(1000);
+                let parts = parts.map(|part| Reply::IndexPart(part.to_vec()));
+                parts.chain([Reply::IndexEnd]).collect()
+            }
+            Request::Apply { changes, .. } => {
+                let failed = changes.removals.iter().map(|removal| change::FailedPath {
+                    path: removal.path().clone(),
+                    reason: FailureReason::Failed(Failure(String::new())),
+                });
+                vec![Reply::Changed {
+                    failed: failed.collect(),
+                    overwritten: Vec::new(),
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Creates the sync on an honest server, and replaces that by one whose index has this many paths.
+    async fn with_server(path_count: usize) -> (Network, Arc<Syncs>, Arc<Primary>) {
+        PATH_COUNT.set(path_count);
+        COMPARISON_COUNT.set(0);
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        drop(syncs);
+        network.set("devbox", Condition::Answers(answer));
+        let syncs = network.syncs();
+        let primary = command_connection(&syncs).await;
+        (network, syncs, primary)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn counts_until_the_flush_has_ended() {
+        let (_network, syncs, primary) = with_server(10_000).await;
+        let used_before = primary.budget().used();
+        let flush = tokio::spawn(async move { flush(&syncs).await });
+        // By then, the flush waits for the second comparison.
+        sleep(Duration::from_secs(10)).await;
+        // The index has each path once too.
+        let both = 2 * 10_000 * PATH_LENGTH;
+        assert!(primary.budget().used() >= used_before + both);
+        // The server never answers.
+        expect_failure(&flush.await.unwrap(), "server-not-responding", 4, "");
+        assert_eq!(primary.budget().used(), used_before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn has_a_limit() {
+        let (_network, syncs, _primary) = with_server(80_000).await;
+        expect_failure(&flush(&syncs).await, "server-answer-too-large", 1, "");
     }
 }
 

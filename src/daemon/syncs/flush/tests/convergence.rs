@@ -707,7 +707,7 @@ impl World {
                 .await;
             // A connection that is about to break can still look open.
             if let Ok(compared) = compared {
-                return compared.index.unwrap();
+                return Index::clone(&compared.index.unwrap());
             }
         }
         panic!("the server does not answer");

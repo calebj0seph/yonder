@@ -22,7 +22,7 @@ pub struct Place {
 /// The other ends of the queues of a [`Sender`].
 pub struct Queues {
     pub outgoing: mpsc::Receiver<Outgoing>,
-    pub missing: mpsc::Sender<ChunkSet>,
+    pub missing: mpsc::Sender<Counted<ChunkSet>>,
 }
 
 impl Place {

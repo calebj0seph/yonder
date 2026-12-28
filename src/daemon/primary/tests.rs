@@ -1,0 +1,108 @@
+use std::time::Duration;
+
+use futures_util::future::join_all;
+use tokio::{sync::watch, time::timeout};
+
+use super::*;
+use crate::{
+    protocol::hello::ServerDetails, server::index::tests::many_files, transport::link::Link,
+};
+
+/// A server that does only what a test makes it do.
+struct Server {
+    requests: mpsc::Receiver<Frame<Request>>,
+    replies: mpsc::Sender<Frame<Reply>>,
+}
+
+impl Server {
+    fn connect() -> (Primary, Self) {
+        let (outgoing, requests) = mpsc::channel(100);
+        let (replies, incoming) = mpsc::channel(1);
+        let connection = Connection {
+            software_version: String::new(),
+            server: ServerDetails {
+                root: "/srv/yonder".to_owned(),
+                home: None,
+                is_sandboxed: true,
+                boot_id: None,
+            },
+            round_trip: Default::default(),
+            link: Link {
+                outgoing,
+                incoming,
+                round_trip: watch::channel(None).1,
+            },
+            ended: tokio::spawn(std::future::pending()),
+            ssh: None,
+        };
+        let primary = Primary::new("devbox".to_owned(), connection, Budget::default());
+        (primary, Self { requests, replies })
+    }
+
+    async fn reply(&self, request_id: u64, message: Reply) {
+        let reply = Frame {
+            request_id,
+            message,
+        };
+        self.replies.send(reply).await.unwrap();
+    }
+}
+
+/// After a restart, many syncs can need the server's index at once.
+#[tokio::test]
+async fn large_indexes_of_several_syncs_arrive_at_the_same_time() {
+    const COUNT: usize = 3;
+
+    // Each takes up about 11 MiB, and the budget in tests is 48 MiB.
+    let index = many_files(10_000);
+    let entries: Vec<_> = index.clone().into_iter().collect();
+    let (primary, mut server) = Server::connect();
+    let compare = async |number| {
+        let key = SyncKey {
+            name: format!("sync-{number}").try_into().unwrap(),
+            id: Id::random(),
+        };
+        let digest = Digest::of(&Index::new());
+        primary.compare_index(key, digest, FileCheck::Changed).await
+    };
+    let serve = async {
+        let mut ids = Vec::new();
+        for _ in 0..COUNT {
+            ids.push(server.requests.recv().await.unwrap().request_id);
+        }
+        for part in entries.chunks(500) {
+            for id in &ids {
+                server.reply(*id, Reply::IndexPart(part.to_vec())).await;
+            }
+        }
+        for id in ids {
+            server.reply(id, Reply::IndexEnd).await;
+        }
+    };
+    let (compared, ()) = tokio::join!(join_all((0..COUNT).map(compare)), serve);
+    for compared in compared {
+        let received = compared.unwrap().index.unwrap();
+        assert!(**received == index, "an index is wrong");
+    }
+}
+
+/// Without this, the server could go on to send.
+#[tokio::test(start_paused = true)]
+async fn an_unexpected_part_closes_the_connection() {
+    let (primary, mut server) = Server::connect();
+    let list = primary.list_syncs();
+    let answer = async {
+        let request = server.requests.recv().await.unwrap();
+        let part = many_files(1).into_iter().collect();
+        server
+            .reply(request.request_id, Reply::IndexPart(part))
+            .await;
+        server.replies.closed().await;
+    };
+    let ended = async { tokio::join!(list, answer) };
+    let ended = timeout(Duration::from_secs(10), ended).await;
+    let (listed, ()) = ended.expect("the connection stays open");
+    let error = listed.unwrap_err();
+    assert_eq!(error.code, SERVER_FAILED);
+    assert!(error.message.contains("devbox"), "{error:?}");
+}

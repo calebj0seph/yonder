@@ -32,7 +32,7 @@ use crate::{
     sync::id::Id,
     transport::{
         CONNECT_TIME_LIMIT,
-        link::{Link, LinkError, link},
+        link::{Link, LinkError, QUEUE_LENGTH, link},
     },
 };
 use lock::{LockError, RootLock};
@@ -222,7 +222,7 @@ where
     )
     .await
     .map_err(|_| ServeError::NoHello)??;
-    let (link, carry) = link(greeting.frames, writer);
+    let (link, carry) = link(greeting.frames, writer, QUEUE_LENGTH);
     tokio::pin!(carry);
     let answered = tokio::select! {
         // Nobody waits for the replies of a client that has gone.

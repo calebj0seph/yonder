@@ -31,7 +31,11 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(5);
 pub const SILENCE_LIMIT: Duration = Duration::from_secs(15);
 
 /// The number of frames that can wait in each direction.
-const QUEUE_LENGTH: usize = 16;
+pub const QUEUE_LENGTH: usize = 16;
+
+/// As [`QUEUE_LENGTH`], for the answers of a server. One of 1 MiB can take up more than 40 MiB when it holds many
+/// short paths, and the client never waits long before it takes the next one.
+pub const ANSWER_QUEUE_LENGTH: usize = 1;
 
 /// A reader that [`link`] can give a time limit. It has none before that.
 pub type LimitedReader<R> = Pin<Box<TimeoutReader<R>>>;
@@ -65,13 +69,14 @@ impl From<FrameError> for LinkError {
 }
 
 /// Returns the queues of a connection, and the future that moves messages between them and the
-/// connection.
+/// connection. `incoming_length` is the number of frames from the other side that can wait.
 ///
 /// The future also sends pings and answers the other side's. It ends when the other side closes the
 /// connection, or when `outgoing` is dropped and everything in the queue is sent.
 pub fn link<R, W, Ours, Theirs>(
     mut frames: FramedRead<LimitedReader<R>, FrameCodec<Message<Theirs>>>,
     writer: W,
+    incoming_length: usize,
 ) -> (
     Link<Ours, Theirs>,
     impl Future<Output = Result<(), LinkError>>,
@@ -83,7 +88,7 @@ where
     Theirs: DeserializeOwned,
 {
     let (outgoing, mut to_send) = mpsc::channel(QUEUE_LENGTH);
-    let (received, incoming) = mpsc::channel(QUEUE_LENGTH);
+    let (received, incoming) = mpsc::channel(incoming_length);
     let (measured, round_trip) = watch::channel(None);
     // Holds only the last ping. With a queue, two sides that both wait for space to send could
     // block each other for ever.

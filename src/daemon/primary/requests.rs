@@ -15,12 +15,14 @@ use crate::{
     error::CliError,
     protocol::{
         frame::Frame,
-        message::{DirectoryId, Reply, Request},
+        message::{DirectoryId, FileCheck, Reply, Request},
         recipe::ChunkSet,
     },
     sync::{index::Entry, name::SyncName, path::WirePath},
 };
+use memory::{Budget, Counted, MAX_MEMORY, MIB, Parts, Reserved, size_of_reply};
 
+pub mod memory;
 #[cfg(test)]
 mod tests;
 
@@ -35,39 +37,67 @@ pub const ROOT_REPLACED: &str = "server-root-replaced";
 /// every 10 seconds.
 pub const RESPONSE_LIMIT: Duration = Duration::from_secs(60);
 
-/// The most that a server can send in answer to one request, in bytes. It has room for an index of more
-/// than a million files, and keeps a server from filling the memory of this machine.
-const MAX_ANSWER_SIZE: usize = 128 * 1024 * 1024;
-
-/// All replies to a request.
+/// All replies to a request before the last one.
 #[derive(Debug, Default)]
 pub struct Answer {
     /// The one of [`Reply::Compares`].
     pub directory: Option<DirectoryId>,
-    /// The paths of every [`Reply::Drifted`].
-    pub drifted: Vec<WirePath>,
-    /// The entries of every [`Reply::IndexPart`].
-    pub index: Vec<(WirePath, Entry)>,
-    /// The chunks of the last [`Reply::Missing`].
-    pub missing: ChunkSet,
+    /// The paths of each [`Reply::Drifted`].
+    pub drifted: Parts<WirePath>,
+    /// The entries of each [`Reply::IndexPart`].
+    pub index: Parts<(WirePath, Entry)>,
+    /// The chunks of the [`Reply::Missing`].
+    pub missing: Counted<ChunkSet>,
+    /// The memory of the last reply, for a receiver that keeps something of it.
+    pub last: Option<Reserved>,
 }
+
+/// The parts that a server can still send before its last reply to a request.
+#[derive(Clone, Copy)]
+enum Expected {
+    Nothing,
+    Index,
+    DriftedOrIndex,
+    Missing,
+}
+
+impl Expected {
+    fn after(request: &Request) -> Self {
+        match request {
+            Request::CompareIndex {
+                check: FileCheck::None,
+                ..
+            } => Self::Index,
+            Request::CompareIndex { .. } => Self::DriftedOrIndex,
+            Request::AddToRecipe { .. } => Self::Missing,
+            _ => Self::Nothing,
+        }
+    }
+}
+
+/// The code of the error for an answer that does not fit into the [`Budget`].
+pub const ANSWER_TOO_LARGE: &str = "server-answer-too-large";
 
 /// The last reply to a request, and what came before it.
 pub type Answered = Result<(Reply, Answer), CliError>;
 
 pub struct Requests {
+    /// The name of the server.
+    server: String,
     /// The absolute path of the data root on the server.
     root: String,
     state: Mutex<State>,
+    /// Of all answers of the server, also those over earlier connections that are still in use.
+    pub budget: Budget,
     /// Wakes those that wait for an answer to make room.
     changed: Notify,
 }
 
 enum State {
     Open(Open),
-    /// The connection has ended, for this reason. The server had not answered to every change of these
-    /// syncs.
-    Ended(String, BTreeSet<SyncName>),
+    /// The connection has ended, and every request fails with this error. The server had not answered to every
+    /// change of these syncs.
+    Ended(CliError, BTreeSet<SyncName>),
 }
 
 struct Open {
@@ -84,10 +114,10 @@ struct Waiting {
     /// Whether the request can change files that others see.
     is_change: bool,
     weight: usize,
-    /// `None` when the answer was too large, so that the rest of it is dropped.
-    asker: Option<oneshot::Sender<Answered>>,
-    answer: Answer,
-    size: usize,
+    expected: Expected,
+    /// Who asked, and the answer so far. `None` when the answer did not fit into the budget or when nobody
+    /// waits, so that the rest of it is dropped.
+    asker: Option<(oneshot::Sender<Answered>, Answer)>,
     /// When we last had a reason to believe that the request gets further.
     last_progress: Instant,
     /// Whether the server certainly has the request, because it has replied to it or
@@ -96,9 +126,11 @@ struct Waiting {
 }
 
 impl Requests {
-    pub fn new(root: String) -> Self {
+    pub fn new(server: String, root: String, budget: Budget) -> Self {
         Self {
+            server,
             root,
+            budget,
             state: Mutex::new(State::Open(Open {
                 last_id: 0,
                 waiting: BTreeMap::new(),
@@ -169,9 +201,8 @@ impl Requests {
                 sync,
                 is_change,
                 weight,
-                asker: Some(asker),
-                answer: Answer::default(),
-                size: 0,
+                expected: Expected::after(&message),
+                asker: Some((asker, Answer::default())),
                 last_progress: Instant::now(),
                 has_arrived: false,
             };
@@ -189,24 +220,44 @@ impl Requests {
         }
     }
 
-    /// Passes a reply on. Replies to requests that we did not send are dropped.
+    /// Passes a reply on. Replies to requests that we did not send are dropped. A part that does not belong to
+    /// its request ends the connection, and this returns the error for that.
     pub fn receive(
         &self,
         Frame {
             request_id,
             message,
         }: Frame<Reply>,
-    ) {
+    ) -> Result<(), CliError> {
         let mut state = self.lock();
         let State::Open(open) = &mut *state else {
-            return;
+            return Ok(());
         };
         let Some(answered) = open.waiting.get_mut(&request_id) else {
-            return;
+            return Ok(());
         };
         let sync = answered.sync.clone();
-        if answered.add(message) {
-            open.waiting.remove(&request_id);
+        let no_room = || self.no_room();
+        let is_expected = match message {
+            Reply::Working => true,
+            Reply::Compares(_) | Reply::Drifted(_) | Reply::IndexPart(_) | Reply::Missing(_) => {
+                answered.add(message, &self.budget, no_room)
+            }
+            last => {
+                answered.finish(last, &self.budget, no_room);
+                open.waiting.remove(&request_id);
+                true
+            }
+        };
+        if !is_expected {
+            drop(state);
+            let message = format!(
+                "{} sent a part of an answer that does not fit the request",
+                self.server
+            );
+            let error = CliError::unexpected(super::SERVER_FAILED, message);
+            self.end_with(error.clone());
+            return Err(error);
         }
 
         let now = Instant::now();
@@ -221,14 +272,40 @@ impl Requests {
         }
         drop(state);
         self.changed.notify_waiters();
+        Ok(())
+    }
+
+    /// Returns the error for an answer that does not fit into the budget.
+    pub fn no_room(&self) -> CliError {
+        CliError::new(
+            ANSWER_TOO_LARGE,
+            1,
+            format!(
+                "an answer of {} does not fit into the {} MiB of memory that all its answers can take up \
+                 together",
+                self.server,
+                MAX_MEMORY / MIB
+            ),
+            "Try again when fewer commands and flushes use the server. The file lists of watched syncs take up \
+             this memory too. If there are many large ones, end those that you no longer need with `yonder sync \
+             stop <NAME>` or `yonder sync delete <NAME>`."
+                .to_owned(),
+        )
     }
 
     /// Fails every request that waits, and every later one.
-    pub fn end(&self, reason: String) {
-        // This drops the askers, which tells those that wait.
+    pub fn end(&self, reason: &str) {
+        self.end_with(lost(reason));
+    }
+
+    /// As [`end`](Self::end), with the error of the requests. The first error stays.
+    fn end_with(&self, error: CliError) {
         let mut state = self.lock();
-        let unfinished = state.unfinished_changes();
-        *state = State::Ended(reason, unfinished);
+        if let State::Open(_) = *state {
+            // This drops the askers, which tells those that wait.
+            let unfinished = state.unfinished_changes();
+            *state = State::Ended(error, unfinished);
+        }
         drop(state);
         self.changed.notify_waiters();
     }
@@ -284,14 +361,14 @@ impl State {
     fn open(&self) -> Result<&Open, CliError> {
         match self {
             Self::Open(open) => Ok(open),
-            Self::Ended(reason, _) => Err(lost(reason)),
+            Self::Ended(error, _) => Err(error.clone()),
         }
     }
 
     fn open_mut(&mut self) -> Result<&mut Open, CliError> {
         match self {
             Self::Open(open) => Ok(open),
-            Self::Ended(reason, _) => Err(lost(reason)),
+            Self::Ended(error, _) => Err(error.clone()),
         }
     }
 }
@@ -329,62 +406,60 @@ impl Open {
 }
 
 impl Waiting {
-    /// Adds a reply, and returns whether it was the last one.
-    fn add(&mut self, reply: Reply) -> bool {
-        // An empty or repeated part would let a server send parts without end.
-        let is_useless = match &reply {
-            Reply::Working => return false,
-            Reply::Compares(_) => self.answer.directory.is_some(),
-            Reply::Drifted(paths) => {
-                let lengths = paths.iter().map(|path| path.as_str().len());
-                self.size += lengths.sum::<usize>() + size_of_val(&**paths);
-                paths.is_empty()
+    /// Adds a part of the answer. Returns `false` when it does not belong to the request, or when it is empty,
+    /// because a server could send such parts without end.
+    fn add(&mut self, part: Reply, budget: &Budget, no_room: impl FnOnce() -> CliError) -> bool {
+        let is_expected = match (&part, self.expected) {
+            (Reply::Compares(_), Expected::DriftedOrIndex) => {
+                let answer = self.asker.as_ref().map(|(_, answer)| answer);
+                answer.is_none_or(|answer| answer.directory.is_none())
             }
-            Reply::IndexPart(entries) => {
-                let lengths = entries.iter().map(|(path, _)| path.as_str().len());
-                self.size += lengths.sum::<usize>() + size_of_val(&**entries);
-                entries.is_empty()
+            (Reply::Drifted(paths), Expected::DriftedOrIndex) => !paths.is_empty(),
+            (Reply::IndexPart(entries), Expected::Index | Expected::DriftedOrIndex) => {
+                !entries.is_empty()
             }
-            Reply::Missing(chunks) => {
-                self.size += chunks.size();
-                chunks.size() == 0
+            (Reply::Missing(chunks), Expected::Missing) => {
+                self.expected = Expected::Nothing;
+                chunks.size() > 0
             }
-            _ => {
-                if let Some(asker) = self.asker.take() {
-                    // Whoever asked can have gone.
-                    let _ = asker.send(Ok((reply, std::mem::take(&mut self.answer))));
-                }
-                return true;
-            }
+            _ => false,
         };
-        let error = if is_useless {
-            let message = "the server sent an empty or repeated part of an answer";
-            CliError::unexpected(super::SERVER_FAILED, message.to_owned())
-        } else if self.size > MAX_ANSWER_SIZE {
-            let message = format!(
-                "the server's list of the files that Yonder copied takes more than the {} MiB that \
-                 this version accepts",
-                MAX_ANSWER_SIZE / (1024 * 1024)
-            );
-            CliError::unexpected("server-index-too-large", message)
-        } else {
-            // Without an asker, a part only takes up memory.
-            if self.asker.is_some() {
-                match reply {
-                    Reply::Compares(directory) => self.answer.directory = Some(directory),
-                    Reply::Drifted(paths) => self.answer.drifted.extend(paths),
-                    Reply::IndexPart(entries) => self.answer.index.extend(entries),
-                    Reply::Missing(chunks) => self.answer.missing = chunks,
-                    _ => unreachable!("the others are the last reply"),
-                }
-            }
-            return false;
+        if !is_expected || self.asker.is_none() {
+            return is_expected;
+        }
+        let Some(memory) = budget.reserve(size_of_reply(&part)) else {
+            self.fail(no_room());
+            return true;
         };
-        self.answer = Answer::default();
-        if let Some(asker) = self.asker.take() {
+        let (_, answer) = self.asker.as_mut().expect("somebody waits");
+        match part {
+            Reply::Compares(directory) => answer.directory = Some(directory),
+            Reply::Drifted(paths) => answer.drifted.push((paths, memory)),
+            Reply::IndexPart(entries) => answer.index.push((entries, memory)),
+            Reply::Missing(chunks) => answer.missing = Counted::new(chunks, memory),
+            _ => unreachable!("the others are the last reply"),
+        }
+        true
+    }
+
+    /// Passes the answer on with the last reply.
+    fn finish(&mut self, last: Reply, budget: &Budget, no_room: impl FnOnce() -> CliError) {
+        let Some(memory) = budget.reserve(size_of_reply(&last)) else {
+            self.fail(no_room());
+            return;
+        };
+        if let Some((asker, mut answer)) = self.asker.take() {
+            answer.last = Some(memory);
+            // Whoever asked can have gone.
+            let _ = asker.send(Ok((last, answer)));
+        }
+    }
+
+    /// Drops the answer so far, and the rest when it comes.
+    fn fail(&mut self, error: CliError) {
+        if let Some((asker, _)) = self.asker.take() {
             let _ = asker.send(Err(error));
         }
-        false
     }
 }
 
@@ -432,7 +507,7 @@ impl Pending {
                 self.requests.root
             );
             // The next command must not wait for the server to close the connection.
-            self.requests.end(message.clone());
+            self.requests.end(&message);
             return Err(CliError::new(
                 ROOT_REPLACED,
                 4,
@@ -446,8 +521,19 @@ impl Pending {
 
     fn lost(&self) -> CliError {
         match &*self.requests.lock() {
-            State::Ended(reason, _) => lost(reason),
+            State::Ended(error, _) => error.clone(),
             State::Open(_) => unreachable!("only the end drops a request before its last reply"),
+        }
+    }
+}
+
+impl Drop for Pending {
+    /// Frees the memory of what has arrived. The request itself stays until its last reply.
+    fn drop(&mut self) {
+        if let State::Open(open) = &mut *self.requests.lock()
+            && let Some(waiting) = open.waiting.get_mut(&self.id)
+        {
+            waiting.asker = None;
         }
     }
 }

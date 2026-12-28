@@ -15,7 +15,7 @@ use crate::protocol::{
     message::{Reply, Request},
 };
 use error::{ConnectError, Ending, diagnose};
-use link::{LimitedReader, Link, LinkError, link};
+use link::{ANSWER_QUEUE_LENGTH, LimitedReader, Link, LinkError, link};
 use output::OutputReader;
 use process::{Pipes, Reader, SshProcess};
 use remote::{DataRoot, SshCommand};
@@ -95,7 +95,7 @@ async fn attempt(
     let greeting = greet_server(limited(stdout), &mut writer, details);
     let (greeting, mut child, stderr) = greeted(child, stderr, deadline, greeting).await?;
 
-    let (mut link, carry) = link(greeting.frames, writer);
+    let (mut link, carry) = link(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
     let carried = tokio::spawn(carry);
     // The server's hello does not depend on ours, so only an answer shows that our side of the
     // connection works.

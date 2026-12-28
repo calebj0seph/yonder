@@ -59,7 +59,7 @@ use crate::{
     server::{self, ProgramDirectory, ProgramLock},
     sync::id::Id,
     transport::{
-        link::{Link, link},
+        link::{Link, QUEUE_LENGTH, link},
         remote::DataRoot,
     },
 };
@@ -150,7 +150,11 @@ pub async fn serve(
         return Ok(());
     }
     let reader = Box::pin(TimeoutReader::new(reader));
-    let (mut link, carry) = link(FramedRead::new(reader, FrameCodec::new()), writer);
+    let (mut link, carry) = link(
+        FramedRead::new(reader, FrameCodec::new()),
+        writer,
+        QUEUE_LENGTH,
+    );
     let mut carry = Box::pin(carry);
     let request = select! {
         request = link.incoming.recv() => request,

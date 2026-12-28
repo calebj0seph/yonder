@@ -336,10 +336,22 @@ pub enum CreationRefusal {
 /// that follows what it reads. Show it through [`quoted`](Self::quoted), next to words of our own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("{}", self.quoted())]
+#[serde(from = "String")]
 pub struct Failure(pub String);
 
 /// The most characters of an explanation that we show.
 const MAX_EXPLANATION_LENGTH: usize = 500;
+
+impl From<String> for Failure {
+    /// Keeps only what we show, because a client can have many explanations in memory.
+    fn from(mut text: String) -> Self {
+        if let Some((end, _)) = text.char_indices().nth(MAX_EXPLANATION_LENGTH) {
+            text.truncate(end);
+            text.shrink_to_fit();
+        }
+        Self(text)
+    }
+}
 
 impl Failure {
     /// Returns the start of the text on one line, without control characters.

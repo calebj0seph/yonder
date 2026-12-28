@@ -34,7 +34,7 @@ async fn only_the_copies_that_were_flushed_last_keep_their_index() {
         .chain([&copies[0], &copies[MAX_KNOWN]])
     {
         let mut known = copy.known.lock().await;
-        turns.keep(copy, &mut known, &primary, Arc::default(), false);
+        turns.keep(copy, &mut known, &primary, Default::default(), false);
     }
     let is_known: Vec<_> = copies
         .iter()
@@ -64,7 +64,7 @@ async fn a_copy_that_is_in_use_does_not_raise_the_limit() {
     let keep = async |copy| {
         let copy: &Arc<ServerCopy> = copy;
         let mut known = copy.known.lock().await;
-        turns.keep(copy, &mut known, &primary, Arc::default(), false);
+        turns.keep(copy, &mut known, &primary, Default::default(), false);
     };
     keep(&copies[0]).await;
     let verification = copies[0].known.lock().await;
@@ -96,13 +96,33 @@ async fn every_copy_of_a_watched_sync_keeps_its_index() {
     for sync in &syncs {
         let copy = sync.copy(&server);
         let mut known = copy.known.lock().await;
-        turns.keep(&copy, &mut known, &primary, Arc::default(), true);
+        turns.keep(&copy, &mut known, &primary, Default::default(), true);
     }
     let is_known = |sync: &Arc<SyncTurns>| sync.copy(&server).known.try_lock().unwrap().is_some();
     assert!(syncs.iter().all(is_known));
 
     syncs[0].forget_automatic();
     assert!(!is_known(&syncs[0]));
+}
+
+/// The copy also has the paths that flushes restored.
+#[tokio::test]
+async fn nothing_is_left_of_a_copy_after_the_deletion_of_its_sync() {
+    let network = Network::new(&["devbox"]);
+    let server: ServerName = "devbox".to_owned().try_into().unwrap();
+    let primary = network.syncs().primary(&server, Caller::Command).await;
+    let primary = primary.ok().unwrap();
+    let turns = Turns::default();
+    let sync = Id::random();
+    let copy = turns.of(&sync).copy(&server);
+    let mut known = copy.known.lock().await;
+    turns.keep(&copy, &mut known, &primary, Default::default(), false);
+    drop(known);
+
+    turns.forget(&sync);
+    let left = Arc::downgrade(&copy);
+    drop(copy);
+    assert!(left.upgrade().is_none());
 }
 
 #[tokio::test]
@@ -128,7 +148,7 @@ async fn an_index_is_known_only_from_the_same_connection() {
     for (primary, is_known) in primaries.iter().zip([true, false]) {
         let known = KnownIndex {
             primary: Arc::downgrade(&primaries[0]),
-            index: Arc::default(),
+            index: Default::default(),
         };
         assert_eq!(known.from(primary).is_some(), is_known);
     }

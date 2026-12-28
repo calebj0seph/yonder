@@ -71,7 +71,12 @@ impl Syncs {
                 let compared = primary.compare_index(key.clone(), scanned.digest, FileCheck::All);
                 let Compared { drifted, index, .. } = compared.await?;
                 let scanned = Arc::clone(&scanned);
-                Ok(blocking(move || Judgement::new(&scanned.scan, index, drifted)).await)
+                let judge = move || {
+                    let scan = &scanned.scan;
+                    let index = index.as_ref().map_or(&*scan.index, |index| index);
+                    Judgement::new(scan, index, &drifted)
+                };
+                Ok(blocking(judge).await)
             };
             let (judgement, error) = match self.ask_one(server, Caller::Viewer, &compare).await {
                 Ok(judgement) => (judgement, None),
@@ -113,12 +118,10 @@ struct Judgement {
 }
 
 impl Judgement {
-    /// `index` is the server's, or `None` when it is that of the scan. `drifted` has the paths where the
-    /// server has something else than that.
-    fn new(scan: &Scan, index: Option<Index>, drifted: BTreeSet<WirePath>) -> Self {
-        let index = index.as_ref().unwrap_or(&scan.index);
+    /// `index` is the server's. `drifted` has the paths where the server has something else than that.
+    fn new(scan: &Scan, index: &Index, drifted: &BTreeSet<WirePath>) -> Self {
         // Without an entry in the scan, the client can still have what the index says.
-        let (known, unknown): (Vec<_>, Vec<_>) = drifted.into_iter().partition(|path| {
+        let (known, unknown): (Vec<_>, Vec<_>) = drifted.iter().partition(|path| {
             scan.index.contains_key(path)
                 || index
                     .get(path)
@@ -128,7 +131,7 @@ impl Judgement {
         let (on_both, mut on_server): (Vec<_>, Vec<_>) = known
             .into_iter()
             .partition(|path| scan.index.get(path) != index.get(path));
-        let on_both_paths: HashSet<_> = on_both.iter().map(WirePath::as_str).collect();
+        let on_both_paths: HashSet<_> = on_both.iter().map(|path| path.as_str()).collect();
         let mut differences = different_paths(scan, index);
         for paths in [&mut differences.change, &mut differences.remove] {
             paths.retain(|path| !on_both_paths.contains(path.trim_end_matches('/')));
@@ -149,8 +152,8 @@ impl Judgement {
         Self {
             result: Some(result),
             differences: Some(differences),
-            changed_on_server: texts(on_server, index),
-            changed_on_both: texts(on_both, index),
+            changed_on_server: texts(on_server.into_iter().cloned(), index),
+            changed_on_both: texts(on_both.into_iter().cloned(), index),
         }
     }
 }

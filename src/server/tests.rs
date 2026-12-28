@@ -60,7 +60,7 @@ impl Client {
         };
         let reader = Box::pin(TimeoutReader::new(reader));
         let greeting = greet_server(reader, &mut writer, &details).await.unwrap();
-        let (link, carry) = link(greeting.frames, writer);
+        let (link, carry) = link(greeting.frames, writer, QUEUE_LENGTH);
         let freeze = Arc::new(Notify::new());
         let frozen = Arc::clone(&freeze);
         tokio::spawn(async move {

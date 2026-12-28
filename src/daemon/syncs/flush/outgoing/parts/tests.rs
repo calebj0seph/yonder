@@ -49,7 +49,7 @@ fn send(place: &Place, mut answer: impl FnMut(&[Chunk], usize) -> ChunkSet) -> (
         }
         if step == Step::EndRecipe {
             let needed = answer(&received.recipe, received.transfers.len());
-            queues.missing.blocking_send(needed).unwrap();
+            queues.missing.blocking_send(needed.into()).unwrap();
         }
     }
     (sending.join().unwrap(), received)
@@ -217,7 +217,10 @@ fn the_chunks_end_early_when_the_server_refuses_the_file() {
             request => panic!("{request:?}"),
         }
         if step == Step::EndRecipe {
-            queues.missing.blocking_send(set(0..chunk_count)).unwrap();
+            queues
+                .missing
+                .blocking_send(set(0..chunk_count).into())
+                .unwrap();
         }
     }
     sending.join().unwrap();

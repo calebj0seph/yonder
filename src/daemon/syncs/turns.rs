@@ -30,10 +30,10 @@ use crate::{
     config::ServerName,
     daemon::{
         local::{LocalDirectory, OpenDirectory},
-        primary::Primary,
+        primary::{Primary, ServerIndex},
     },
     ipc::{flush::PathList, sync::Watching},
-    sync::{id::Id, index::Index, scan::ScanError},
+    sync::{id::Id, scan::ScanError},
 };
 
 #[cfg(test)]
@@ -48,7 +48,7 @@ pub struct Turns {
     /// By the ID, so that nobody who waited for a sync works with another one that has got the name.
     syncs: Mutex<BTreeMap<Id, Arc<SyncTurns>>>,
     /// The copies that know their index. The one that was flushed last comes last.
-    known: Mutex<VecDeque<Arc<ServerCopy>>>,
+    known: Mutex<VecDeque<Weak<ServerCopy>>>,
 }
 
 #[derive(Default)]
@@ -141,12 +141,12 @@ impl Unseen {
 /// connection. If it is wrong all the same, the next comparison shows that.
 pub struct KnownIndex {
     primary: Weak<Primary>,
-    index: Arc<Index>,
+    index: ServerIndex,
 }
 
 impl KnownIndex {
     /// Returns the index if it is known from this connection.
-    pub fn from(self, primary: &Arc<Primary>) -> Option<Arc<Index>> {
+    pub fn from(self, primary: &Arc<Primary>) -> Option<ServerIndex> {
         let is_same = std::ptr::eq(self.primary.as_ptr(), Arc::as_ptr(primary));
         is_same.then_some(self.index)
     }
@@ -171,7 +171,7 @@ impl Turns {
         copy: &Arc<ServerCopy>,
         known: &mut Option<KnownIndex>,
         primary: &Arc<Primary>,
-        index: Arc<Index>,
+        index: ServerIndex,
         is_watched: bool,
     ) {
         *known = Some(KnownIndex {
@@ -179,16 +179,21 @@ impl Turns {
             index,
         });
         let mut all = self.known.lock().unwrap();
-        all.retain(|other| !Arc::ptr_eq(other, copy));
+        all.retain(|other| {
+            let other = other.upgrade();
+            other.is_some_and(|other| !Arc::ptr_eq(&other, copy))
+        });
         if is_watched {
             return;
         }
-        all.push_back(Arc::clone(copy));
+        all.push_back(Arc::downgrade(copy));
         if all.len() > MAX_KNOWN {
             // One that is in use, such as this one, keeps its place in the list.
             let oldest = all.iter().position(|copy| {
-                let known = copy.known.try_lock();
-                known.map(|mut known| *known = None).is_ok()
+                copy.upgrade().is_none_or(|copy| {
+                    let known = copy.known.try_lock();
+                    known.map(|mut known| *known = None).is_ok()
+                })
             });
             oldest.map(|oldest| all.remove(oldest));
         }

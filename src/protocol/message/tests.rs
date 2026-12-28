@@ -16,6 +16,14 @@ fn shows_only_the_start_of_a_long_reason() {
     assert_eq!(failure.text().len(), MAX_EXPLANATION_LENGTH);
 }
 
+/// A flush keeps up to 1,000 of them.
+#[test]
+fn keeps_only_the_start_of_a_long_reason_from_the_other_side() {
+    let sent = Failure("ä".repeat(100_000));
+    let received: Failure = postcard::from_bytes(&postcard::to_stdvec(&sent).unwrap()).unwrap();
+    assert_eq!(received.0, "ä".repeat(MAX_EXPLANATION_LENGTH));
+}
+
 /// A client could otherwise fill the server's memory with recipes that seem small.
 #[test]
 fn a_recipe_weighs_at_least_what_it_takes_up() {

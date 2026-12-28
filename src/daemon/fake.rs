@@ -43,7 +43,7 @@ use crate::{
     transport::{
         CONNECT_TIME_LIMIT, Connection,
         error::ConnectError,
-        link::{Link, link},
+        link::{ANSWER_QUEUE_LENGTH, Link, QUEUE_LENGTH, link},
     },
 };
 
@@ -387,7 +387,7 @@ impl Network {
                 let reader = Box::pin(TimeoutReader::new(reader));
                 let greeting = greet_server(reader, &mut writer, &details).await;
                 let greeting = greeting.map_err(|_| ConnectError::Closed(Default::default()))?;
-                let (mut link, carry) = link(greeting.frames, writer);
+                let (mut link, carry) = link(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
                 let (outgoing, mut requests) = mpsc::channel::<Frame<Request>>(1);
                 let sent = std::mem::replace(&mut link.outgoing, outgoing);
                 let count = Arc::clone(&hosts.lock().unwrap()[&name].change_count);
@@ -542,7 +542,7 @@ async fn serve_strangely(
 ) {
     let reader = Box::pin(TimeoutReader::new(reader));
     let greeting = greet_client(reader, &mut writer, details).await.unwrap();
-    let (mut link, carry): (Link<Reply, Request>, _) = link(greeting.frames, writer);
+    let (mut link, carry): (Link<Reply, Request>, _) = link(greeting.frames, writer, QUEUE_LENGTH);
     let answered = async {
         let mut is_open = false;
         while let Some(request) = link.incoming.recv().await {

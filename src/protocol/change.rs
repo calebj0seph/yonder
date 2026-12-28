@@ -91,7 +91,7 @@ impl FailureReason {
     pub fn forget_text(&mut self) {
         match self {
             Self::Blocked(text) | Self::DiskFull(text) | Self::Failed(text) => {
-                *text = Failure(String::new());
+                *text = String::new().into();
             }
             Self::NoRoom => {}
         }

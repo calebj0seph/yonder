@@ -28,6 +28,10 @@ impl WirePath {
         &self.0
     }
 
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
     /// Returns each directory that holds the path, from the top down, and then the path itself.
     pub fn with_parents(&self) -> impl Iterator<Item = &str> {
         let ends = self.0.match_indices('/').map(|(end, _)| end);

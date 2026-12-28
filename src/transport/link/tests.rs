@@ -17,7 +17,11 @@ fn start(
 ) {
     let (reader, writer) = split(stream);
     let reader = Box::pin(TimeoutReader::new(reader));
-    link(FramedRead::new(reader, FrameCodec::new()), writer)
+    link(
+        FramedRead::new(reader, FrameCodec::new()),
+        writer,
+        QUEUE_LENGTH,
+    )
 }
 
 /// The other side of a connection, which does only what a test makes it do.
