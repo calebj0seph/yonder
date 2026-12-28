@@ -1,45 +1,188 @@
 use super::*;
 use crate::test_directory::TestDirectory;
 
-#[tokio::test]
-async fn a_command_sends_nothing_to_a_program_that_does_not_know_the_secret() {
+fn listening() -> (TestDirectory, Endpoint, Listener) {
     let directory = TestDirectory::new();
     let endpoint = Endpoint::new(directory.path()).unwrap();
-    let other = Endpoint::new(directory.path()).unwrap();
     let listener = endpoint.listen().unwrap();
-    let impostor = async {
-        let mut connection = accept(&listener).await.unwrap();
-        let greeting = Greeting {
-            secret: other.secret,
-            build: crate::BUILD.to_owned(),
-        };
-        connection.send(&greeting).await.unwrap();
-        connection.receive::<serde_json::Value>().await
+    (directory, endpoint, listener)
+}
+
+/// Returns the ends of the daemon and of a command. The daemon waits without a limit, so a slow machine does
+/// not matter.
+async fn connected(
+    endpoint: &Endpoint,
+    listener: &mut Listener,
+) -> (Connection<ServerStream>, Connection<ClientStream>) {
+    let daemon = async {
+        let mut connection = accept(listener).await?;
+        endpoint.exchange_proofs(&mut connection).await?;
+        connection.send(&()).await?;
+        Ok(connection)
     };
-    let command = async { endpoint.connect().await.map(|_| ()) };
-    let (received, connected) = tokio::join!(impostor, command);
-    assert!(matches!(received, Ok(None)), "{received:?}");
-    assert!(connected.is_err());
+    let (daemon, (command, _)) = tokio::try_join!(daemon, endpoint.connect()).unwrap();
+    (daemon, command)
+}
+
+mod daemon {
+    use super::*;
+
+    const CHALLENGE: Challenge = [7; 32];
+
+    /// Connects a program that answers the greeting with `proof`, and returns what the daemon makes of it.
+    async fn exchange_proofs(
+        endpoint: &Endpoint,
+        listener: &mut Listener,
+        proof: impl FnOnce(&Greeting) -> [u8; 32],
+    ) -> io::Result<()> {
+        let program = async {
+            let mut connection = endpoint.open().await?;
+            connection.send(&CHALLENGE).await?;
+            let greeting = connection.receive().await?;
+            let greeting: Greeting = greeting.ok_or(io::ErrorKind::UnexpectedEof)?;
+            connection.send(&proof(&greeting)).await?;
+            Ok(connection)
+        };
+        let daemon = async {
+            let mut connection = accept(listener).await?;
+            endpoint.exchange_proofs(&mut connection).await
+        };
+        tokio::try_join!(program, daemon).map(|_| ())
+    }
+
+    #[track_caller]
+    fn assert_refused(exchanged: io::Result<()>) {
+        assert_eq!(
+            exchanged.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_proof_with_another_key() {
+        let (directory, endpoint, mut listener) = listening();
+        let other = Endpoint::new(directory.path()).unwrap();
+        let exchanged = exchange_proofs(&endpoint, &mut listener, |greeting| {
+            let proof = other.proof(Side::Command, &CHALLENGE, &greeting.challenge);
+            proof.into()
+        });
+        assert_refused(exchanged.await);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_proof_from_an_earlier_connection() {
+        let (_directory, endpoint, mut listener) = listening();
+        let mut earlier = [0; 32];
+        let exchanged = exchange_proofs(&endpoint, &mut listener, |greeting| {
+            let proof = endpoint.proof(Side::Command, &CHALLENGE, &greeting.challenge);
+            earlier = proof.into();
+            earlier
+        });
+        exchanged.await.unwrap();
+        let exchanged = exchange_proofs(&endpoint, &mut listener, |_| earlier).await;
+        assert_refused(exchanged);
+    }
+
+    #[tokio::test]
+    async fn refuses_its_own_proof() {
+        let (_directory, endpoint, mut listener) = listening();
+        let exchanged = exchange_proofs(&endpoint, &mut listener, |greeting| greeting.proof).await;
+        assert_refused(exchanged);
+    }
+}
+
+mod command {
+    use super::*;
+
+    /// Answers the challenge of a command with `greeting`, and checks that the command then sends nothing.
+    async fn refuses(
+        endpoint: &Endpoint,
+        mut listener: Listener,
+        greeting: impl FnOnce(Challenge) -> Greeting,
+    ) {
+        let impostor = async {
+            let mut connection = accept(&mut listener).await.unwrap();
+            let challenge = connection.receive().await.unwrap().unwrap();
+            connection.send(&greeting(challenge)).await.unwrap();
+            let received = connection.receive::<serde_json::Value>().await;
+            // A command that sends something then waits for an answer, and must not wait for ever.
+            drop((connection, listener));
+            received
+        };
+        let command = async { endpoint.connect().await.map(|_| ()) };
+        let (received, connected) = tokio::join!(impostor, command);
+        assert!(matches!(received, Ok(None)), "{received:?}");
+        assert_eq!(
+            connected.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    fn greeting(endpoint: &Endpoint, side: Side, theirs: Challenge) -> Greeting {
+        let ours = [7; 32];
+        Greeting {
+            challenge: ours,
+            proof: endpoint.proof(side, &theirs, &ours).into(),
+            build: crate::BUILD.to_owned(),
+        }
+    }
+
+    /// The daemon can have given up before it saw the proof, and a request would then be lost.
+    #[tokio::test]
+    async fn is_not_connected_before_the_daemon_accepts_its_proof() {
+        let (_directory, endpoint, mut listener) = listening();
+        let daemon = async {
+            let mut connection = accept(&mut listener).await.unwrap();
+            let challenge = connection.receive().await.unwrap().unwrap();
+            let greeting = greeting(&endpoint, Side::Daemon, challenge);
+            connection.send(&greeting).await.unwrap();
+            let proof = connection.receive::<[u8; 32]>().await;
+            assert!(matches!(proof, Ok(Some(_))), "{proof:?}");
+            drop((connection, listener));
+        };
+        let command = async { endpoint.connect().await.map(|_| ()) };
+        let ((), connected) = tokio::join!(daemon, command);
+        assert_eq!(connected.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn sends_nothing_after_a_proof_with_another_key() {
+        let (directory, endpoint, listener) = listening();
+        let other = Endpoint::new(directory.path()).unwrap();
+        refuses(&endpoint, listener, |theirs| {
+            greeting(&other, Side::Daemon, theirs)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sends_nothing_after_a_proof_from_an_earlier_connection() {
+        let (_directory, endpoint, listener) = listening();
+        refuses(&endpoint, listener, |_| {
+            greeting(&endpoint, Side::Daemon, [8; 32])
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sends_nothing_after_the_proof_of_a_command() {
+        let (_directory, endpoint, listener) = listening();
+        refuses(&endpoint, listener, |theirs| {
+            greeting(&endpoint, Side::Command, theirs)
+        })
+        .await;
+    }
 }
 
 /// The names of many files take more than the limit before the greeting.
 #[tokio::test]
 async fn a_command_receives_a_long_answer_of_the_daemon() {
-    let directory = TestDirectory::new();
-    let endpoint = Endpoint::new(directory.path()).unwrap();
-    let listener = endpoint.listen().unwrap();
+    let (_directory, endpoint, mut listener) = listening();
+    let (mut daemon, mut command) = connected(&endpoint, &mut listener).await;
     let answer = "a".repeat(2 * MAX_LINE_LENGTH);
-    let daemon = async {
-        let mut connection = accept(&listener).await.unwrap();
-        endpoint.greet(&mut connection).await.unwrap();
-        connection.send(&answer).await.unwrap();
-    };
-    let command = async {
-        let (mut connection, _) = endpoint.connect().await.unwrap();
-        connection.receive::<String>().await.unwrap()
-    };
-    let ((), received) = tokio::join!(daemon, command);
-    assert_eq!(received.unwrap().len(), answer.len());
+    let (sent, received) = tokio::join!(daemon.send(&answer), command.receive::<String>());
+    sent.unwrap();
+    assert_eq!(received.unwrap().unwrap().len(), answer.len());
 }
 
 #[test]
@@ -50,4 +193,65 @@ fn an_endpoint_never_goes_into_an_older_file() {
     let endpoint = Endpoint::new(directory.path()).unwrap();
     assert!(endpoint.write(&path).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "older");
+}
+
+/// The key would otherwise have only the state directory to protect it.
+#[cfg(unix)]
+#[test]
+fn only_the_current_user_can_read_the_endpoint_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TestDirectory::new();
+    let path = directory.path().join("daemon.json");
+    let endpoint = Endpoint::new(directory.path()).unwrap();
+    endpoint.write(&path).unwrap();
+    let mode = fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[cfg(windows)]
+mod windows {
+    use tokio::{io::AsyncWriteExt, net::windows::named_pipe::ServerOptions};
+
+    use super::*;
+
+    /// Windows lets another program give another limit than the daemon.
+    #[tokio::test]
+    async fn another_program_cannot_create_an_instance_of_the_pipe() {
+        let (_directory, endpoint, mut listener) = listening();
+        let refused = |when: &str| {
+            for limit in [1, 253, 254] {
+                let created = ServerOptions::new()
+                    .max_instances(limit)
+                    .create(&endpoint.address);
+                assert!(created.is_err(), "{when}, {limit}: {created:?}");
+            }
+            let created = ServerOptions::new().create(&endpoint.address);
+            assert!(created.is_err(), "{when}: {created:?}");
+        };
+        refused("at the start");
+
+        let connections = connected(&endpoint, &mut listener).await;
+        refused("while a command is connected");
+        drop(connections);
+        refused("after a command");
+    }
+
+    #[tokio::test]
+    async fn the_daemon_does_not_share_a_pipe_with_another_program() {
+        let directory = TestDirectory::new();
+        let endpoint = Endpoint::new(directory.path()).unwrap();
+        let _other = ServerOptions::new().create(&endpoint.address).unwrap();
+        assert!(endpoint.listen().is_err());
+    }
+
+    /// The buffers of the pipe's instances stay as large as the largest write.
+    #[tokio::test]
+    async fn the_daemon_writes_a_long_answer_in_pieces() {
+        let (_directory, endpoint, mut listener) = listening();
+        let _command = endpoint.open().await.unwrap();
+        let mut stream = listener.accept().await.unwrap();
+        let written = stream.write(&[0; 1024 * 1024]).await.unwrap();
+        assert_eq!(written, 64 * 1024);
+    }
 }

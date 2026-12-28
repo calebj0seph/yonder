@@ -1,4 +1,9 @@
-use std::fs::{self, File};
+use std::{
+    fs::{self, File},
+    future::poll_fn,
+    pin::pin,
+    thread,
+};
 
 use tokio::time;
 
@@ -24,15 +29,52 @@ async fn stop_waits_for_a_daemon_that_is_starting() {
     assert!(early.is_err(), "{early:?}");
 
     let endpoint = Endpoint::new(directory.path()).unwrap();
-    let listener = endpoint.listen().unwrap();
+    let mut listener = endpoint.listen().unwrap();
     endpoint.write(&directory.endpoint()).unwrap();
     let syncs = Network::new(&[]).syncs();
     let daemon = async {
-        let last_connection = serve(listener, endpoint, syncs).await;
+        let last_connection = serve(&mut listener, endpoint, syncs).await;
         drop(lock);
-        drop(last_connection);
+        drop((last_connection, listener));
     };
     let (stopped, ()) = tokio::join!(stop, daemon);
+    assert!(stopped.unwrap());
+}
+
+/// The machine can stall between the daemon's greeting and the command's proof.
+#[tokio::test]
+async fn stop_reaches_a_daemon_that_gave_up_on_its_first_connection() {
+    let (_parent, directory) = directory();
+    let lock = directory.lock().await.unwrap();
+    let endpoint = Endpoint::new(directory.path()).unwrap();
+    let mut listener = endpoint.listen().unwrap();
+    endpoint.write(&directory.endpoint()).unwrap();
+    let syncs = Network::new(&[]).syncs();
+    let daemon = async {
+        let mut connection = ipc::accept(&mut listener).await.unwrap();
+        // The challenge of the command arrives in this time.
+        sleep(Duration::from_millis(50)).await;
+        let greeted = {
+            let mut greeting = pin!(endpoint.greet(&mut connection));
+            let stalling = poll_fn(|context| {
+                let greeted = greeting.as_mut().poll(context);
+                thread::sleep(Duration::from_millis(300));
+                greeted
+            });
+            stalling.await
+        };
+        assert_eq!(greeted.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let proof = connection.receive::<[u8; 32]>().await;
+        assert!(matches!(proof, Ok(Some(_))), "{proof:?}");
+        drop(connection);
+
+        let last_connection = serve(&mut listener, endpoint, syncs).await;
+        drop(lock);
+        drop((last_connection, listener));
+    };
+    let ended = async { tokio::join!(stop(&directory), daemon) };
+    let ended = timeout(Duration::from_secs(10), ended).await;
+    let (stopped, ()) = ended.expect("the daemon still runs");
     assert!(stopped.unwrap());
 }
 
@@ -75,9 +117,9 @@ mod silence {
     #[tokio::test]
     async fn gives_up_when_no_status_comes() {
         let (_parent, directory, _lock, endpoint) = pretending().await;
-        let listener = endpoint.listen().unwrap();
+        let mut listener = endpoint.listen().unwrap();
         let greet = async {
-            let mut connection = ipc::accept(&listener).await.unwrap();
+            let mut connection = ipc::accept(&mut listener).await.unwrap();
             endpoint.greet(&mut connection).await.unwrap();
             connection
         };

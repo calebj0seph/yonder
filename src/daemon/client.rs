@@ -114,7 +114,8 @@ impl AnyDaemon {
     /// Stops the daemon, and returns when another one can start.
     async fn stop(mut self) -> Result<(), DaemonError> {
         let closed = async {
-            // An error also means that the daemon has gone.
+            // The daemon has accepted this connection and closes it only when it ends, so an error also means
+            // that it has gone.
             let _ = self.connection.send(&Request::Stop).await;
             let _ = self.connection.receive::<()>().await;
         };

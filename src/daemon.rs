@@ -7,13 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use interprocess::local_socket::tokio::{Listener, Stream};
 use tokio::{select, sync::mpsc};
 use tracing::{info, warn};
 
 use crate::{
     config::{self, ConfigError},
-    ipc::{self, Connection, Endpoint, Request, Status},
+    ipc::{self, Connection, Endpoint, Listener, Request, ServerStream, Status},
 };
 use directory::StateDirectory;
 use registry::Registry;
@@ -96,7 +95,7 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
     ));
 
     let endpoint = Endpoint::new(directory.path()).map_err(DaemonError::Start)?;
-    let listener = endpoint.listen().map_err(DaemonError::Start)?;
+    let mut listener = endpoint.listen().map_err(DaemonError::Start)?;
     endpoint
         .write(&directory.endpoint())
         .map_err(|source| directory.error(source))?;
@@ -105,24 +104,31 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
     // This can take a while, and the first command must not wait for it.
     let watching = Arc::clone(&syncs);
     tokio::spawn(async move { watching.watch_all().await });
-    let last_connection = serve(listener, endpoint, syncs).await;
+    let last_connection = serve(&mut listener, endpoint, syncs).await;
     // A file that stays behind only costs the next command an attempt to connect.
     let _ = fs::remove_file(directory.endpoint());
     info!("stopped");
-    // The end of the connection tells the command that the lock is free.
+    // The end of the connection tells the command that the lock is free. On Windows, it ends with the listener.
     drop(lock);
-    drop(last_connection);
+    drop((last_connection, listener));
     Ok(Ending::Stopped)
 }
 
 /// Answers commands until one asks the daemon to stop, and returns the connection of that command.
-async fn serve(listener: Listener, endpoint: Endpoint, syncs: Arc<Syncs>) -> Connection<Stream> {
+///
+/// The caller keeps the listener until the daemon ends, because another program could otherwise take the
+/// address while the daemon still answers.
+async fn serve(
+    listener: &mut Listener,
+    endpoint: Endpoint,
+    syncs: Arc<Syncs>,
+) -> Connection<ServerStream> {
     let endpoint = Arc::new(endpoint);
     let started = Instant::now();
     let (stop, mut stopped) = mpsc::channel(1);
     loop {
         select! {
-            connection = ipc::accept(&listener) => match connection {
+            connection = ipc::accept(listener) => match connection {
                 Ok(connection) => {
                     let (endpoint, stop) = (Arc::clone(&endpoint), stop.clone());
                     let syncs = Arc::clone(&syncs);
@@ -144,11 +150,11 @@ async fn serve(listener: Listener, endpoint: Endpoint, syncs: Arc<Syncs>) -> Con
 }
 
 async fn answer(
-    mut connection: Connection<Stream>,
+    mut connection: Connection<ServerStream>,
     endpoint: &Endpoint,
     started: Instant,
     syncs: &Arc<Syncs>,
-    stop: mpsc::Sender<Connection<Stream>>,
+    stop: mpsc::Sender<Connection<ServerStream>>,
 ) -> io::Result<()> {
     endpoint.greet(&mut connection).await?;
     let mut flushed = None;

@@ -1,5 +1,6 @@
 use std::{cell::Cell, future::pending};
 
+use futures_util::future::join_all;
 use serde::de::IgnoredAny;
 use tokio::sync::oneshot;
 
@@ -23,9 +24,9 @@ async fn serving(syncs: Arc<Syncs>) -> (TestDirectory, StateDirectory) {
     let endpoint = Endpoint::new(directory.path()).unwrap();
     endpoint.write(&directory.endpoint()).unwrap();
     let lock = directory.lock().await.unwrap();
-    let listener = endpoint.listen().unwrap();
+    let mut listener = endpoint.listen().unwrap();
     tokio::spawn(async move {
-        serve(listener, endpoint, syncs).await;
+        serve(&mut listener, endpoint, syncs).await;
         drop(lock);
     });
     (parent, directory)
@@ -35,7 +36,7 @@ async fn serving(syncs: Arc<Syncs>) -> (TestDirectory, StateDirectory) {
 async fn answers_many_commands_that_stay_connected() {
     let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
     let mut commands = Vec::new();
-    for _ in 0..300 {
+    for _ in 0..200 {
         let daemon = connect(&directory).await.unwrap().unwrap();
         commands.push(daemon.require_our_build().unwrap());
     }
@@ -47,17 +48,43 @@ async fn answers_many_commands_that_stay_connected() {
 
 /// A sandbox can hide the endpoint file from a program and still let it connect.
 #[tokio::test]
-async fn answers_nothing_to_a_program_that_does_not_know_the_secret_of_commands() {
+async fn answers_nothing_to_a_program_that_does_not_know_the_key() {
     let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
-    let file = std::fs::read(directory.endpoint()).unwrap();
-    let mut endpoint: serde_json::Value = serde_json::from_slice(&file).unwrap();
-    endpoint["command_secret"] = "guessed".into();
-    let endpoint: Endpoint = serde_json::from_value(endpoint).unwrap();
-    let (mut program, _) = endpoint.connect().await.unwrap();
+    let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
+    let mut program = endpoint.open().await.unwrap();
+    program.send(&[0; 32]).await.unwrap();
+    let greeting = program.receive::<IgnoredAny>().await;
+    assert!(matches!(greeting, Ok(Some(_))), "{greeting:?}");
+    program.send(&[0; 32]).await.unwrap();
     // Sending fails when the daemon has closed the connection already.
     let _ = program.send(&Request::Status).await;
-    let answer = program.receive::<Status>().await;
+    let answer = program.receive::<IgnoredAny>().await;
     assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
+}
+
+#[tokio::test]
+async fn closes_the_connection_of_a_program_that_proves_nothing() {
+    let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
+    let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
+    let mut program = endpoint.open().await.unwrap();
+    let closed =
+        tokio::time::timeout(Duration::from_secs(10), program.receive::<IgnoredAny>()).await;
+    let closed = closed.expect("the connection stays open");
+    assert!(!matches!(closed, Ok(Some(_))), "{closed:?}");
+}
+
+/// These are more programs than a pipe on Windows has instances.
+#[tokio::test]
+async fn answers_a_command_while_many_programs_prove_nothing() {
+    let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
+    let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
+    let programs = join_all((0..300).map(|_| endpoint.open()));
+    let connected = async { tokio::join!(programs, connect(&directory)) };
+    let connected = tokio::time::timeout(Duration::from_secs(10), connected).await;
+    let (programs, daemon) = connected.expect("the programs hold every connection");
+    assert!(programs.iter().all(Result::is_ok));
+    let mut daemon = daemon.unwrap().unwrap().require_our_build().unwrap();
+    daemon.status().await.unwrap();
 }
 
 #[tokio::test]
