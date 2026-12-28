@@ -3,8 +3,8 @@
 //! Each side chooses the IDs of the requests that it sends. A reply repeats the ID of its request,
 //! so several requests can be in progress at once. The server handles the requests that name the same
 //! sync one after the other, in the order in which it receives them. Other replies can arrive in
-//! another order than their requests. Several replies come only to
-//! [`Request::CompareIndex`], and [`Reply::Working`] can come before the reply to any request about a sync.
+//! another order than their requests. Several replies come only to [`Request::CompareIndex`] and
+//! [`Request::AddToRecipe`], and [`Reply::Working`] can come before the reply to any request about a sync.
 //!
 //! Raise [`PROTOCOL_VERSION`](super::hello::PROTOCOL_VERSION) with every change here. A side that
 //! receives a message that it does not know ends the connection.
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     change::{Changes, FailedPath, Removal},
     content::Compressed,
+    recipe::{Chunk, ChunkSet},
 };
 use crate::{
     sync::{
@@ -76,25 +77,42 @@ pub enum Request {
     /// Changes files and directories. The server answers with [`Reply::Changed`].
     Apply { key: SyncKey, changes: Changes },
     /// Starts to send a file that is too large for [`Apply`](Self::Apply). The server answers with
-    /// [`Reply::Changed`], which already names the path when something is in the way. The client does not
-    /// have to wait for that, because the server then takes the parts and the end of the file without
-    /// storing anything, and names no other failure for them.
+    /// [`Reply::Changed`], which already names the path when the server refuses the file, for example because
+    /// something is in the way. The client does not have to wait for that, because the server then takes the
+    /// parts and the end of the file without storing anything, and names no other failure for them.
     ///
     /// Only one such file of a sync can be on its way. The next request of the flush that is no part of
-    /// the file gives it up, as [`gives_up_file`](Self::gives_up_file) says. The server also gives a file
-    /// up after a minute without a request about the sync.
+    /// the file gives it up, as [`gives_up_file`](Self::gives_up_file) says. Without one, the server keeps
+    /// the file as long as the connection lives, so a client that stops in the middle sends
+    /// [`GiveUpFile`](Self::GiveUpFile).
     StartFile {
         key: SyncKey,
+        /// No other file on the connection has the same number.
+        number: u64,
         path: WirePath,
         size: u64,
+        transfer: Transfer,
     },
-    /// Sends the next part of the file. The server answers with [`Reply::Changed`] when the part is
-    /// stored.
+    /// Sends the next chunks of the file's recipe, for [`Transfer::Missing`]. The server answers with
+    /// [`Reply::Changed`]. The recipe is complete when its chunks have the size of the file together. The
+    /// server then takes what it can from the file that Yonder has at the path, and says with a
+    /// [`Reply::Missing`] before its answer which chunks it needs.
+    AddToRecipe { key: SyncKey, chunks: Vec<Chunk> },
+    /// Sends the next part of the file, or the next of the chunks that the server needs, in their order and
+    /// each as a whole. The server answers with [`Reply::Changed`] when the content is stored.
     FileData { key: SyncKey, content: Compressed },
     /// Puts the file into its place, if it has the size and the content that the client announced. The
     /// server answers with [`Reply::Changed`].
     EndFile { key: SyncKey, entry: Entry },
+    /// Says that no more of the file with this number comes. It can arrive when the next flush has already
+    /// started another file, which then goes on. The server answers with [`Reply::FileGivenUp`].
+    GiveUpFile { key: SyncKey, number: u64 },
 }
+
+/// How many syncs a server has open at once for one client. Requests about others wait until one of these has
+/// nothing to do, which it does not have while a large file is on its way. A client therefore flushes at most
+/// this many at the same time.
+pub const MAX_OPEN_SYNCS: usize = 32;
 
 /// How many bytes of requests about one sync can wait for an answer, as [`Request::weight`] counts
 /// them. The server ends the connection when a client goes beyond this.
@@ -103,6 +121,10 @@ pub const MAX_UNANSWERED: usize = 8 * 1024 * 1024;
 /// How many bytes of requests about all syncs together can wait for an answer.
 pub const MAX_ALL_UNANSWERED: usize = 64 * 1024 * 1024;
 
+/// How many bytes [`Request::GiveUpFile`] can take up beyond both limits. Only this request makes room when
+/// syncs that wait for a place have used up everything else.
+const GIVE_UP_ROOM: usize = 1024 * 1024;
+
 impl Request {
     /// Whether a flush sends the request only after the end of a large file, or when it has given the file
     /// up. Another command can ask for a comparison without a check in the middle of a flush.
@@ -110,8 +132,10 @@ impl Request {
         match self {
             Self::Apply { .. } | Self::StartFile { .. } => true,
             Self::CompareIndex { check, .. } => *check != FileCheck::None,
-            Self::FileData { .. }
+            Self::AddToRecipe { .. }
+            | Self::FileData { .. }
             | Self::EndFile { .. }
+            | Self::GiveUpFile { .. }
             | Self::OpenRoot { .. }
             | Self::ListSyncs
             | Self::CreateSync(_)
@@ -128,9 +152,21 @@ impl Request {
             | Self::CompareIndex { key, .. }
             | Self::Apply { key, .. }
             | Self::StartFile { key, .. }
+            | Self::AddToRecipe { key, .. }
             | Self::FileData { key, .. }
-            | Self::EndFile { key, .. } => Some(key),
+            | Self::EndFile { key, .. }
+            | Self::GiveUpFile { key, .. } => Some(key),
         }
+    }
+
+    /// Returns how many bytes of requests about its sync, and about all syncs, can wait for an answer once
+    /// this one is sent.
+    pub fn limits(&self) -> [usize; 2] {
+        let extra = match self {
+            Self::GiveUpFile { .. } => GIVE_UP_ROOM,
+            _ => 0,
+        };
+        [MAX_UNANSWERED + extra, MAX_ALL_UNANSWERED + extra]
     }
 
     /// Returns about how many bytes the request takes up while it waits. Both sides must count the
@@ -138,6 +174,7 @@ impl Request {
     pub fn weight(&self) -> usize {
         const REQUEST: usize = 1024;
         const CHANGE: usize = 128;
+        const CHUNK: usize = 40;
         let content = match self {
             Self::Apply { changes, .. } => {
                 let removed = changes.removals.iter().map(Removal::path);
@@ -145,11 +182,26 @@ impl Request {
                 let paths = paths.map(|path| CHANGE + path.as_str().len());
                 changes.contents.compressed_length() + paths.sum::<usize>()
             }
+            Self::AddToRecipe { chunks, .. } => chunks.len() * CHUNK,
             Self::FileData { content, .. } => content.compressed_length(),
             _ => 0,
         };
         REQUEST + content
     }
+}
+
+/// How the content of a large file gets to the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Transfer {
+    /// The client sends all of it.
+    Whole,
+    /// The client sends a recipe, and then only the chunks that the file on the server does not have. The
+    /// server reserves room for the recipe, and refuses the file when the recipes of all syncs together
+    /// would have more than [`MAX_CHUNKS`](super::recipe::MAX_CHUNKS).
+    Missing {
+        /// The most chunks that the recipe has.
+        chunk_count: u32,
+    },
 }
 
 /// How the server compares its files with its index.
@@ -207,6 +259,9 @@ pub enum Reply {
     /// The server's index of a sync is missing or damaged, although the sync has had one since its
     /// creation. This can also follow an [`IndexPart`](Self::IndexPart).
     IndexLost(Failure),
+    /// The chunks of a recipe that the server needs, and at least one. A chunk that the recipe has several
+    /// times is there only at its first position. [`Changed`](Self::Changed) follows.
+    Missing(ChunkSet),
     /// The server has done what a request to change files asks, except at the paths in `failed`.
     Changed {
         failed: Vec<FailedPath>,
@@ -215,6 +270,9 @@ pub enum Reply {
         /// has those of an earlier request that got no such answer.
         overwritten: Vec<WirePath>,
     },
+    /// The file is not on its way any more. This leaves the paths for [`Changed`](Self::Changed) to the next
+    /// request, because the client does not read this answer.
+    FileGivenUp,
     /// The server could not do what the request asks, because its disk is full. Otherwise this is like
     /// [`Failed`](Self::Failed).
     DiskFull(Failure),

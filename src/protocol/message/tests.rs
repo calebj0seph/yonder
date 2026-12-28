@@ -1,4 +1,5 @@
 use super::*;
+use crate::sync::index::ContentId;
 
 #[test]
 fn escapes_control_characters_in_the_reason_for_a_failure() {
@@ -13,4 +14,22 @@ fn escapes_control_characters_in_the_reason_for_a_failure() {
 fn shows_only_the_start_of_a_long_reason() {
     let failure = Failure("x".repeat(100_000));
     assert_eq!(failure.text().len(), MAX_EXPLANATION_LENGTH);
+}
+
+/// A client could otherwise fill the server's memory with recipes that seem small.
+#[test]
+fn a_recipe_weighs_at_least_what_it_takes_up() {
+    let chunk = Chunk {
+        content: ContentId([7; 32]),
+        length: u32::MAX,
+    };
+    let recipe = Request::AddToRecipe {
+        key: SyncKey {
+            name: "my-project".to_owned().try_into().unwrap(),
+            id: Id::random(),
+        },
+        chunks: vec![chunk; 1000],
+    };
+    let encoded = postcard::to_stdvec(&recipe).unwrap();
+    assert!(recipe.weight() >= encoded.len());
 }

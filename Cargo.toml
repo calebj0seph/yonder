@@ -13,6 +13,7 @@ blake3 = "1.8.9"
 cap-std = "4.0.3"
 clap = { version = "4.6", features = ["derive"] }
 etcetera = "0.11"
+fastcdc = "5.0.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "sink"] }
 getrandom = { version = "0.4.4", features = ["std"] }
 ignore = "0.4.35"
@@ -48,6 +49,7 @@ rustix = { version = "1.1.7", features = ["fs", "process"] }
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1.55", features = ["macros", "rt", "test-util"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 win32job = "2.1"

@@ -65,6 +65,7 @@ Error codes:
   file-changing          A file on this machine changes all the time (6)
   server-file-changing   Something on the server changes a file as soon as it is restored (6)
   server-disk-full       The server's disk is full (6)
+  server-busy            Too many large files are on their way to the server at once (6)
   sync-stopped           `yonder sync stop` stopped the sync (6)
   sync-not-created       The server does not have the sync or its directory (6)
   local-root-missing     The directory on this machine is gone, or another one took its place (6)

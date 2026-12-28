@@ -1,15 +1,21 @@
 //! The primary connection to a server, which many commands share.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::AtomicU64},
+};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tracing::info;
 
 use crate::{
     error::{CliError, DISK_FULL_HINT},
     protocol::{
         frame::Frame,
-        message::{CreationRefusal, Failure, FileCheck, Reply, Request, ServerSync, SyncKey},
+        message::{
+            CreationRefusal, Failure, FileCheck, MAX_OPEN_SYNCS, Reply, Request, ServerSync,
+            SyncKey,
+        },
     },
     sync::{
         id::Id,
@@ -20,7 +26,7 @@ use crate::{
     transport::Connection,
 };
 use requests::Requests;
-pub use requests::{CONNECTION_LOST, Pending, ROOT_REPLACED};
+pub use requests::{Answer, CONNECTION_LOST, Pending, ROOT_REPLACED};
 
 mod requests;
 
@@ -28,6 +34,10 @@ mod requests;
 pub struct Primary {
     /// The absolute path of the data root on the server.
     pub root: String,
+    /// The number of the last large file that was started.
+    pub last_file: Arc<AtomicU64>,
+    /// One for each sync that the server can have open.
+    flush_places: Semaphore,
     outgoing: mpsc::Sender<Frame<Request>>,
     requests: Arc<Requests>,
 }
@@ -68,6 +78,8 @@ impl Primary {
         });
         Self {
             root: server.root,
+            last_file: Arc::default(),
+            flush_places: Semaphore::new(MAX_OPEN_SYNCS),
             outgoing: link.outgoing,
             requests,
         }
@@ -75,6 +87,21 @@ impl Primary {
 
     pub fn is_open(&self) -> bool {
         self.requests.is_open()
+    }
+
+    /// Waits until the connection has ended, and returns the error for that.
+    pub async fn ended(&self) -> CliError {
+        self.requests.ended().await
+    }
+
+    /// Waits until fewer flushes use the connection than the server can have syncs open. Without this, the
+    /// requests of the others would wait there and use up what can be unanswered.
+    pub async fn place_for_flush(&self) -> Result<SemaphorePermit<'_>, CliError> {
+        tokio::select! {
+            biased;
+            error = self.ended() => Err(error),
+            place = self.flush_places.acquire() => Ok(place.expect("nothing closes the semaphore")),
+        }
     }
 
     /// Takes the lock on the data root, which every other request needs. Later calls only show that the
@@ -169,6 +196,18 @@ impl Primary {
         self.requests.send(&self.outgoing, message).await
     }
 
+    /// Tells the server that no more of a large file comes. This does not wait, so a flush that is cancelled
+    /// can call it too.
+    pub fn give_up_file(&self, key: SyncKey, number: u64) {
+        let (requests, outgoing) = (Arc::clone(&self.requests), self.outgoing.clone());
+        tokio::spawn(async move {
+            // This fails only when the connection has ended, and the file with it.
+            let _ = requests
+                .send(&outgoing, Request::GiveUpFile { key, number })
+                .await;
+        });
+    }
+
     /// Sends a request that has one reply, and waits for it.
     async fn request(&self, message: Request) -> Result<Reply, CliError> {
         Ok(self.send(message).await?.answer().await?.0)
@@ -182,7 +221,7 @@ pub struct Comparison {
 }
 
 impl Comparison {
-    pub async fn finish(self) -> Result<Compared, CliError> {
+    pub async fn finish(mut self) -> Result<Compared, CliError> {
         let (reply, answer) = self.pending.answer().await?;
         let index = match reply {
             Reply::IndexEqual => None,

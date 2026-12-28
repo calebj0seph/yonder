@@ -39,6 +39,7 @@ mod plan;
 mod rounds;
 #[cfg(test)]
 mod tests;
+mod unfinished;
 
 /// How often a flush connects again when nothing changes on the server in between.
 const MAX_RECONNECTIONS: usize = 2;
@@ -189,9 +190,14 @@ impl Syncs {
             let mut reconnections = 0;
             loop {
                 let primary = self.primary(&config, server).await?;
+                // It comes after the turns of the sync, and nothing that has a place waits for a turn.
+                let place = primary.place_for_flush().await;
                 let index = known.take().and_then(|known| known.from(&primary));
                 let change_count = progress.change_count;
-                let result = rounds::run(&source, &primary, index, &mut progress).await;
+                let result = match place {
+                    Ok(_place) => rounds::run(&source, &primary, index, &mut progress).await,
+                    Err(error) => Err(error),
+                };
                 if let Some(index) = &progress.last {
                     self.turns
                         .keep(&server_copy, &mut known, &primary, Arc::clone(index));

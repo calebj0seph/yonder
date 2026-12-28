@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     protocol::{
         content::Compressed,
-        message::{Failure, SyncKey},
+        message::{Failure, MAX_ALL_UNANSWERED, MAX_UNANSWERED, SyncKey},
     },
     server::index::tests::many_files,
     sync::{id::Id, index::Digest},
@@ -21,7 +21,11 @@ struct Line {
 
 impl Line {
     fn new() -> Self {
-        let (outgoing, sent) = mpsc::channel(1000);
+        Self::with_capacity(1000)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        let (outgoing, sent) = mpsc::channel(capacity);
         Self {
             requests: Arc::new(Requests::new("/srv/yonder".to_owned())),
             outgoing,
@@ -80,7 +84,7 @@ mod answer {
     #[tokio::test]
     async fn has_all_replies() {
         let line = Line::new();
-        let request = line.send(compare("a")).await.unwrap();
+        let mut request = line.send(compare("a")).await.unwrap();
         let files: Vec<_> = many_files(3).into_iter().collect();
         let path = files[0].0.clone();
         line.reply(&request, Reply::Drifted(vec![path.clone()]));
@@ -98,7 +102,7 @@ mod answer {
     #[tokio::test]
     async fn with_an_index_that_never_ends_is_refused() {
         let line = Line::new();
-        let request = line.send(compare("a")).await.unwrap();
+        let mut request = line.send(compare("a")).await.unwrap();
         let part: Vec<_> = many_files(1000).into_iter().collect();
         for _ in 0..200 {
             line.reply(&request, Reply::IndexPart(part.clone()));
@@ -114,9 +118,13 @@ mod answer {
     /// A server could otherwise send them for ever.
     #[tokio::test]
     async fn with_an_empty_part_is_refused() {
-        for empty in [Reply::IndexPart(Vec::new()), Reply::Drifted(Vec::new())] {
+        for empty in [
+            Reply::IndexPart(Vec::new()),
+            Reply::Drifted(Vec::new()),
+            Reply::Missing(ChunkSet::default()),
+        ] {
             let line = Line::new();
-            let request = line.send(compare("a")).await.unwrap();
+            let mut request = line.send(compare("a")).await.unwrap();
             line.reply(&request, empty);
             assert_eq!(code(request.answer().await), "server-failed");
         }
@@ -125,7 +133,7 @@ mod answer {
     #[tokio::test]
     async fn to_nothing_is_ignored() {
         let line = Line::new();
-        let request = line.send(compare("a")).await.unwrap();
+        let mut request = line.send(compare("a")).await.unwrap();
         line.requests.receive(Frame {
             request_id: request.id + 1,
             message: Reply::IndexEqual,
@@ -137,7 +145,7 @@ mod answer {
     #[tokio::test]
     async fn says_why_the_connection_ended() {
         let line = Line::new();
-        let request = line.send(compare("a")).await.unwrap();
+        let mut request = line.send(compare("a")).await.unwrap();
         line.requests.end("the reason".to_owned());
         for error in [
             request.answer().await.err().unwrap(),
@@ -151,7 +159,7 @@ mod answer {
     #[tokio::test]
     async fn that_the_root_was_replaced_ends_the_connection() {
         let line = Line::new();
-        let request = line.send(compare("a")).await.unwrap();
+        let mut request = line.send(compare("a")).await.unwrap();
         line.reply(&request, Reply::RootReplaced);
         assert_eq!(code(request.answer().await), ROOT_REPLACED);
         assert!(!line.requests.is_open());
@@ -212,6 +220,30 @@ mod room {
         line.send(Request::ListSyncs).await.unwrap();
     }
 
+    /// It makes the room for the others.
+    #[tokio::test(start_paused = true)]
+    async fn is_always_there_to_give_up_a_file() {
+        let line = Line::with_capacity(10_000);
+        let mut waiting = Vec::new();
+        for number in 0..10 {
+            let sync = format!("sync-{number}");
+            waiting.extend(fill(&line, &sync).await);
+            // Smaller requests take what is left.
+            let compare = compare(&sync);
+            while let Ok(sent) = timeout_at(Instant::now(), line.send(compare.clone())).await {
+                waiting.push(sent.unwrap());
+            }
+        }
+        for sync in ["sync-0", "other"] {
+            let give_up = Request::GiveUpFile {
+                key: key(sync),
+                number: 1,
+            };
+            let sent = timeout_at(Instant::now(), line.send(give_up)).await;
+            assert!(sent.is_ok(), "{sync}");
+        }
+    }
+
     /// The server still has the request, whatever happened to the command.
     #[tokio::test(start_paused = true)]
     async fn stays_taken_when_nobody_waits_for_the_answer() {
@@ -242,7 +274,7 @@ mod time_limit {
     #[tokio::test(start_paused = true)]
     async fn ends_a_request_that_gets_no_further() {
         let line = Line::new();
-        let request = line.send(compare("a")).await.unwrap();
+        let mut request = line.send(compare("a")).await.unwrap();
         let started = Instant::now();
         assert_eq!(code(request.answer().await), "server-not-responding");
         assert_eq!(started.elapsed().as_secs(), RESPONSE_LIMIT.as_secs());
@@ -251,7 +283,7 @@ mod time_limit {
     #[tokio::test(start_paused = true)]
     async fn starts_again_with_each_sign_of_work() {
         let line = Line::new();
-        let request = line.send(compare("a")).await.unwrap();
+        let mut request = line.send(compare("a")).await.unwrap();
         let work = async {
             for _ in 0..10 {
                 sleep(ALMOST).await;
@@ -279,7 +311,7 @@ mod time_limit {
         for _ in 0..5 {
             earlier.push(line.send(part("slow")).await.unwrap());
         }
-        let last = line.send(compare("a")).await.unwrap();
+        let mut last = line.send(compare("a")).await.unwrap();
         let id = last.id;
         let server = async {
             for request in &earlier {
@@ -306,7 +338,7 @@ mod time_limit {
     #[tokio::test(start_paused = true)]
     async fn runs_while_the_server_answers_only_later_requests() {
         let line = Line::new();
-        let stuck = line.send(compare("stuck")).await.unwrap();
+        let mut stuck = line.send(compare("stuck")).await.unwrap();
         let started = Instant::now();
         let others = async {
             loop {
@@ -328,7 +360,7 @@ mod time_limit {
     async fn is_not_extended_by_a_busy_sync_after_a_first_reply() {
         let line = Line::new();
         let busy = line.send(compare("busy")).await.unwrap();
-        let stuck = line.send(compare("stuck")).await.unwrap();
+        let mut stuck = line.send(compare("stuck")).await.unwrap();
         line.reply(&stuck, Reply::Working);
         let started = Instant::now();
         let work = async {
@@ -357,6 +389,26 @@ mod time_limit {
             }
         };
         assert_eq!(error.code, "server-not-responding");
+    }
+
+    /// The server would otherwise keep the file. The line can take long for what is in the queue before.
+    #[tokio::test(start_paused = true)]
+    async fn does_not_exist_for_a_file_that_is_given_up() {
+        let mut line = Line::with_capacity(1);
+        let _before = line.send(compare("a")).await.unwrap();
+        let give_up = Request::GiveUpFile {
+            key: key("a"),
+            number: 1,
+        };
+        let sending = tokio::spawn({
+            let (requests, outgoing) = (Arc::clone(&line.requests), line.outgoing.clone());
+            let give_up = give_up.clone();
+            async move { requests.send(&outgoing, give_up).await.map(drop) }
+        });
+        sleep(3 * RESPONSE_LIMIT).await;
+        line.sent.try_recv().unwrap();
+        sending.await.unwrap().unwrap();
+        assert_eq!(line.sent.try_recv().unwrap().message, give_up);
     }
 
     #[tokio::test(start_paused = true)]

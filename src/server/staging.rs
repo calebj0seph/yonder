@@ -41,7 +41,7 @@ pub struct Staged {
 }
 
 impl Staging {
-    /// Opens the staging directory, and deletes what an earlier connection left there.
+    /// Opens the staging directory of a sync, which is empty.
     pub fn open(private: &Dir, id: &Id) -> io::Result<Self> {
         private.create_dir_all(DIRECTORY)?;
         let all = private.open_dir(DIRECTORY)?;
@@ -49,12 +49,10 @@ impl Staging {
             all.create_dir(id.as_str())?;
         }
         let directory = system::open_directory(&all, id.as_str())?;
-        let staging = Self {
+        Ok(Self {
             directory,
             count: 0,
-        };
-        staging.clear()?;
-        Ok(staging)
+        })
     }
 
     /// Deletes every staged file.
@@ -78,28 +76,29 @@ impl Staging {
         })
     }
 
-    /// Deletes a file that gets no place. One that is left takes up space until a connection opens the
-    /// directory again, which is no reason to fail.
+    /// Deletes a file that gets no place. One that is left takes up space until the next
+    /// connection, which is no reason to fail.
     pub fn discard(&self, staged: &Staged) {
         let _ = self.directory.remove_file(&staged.name);
     }
 
-    /// Deletes a file that is not needed any more.
-    pub fn give_up(&self, incoming: Incoming) {
-        self.discard(&incoming.into_staged().1);
-    }
-
     /// Starts a file that arrives in parts.
     pub fn receive(&mut self, path: WirePath, size: u64) -> io::Result<Incoming> {
-        let name = self.next_name();
-        let file = system::create_file(&self.directory, &name)?;
+        let (file, staged) = self.create(size)?;
         Ok(Incoming {
             path,
             file,
             hasher: blake3::Hasher::new(),
             missing: size,
-            staged: Staged { name, size },
+            staged,
         })
+    }
+
+    /// Creates an empty file, which will have this size.
+    pub fn create(&mut self, size: u64) -> io::Result<(File, Staged)> {
+        let name = self.next_name();
+        let file = system::create_file(&self.directory, &name)?;
+        Ok((file, Staged { name, size }))
     }
 
     fn next_name(&mut self) -> String {
@@ -108,7 +107,7 @@ impl Staging {
     }
 }
 
-/// A large file that arrives in parts.
+/// A large file that arrives as a whole, in parts one after the other.
 pub struct Incoming {
     pub path: WirePath,
     file: File,
@@ -148,9 +147,18 @@ impl Incoming {
     }
 }
 
+/// Deletes what earlier connections left in the staging directories of all syncs.
+pub fn remove_all(private: &Dir) -> io::Result<()> {
+    remove_directory(private, DIRECTORY)
+}
+
 /// Deletes the staging directory of a sync.
 pub fn remove(private: &Dir, id: &Id) -> io::Result<()> {
-    match private.remove_dir_all(format!("{DIRECTORY}/{}", id.as_str())) {
+    remove_directory(private, &format!("{DIRECTORY}/{}", id.as_str()))
+}
+
+fn remove_directory(private: &Dir, path: &str) -> io::Result<()> {
+    match private.remove_dir_all(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed,
     }

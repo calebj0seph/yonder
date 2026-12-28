@@ -15,7 +15,8 @@ use crate::{
     error::CliError,
     protocol::{
         frame::Frame,
-        message::{MAX_ALL_UNANSWERED, MAX_UNANSWERED, Reply, Request},
+        message::{Reply, Request},
+        recipe::ChunkSet,
     },
     sync::{index::Entry, name::SyncName, path::WirePath},
 };
@@ -45,6 +46,8 @@ pub struct Answer {
     pub drifted: Vec<WirePath>,
     /// The entries of every [`Reply::IndexPart`].
     pub index: Vec<(WirePath, Entry)>,
+    /// The chunks of the last [`Reply::Missing`].
+    pub missing: ChunkSet,
 }
 
 /// The last reply to a request, and what came before it.
@@ -108,7 +111,8 @@ impl Requests {
         self.state.lock().unwrap()
     }
 
-    /// Gives a request to the connection as soon as the limits of the server allow it.
+    /// Gives a request to the connection as soon as the limits of the server allow it. The time for that has a
+    /// limit, except for [`Request::GiveUpFile`], which nobody waits for and nobody repeats.
     pub async fn send(
         self: &Arc<Self>,
         outgoing: &mpsc::Sender<Frame<Request>>,
@@ -116,15 +120,20 @@ impl Requests {
     ) -> Result<Pending, CliError> {
         let sync = message.key().map(|key| key.name.clone());
         let weight = message.weight();
+        let limits = message.limits();
+        let is_unlimited = matches!(message, Request::GiveUpFile { .. });
         let started = Instant::now();
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let deadline = || -> Result<Instant, CliError> {
+                if is_unlimited {
+                    return Ok(Instant::now() + RESPONSE_LIMIT);
+                }
                 Ok(self.lock().open()?.deadline(sync.as_ref(), started))
             };
-            let has_room = self.lock().open()?.has_room(sync.as_ref(), weight);
+            let has_room = self.lock().open()?.has_room(sync.as_ref(), weight, limits);
             let place = async {
                 if has_room {
                     return Some(outgoing.reserve().await);
@@ -144,7 +153,7 @@ impl Requests {
             let mut state = self.lock();
             let open = state.open_mut()?;
             // Another task can have taken the room.
-            if !open.has_room(sync.as_ref(), weight) {
+            if !open.has_room(sync.as_ref(), weight, limits) {
                 continue;
             }
             open.last_id += 1;
@@ -214,8 +223,8 @@ impl Requests {
         self.changed.notify_waiters();
     }
 
-    /// Waits for the end of a connection that is closing, and returns the error for it.
-    async fn ended(&self) -> CliError {
+    /// Waits for the end of the connection, and returns the error for it.
+    pub async fn ended(&self) -> CliError {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -246,7 +255,7 @@ impl State {
 
 impl Open {
     /// Whether the server accepts another request of this weight. It counts only those about syncs.
-    fn has_room(&self, sync: Option<&SyncName>, weight: usize) -> bool {
+    fn has_room(&self, sync: Option<&SyncName>, weight: usize, limits: [usize; 2]) -> bool {
         let Some(sync) = sync else {
             return true;
         };
@@ -259,7 +268,8 @@ impl Open {
                 of_sync += waiting.weight;
             }
         }
-        of_sync <= MAX_UNANSWERED && of_all <= MAX_ALL_UNANSWERED
+        let [max_of_sync, max_of_all] = limits;
+        of_sync <= max_of_sync && of_all <= max_of_all
     }
 
     /// Returns when a request that cannot be sent yet has waited too long since the last progress.
@@ -291,6 +301,10 @@ impl Waiting {
                 self.size += lengths.sum::<usize>() + size_of_val(&**entries);
                 entries.is_empty()
             }
+            Reply::Missing(chunks) => {
+                self.size += chunks.size();
+                chunks.size() == 0
+            }
             _ => {
                 if let Some(asker) = self.asker.take() {
                     // Whoever asked can have gone.
@@ -300,7 +314,7 @@ impl Waiting {
             }
         };
         let error = if is_empty {
-            let message = "the server sent an empty part of its list of files";
+            let message = "the server sent an empty part of an answer";
             CliError::unexpected(super::SERVER_FAILED, message.to_owned())
         } else if self.size > MAX_ANSWER_SIZE {
             let message = format!(
@@ -315,6 +329,7 @@ impl Waiting {
                 match reply {
                     Reply::Drifted(paths) => self.answer.drifted.extend(paths),
                     Reply::IndexPart(entries) => self.answer.index.extend(entries),
+                    Reply::Missing(chunks) => self.answer.missing = chunks,
                     _ => unreachable!("the others are the last reply"),
                 }
             }
@@ -336,17 +351,8 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// Returns the answer if it is there already.
-    pub fn try_answer(&mut self) -> Option<Answered> {
-        match self.answered.try_recv() {
-            Ok(answered) => Some(self.check(answered)),
-            Err(oneshot::error::TryRecvError::Empty) => None,
-            Err(oneshot::error::TryRecvError::Closed) => Some(Err(self.lost())),
-        }
-    }
-
     /// Waits for the answer as long as the server gets further with it.
-    pub async fn answer(mut self) -> Answered {
+    pub async fn answer(&mut self) -> Answered {
         let mut deadline = Instant::now() + RESPONSE_LIMIT;
         loop {
             match timeout_at(deadline, &mut self.answered).await {

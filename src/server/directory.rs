@@ -28,7 +28,7 @@ use crate::sync::{
 pub struct Steps(AtomicU64);
 
 impl Steps {
-    fn add(&self) {
+    pub fn add(&self) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -39,7 +39,7 @@ impl Steps {
 
 pub struct SyncDirectory {
     directory: Dir,
-    steps: Arc<Steps>,
+    pub steps: Arc<Steps>,
     /// The mount that holds the data root.
     mount: u64,
 }
@@ -183,19 +183,10 @@ impl Place<'_> {
     pub fn read(&self, name: &str, kind: Kind) -> io::Result<Option<(Entry, Status)>> {
         match kind {
             Kind::File => {
-                let file = system::open_file(self.parent, name)?;
-                let before = system::status_of_open(&file)?;
-                // Another program can have put something else there.
-                if before.kind != Kind::File {
+                let Some((file, before)) = self.open_file(name)? else {
                     return Ok(None);
-                }
-                let mut hasher = blake3::Hasher::new();
-                hasher.update_reader(Counted {
-                    file,
-                    steps: self.steps,
-                })?;
-                let content = ContentId(hasher.finalize().into());
-                Ok(Some((Entry::file(content), before)))
+                };
+                Ok(Some((Entry::file(file.hash()?), before)))
             }
             Kind::Symlink => {
                 let Some(before) = system::status(self.parent, name)? else {
@@ -207,12 +198,32 @@ impl Place<'_> {
             Kind::Directory | Kind::Special => Ok(None),
         }
     }
+
+    /// Opens what is there, and returns it with its status. Returns `None` when it is no file, which another
+    /// program can have changed since we found it.
+    pub fn open_file(&self, name: &str) -> io::Result<Option<(Counted<'_>, Status)>> {
+        let file = system::open_file(self.parent, name)?;
+        let status = system::status_of_open(&file)?;
+        let file = Counted {
+            file,
+            steps: self.steps,
+        };
+        Ok((status.kind == Kind::File).then_some((file, status)))
+    }
 }
 
 /// A file of which each part that is read counts as a step.
-struct Counted<'a> {
-    file: File,
-    steps: &'a Steps,
+pub struct Counted<'a> {
+    pub file: File,
+    pub steps: &'a Steps,
+}
+
+impl Counted<'_> {
+    pub fn hash(self) -> io::Result<ContentId> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(self)?;
+        Ok(ContentId(hasher.finalize().into()))
+    }
 }
 
 impl Read for Counted<'_> {

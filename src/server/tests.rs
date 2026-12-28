@@ -9,7 +9,10 @@ use tokio::{
 
 use super::*;
 use crate::{
-    protocol::hello::{ClientDetails, Role, SessionId, greet_server},
+    protocol::{
+        hello::{ClientDetails, Role, SessionId, greet_server},
+        message::{SyncKey, Transfer},
+    },
     test_directory::TestDirectory,
     transport::link::SILENCE_LIMIT,
 };
@@ -230,9 +233,45 @@ mod root_lock {
     }
 }
 
+/// Nobody may ever use the sync again, and the file can be very large.
+#[tokio::test]
+async fn a_new_connection_deletes_the_files_that_an_earlier_one_left() {
+    let root = data_root();
+    let mut first = Client::connect(&root).await;
+    first.open_root().await;
+    let key = SyncKey {
+        name: "my-project".to_owned().try_into().unwrap(),
+        id: Id::random(),
+    };
+    first.request(Request::CreateSync(key.clone())).await;
+    let start = Request::StartFile {
+        key: key.clone(),
+        number: 1,
+        path: "file".to_owned().try_into().unwrap(),
+        size: 100,
+        transfer: Transfer::Whole,
+    };
+    first.request(start).await;
+    let staged = || {
+        let directory = root.path().join(".yonder/staging").join(key.id.as_str());
+        std::fs::read_dir(directory).map_or(0, Iterator::count)
+    };
+    drop(first.link);
+    first.served.await.unwrap().unwrap();
+    assert_eq!(staged(), 1);
+
+    let mut other = Client::connect(&root).await;
+    assert_eq!(other.open_root().await, Reply::RootOfOtherClient);
+    other.served.await.unwrap().unwrap_err();
+    assert_eq!(staged(), 1);
+    let mut next = Client::connect_as(&root, first.client).await;
+    assert_eq!(next.open_root().await, Reply::RootOpened);
+    assert_eq!(staged(), 0);
+}
+
 mod syncs {
     use super::*;
-    use crate::protocol::message::{RecordState, ServerSync, SyncKey};
+    use crate::protocol::message::{RecordState, ServerSync};
 
     fn key(name: &str) -> SyncKey {
         SyncKey {

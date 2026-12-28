@@ -4,6 +4,7 @@ use std::{io, path::Path, sync::Arc};
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    sync::Semaphore,
     task::{JoinSet, spawn_blocking},
 };
 use tokio_io_timeout::TimeoutReader;
@@ -13,6 +14,7 @@ use crate::{
         frame::Frame,
         hello::{HelloError, Refusal, ServerDetails, greet_client, refuse_client},
         message::{Failure, Reply, Request},
+        recipe::MAX_CHUNKS,
     },
     sync::id::Id,
     transport::{
@@ -28,6 +30,7 @@ use system::is_disk_full;
 use worker::Workers;
 
 mod apply;
+mod assembly;
 mod check;
 mod directory;
 pub(crate) mod index;
@@ -78,6 +81,8 @@ pub enum ServeError {
 struct OpenRoot {
     records: Records,
     client: Id,
+    /// The room for the chunks of the recipes of all syncs, which take up memory.
+    recipe_room: Arc<Semaphore>,
     _lock: RootLock,
 }
 
@@ -252,9 +257,13 @@ async fn open_root(root: &Path, client: Id) -> Result<OpenRoot, ServeError> {
     if records.client()?.is_some_and(|owner| owner != client) {
         return Err(ServeError::OtherClient);
     }
+    // Large files take a while, during which the client must still get its pings.
+    let emptied = spawn_blocking(move || records.empty_staging().map(|()| records)).await;
+    let records = emptied.expect("deleting files does not panic")?;
     Ok(OpenRoot {
         records,
         client,
+        recipe_room: Arc::new(Semaphore::new(MAX_CHUNKS)),
         _lock: lock,
     })
 }

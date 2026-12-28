@@ -4,10 +4,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -38,6 +38,9 @@ use crate::{
     test_directory::TestDirectory,
 };
 
+mod disturbance;
+use disturbance::{Disturbance, Disturbed, disturbance, is_removed, open};
+
 /// The names of all files, so few that both sides often use the same path. Windows takes `a` and `A` for one
 /// name, and Linux for two. No pattern of the test names them.
 const NAMES: [&str; 7] = ["a", "a", "b", "b", "c", "c", "A"];
@@ -49,11 +52,22 @@ fn covers(directory: &WirePath, path: &WirePath) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Two contents have the same length. One is sent in parts.
-fn contents() -> Vec<String> {
-    let large = "large".repeat(60_000);
-    vec![String::new(), "one".to_owned(), "two".to_owned(), large]
-}
+/// Some contents have the same length. The large ones have most of their chunks in common, and the last one
+/// has some of them twice.
+static CONTENTS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+    let lines = (0..20_000).map(|number| format!("line {number}\n"));
+    let large = lines.collect::<String>().into_bytes();
+    let mut changed = large.clone();
+    changed[100_000] = b'x';
+    let insertion = [b"new\n", &*large].concat();
+    let repeated = [&*large, &large].concat();
+    let small = ["", "one", "two"].map(|content| content.as_bytes().to_vec());
+    let large = [large, changed, insertion, repeated];
+    small.into_iter().chain(large).collect()
+});
+
+/// The size of a file that both sides compare chunk by chunk.
+const LARGE: u64 = 100_000;
 
 /// What a user, a build or another program does in a directory. Where it does not fit what is there,
 /// nothing happens.
@@ -62,6 +76,8 @@ enum Edit {
     /// Writes a content. The file can get a time long ago, after which both sides trust its size and
     /// time. Every such time is another one.
     Write(PathBuf, usize, bool),
+    /// Writes a few bytes into the middle of every large file, as a database does.
+    PatchLarge,
     CreateDirectory(PathBuf),
     /// Deletes a file, or a directory with everything in it.
     Delete(PathBuf),
@@ -108,6 +124,34 @@ enum Flush {
     Twice,
     /// A user edits files on the client.
     Edited(Vec<Edit>),
+    /// A program on the server does these, one after the other, to each large file that Yonder put there.
+    Disturbed(Vec<Disturbance>),
+}
+
+/// Finds the files that both sides compare chunk by chunk.
+fn large_files(root: &Path) -> Vec<PathBuf> {
+    let mut large = Vec::new();
+    let mut directories = vec![root.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            // This does not follow a link.
+            let found = entry.metadata().unwrap();
+            if found.is_dir() {
+                directories.push(entry.path());
+            } else if found.is_file() && found.len() >= LARGE {
+                large.push(entry.path());
+            }
+        }
+    }
+    large
+}
+
+/// Writes into the middle of a file.
+fn patch(path: &Path, content: [u8; 8]) -> io::Result<()> {
+    let mut file = open(path)?;
+    file.seek(SeekFrom::Start(file.metadata()?.len() / 2))?;
+    file.write_all(&content)
 }
 
 fn path() -> impl Strategy<Value = PathBuf> {
@@ -116,8 +160,9 @@ fn path() -> impl Strategy<Value = PathBuf> {
 
 fn edit() -> impl Strategy<Value = Edit> {
     prop_oneof![
-        5 => (path(), 0..contents().len(), any::<bool>())
+        5 => (path(), 0..CONTENTS.len(), any::<bool>())
             .prop_map(|(path, content, is_old)| Edit::Write(path, content, is_old)),
+        3 => Just(Edit::PatchLarge),
         3 => path().prop_map(Edit::CreateDirectory),
         3 => path().prop_map(Edit::Delete),
         2 => (path(), path()).prop_map(|(from, to)| Edit::Rename(from, to)),
@@ -148,9 +193,15 @@ fn phase() -> impl Strategy<Value = Phase> {
             ),
             Just(Flush::Twice),
             vec(edit(), 1..12).prop_map(Flush::Edited),
+            vec(Just(Edit::PatchLarge), 1..12).prop_map(Flush::Edited),
+            vec(disturbance(), 1..12).prop_map(Flush::Disturbed),
         ],
         // A flush connects again a few times, and gives up when that does not help.
-        prop_oneof![Just(Vec::new()), vec(0_u64..3000, 1..5)],
+        prop_oneof![
+            2 => Just(Vec::new()),
+            1 => vec(0_u64..3000, 1..5),
+            1 => vec(0_u64..60_000, 1..5),
+        ],
         any::<bool>(),
     )
         .prop_map(
@@ -178,6 +229,13 @@ impl Edit {
             | Self::Delete(path)
             | Self::Link(path, _)
             | Self::Socket(path) => vec![place(path)],
+            Self::PatchLarge => {
+                for path in large_files(root) {
+                    // Another program can use the file.
+                    let _ = patch(&path, next_number().to_le_bytes());
+                }
+                return;
+            }
         };
         // An edit through a link would leave the directory.
         if paths.iter().any(|path| has_link_above(root, path)) {
@@ -193,7 +251,7 @@ impl Edit {
                 }
                 // As most editors do, so that no part of a content is ever at the path.
                 let mut new = tempfile::NamedTempFile::new_in(root.parent().unwrap()).unwrap();
-                new.write_all(contents()[*content].as_bytes()).unwrap();
+                new.write_all(&CONTENTS[*content]).unwrap();
                 if *is_old {
                     new.as_file().set_modified(next_old_time()).unwrap();
                 }
@@ -252,12 +310,14 @@ impl Edit {
             }
             #[cfg(not(has_server))]
             Self::Link(..) | Self::Socket(_) => Ok(()),
+            Self::PatchLarge => unreachable!("it has returned"),
         };
     }
 }
 
 impl Edit {
-    fn path(&self) -> &Path {
+    /// Returns the path that the edit changes, if it is one.
+    fn path(&self) -> Option<&Path> {
         match self {
             Self::Rename(_, path)
             | Self::Write(path, ..)
@@ -266,14 +326,20 @@ impl Edit {
             | Self::ChangeCase(path)
             | Self::Delete(path)
             | Self::Link(path, _)
-            | Self::Socket(path) => path,
+            | Self::Socket(path) => Some(path),
+            Self::PatchLarge => None,
         }
     }
 }
 
 fn next_old_time() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(next_number())
+}
+
+/// Returns another number each time.
+fn next_number() -> u64 {
     static COUNT: AtomicU64 = AtomicU64::new(1);
-    SystemTime::UNIX_EPOCH + Duration::from_secs(COUNT.fetch_add(1, Ordering::Relaxed))
+    COUNT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Returns the name of what is at a path as the directory has it, which can be spelled differently.
@@ -540,6 +606,8 @@ impl World {
         // Every state of the client's directory since the flush started, and at least one.
         let mut states = vec![expected(&self.directory())];
         let mut locked = Vec::new();
+        // The files on the server that a program changed during the flush.
+        let mut disturbed = Vec::new();
         let results = match flush {
             Flush::Locked {
                 paths, is_known, ..
@@ -576,6 +644,28 @@ impl World {
                 states.extend(edited.unwrap());
                 vec![result]
             }
+            Flush::Disturbed(disturbances) => {
+                let (disturbances, copy) = (disturbances.clone(), self.copy());
+                let mut files = self.find_disturbed(&exact_ours_before, &states[0]);
+                let done = tokio::task::spawn_blocking(move || {
+                    for disturbance in disturbances {
+                        for file in &mut files {
+                            if disturbance.apply(&copy, &copy.join(file.path.as_str())) {
+                                file.done.push(disturbance);
+                            }
+                        }
+                        thread::sleep(Duration::from_micros(300));
+                    }
+                    files
+                });
+                let (result, done) = tokio::join!(self.flush(), done);
+                disturbed = done.unwrap();
+                disturbed.retain(|file| !file.done.is_empty());
+                for file in &mut disturbed {
+                    file.path = on_disk(&file.path);
+                }
+                vec![result]
+            }
         };
         let exact_ours = self.index().await;
         if results.iter().any(|result| result.up_to_date) && states.len() == 1 {
@@ -588,7 +678,13 @@ impl World {
         let trees = [&before, &folded(read_tree(&self.copy()))];
         self.check_locked(&locked, &states[0], &exact_ours_before, trees, &exact_ours);
         if states.len() == 1 && cuts.is_empty() {
-            check_restored(&results, &exact_ours_before, trees, &states[0], &patterns);
+            let is_disturbed =
+                |path: &WirePath| disturbed.iter().any(|file| file.path == on_disk(path));
+            // What the server had there at the moment of the flush is not known.
+            let undisturbed = exact_ours_before
+                .iter()
+                .filter(|(path, _)| !is_disturbed(path));
+            check_restored(&results, undisturbed, trees, &states[0], &patterns);
         }
         let old_spellings = find_old_spellings(&exact_ours, &states);
         let ours = folded(exact_ours);
@@ -614,13 +710,25 @@ impl World {
         // Everything that nothing may change or delete.
         let mut others = before.clone();
         others.retain(|path, _| !ours_before.contains_key(path) || is_forgotten(path));
-        self.check_others(
+        let is_up_to_date = results.iter().any(|result| result.up_to_date);
+        for file in &disturbed {
+            let path = &file.path;
+            others.remove(path);
+            let (found, client) = (copy.get(path), states[0].get(path));
+            assert!(
+                file.can_leave(found, client, is_up_to_date, is_forgotten(path)),
+                "{path:?} is {found:?} after {:?}, and the client has {client:?}",
+                file.done
+            );
+        }
+        Self::check_others(
             &others,
             &copy,
             &ours,
             &ours_before,
             &is_expected,
             &can_be_forgotten,
+            &disturbed,
         );
         let mut in_the_way = others.clone();
         // The server knows only the old spelling, so it takes what someone put there for something that is
@@ -630,9 +738,9 @@ impl World {
             (found != ours).then_some((path, found))
         }));
         for result in &results {
-            check_result(result, &in_the_way, &states, &locked, cuts);
+            check_result(result, &in_the_way, &states, &locked, &disturbed, cuts);
         }
-        if results.iter().any(|result| result.up_to_date) {
+        if is_up_to_date {
             let ours: Tree = ours
                 .into_iter()
                 .map(|(path, entry)| (path, entry.into()))
@@ -641,7 +749,9 @@ impl World {
             for path in paths {
                 let node = ours.get(path);
                 assert!(is_expected(path, node), "{path:?} is {node:?} in the index");
-                if let Some(node) = node {
+                if let Some(node) = node
+                    && !disturbed.iter().any(|file| file.path == *path)
+                {
                     assert_eq!(copy.get(path), Some(node), "{path:?}");
                 }
             }
@@ -652,15 +762,42 @@ impl World {
         results.into_iter().next().unwrap()
     }
 
+    /// Returns Yonder's large files on the server, and what the client has at their paths.
+    fn find_disturbed(&self, ours_before: &Index, expected: &Tree) -> Vec<Disturbed> {
+        let (copy, directory) = (self.copy(), self.directory());
+        let on_client = folded(expected.clone());
+        let files = large_files(&copy).into_iter().filter_map(|place| {
+            let found = on_disk(&wire_path(place.strip_prefix(&copy).unwrap()));
+            let (path, entry) = ours_before
+                .iter()
+                .find(|(path, _)| on_disk(path) == found)?;
+            let path = path.clone();
+            let ours = directory.join(path.as_str());
+            // When the flush makes this link on the server, the path leads to another file.
+            if has_link_above(&directory, &ours) {
+                return None;
+            }
+            let is_file = matches!(on_client.get(&found), Some(Node::File(_)));
+            Some(Disturbed {
+                before: fs::read(place).unwrap(),
+                wanted: is_file.then(|| fs::read(ours).unwrap()),
+                is_removed: is_removed(entry, expected.get(&path)),
+                done: Vec::new(),
+                path,
+            })
+        });
+        files.collect()
+    }
+
     /// Checks that what is not ours is as before, and that everything has a reason to be there.
     fn check_others(
-        &self,
         others: &Tree,
         copy: &Tree,
         ours: &Index,
         ours_before: &Index,
         is_expected: &impl Fn(&WirePath, Option<&Node>) -> bool,
         can_be_forgotten: &impl Fn(&WirePath) -> bool,
+        disturbed: &[Disturbed],
     ) {
         for (path, node) in others {
             let now = copy.get(path);
@@ -688,7 +825,8 @@ impl World {
                 ours.contains_key(path)
                     || others.contains_key(path)
                     || (*node == Node::Directory && holds_others())
-                    || can_be_forgotten(path),
+                    || can_be_forgotten(path)
+                    || has_come_back(disturbed, path),
                 "{path:?} is left without a reason"
             );
         }
@@ -746,11 +884,16 @@ impl World {
             }
             if phase.has_conflicts {
                 for edit in &phase.client {
-                    Edit::Write(edit.path().to_owned(), 1, false).apply(&self.copy());
+                    let Some(path) = edit.path() else { continue };
+                    Edit::Write(path.to_owned(), 1, false).apply(&self.copy());
                 }
             }
             for edit in &phase.server {
                 edit.apply(&self.copy());
+            }
+            if let Flush::Edited(_) | Flush::Disturbed(_) = &phase.flush {
+                // The flush then compares the versions of both sides while they change.
+                Edit::PatchLarge.apply(&self.directory());
             }
             if phase.restarts {
                 self.syncs = self.network.syncs();
@@ -762,7 +905,8 @@ impl World {
                 ..
             } = &mut flush
             {
-                paths.extend(phase.client.iter().map(|edit| edit.path().to_owned()));
+                let edited = phase.client.iter().filter_map(Edit::path);
+                paths.extend(edited.map(Path::to_owned));
             }
             self.flush_and_check(&flush, &phase.cuts).await;
             if !phase.cuts.is_empty() {
@@ -819,10 +963,16 @@ fn find_old_spellings(ours: &Index, states: &[Tree]) -> Tree {
     folded(ours.map(|(path, entry)| (path.clone(), (*entry).into())))
 }
 
+/// Whether the program can have put a file back at the path or below it, after the flush had deleted it.
+fn has_come_back(disturbed: &[Disturbed], path: &WirePath) -> bool {
+    let mut returned = disturbed.iter().filter(|file| file.can_come_back());
+    returned.any(|file| covers(path, &file.path))
+}
+
 /// Checks that the flushes name every edit on the server that they undid.
-fn check_restored(
+fn check_restored<'a>(
     results: &[FlushedCopy],
-    ours_before: &Index,
+    ours_before: impl Iterator<Item = (&'a WirePath, &'a Entry)>,
     [before, copy]: [&Tree; 2],
     expected: &Tree,
     patterns: &str,
@@ -861,6 +1011,7 @@ fn check_result(
     in_the_way: &Tree,
     states: &[Tree],
     locked: &[WirePath],
+    disturbed: &[Disturbed],
     cuts: &[u64],
 ) {
     let Some(error) = &result.error else {
@@ -885,6 +1036,7 @@ fn check_result(
                 let is_locked = locked.iter().any(|lock| covers(lock, &path));
                 assert!(is_locked, "{failed:?} could be read");
             }
+            "path-blocked" if has_come_back(disturbed, &path) => {}
             "path-blocked" => {
                 // Someone else's things in a directory do not matter when we want a directory.
                 let is_in_the_way = |wanted: Option<&Node>| {
@@ -921,6 +1073,14 @@ fn check_result(
                     near.any(|other| pair[0].get(other) != pair[1].get(other))
                 });
                 assert!(has_changed, "{failed:?} did not change");
+            }
+            "server-file-changing" => {
+                // The flush restores the file twice before it gives up.
+                let is_changing = |file: &Disturbed| file.path == path && file.done.len() >= 2;
+                assert!(
+                    disturbed.iter().any(is_changing),
+                    "{failed:?} did not change"
+                );
             }
             _ => panic!("{failed:?}"),
         }
@@ -965,6 +1125,78 @@ async fn a_new_capitalisation_can_be_blocked_on_a_server_that_ignores_it() {
         ),
     ];
     World::new().await.run(&phases).await;
+}
+
+mod disturbed {
+    use super::*;
+
+    fn phase(client: Vec<Edit>, server: Vec<Edit>) -> Phase {
+        Phase {
+            patterns: None,
+            client,
+            server,
+            has_conflicts: false,
+            flush: Flush::Twice,
+            cuts: Vec::new(),
+            restarts: false,
+        }
+    }
+
+    /// Nothing can put a file into the place of a directory.
+    #[test]
+    fn a_file_cannot_come_back_after_a_flush_that_has_made_a_directory() {
+        let file = Disturbed {
+            path: "a".to_owned().try_into().unwrap(),
+            before: CONTENTS[3].clone(),
+            wanted: None,
+            is_removed: true,
+            done: vec![Disturbance::Replace],
+        };
+        let replacement = Node::File(ContentId::of(&CONTENTS[4]));
+        let can_leave = |is_up_to_date| {
+            let client = Some(&Node::Directory);
+            file.can_leave(Some(&replacement), client, is_up_to_date, false)
+        };
+        assert!(!can_leave(true));
+        // The flush can fail between the deletion and the directory.
+        assert!(can_leave(false));
+    }
+
+    /// The flush moves the link into the place of the file, so there is always something.
+    #[cfg(has_server)]
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_becomes_a_link_cannot_go_missing() {
+        let mut world = World::new().await;
+        world
+            .run(&[phase(vec![Edit::Write("a".into(), 3, false)], Vec::new())])
+            .await;
+        Edit::Link("a".into(), "b").apply(&world.directory());
+        let expected = expected(&world.directory());
+        let mut found = world.find_disturbed(&world.index().await, &expected);
+        let mut file = found.remove(0);
+        file.done = vec![Disturbance::Patch];
+        let link = expected.get(&file.path);
+        assert!(!file.can_leave(None, link, false, false));
+        assert!(file.can_leave(link, link, true, false));
+    }
+
+    /// The flush deletes the file on the server first, because the index has a directory there.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_file_in_the_place_of_a_directory_can_be_gone_after_a_lost_connection() {
+        let mut world = World::new().await;
+        world
+            .run(&[phase(vec![Edit::CreateDirectory("a".into())], Vec::new())])
+            .await;
+        for (root, content) in [(world.directory(), 3), (world.copy(), 4)] {
+            Edit::Delete("a".into()).apply(&root);
+            Edit::Write("a".into(), content, false).apply(&root);
+        }
+        let flush = Flush::Disturbed(vec![Disturbance::Patch]);
+        let result = world.flush_and_check(&flush, &[8000; 10]).await;
+        assert!(!result.up_to_date);
+        assert!(!world.copy().join("a").exists());
+        world.run(&[]).await;
+    }
 }
 
 proptest! {

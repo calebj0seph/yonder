@@ -8,6 +8,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    ops::Range,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
@@ -74,6 +75,15 @@ struct World {
     source: PathBuf,
 }
 
+/// Returns a file of which only some chunks differ between two versions, and which is large enough that the
+/// client sends only those.
+fn large(version: &str) -> String {
+    let lines = |numbers: Range<u32>| -> String {
+        numbers.map(|number| format!("line {number}\n")).collect()
+    };
+    lines(0..60_000) + version + &lines(60_000..120_000)
+}
+
 /// The file or the link at each path. A directory has no content.
 type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
 
@@ -94,6 +104,7 @@ impl World {
         };
         write("changed", "old");
         write("large", &"old".repeat(50_000));
+        write("changed-in-parts", &large("old"));
         write("removed/file", "old");
         write("left/file", "old");
         write("file-to-directory", "old");
@@ -116,6 +127,7 @@ impl World {
         fs::remove_file(world.source.join("file-to-directory")).unwrap();
         write("changed", "new");
         write("large", &"new".repeat(50_000));
+        write("changed-in-parts", &large("new"));
         write("new/directory/file", "new");
         write("new-file", "new");
         write("file-to-directory/file", "new");

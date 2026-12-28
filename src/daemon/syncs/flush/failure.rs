@@ -7,7 +7,10 @@ use crate::{
     config::ServerName,
     error::{CliError, DISK_FULL_HINT},
     ipc::flush::FailedPath,
-    protocol::change::{self, FailureReason},
+    protocol::{
+        change::{self, FailureReason},
+        message::Failure,
+    },
     sync::{
         name::SyncName,
         path::WirePath,
@@ -31,7 +34,7 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
             "path-blocked",
             "something that Yonder did not put there is in the way on the server, or something is \
              mounted there",
-            reason,
+            Some(reason),
             format!(
                 "Look at the path {place}. Move what is there somewhere else, or unmount it, and run the \
                  command again."
@@ -40,20 +43,28 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
         FailureReason::DiskFull(reason) => (
             "server-disk-full",
             "the server's disk is full",
-            reason,
+            Some(reason),
             DISK_FULL_HINT.to_owned(),
+        ),
+        FailureReason::NoRoom => (
+            "server-busy",
+            "too many large files are on their way to the server at once",
+            None,
+            "Wait until the other flushes to this server have ended, and run the command again. It then \
+             sends the file."
+                .to_owned(),
         ),
         FailureReason::Failed(reason) => (
             "path-failed",
             "the server could not change it",
-            reason,
+            Some(reason),
             format!(
                 "Look at the path {place}, for example at who can write there, and run the command again."
             ),
         ),
     };
     FailedPath {
-        server_message: Some(reason.text()),
+        server_message: reason.map(Failure::text),
         ..new(failed.path.as_str(), code, message.to_owned(), &hint)
     }
 }

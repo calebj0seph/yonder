@@ -79,6 +79,9 @@ pub enum FailureReason {
     Blocked(Failure),
     /// The server's disk is full.
     DiskFull(Failure),
+    /// The recipes of other large files take up the room for that of this one. It is free again when those
+    /// files have arrived.
+    NoRoom,
     /// The change did not work for another reason.
     Failed(Failure),
 }

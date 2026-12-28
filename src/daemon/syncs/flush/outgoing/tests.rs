@@ -10,13 +10,19 @@ use crate::sync::id::Id;
 use crate::test_directory::{TestDirectory, link_directory};
 
 /// A synced directory, and the messages that were sent from it.
-struct Place {
+pub struct Place {
     directory: TestDirectory,
     refused: Arc<AtomicU64>,
 }
 
+/// The other ends of the queues of a [`Sender`].
+pub struct Queues {
+    pub outgoing: mpsc::Receiver<Outgoing>,
+    pub missing: mpsc::Sender<ChunkSet>,
+}
+
 impl Place {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let directory = TestDirectory::new();
         fs::create_dir(directory.path().join("my-project")).unwrap();
         Self {
@@ -25,21 +31,53 @@ impl Place {
         }
     }
 
-    fn root(&self) -> PathBuf {
+    pub fn root(&self) -> PathBuf {
         self.directory.path().join("my-project")
     }
 
-    fn write(&self, path: &str, content: &[u8]) {
+    pub fn write(&self, path: &str, content: &[u8]) {
         fs::write(self.root().join(path), content).unwrap();
     }
 
-    fn sender(&self, queue: mpsc::Sender<Outgoing>) -> Sender {
+    /// Makes the server refuse the large file with this number.
+    pub fn refuse(&self, number: u64) {
+        self.refused.store(number, Ordering::Relaxed);
+    }
+
+    /// Returns what sends paths at which the scan has seen `entry`. `are_known` says whether the server has
+    /// older versions of them. The queue holds at most `capacity` messages.
+    pub fn sender(
+        &self,
+        entry: Entry,
+        paths: &[&str],
+        are_known: bool,
+        capacity: usize,
+    ) -> (Sender, Plan, Queues) {
+        let (queue, outgoing) = mpsc::channel(capacity);
+        let (missing, awaited) = mpsc::channel(1);
         let key = SyncKey {
             name: "my-project".to_owned().try_into().unwrap(),
             id: Id::random(),
         };
         let directory = LocalDirectory::find(&self.root()).unwrap();
-        Sender::new(directory, key, queue, Arc::clone(&self.refused))
+        let sender = Sender::new(
+            directory,
+            key,
+            queue,
+            Arc::default(),
+            Arc::clone(&self.refused),
+            awaited,
+        );
+        let puts = paths.iter().map(|one| PlannedPut {
+            path: path(one),
+            entry,
+            replaces_file: are_known,
+        });
+        let plan = Plan {
+            puts: puts.collect(),
+            ..Plan::default()
+        };
+        (sender, plan, Queues { outgoing, missing })
     }
 
     /// Sends files of which the scan has seen another content. The server has all of them. `change`
@@ -49,8 +87,7 @@ impl Place {
         files: &[&str],
         change: impl FnOnce(),
     ) -> (Result<Sent, Interrupted>, Vec<Outgoing>) {
-        let entry = Entry::file(ContentId::of(b"as in the scan"));
-        self.send_as(entry, files, change)
+        self.send_as(CHANGED, files, change)
     }
 
     /// Does the same for paths at which the scan has seen `entry`.
@@ -60,25 +97,32 @@ impl Place {
         paths: &[&str],
         change: impl FnOnce(),
     ) -> (Result<Sent, Interrupted>, Vec<Outgoing>) {
-        let (queue, mut outgoing) = mpsc::channel(1000);
-        let sender = self.sender(queue);
+        let (sender, plan, queues) = self.sender(entry, paths, true, 1000);
         change();
-        let puts = paths.iter().map(|one| PlannedPut {
-            path: path(one),
-            entry,
-            replaces_file: true,
-        });
-        let plan = Plan {
-            puts: puts.collect(),
-            ..Plan::default()
-        };
-        let sent = sender.send(plan);
-        let messages = std::iter::from_fn(|| outgoing.try_recv().ok());
-        (sent, messages.collect())
+        send_all(sender, plan, queues)
+    }
+
+    /// Sends a file that the server does not have.
+    fn send_new(&self, file: &str) -> (Result<Sent, Interrupted>, Vec<Outgoing>) {
+        let (sender, plan, queues) = self.sender(CHANGED, &[file], false, 1000);
+        send_all(sender, plan, queues)
     }
 }
 
-fn path(path: &str) -> WirePath {
+/// An entry that is not the one of any file in these tests.
+pub const CHANGED: Entry = Entry::file(ContentId([0; 32]));
+
+fn send_all(
+    sender: Sender,
+    plan: Plan,
+    mut queues: Queues,
+) -> (Result<Sent, Interrupted>, Vec<Outgoing>) {
+    let sent = sender.send(plan);
+    let messages = std::iter::from_fn(|| queues.outgoing.try_recv().ok());
+    (sent, messages.collect())
+}
+
+pub fn path(path: &str) -> WirePath {
     path.to_owned().try_into().unwrap()
 }
 
@@ -163,8 +207,7 @@ fn a_directory_can_be_renamed_while_a_message_waits() {
     fs::create_dir_all(directory.join("nested")).unwrap();
     place.write("directory/nested/a", b"");
     let rename = || fs::rename(&directory, place.root().join("renamed"));
-    let (queue, outgoing) = mpsc::channel(1);
-    let mut sender = place.sender(queue);
+    let (mut sender, _, queues) = place.sender(CHANGED, &[], true, 1);
     // Nobody receives this one, so the next has to wait.
     sender.queue(Request::ListSyncs, Step::Change).unwrap();
     sender.opener.open(&path("directory/nested/a")).unwrap();
@@ -177,7 +220,7 @@ fn a_directory_can_be_renamed_while_a_message_waits() {
             thread::yield_now();
         }
         // Without a receiver, the message stops waiting.
-        drop(outgoing);
+        drop(queues);
     });
 }
 
@@ -252,7 +295,7 @@ mod large_file {
         let place = Place::new();
         let content: Vec<_> = (0..SIZE).map(|number| number as u8).collect();
         place.write("a", &content);
-        let (sent, messages) = place.send(&["a"], || {});
+        let (sent, messages) = place.send_new("a");
         sent.unwrap();
         let mut received = Vec::new();
         let mut steps = Vec::new();
@@ -271,7 +314,10 @@ mod large_file {
         }
         assert!(received == content);
         let part = Step::FilePart;
-        assert_eq!(steps, [Step::StartFile(1), part, part, part, Step::Change]);
+        assert_eq!(
+            steps,
+            [Step::StartFile(1), part, part, part, Step::EndFile(1)]
+        );
     }
 
     /// The whole file would otherwise cross the line for nothing.
@@ -279,8 +325,8 @@ mod large_file {
     fn stops_when_the_server_has_refused_it() {
         let place = Place::new();
         place.write("a", &vec![0; SIZE]);
-        place.refused.store(1, Ordering::Relaxed);
-        let (_, messages) = place.send(&["a"], || {});
+        place.refuse(1);
+        let (_, messages) = place.send_new("a");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].step, Step::StartFile(1));
     }

@@ -1,12 +1,15 @@
 use std::{fs, path::PathBuf, sync::Arc};
 
+use tokio::sync::Semaphore;
+
 use super::*;
 use crate::test_directory::TestDirectory;
 use crate::{
     protocol::{
         change::{Changes, Put},
         content::Compressed,
-        message::SyncKey,
+        message::{SyncKey, Transfer},
+        recipe::MAX_CHUNKS,
     },
     server::{
         open_sync::{LargeFile, OpenSync},
@@ -23,6 +26,7 @@ pub struct Place {
     /// Windows deletes the directory only after these handles are closed, so they come first.
     pub sync: OpenSync,
     records: Records,
+    pub recipe_room: Arc<Semaphore>,
     root: TestDirectory,
 }
 
@@ -48,6 +52,7 @@ impl Place {
         Self {
             sync: records.open_sync(&key).unwrap(),
             records,
+            recipe_room: Arc::new(Semaphore::new(MAX_CHUNKS)),
             root,
         }
     }
@@ -443,7 +448,7 @@ fn only_what_is_replaced_counts_as_overwritten() {
 }
 
 mod large_files {
-    use super::*;
+    use super::{Transfer::Whole, *};
 
     #[test]
     fn are_blocked_before_they_are_sent() {
@@ -453,9 +458,12 @@ mod large_files {
         fs::create_dir(place.path("directory")).unwrap();
         let directory = place.directory();
         let is_blocked = |name: &str, place: &mut Place| {
-            let started = place.sync.start_file(&directory, path(name), 9);
+            let started =
+                place
+                    .sync
+                    .start_file(&directory, path(name), 9, Whole, &place.recipe_room);
             let failed = started.unwrap().failed;
-            let is_accepted = matches!(place.sync.incoming, LargeFile::Accepted(_));
+            let is_accepted = matches!(place.sync.incoming, LargeFile::Whole(_));
             assert_eq!(is_accepted, failed.is_empty());
             !failed.is_empty()
         };
@@ -472,10 +480,16 @@ mod large_files {
         let mut place = Place::new();
         place.write("file", "someone's");
         let directory = place.directory();
-        let started = place.sync.start_file(&directory, path("file"), 3).unwrap();
+        let started = place
+            .sync
+            .start_file(&directory, path("file"), 3, Whole, &place.recipe_room)
+            .unwrap();
         assert_eq!(started.failed.len(), 1);
         for _ in 0..2 {
-            let added = place.sync.add_to_file(&Compressed::new(b"new")).unwrap();
+            let added = place
+                .sync
+                .add_to_file(&directory, &Compressed::new(b"new"))
+                .unwrap();
             assert_eq!(added.failed, []);
         }
         let entry = Entry::file(ContentId::of(b"new"));
@@ -502,13 +516,17 @@ mod large_files {
         let mut place = Place::new();
         let directory = place.directory();
         for content in ["first", "last"] {
-            let started = place
-                .sync
-                .start_file(&directory, path("file"), content.len() as u64);
+            let started = place.sync.start_file(
+                &directory,
+                path("file"),
+                content.len() as u64,
+                Whole,
+                &place.recipe_room,
+            );
             assert_eq!(started.unwrap().failed, []);
             place
                 .sync
-                .add_to_file(&Compressed::new(content.as_bytes()))
+                .add_to_file(&directory, &Compressed::new(content.as_bytes()))
                 .unwrap();
         }
         let entry = Entry::file(ContentId::of(b"last"));
@@ -528,8 +546,14 @@ mod large_files {
     fn with_other_content_leave_the_old_file() {
         let mut place = Place::with(&[("file", File("old"))]);
         let directory = place.directory();
-        place.sync.start_file(&directory, path("file"), 3).unwrap();
-        place.sync.add_to_file(&Compressed::new(b"new")).unwrap();
+        place
+            .sync
+            .start_file(&directory, path("file"), 3, Whole, &place.recipe_room)
+            .unwrap();
+        place
+            .sync
+            .add_to_file(&directory, &Compressed::new(b"new"))
+            .unwrap();
         let entry = Entry::file(ContentId::of(b"other"));
         let failed = place
             .sync

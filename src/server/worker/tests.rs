@@ -2,7 +2,12 @@ use tokio::time::{Instant, timeout};
 
 use super::*;
 use crate::{
-    protocol::{change::Changes, content::Compressed},
+    protocol::{
+        change::{Changes, FailureReason},
+        content::Compressed,
+        message::{MAX_ALL_UNANSWERED, MAX_UNANSWERED, Transfer},
+        recipe::{Chunk, MAX_CHUNKS},
+    },
     server::{index::Record, open_root},
     sync::{
         id::Id,
@@ -110,6 +115,58 @@ async fn an_answered_request_makes_room_for_another() {
     }
 }
 
+/// The files keep the places for which the other syncs wait, so nothing else can make room.
+#[tokio::test]
+async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
+    let (root, _directory) = root().await;
+    let keys: Vec<_> = (0..MAX_OPEN_SYNCS + 9)
+        .map(|number| named(&format!("sync-{number}")))
+        .collect();
+    for key in &keys {
+        root.records.create(&root.client, key).unwrap().unwrap();
+    }
+    let (replies, mut received) = mpsc::channel(1000);
+    let mut workers = Workers::new(root, replies);
+    let (open, waiting) = keys.split_at(MAX_OPEN_SYNCS);
+    for (number, key) in open.iter().enumerate() {
+        let start = Request::StartFile {
+            key: key.clone(),
+            number: number as u64,
+            path: "file".to_owned().try_into().unwrap(),
+            size: 3,
+            transfer: Transfer::Whole,
+        };
+        workers.send(&key.name, frame(0, start)).unwrap();
+        received.recv().await.unwrap();
+    }
+    // What an honest client can still send.
+    let mut left = MAX_ALL_UNANSWERED;
+    for key in waiting {
+        let mut left_for_sync = MAX_UNANSWERED;
+        for request in [content(), Compressed::new(b"")] {
+            let request = Request::FileData {
+                key: key.clone(),
+                content: request,
+            };
+            while request.weight() <= left.min(left_for_sync) {
+                left -= request.weight();
+                left_for_sync -= request.weight();
+                workers.send(&key.name, frame(1, request.clone())).unwrap();
+            }
+        }
+    }
+    assert!(left < 2048, "{left}");
+    for (number, key) in open.iter().enumerate() {
+        let give_up = Request::GiveUpFile {
+            key: key.clone(),
+            number: number as u64,
+        };
+        workers.send(&key.name, frame(2, give_up)).unwrap();
+    }
+    let answered = async { while received.recv().await.unwrap().request_id != 1 {} };
+    timeout(Duration::from_secs(20), answered).await.unwrap();
+}
+
 mod life {
     use super::*;
 
@@ -163,7 +220,7 @@ mod life {
 
     #[tokio::test(start_paused = true)]
     async fn ends_early_when_other_syncs_need_the_place() {
-        let (mut workers, keys, mut received, _directory) = with_syncs(MAX_OPEN + 8).await;
+        let (mut workers, keys, mut received, _directory) = with_syncs(MAX_OPEN_SYNCS + 8).await;
         let started = Instant::now();
         for key in &keys {
             workers.send(&key.name, frame(0, compare(key))).unwrap();
@@ -174,11 +231,13 @@ mod life {
 
     #[tokio::test(start_paused = true)]
     async fn goes_on_while_a_file_is_on_its_way() {
-        let (mut workers, keys, mut received, _directory) = with_syncs(MAX_OPEN + 8).await;
+        let (mut workers, keys, mut received, _directory) = with_syncs(MAX_OPEN_SYNCS + 8).await;
         let start = Request::StartFile {
             key: keys[0].clone(),
+            number: 1,
             path: "file".to_owned().try_into().unwrap(),
             size: 3,
+            transfer: Transfer::Whole,
         };
         workers.send(&keys[0].name, frame(0, start)).unwrap();
         received.recv().await.unwrap();
@@ -199,6 +258,70 @@ mod life {
                 overwritten: Vec::new()
             }
         );
+    }
+
+    /// Large files of other syncs can hold up the next part on a slow line.
+    #[tokio::test(start_paused = true)]
+    async fn goes_on_however_long_the_next_part_of_a_file_takes() {
+        let (mut workers, keys, mut received, _directory) = with_syncs(1).await;
+        let start = Request::StartFile {
+            key: keys[0].clone(),
+            number: 1,
+            path: "file".to_owned().try_into().unwrap(),
+            size: 3,
+            transfer: Transfer::Whole,
+        };
+        let data = Request::FileData {
+            key: keys[0].clone(),
+            content: Compressed::new(b"new"),
+        };
+        for request in [start, data] {
+            workers.send(&keys[0].name, frame(0, request)).unwrap();
+            let answer = received.recv().await.unwrap().message;
+            assert!(matches!(answer, Reply::Changed { .. }), "{answer:?}");
+            sleep(5 * IDLE_LIMIT).await;
+        }
+    }
+
+    /// The client can have sent the rest of the file before it learns that something is in the way.
+    #[tokio::test(start_paused = true)]
+    async fn goes_on_while_the_rest_of_a_refused_file_is_on_its_way() {
+        for transfer in [Transfer::Whole, Transfer::Missing { chunk_count: 1 }] {
+            let (mut workers, keys, mut received, directory) = with_syncs(MAX_OPEN_SYNCS + 8).await;
+            std::fs::write(directory.path().join("sync-0/file"), "someone's").unwrap();
+            let start = Request::StartFile {
+                key: keys[0].clone(),
+                number: 1,
+                path: "file".to_owned().try_into().unwrap(),
+                size: 3,
+                transfer,
+            };
+            workers.send(&keys[0].name, frame(0, start)).unwrap();
+            let refused = received.recv().await.unwrap().message;
+            assert!(matches!(refused, Reply::Changed { failed, .. } if failed.len() == 1));
+            for key in &keys[1..] {
+                workers.send(&key.name, frame(0, compare(key))).unwrap();
+                received.recv().await.unwrap();
+            }
+            let key = keys[0].clone();
+            let rest = match transfer {
+                Transfer::Whole => Request::FileData {
+                    key,
+                    content: Compressed::new(b"new"),
+                },
+                Transfer::Missing { .. } => Request::AddToRecipe {
+                    key,
+                    chunks: vec![Chunk::of(b"new")],
+                },
+            };
+            workers.send(&keys[0].name, frame(0, rest)).unwrap();
+            let answer = received.recv().await.unwrap().message;
+            let taken = Reply::Changed {
+                failed: Vec::new(),
+                overwritten: Vec::new(),
+            };
+            assert_eq!(answer, taken, "{transfer:?}");
+        }
     }
 
     /// A worker ends after requests about a sync that does not exist. The next ones come a little later
@@ -243,6 +366,54 @@ async fn a_client_hears_of_a_long_request_only_while_it_gets_further() {
         let reply = received.try_recv().unwrap();
         assert_eq!((reply.request_id, reply.message), (7, Reply::Working));
     }
+    assert!(received.is_empty());
+}
+
+/// Each of the open syncs can work on one large file for minutes.
+#[tokio::test(start_paused = true)]
+async fn a_client_whose_sync_waits_for_a_place_hears_of_the_progress_of_the_others() {
+    let (root, _directory) = root().await;
+    let (replies, mut received) = mpsc::channel(100);
+    let workers = Workers::new(Arc::clone(&root), replies);
+    let run = |requests| Run {
+        name: key().name,
+        shared: Arc::clone(&workers.shared),
+        requests,
+        unanswered: Arc::default(),
+    };
+    let _open = workers
+        .shared
+        .may_open
+        .acquire_many(MAX_OPEN_SYNCS as u32)
+        .await;
+    let (waiting, requests) = mpsc::unbounded_channel();
+    let _waiting = tokio::spawn(run(requests).work(Worker::new(root)));
+    // Something got further before the sync had to wait.
+    workers
+        .shared
+        .progress_count
+        .fetch_add(3, Ordering::Relaxed);
+    waiting.send(frame(7, compare(&key()))).unwrap();
+    sleep(3 * WORKING_INTERVAL).await;
+    assert!(received.is_empty());
+
+    let busy = run(mpsc::unbounded_channel().1);
+    let steps = Arc::<Steps>::default();
+    let work = async {
+        for _ in 0..60 {
+            steps.add();
+            sleep(Duration::from_secs(1)).await;
+        }
+    };
+    busy.report(1, work, busy.follow(Arc::clone(&steps))).await;
+    let replies = std::iter::from_fn(|| received.try_recv().ok());
+    let heard = replies.filter(|reply| reply.request_id == 7).count();
+    assert!(heard >= 4, "{heard}");
+
+    // The reports of the sync that waits are no progress.
+    sleep(2 * WORKING_INTERVAL).await;
+    while received.try_recv().is_ok() {}
+    sleep(3 * WORKING_INTERVAL).await;
     assert!(received.is_empty());
 }
 
@@ -357,8 +528,10 @@ async fn an_answer_names_what_a_failed_request_overwrote_before() {
     assert!(!worker.can_end());
     let start = Request::StartFile {
         key,
+        number: 1,
         path: "other".to_owned().try_into().unwrap(),
         size: 1,
+        transfer: Transfer::Whole,
     };
     let expected = Reply::Changed {
         failed: Vec::new(),
@@ -508,8 +681,14 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
     let staged = || std::fs::read_dir(&staging).unwrap().count();
     let start = |worker: &mut Worker| {
         let path = "large".to_owned().try_into().unwrap();
-        let (key, size) = (key.clone(), 1_000_000);
-        worker.answer(Request::StartFile { key, path, size }, &|_| true);
+        let start = Request::StartFile {
+            key: key.clone(),
+            number: 1,
+            path,
+            size: 1_000_000,
+            transfer: Transfer::Whole,
+        };
+        worker.answer(start, &|_| true);
     };
     start(&mut worker);
     assert_eq!(staged(), 1);
@@ -537,5 +716,130 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
         start(&mut worker);
         worker.answer(next, &|_| true);
         assert_eq!(staged(), 0);
+    }
+}
+
+/// Each sync could otherwise take the memory for a recipe of the full length.
+mod recipes_of_all_syncs {
+    use super::*;
+
+    const COUNT: usize = MAX_CHUNKS / 2 + 1;
+
+    /// Two syncs with a worker each, and what they answer.
+    struct Syncs {
+        workers: [(Worker, SyncKey); 2],
+        _directory: TestDirectory,
+    }
+
+    impl Syncs {
+        async fn new() -> Self {
+            let (root, _directory) = root().await;
+            let workers = ["first", "second"].map(|name| {
+                let key = named(name);
+                root.records.create(&root.client, &key).unwrap().unwrap();
+                (Worker::new(Arc::clone(&root)), key)
+            });
+            Self {
+                workers,
+                _directory,
+            }
+        }
+
+        fn ask(&mut self, sync: usize, request: impl FnOnce(SyncKey) -> Request) -> Reply {
+            let (worker, key) = &mut self.workers[sync];
+            worker.answer(request(key.clone()), &|_| true)
+        }
+
+        /// Starts a file whose recipe takes more than half of the room, and returns the reason for a refusal.
+        fn start(&mut self, sync: usize) -> Option<FailureReason> {
+            let answer = self.ask(sync, |key| Request::StartFile {
+                key,
+                number: 1,
+                path: "file".to_owned().try_into().unwrap(),
+                size: COUNT as u64,
+                transfer: Transfer::Missing {
+                    chunk_count: COUNT as u32,
+                },
+            });
+            let Reply::Changed { mut failed, .. } = answer else {
+                panic!("{answer:?}");
+            };
+            failed.pop().map(|failed| failed.reason)
+        }
+
+        fn send_recipe(&mut self, sync: usize) -> Reply {
+            let chunks = vec![Chunk::of(b"x"); COUNT];
+            self.ask(sync, |key| Request::AddToRecipe { key, chunks })
+        }
+    }
+
+    #[tokio::test]
+    async fn share_one_limit() {
+        let mut syncs = Syncs::new().await;
+        assert_eq!(syncs.start(0), None);
+        assert_eq!(syncs.start(1), Some(FailureReason::NoRoom));
+        // The client can have sent the recipe already.
+        assert!(matches!(syncs.send_recipe(1), Reply::Changed { .. }));
+    }
+
+    /// The message can wait for a place in a queue while another flush starts the next file.
+    #[tokio::test]
+    async fn stay_when_the_client_gives_up_an_earlier_file() {
+        let mut syncs = Syncs::new().await;
+        assert_eq!(syncs.start(0), None);
+        let given_up = syncs.ask(0, |key| Request::GiveUpFile { key, number: 0 });
+        assert_eq!(given_up, Reply::FileGivenUp);
+        assert!(syncs.start(1).is_some());
+        syncs.ask(0, |key| Request::GiveUpFile { key, number: 1 });
+        assert_eq!(syncs.start(1), None);
+    }
+
+    #[tokio::test]
+    async fn make_room_however_a_file_ends() {
+        type End = fn(&mut Syncs);
+        let ends: [(&str, End); 6] = [
+            ("complete", |syncs| {
+                syncs.send_recipe(0);
+                let content = Compressed::new(b"x");
+                syncs.ask(0, |key| Request::FileData { key, content });
+                let entry = Entry::file(ContentId::of(&[b'x'; COUNT]));
+                let ended = syncs.ask(0, |key| Request::EndFile { key, entry });
+                assert!(matches!(ended, Reply::Changed { failed, .. } if failed.is_empty()));
+            }),
+            ("with another hash", |syncs| {
+                syncs.send_recipe(0);
+                let entry = Entry::file(ContentId::of(b"other"));
+                syncs.ask(0, |key| Request::EndFile { key, entry });
+            }),
+            ("given up before its recipe", |syncs| {
+                let (_, key) = &syncs.workers[0];
+                let flush = Request::CompareIndex {
+                    key: key.clone(),
+                    digest: Digest::of(&Index::new()),
+                    check: FileCheck::Changed,
+                };
+                syncs.ask(0, |_| flush);
+            }),
+            ("given up after its recipe", |syncs| {
+                syncs.send_recipe(0);
+                assert_eq!(syncs.start(0), None);
+                syncs.workers[0].0.close();
+            }),
+            ("with an error", |syncs| {
+                let ended = syncs.ask(0, |key| Request::EndFile {
+                    key,
+                    entry: Entry::Directory,
+                });
+                assert!(matches!(ended, Reply::Failed(_)));
+            }),
+            ("with its sync", |syncs| syncs.workers[0].0.close()),
+        ];
+        for (name, end) in ends {
+            let mut syncs = Syncs::new().await;
+            assert_eq!(syncs.start(0), None);
+            assert!(syncs.start(1).is_some(), "{name}");
+            end(&mut syncs);
+            assert_eq!(syncs.start(1), None, "{name}");
+        }
     }
 }

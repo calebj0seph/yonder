@@ -9,6 +9,7 @@ pub mod content;
 pub mod frame;
 pub mod hello;
 pub mod message;
+pub mod recipe;
 
 /// Decodes a value that must fill `bytes` exactly, because [`postcard::from_bytes`] ignores
 /// any bytes after the value.

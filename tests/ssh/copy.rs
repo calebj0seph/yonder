@@ -156,6 +156,7 @@ fn expect_copy(name: &str, command: &str) {
     copy.write(".hidden/empty", b"");
     copy.write("removed/file", b"old");
     copy.write("large", &noise);
+    copy.write("changed-in-parts", &noise);
     copy.write("just-small", &noise[..64 * 1024]);
     copy.write("just-large", &noise[..64 * 1024 + 1]);
     for number in 0..300 {
@@ -176,6 +177,9 @@ fn expect_copy(name: &str, command: &str) {
     ));
     noise.reverse();
     copy.write("large", &noise);
+    noise.reverse();
+    noise.splice(1_000_000..1_000_010, *b"an insertion");
+    copy.write("changed-in-parts", &noise);
     copy.write("source/main.rs", b"new");
     fs::remove_dir_all(copy.path("removed")).unwrap();
     copy.write("removed", b"a file now");
@@ -184,7 +188,7 @@ fn expect_copy(name: &str, command: &str) {
     let changes = copy.expect_success()["changes"].clone();
     let restored = serde_json::json!(["many/7", "many/8"]);
     assert_eq!(changes["restored"]["paths"], restored, "{changes:#}");
-    let changed = serde_json::json!(["large", "removed", "source/main.rs"]);
+    let changed = serde_json::json!(["changed-in-parts", "large", "removed", "source/main.rs"]);
     assert_eq!(changes["changed"]["paths"], changed, "{changes:#}");
     copy.expect_equal(&["build"]);
     copy.client.succeed(&["verify", "my-project"]);
@@ -531,6 +535,38 @@ mod mounts {
         });
         assert!(errors.contains("could not change the files"), "{errors}");
         assert!(errors.contains("could not receive a file"), "{errors}");
+    }
+
+    /// The new version grows next to the old one, which has most of its content.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn of_a_full_disk_keep_the_old_version_of_a_large_file() {
+        let (_mount, root) = small_disk("full-large", "size=8m");
+        let copy = Copy::new("full-large");
+        let mut content = vec![0; 1_500_000];
+        getrandom::fill(&mut content).unwrap();
+        copy.write("large", &content);
+        copy.expect_success();
+        let mut failure_count = 0;
+        for round in 0.. {
+            let old = content.clone();
+            content[700_000 + round] ^= 1;
+            copy.write("large", &content);
+            let filler = fill(&root, round as u64 * 100_000);
+            let (exit_code, document) = copy.flush();
+            fs::remove_file(filler).unwrap();
+            if exit_code == 0 {
+                break;
+            }
+            let code = &document["error"]["code"];
+            assert_eq!(code, "server-disk-full", "{round}: {document:#}");
+            let theirs = fs::read(Path::new(&root).join("my-project/large")).unwrap();
+            assert!(theirs == old, "{round}");
+            failure_count += 1;
+            copy.expect_success();
+        }
+        assert!(failure_count > 10, "{failure_count}");
+        copy.expect_equal(&[]);
     }
 
     /// A directory needs no staged file, so the index is the first to find the disk full.

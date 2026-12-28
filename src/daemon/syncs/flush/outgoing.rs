@@ -1,11 +1,11 @@
 //! Reading the files that a flush sends, and packing them into messages.
 //!
-//! This runs on a thread of its own. The queue to the connection is short, so only a few messages are in
-//! memory, however large the files are.
+//! This runs on a thread of its own. The queue to the connection is short, so only a few messages and the
+//! recipe of one file are in memory, however large the files are.
 
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Seek},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -20,7 +20,8 @@ use crate::{
     protocol::{
         change::{Changes, MAX_CHANGES, MAX_PATHS_LENGTH, Put, Removal},
         content::{Compressed, MAX_CONTENT_LENGTH},
-        message::{Request, SyncKey},
+        message::{Request, SyncKey, Transfer},
+        recipe::ChunkSet,
     },
     sync::{
         index::{ContentId, Entry},
@@ -29,11 +30,18 @@ use crate::{
     },
 };
 
-#[cfg(test)]
-mod tests;
+use parts::{Reading, Recipe};
 
-/// The size above which a file is sent in parts.
+mod parts;
+#[cfg(test)]
+pub mod tests;
+
+/// The size above which a file is sent on its own.
 const MAX_SMALL_FILE: u64 = 64 * 1024;
+
+/// The size from which we ask the server which chunks of a changed file it has. That takes a round trip, in
+/// which a smaller file has often arrived already.
+const MIN_COMPARED_FILE: u64 = if cfg!(test) { 96 * 1024 } else { 1024 * 1024 };
 
 /// How often we read a file that changes while we read it.
 const MAX_ATTEMPTS: usize = 3;
@@ -51,6 +59,10 @@ pub enum Step {
     /// Starts the large file with this number.
     StartFile(u64),
     FilePart,
+    /// Puts the large file with this number into its place, if nothing fails.
+    EndFile(u64),
+    /// Completes the recipe of a large file. The [`Sender`] waits for the chunks that the server then needs.
+    EndRecipe,
 }
 
 /// How the files that were sent differ from the plan.
@@ -85,10 +97,12 @@ pub struct Sender {
     key: SyncKey,
     queue: mpsc::Sender<Outgoing>,
     batch: Batch,
-    /// The number of large files that were started.
-    file_count: u64,
+    /// The number of the last large file on the connection, which other flushes share.
+    last_file: Arc<AtomicU64>,
     /// The number of the last large file that the server refused, which needs no more parts.
     refused: Arc<AtomicU64>,
+    /// Gets the chunks that the server needs, once for each recipe.
+    missing: mpsc::Receiver<ChunkSet>,
     sent: Sent,
 }
 
@@ -97,7 +111,9 @@ impl Sender {
         directory: LocalDirectory,
         key: SyncKey,
         queue: mpsc::Sender<Outgoing>,
+        last_file: Arc<AtomicU64>,
         refused: Arc<AtomicU64>,
+        missing: mpsc::Receiver<ChunkSet>,
     ) -> Self {
         Self {
             opener: Opener::new(directory.path()),
@@ -105,8 +121,9 @@ impl Sender {
             key,
             queue,
             batch: Batch::default(),
-            file_count: 0,
+            last_file,
             refused,
+            missing,
             sent: Sent::default(),
         }
     }
@@ -252,7 +269,7 @@ impl Sender {
         Ok(Some(entry))
     }
 
-    /// Sends a file in parts. Without its end, the server gives it up when the next one starts. Returns
+    /// Sends a file on its own. Without its end, the server gives it up when the next one starts. Returns
     /// the entry that was sent, or `None` when the file changed meanwhile.
     fn send_large_file(
         &mut self,
@@ -260,21 +277,23 @@ impl Sender {
         mut file: fs::File,
         before: Stat,
     ) -> Result<Option<Entry>, Failure> {
-        // The directories that hold the file must be there first.
-        self.send_batch()?;
-        self.file_count += 1;
-        let number = self.file_count;
-        let start = Request::StartFile {
-            key: self.key.clone(),
-            path: put.path.clone(),
-            size: before.size,
-        };
-        self.queue(start, Step::StartFile(number))?;
-
+        if put.replaces_file && before.size >= MIN_COMPARED_FILE {
+            // Reading the whole file can take long.
+            self.opener.close();
+            let is_wanted = || !self.queue.is_closed();
+            match Recipe::read(&mut file, before, is_wanted)? {
+                Reading::Complete(recipe) => {
+                    return self.send_parts(put, &mut file, before.size, &recipe);
+                }
+                Reading::Changed => return Ok(None),
+                Reading::TooMany => file.rewind()?,
+            }
+        }
+        let number = self.start_file(put, before.size, Transfer::Whole)?;
         let mut hasher = blake3::Hasher::new();
         let mut missing = before.size;
         while missing > 0 {
-            if self.refused.load(Ordering::Relaxed) == number {
+            if self.is_refused(number) {
                 // The answer to the start of the file has the reason.
                 return Ok(Some(put.entry));
             }
@@ -286,22 +305,55 @@ impl Sender {
             }
             missing -= limit;
             hasher.update(&part);
-            let data = Request::FileData {
-                key: self.key.clone(),
-                content: Compressed::new(&part),
-            };
-            self.queue(data, Step::FilePart)?;
+            self.send_data(&part)?;
         }
         if Stat::of(&file.metadata()?)? != before {
             return Ok(None);
         }
         let entry = Entry::file(ContentId(hasher.finalize().into()));
+        self.end_file(number, entry)?;
+        Ok(Some(entry))
+    }
+
+    /// Announces a large file, and returns its number.
+    fn start_file(
+        &mut self,
+        put: &PlannedPut,
+        size: u64,
+        transfer: Transfer,
+    ) -> Result<u64, Interrupted> {
+        // The directories that hold the file must be there first.
+        self.send_batch()?;
+        let number = self.last_file.fetch_add(1, Ordering::Relaxed) + 1;
+        let start = Request::StartFile {
+            key: self.key.clone(),
+            number,
+            path: put.path.clone(),
+            size,
+            transfer,
+        };
+        self.queue(start, Step::StartFile(number))?;
+        Ok(number)
+    }
+
+    fn is_refused(&self, number: u64) -> bool {
+        self.refused.load(Ordering::Relaxed) == number
+    }
+
+    fn send_data(&mut self, content: &[u8]) -> Result<(), Interrupted> {
+        let data = Request::FileData {
+            key: self.key.clone(),
+            content: Compressed::new(content),
+        };
+        self.queue(data, Step::FilePart)
+    }
+
+    fn end_file(&mut self, number: u64, entry: Entry) -> Result<(), Interrupted> {
         let end = Request::EndFile {
             key: self.key.clone(),
             entry,
         };
-        self.queue(end, Step::Change)?;
-        Ok(Some(entry))
+        self.queue(end, Step::EndFile(number))
     }
 
     fn send_batch(&mut self) -> Result<(), Interrupted> {

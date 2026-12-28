@@ -24,15 +24,14 @@ use super::{
     check::{Learned, check},
     directory::{Steps, SyncDirectory},
     index::IndexError,
-    open_sync::{LargeFile, OpenSync},
+    open_sync::OpenSync,
     system::is_disk_full,
 };
 use crate::{
     protocol::{
         frame::Frame,
-        message::{
-            Failure, FileCheck, MAX_ALL_UNANSWERED, MAX_UNANSWERED, Reply, Request, SyncKey,
-        },
+        message::{Failure, FileCheck, MAX_OPEN_SYNCS, Reply, Request, SyncKey},
+        recipe::ChunkSet,
     },
     sync::{index::Digest, name::SyncName, path::WirePath},
 };
@@ -40,11 +39,8 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The number of workers that can have a sync open, each of which takes a few of the open files that a
-/// process can have. The others wait until one of these has nothing to do.
-const MAX_OPEN: usize = 32;
-
-/// The time after which a worker without a request closes its sync, even if no other worker waits.
+/// The time after which a worker without a request closes its sync, even if no other worker waits. A worker
+/// with a large file on its way waits longer, because other files can hold up the next part on a slow line.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
 /// The time after which a client learns that its request is still in progress.
@@ -72,8 +68,8 @@ struct Shared {
     queues: Mutex<BTreeMap<SyncName, Queue>>,
     /// The [weight](Request::weight) of the requests in all queues and of the current ones.
     unanswered: AtomicUsize,
-    /// The number of requests that have been answered.
-    answered_count: AtomicUsize,
+    /// Grows with each answer, and from time to time while a request gets further.
+    progress_count: AtomicUsize,
     may_open: Semaphore,
     /// The number of workers that wait for `may_open`.
     waiting: watch::Sender<usize>,
@@ -93,8 +89,8 @@ impl Workers {
                 replies,
                 queues: Mutex::default(),
                 unanswered: AtomicUsize::new(0),
-                answered_count: AtomicUsize::new(0),
-                may_open: Semaphore::new(MAX_OPEN),
+                progress_count: AtomicUsize::new(0),
+                may_open: Semaphore::new(MAX_OPEN_SYNCS),
                 waiting: watch::Sender::new(0),
             }),
             running: JoinSet::new(),
@@ -122,11 +118,10 @@ impl Workers {
             }
         });
         let weight = request.message.weight();
+        let [max_of_sync, max_of_all] = request.message.limits();
         let add_to =
             |unanswered: &AtomicUsize| unanswered.fetch_add(weight, Ordering::Relaxed) + weight;
-        if add_to(&queue.unanswered) > MAX_UNANSWERED
-            || add_to(&self.shared.unanswered) > MAX_ALL_UNANSWERED
-        {
+        if add_to(&queue.unanswered) > max_of_sync || add_to(&self.shared.unanswered) > max_of_all {
             return Err(ServeError::TooMuchUnanswered);
         }
         // The worker ends before its queue only after an error, which `ended` returns.
@@ -160,9 +155,9 @@ impl Run {
                 let shared = Arc::clone(&self.shared);
                 let permit = shared.wait_for_permit();
                 // The syncs that are open decide how long this takes.
-                let mut last_count = 0;
+                let mut last_count = shared.progress_count.load(Ordering::Relaxed);
                 let has_got_further = || {
-                    let count = shared.answered_count.load(Ordering::Relaxed);
+                    let count = shared.progress_count.load(Ordering::Relaxed);
                     std::mem::replace(&mut last_count, count) != count
                 };
                 let _permit = self.report(first.request_id, permit, has_got_further).await;
@@ -194,14 +189,13 @@ impl Run {
         if let Ok(request) = self.requests.try_recv() {
             return Some(request);
         }
-        let has_file = matches!(worker.open.as_ref()?.incoming, LargeFile::Accepted(_));
+        let is_receiving = worker.open.as_ref()?.is_receiving();
         let mut waiting = self.shared.waiting.subscribe();
         tokio::select! {
             biased;
             request = self.requests.recv() => request,
-            // Closing the sync would lose a file that is on its way.
-            _ = waiting.wait_for(|count| *count > 0), if !has_file => None,
-            () = sleep(IDLE_LIMIT) => None,
+            _ = waiting.wait_for(|count| *count > 0), if !is_receiving => None,
+            () = sleep(IDLE_LIMIT), if !is_receiving => None,
         }
     }
 
@@ -223,22 +217,17 @@ impl Run {
             };
             parts.blocking_send(part).is_ok()
         };
-        let steps = Arc::clone(&worker.steps);
-        let mut last_count = steps.count();
+        let has_got_further = self.follow(Arc::clone(&worker.steps));
         let answered = blocking(move || {
             let reply = worker.answer(request, &send);
             (worker, reply)
         });
-        let has_got_further = || {
-            let count = steps.count();
-            std::mem::replace(&mut last_count, count) != count
-        };
         let (worker, message) = self.report(request_id, answered, has_got_further).await;
         let is_replaced = message == Reply::RootReplaced;
         // The client can send more as soon as it has the reply.
         self.unanswered.fetch_sub(weight, Ordering::Relaxed);
         self.shared.unanswered.fetch_sub(weight, Ordering::Relaxed);
-        self.shared.answered_count.fetch_add(1, Ordering::Relaxed);
+        self.shared.progress_count.fetch_add(1, Ordering::Relaxed);
         let reply = Frame {
             request_id,
             message,
@@ -249,6 +238,20 @@ impl Run {
             return Err(ServeError::RootReplaced);
         }
         Ok(worker)
+    }
+
+    /// Returns what says whether the work on a request has got further since the last call. This also shows
+    /// the syncs that wait for a place that they do not wait in vain.
+    fn follow(&self, steps: Arc<Steps>) -> impl FnMut() -> bool {
+        let mut last_count = steps.count();
+        move || {
+            let count = steps.count();
+            let has_got_further = std::mem::replace(&mut last_count, count) != count;
+            if has_got_further {
+                self.shared.progress_count.fetch_add(1, Ordering::Relaxed);
+            }
+            has_got_further
+        }
     }
 
     /// Waits for work on a request, and tells the client from time to time when it has got further.
@@ -352,14 +355,34 @@ impl Worker {
                 };
                 ("change the files of", self.change(&key, change))
             }
-            Request::StartFile { path, size, .. } => {
+            Request::StartFile {
+                number,
+                path,
+                size,
+                transfer,
+                ..
+            } => {
+                let room = Arc::clone(&self.root.recipe_room);
                 let start = |sync: &mut OpenSync, directory: &_, _: &mut _| {
-                    sync.start_file(directory, path, size)
+                    sync.file_number = number;
+                    sync.start_file(directory, path, size, transfer, &room)
                 };
                 ("receive a file of", self.change(&key, start))
             }
+            Request::AddToRecipe { chunks, .. } => {
+                let add = |sync: &mut OpenSync, directory: &_, _: &mut _| {
+                    let missing = sync.add_to_recipe(directory, &chunks)?;
+                    if missing != ChunkSet::default() {
+                        send(Reply::Missing(missing));
+                    }
+                    Ok(Applied::default())
+                };
+                ("receive a file of", self.change(&key, add))
+            }
             Request::FileData { content, .. } => {
-                let add = |sync: &mut OpenSync, _: &_, _: &mut _| sync.add_to_file(&content);
+                let add = |sync: &mut OpenSync, directory: &_, _: &mut _| {
+                    sync.add_to_file(directory, &content)
+                };
                 ("receive a file of", self.change(&key, add))
             }
             Request::EndFile { entry, .. } => {
@@ -367,6 +390,14 @@ impl Worker {
                     sync.end_file(directory, entry, overwritten)
                 };
                 ("receive a file of", self.change(&key, end))
+            }
+            Request::GiveUpFile { number, .. } => {
+                if let Some(open) = &mut self.open
+                    && open.file_number == number
+                {
+                    open.give_up_file();
+                }
+                return Reply::FileGivenUp;
             }
         };
         answered.unwrap_or_else(|error| {
@@ -512,7 +543,7 @@ impl Worker {
     /// Closes the index, which cannot be used after an error, and frees the space of the staged files.
     fn close(&mut self) {
         if let Some(open) = self.open.take() {
-            // The next request that opens the sync empties the directory too, and reports an error.
+            // What stays takes up space until the next connection, which is no reason to fail.
             let _ = open.staging.clear();
         }
     }

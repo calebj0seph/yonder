@@ -8,7 +8,7 @@ use std::{
     pin::pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -18,6 +18,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_io_timeout::TimeoutReader;
+use tokio_util::io::{InspectReader, InspectWriter};
 
 use super::{registry::Registry, servers::Dial, syncs::Syncs};
 use crate::{
@@ -52,6 +53,8 @@ struct Host {
     cuts: VecDeque<u64>,
     /// The number of requests that could change files, over all connections.
     change_count: Arc<AtomicUsize>,
+    /// The number of bytes in both directions, over all connections.
+    transferred: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +81,7 @@ impl Network {
                 freeze: Arc::default(),
                 cuts: VecDeque::new(),
                 change_count: Arc::default(),
+                transferred: Arc::default(),
             };
             ((*name).to_owned(), host)
         });
@@ -137,6 +141,11 @@ impl Network {
         hosts[name].change_count.load(Ordering::Relaxed)
     }
 
+    pub fn transferred(&self, name: &str) -> u64 {
+        let hosts = self.hosts.lock().unwrap();
+        hosts[name].transferred.load(Ordering::Relaxed)
+    }
+
     pub fn login_count(&self, name: &str) -> usize {
         self.hosts.lock().unwrap()[name].login_count
     }
@@ -187,7 +196,14 @@ impl Network {
                     };
                     let (reader, writer) = split(server);
                     let left = host.cuts.pop_front().unwrap_or(u64::MAX);
-                    let reader = reader.take(left);
+                    let count = |transferred: &Arc<AtomicU64>| {
+                        let transferred = Arc::clone(transferred);
+                        move |bytes: &[u8]| {
+                            transferred.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        }
+                    };
+                    let reader = InspectReader::new(reader.take(left), count(&host.transferred));
+                    let writer = InspectWriter::new(writer, count(&host.transferred));
                     let freeze = Arc::clone(&host.freeze);
                     let condition = host.condition;
                     host.served = Some(tokio::spawn(async move {

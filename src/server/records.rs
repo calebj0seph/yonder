@@ -71,6 +71,11 @@ impl Records {
         })
     }
 
+    /// Deletes the files that earlier connections did not finish.
+    pub fn empty_staging(&self) -> io::Result<()> {
+        staging::remove_all(&self.private)
+    }
+
     /// Whether the paths still lead to the directories that we opened. We would otherwise work in
     /// directories that nobody can see.
     #[cfg(unix)]
@@ -206,16 +211,16 @@ impl Records {
         Ok(had_directory)
     }
 
-    /// Opens the index of a sync, and empties its staging directory.
+    /// Opens the index and the staging directory of a sync.
     pub fn open_sync(&self, key: &SyncKey) -> Result<OpenSync, IndexError> {
         match self.read(&key.name)? {
             Some(record) if record.id == key.id && record.state == RecordState::Created => {
                 Ok(OpenSync {
                     key: key.clone(),
-                    // This frees space that the index can need.
                     staging: Staging::open(&self.private, &key.id)?,
                     index: ServerIndex::open(&self.private, &key.id)?,
                     incoming: LargeFile::None,
+                    file_number: 0,
                 })
             }
             _ => Err(io::Error::other("the server does not have the sync").into()),

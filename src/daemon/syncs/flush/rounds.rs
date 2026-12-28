@@ -23,11 +23,12 @@ use super::{
     failure::{self, MAX_FAILED},
     outgoing::{Interrupted, Outgoing, Sender, Sent, Step, Unread},
     plan::{Client, Plan},
+    unfinished::Unfinished,
 };
 use crate::{
     config::ServerName,
     daemon::{
-        primary::{Compared, Pending, Primary, index_lost, unexpected},
+        primary::{Answer, Compared, Pending, Primary, index_lost, unexpected},
         registry::Sync,
         syncs::{Syncs, blocking, local_root_missing, scan::Scanned},
     },
@@ -110,6 +111,7 @@ pub async fn run(
 ) -> Result<(), CliError> {
     let mut server = known;
     let mut drifted = BTreeSet::new();
+    let mut without_room = Vec::new();
     for round in 1.. {
         let scanned = source.scan().await?;
         progress.left_out.clone_from(&scanned.scan.left_out);
@@ -133,7 +135,14 @@ pub async fn run(
             .filter(|path| scanned.scan.index.contains_key(path));
         progress.sent_again.extend(known.cloned());
         let done = source
-            .run_round(primary, &scanned, index, drifted, progress)
+            .run_round(
+                primary,
+                &scanned,
+                index,
+                drifted,
+                &mut without_room,
+                progress,
+            )
             .await?;
         progress.last = Some(Arc::clone(&done.index));
         progress.sent_again = sent_before;
@@ -175,13 +184,16 @@ impl Source<'_> {
             .ok_or_else(|| local_root_missing(self.name, self.sync))
     }
 
-    /// Sends what differs from the server's `index`, and the paths in `drifted` again.
+    /// Sends what differs from the server's `index`, and the paths in `drifted` again. `without_room` has the
+    /// large files for which the server had no room in an earlier round. They are not sent again, because
+    /// reading them takes long and the other files are probably still on their way.
     async fn run_round(
         &self,
         primary: &Primary,
         scanned: &Arc<Scanned>,
         index: Arc<Index>,
         drifted: BTreeSet<WirePath>,
+        without_room: &mut Vec<FailedPathOnServer>,
         progress: &mut Progress,
     ) -> Result<Round, CliError> {
         let directory = self.sync.directory.clone();
@@ -201,11 +213,17 @@ impl Source<'_> {
             failed: Vec::new(),
             paths: HashMap::new(),
             known: [Arc::clone(&scanned.scan.index), Arc::clone(&index)],
+            refused: Arc::default(),
         };
+        plan.puts
+            .retain(|put| without_room.iter().all(|failed| failed.path != put.path));
+        failures.add(without_room.clone());
+        let mut unfinished = Unfinished::new(primary, self.key());
         let (sent, answers) = if plan.is_empty() {
             (Sent::default(), Answers::new())
         } else {
-            self.send(primary, plan, &mut failures, progress).await?
+            self.send(primary, &mut unfinished, plan, &mut failures, progress)
+                .await?
         };
         let scan = Arc::clone(scanned);
         let (expected, digest, unread) = blocking(move || {
@@ -223,9 +241,16 @@ impl Source<'_> {
         .await;
         let check = FileCheck::Changed;
         let comparison = primary.start_comparison(self.key(), digest, check).await?;
-        for (step, pending) in answers {
+        // This gives up a file that changed too often.
+        unfinished.forget();
+        for (step, mut pending) in answers {
             self.take_answer(step, pending.answer().await?.0, &mut failures, progress)?;
         }
+        let failed = failures.failed.iter();
+        *without_room = failed
+            .filter(|failed| failed.reason == FailureReason::NoRoom)
+            .cloned()
+            .collect();
         let compared = comparison.finish().await?;
         let (name, server) = (self.name.clone(), self.server.clone());
         let describe =
@@ -237,14 +262,24 @@ impl Source<'_> {
     async fn send(
         &self,
         primary: &Primary,
+        unfinished: &mut Unfinished<'_>,
         plan: Plan,
         failures: &mut Failures,
         progress: &mut Progress,
     ) -> Result<(Sent, Answers), CliError> {
         let (queue, mut outgoing) = mpsc::channel(QUEUE_LENGTH);
-        let refused = Arc::new(AtomicU64::new(0));
         let directory = self.sync.directory.clone();
-        let sender = Sender::new(directory, self.key(), queue, Arc::clone(&refused));
+        // Dropping `missing` after an error ends the wait of the thread. It cannot travel in the queue, because
+        // a message that arrives while the queue closes stays there.
+        let (missing, awaited) = mpsc::channel(1);
+        let sender = Sender::new(
+            directory,
+            self.key(),
+            queue,
+            Arc::clone(&primary.last_file),
+            Arc::clone(&failures.refused),
+            awaited,
+        );
         let read = async {
             let sent = blocking(move || sender.send(plan)).await;
             sent.map_err(|interrupted| match interrupted {
@@ -254,19 +289,19 @@ impl Source<'_> {
         };
         let send = async {
             let mut answers = Answers::new();
-            while let Some(Outgoing { request, step }) = outgoing.recv().await {
-                answers.push_back((step, primary.send(request).await?));
-                while let Some((step, pending)) = answers.front_mut()
-                    && let Some(answered) = pending.try_answer()
-                {
-                    let step = *step;
-                    let is_refused = self.take_answer(step, answered?.0, failures, progress)?;
-                    if let Step::StartFile(number) = step
-                        && is_refused
-                    {
-                        refused.store(number, Ordering::Relaxed);
+            loop {
+                match next(&mut outgoing, &mut answers, primary).await? {
+                    Next::Request(Outgoing { request, step }) => {
+                        answers.push_back((step, unfinished.send(request).await?));
                     }
-                    answers.pop_front();
+                    Next::Answer(step, reply, answer) => {
+                        self.take_answer(step, reply, failures, progress)?;
+                        if step == Step::EndRecipe {
+                            // Nobody waits when the thread has ended.
+                            let _ = missing.send(answer.missing).await;
+                        }
+                    }
+                    Next::End => break,
                 }
             }
             Ok(answers)
@@ -275,14 +310,14 @@ impl Source<'_> {
         tokio::try_join!(read, send)
     }
 
-    /// Takes the answer to a request that changes files. Returns whether something failed.
+    /// Takes the answer to a request that changes files.
     fn take_answer(
         &self,
         step: Step,
         reply: Reply,
         failures: &mut Failures,
         progress: &mut Progress,
-    ) -> Result<bool, CliError> {
+    ) -> Result<(), CliError> {
         match reply {
             Reply::Changed {
                 failed,
@@ -291,11 +326,18 @@ impl Source<'_> {
                 let known = overwritten.into_iter().filter(|path| failures.knows(path));
                 progress.restored.extend(known);
                 let has_failed = !failed.is_empty();
-                if step == Step::Change && !has_failed {
-                    progress.change_count += 1;
+                match step {
+                    Step::StartFile(number) if has_failed => {
+                        failures.refused.store(number, Ordering::Relaxed);
+                    }
+                    // The server takes the end of a file that it has refused, and does nothing.
+                    Step::EndFile(number) if number == failures.refused.load(Ordering::Relaxed) => {
+                    }
+                    Step::Change | Step::EndFile(_) if !has_failed => progress.change_count += 1,
+                    _ => {}
                 }
                 failures.add(failed);
-                Ok(has_failed)
+                Ok(())
             }
             Reply::IndexLost(reason) => Err(index_lost(self.name, &reason)),
             reply => Err(unexpected(&reply)),
@@ -303,8 +345,40 @@ impl Source<'_> {
     }
 }
 
+/// What comes next while the thread reads the files.
+pub enum Next {
+    Request(Outgoing),
+    /// The answer to the oldest request, with what came before it.
+    Answer(Step, Reply, Answer),
+    /// Everything has been sent.
+    End,
+}
+
+/// Waits for the oldest answer or the next request to send. The thread can read a file for minutes before it
+/// has another request, and must not go on after an error or the end of the connection.
+pub async fn next(
+    outgoing: &mut mpsc::Receiver<Outgoing>,
+    answers: &mut Answers,
+    primary: &Primary,
+) -> Result<Next, CliError> {
+    let oldest = async {
+        let (_, pending) = answers.front_mut()?;
+        Some(pending.answer().await)
+    };
+    tokio::select! {
+        biased;
+        Some(answered) = oldest => {
+            let (step, _) = answers.pop_front().expect("the oldest request has an answer");
+            let (reply, answer) = answered?;
+            Ok(Next::Answer(step, reply, answer))
+        }
+        next = outgoing.recv() => Ok(next.map_or(Next::End, Next::Request)),
+        error = primary.ended() => Err(error),
+    }
+}
+
 /// The requests of a round without an answer.
-type Answers = VecDeque<(Step, Pending)>;
+pub type Answers = VecDeque<(Step, Pending)>;
 
 impl Round {
     fn new(
@@ -325,18 +399,18 @@ impl Round {
             };
         }
         let index = index.map_or_else(|| Arc::clone(expected), Arc::new);
-        // Only a person can change what is blocked, so the rest decides about another round.
-        let is_blocked = |path: &WirePath| failures.has_blocked(path);
+        // The rest decides about another round.
+        let is_lasting = |path: &WirePath| failures.has_lasting(path);
         let is_final = unread.is_empty()
-            && drifted.iter().all(is_blocked)
+            && drifted.iter().all(is_lasting)
             && expected
                 .iter()
                 .filter(|(path, entry)| index.get(path) != Some(entry))
-                .all(|(path, _)| is_blocked(path))
+                .all(|(path, _)| is_lasting(path))
             && index
                 .keys()
                 .filter(|path| !expected.contains_key(path))
-                .all(is_blocked);
+                .all(is_lasting);
         let on_server = failures.failed.iter().map(describe);
         Self {
             failed: on_server.chain(unread).collect(),
@@ -468,10 +542,13 @@ impl Client for Now<'_> {
 /// The paths at which the server did not do what we asked.
 struct Failures {
     failed: Vec<FailedPathOnServer>,
-    /// Whether something is in the way of each path that failed.
+    /// Whether another round cannot help each path that failed. Only a person can change what is in the way,
+    /// and room comes only with the end of other flushes.
     paths: HashMap<String, bool>,
     /// The indexes of the client and of the server. A path in neither is none of ours.
     known: [Arc<Index>; 2],
+    /// The number of the last large file that the server refused, which the thread that reads also needs.
+    refused: Arc<AtomicU64>,
 }
 
 impl Failures {
@@ -490,8 +567,11 @@ impl Failures {
                 .with_parents()
                 .any(|part| self.paths.contains_key(part))
             {
-                let is_blocked = matches!(one.reason, FailureReason::Blocked(_));
-                self.paths.insert(one.path.as_str().to_owned(), is_blocked);
+                let is_lasting = matches!(
+                    one.reason,
+                    FailureReason::Blocked(_) | FailureReason::NoRoom
+                );
+                self.paths.insert(one.path.as_str().to_owned(), is_lasting);
                 self.failed.push(one);
             }
         }
@@ -501,8 +581,8 @@ impl Failures {
         self.known.iter().any(|index| index.contains_key(path))
     }
 
-    /// Whether something is in the way of the path or of a directory that holds it.
-    fn has_blocked(&self, path: &WirePath) -> bool {
+    /// Whether another round cannot help the path or a directory that holds it.
+    fn has_lasting(&self, path: &WirePath) -> bool {
         !self.paths.is_empty()
             && path
                 .with_parents()
