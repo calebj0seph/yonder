@@ -590,6 +590,7 @@ impl World {
         if states.len() == 1 && cuts.is_empty() {
             check_restored(&results, &exact_ours_before, trees, &states[0], &patterns);
         }
+        let old_spellings = find_old_spellings(&exact_ours, &states);
         let ours = folded(exact_ours);
         let copy = folded(read_tree(&self.copy()));
         let states: Vec<_> = states.into_iter().map(folded).collect();
@@ -621,8 +622,15 @@ impl World {
             &is_expected,
             &can_be_forgotten,
         );
+        let mut in_the_way = others.clone();
+        // The server knows only the old spelling, so it takes what someone put there for something that is
+        // in the way of the new one.
+        in_the_way.extend(old_spellings.into_iter().filter_map(|(path, ours)| {
+            let found = *copy.get(&path)?;
+            (found != ours).then_some((path, found))
+        }));
         for result in &results {
-            check_result(result, &others, &states, &locked, cuts);
+            check_result(result, &in_the_way, &states, &locked, cuts);
         }
         if results.iter().any(|result| result.up_to_date) {
             let ours: Tree = ours
@@ -798,6 +806,19 @@ impl World {
     }
 }
 
+/// Returns what the index still has under another capitalisation than the client. Nothing is like that on
+/// Linux, where the other capitalisation is another path.
+fn find_old_spellings(ours: &Index, states: &[Tree]) -> Tree {
+    let has_other_spelling = |path: &WirePath| {
+        states.iter().any(|state| {
+            let mut paths = state.keys();
+            !state.contains_key(path) && paths.any(|other| on_disk(other) == on_disk(path))
+        })
+    };
+    let ours = ours.iter().filter(|(path, _)| has_other_spelling(path));
+    folded(ours.map(|(path, entry)| (path.clone(), (*entry).into())))
+}
+
 /// Checks that the flushes name every edit on the server that they undid.
 fn check_restored(
     results: &[FlushedCopy],
@@ -837,7 +858,7 @@ fn check_restored(
 /// Checks that a flush that failed says why, and that the reason is one that the test made.
 fn check_result(
     result: &FlushedCopy,
-    others: &Tree,
+    in_the_way: &Tree,
     states: &[Tree],
     locked: &[WirePath],
     cuts: &[u64],
@@ -867,7 +888,7 @@ fn check_result(
             "path-blocked" => {
                 // Someone else's things in a directory do not matter when we want a directory.
                 let is_in_the_way = |wanted: Option<&Node>| {
-                    others.iter().any(|(other, node)| {
+                    in_the_way.iter().any(|(other, node)| {
                         covers(&path, other) && *other != path && wanted != Some(&Node::Directory)
                             || *other == path && wanted != Some(node)
                     })
@@ -913,6 +934,37 @@ fn config() -> ProptestConfig {
         config.cases = 12;
     }
     config
+}
+
+/// The server keeps the directory `A`, because the file in it cannot be read. On its disk, a file that
+/// someone put there is then in the way of the directory `a`.
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn a_new_capitalisation_can_be_blocked_on_a_server_that_ignores_it() {
+    let phase = |client, server, locked| Phase {
+        patterns: None,
+        client,
+        server,
+        has_conflicts: false,
+        flush: Flush::Locked {
+            paths: locked,
+            locks_edited: false,
+            is_known: false,
+        },
+        cuts: Vec::new(),
+        restarts: false,
+    };
+    let change_kind = |path: &str| Edit::ChangeKind(path.into());
+    let phases = [
+        phase(vec![Edit::Write("A".into(), 0, false)], vec![], vec![]),
+        phase(vec![change_kind("A")], vec![], vec![]),
+        phase(
+            vec![change_kind("a"), change_kind("a")],
+            vec![change_kind("a")],
+            vec!["a/a".into()],
+        ),
+    ];
+    World::new().await.run(&phases).await;
 }
 
 proptest! {

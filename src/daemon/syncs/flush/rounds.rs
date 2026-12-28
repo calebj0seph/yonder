@@ -42,7 +42,7 @@ use crate::{
         name::SyncName,
         path::WirePath,
         scan::{LeftOut, Reads, Scan},
-        source,
+        source::Opener,
     },
 };
 
@@ -460,7 +460,7 @@ impl Client for Now<'_> {
     }
 
     fn read_error(&self, path: &WirePath) -> Option<String> {
-        let opened = source::open(&self.root.join(path.as_str()));
+        let opened = Opener::new(self.root).open(path);
         opened.err().map(|error| error.to_string())
     }
 }

@@ -14,6 +14,8 @@ use rustix::{
 
 use super::{Kind, Status};
 
+pub use crate::sync::source::open_directory;
+
 /// Returns `None` when nothing has the name.
 pub fn status(directory: &Dir, name: &str) -> io::Result<Option<Status>> {
     match read_status(directory, name) {
@@ -68,14 +70,6 @@ fn read_status(directory: impl AsFd, name: impl Arg) -> io::Result<Status> {
         mode: mode & 0o777,
         mount: status.stx_mnt_id,
     })
-}
-
-/// Opens a directory. Anything else gives [`NotADirectory`](io::ErrorKind::NotADirectory), even a link
-/// to a directory.
-pub fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let directory = openat(parent, name, flags, Mode::empty())?;
-    Ok(Dir::from_std_file(directory.into()))
 }
 
 /// Opens a file for reading, and does not wait for the other end of a named pipe. A link gives

@@ -6,7 +6,6 @@
 use std::{
     fs,
     io::{self, Read},
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -26,7 +25,7 @@ use crate::{
     sync::{
         index::{ContentId, Entry},
         path::WirePath,
-        source::{self, Opened, Stat, is_gone},
+        source::{Opened, Opener, Stat, is_gone},
     },
 };
 
@@ -82,6 +81,7 @@ pub enum Interrupted {
 
 pub struct Sender {
     directory: LocalDirectory,
+    opener: Opener,
     key: SyncKey,
     queue: mpsc::Sender<Outgoing>,
     batch: Batch,
@@ -100,6 +100,7 @@ impl Sender {
         refused: Arc<AtomicU64>,
     ) -> Self {
         Self {
+            opener: Opener::new(directory.path()),
             directory,
             key,
             queue,
@@ -121,10 +122,7 @@ impl Sender {
         let mut gone = Vec::new();
         for put in plan.puts {
             let is_there = match put.entry {
-                Entry::Directory => {
-                    self.put(put.path.clone(), put.entry, &[])?;
-                    true
-                }
+                Entry::Directory => self.send_directory(&put)?,
                 Entry::Symlink(_) => self.send_link(&put)?,
                 Entry::File { .. } => self.send_file(&put)?,
             };
@@ -169,14 +167,23 @@ impl Sender {
         Ok(())
     }
 
-    fn place(&self, path: &WirePath) -> PathBuf {
-        self.directory.path().join(path.as_str())
+    /// Returns whether there is still something at the path.
+    fn send_directory(&mut self, put: &PlannedPut) -> Result<bool, Interrupted> {
+        // The scan lists directories by their path, so it can have followed a link that took the place of
+        // one, and have found names outside of the synced directory.
+        match self.opener.is_directory(&put.path) {
+            Ok(true) => self.put(put.path.clone(), put.entry, &[])?,
+            Ok(false) => self.report_unread(put, Unread::Changing),
+            Err(error) if is_gone(&error) => return Ok(false),
+            Err(error) => self.report_unread(put, Unread::Unreadable(error.to_string())),
+        }
+        Ok(true)
     }
 
     /// Returns whether there is still something at the path.
     fn send_link(&mut self, put: &PlannedPut) -> Result<bool, Interrupted> {
-        let target = match fs::read_link(self.place(&put.path)) {
-            Ok(target) => target.into_os_string().into_encoded_bytes(),
+        let target = match self.opener.read_link(&put.path) {
+            Ok((target, _)) => target,
             Err(error) if is_gone(&error) => return Ok(false),
             // Something else is there now.
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
@@ -198,7 +205,7 @@ impl Sender {
     fn send_file(&mut self, put: &PlannedPut) -> Result<bool, Interrupted> {
         let mut unread = Unread::Changing;
         for _ in 0..MAX_ATTEMPTS {
-            let opened = source::open(&self.place(&put.path));
+            let opened = self.opener.open(&put.path);
             let read = match opened {
                 Ok(Opened::Gone) => return Ok(false),
                 // Only another scan can say what is there now.
@@ -313,7 +320,9 @@ impl Sender {
         self.queue(request, Step::Change)
     }
 
-    fn queue(&self, request: Request, step: Step) -> Result<(), Interrupted> {
+    fn queue(&mut self, request: Request, step: Step) -> Result<(), Interrupted> {
+        // The connection can be slow.
+        self.opener.close();
         self.queue
             .blocking_send(Outgoing { request, step })
             .map_err(|_| Interrupted::Closed)

@@ -1,6 +1,13 @@
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
 use super::*;
 use crate::sync::id::Id;
-use crate::test_directory::TestDirectory;
+use crate::test_directory::{TestDirectory, link_directory};
 
 /// A synced directory, and the messages that were sent from it.
 struct Place {
@@ -26,6 +33,15 @@ impl Place {
         fs::write(self.root().join(path), content).unwrap();
     }
 
+    fn sender(&self, queue: mpsc::Sender<Outgoing>) -> Sender {
+        let key = SyncKey {
+            name: "my-project".to_owned().try_into().unwrap(),
+            id: Id::random(),
+        };
+        let directory = LocalDirectory::find(&self.root()).unwrap();
+        Sender::new(directory, key, queue, Arc::clone(&self.refused))
+    }
+
     /// Sends files of which the scan has seen another content. The server has all of them. `change`
     /// happens after the scan.
     fn send(
@@ -33,17 +49,23 @@ impl Place {
         files: &[&str],
         change: impl FnOnce(),
     ) -> (Result<Sent, Interrupted>, Vec<Outgoing>) {
+        let entry = Entry::file(ContentId::of(b"as in the scan"));
+        self.send_as(entry, files, change)
+    }
+
+    /// Does the same for paths at which the scan has seen `entry`.
+    fn send_as(
+        &self,
+        entry: Entry,
+        paths: &[&str],
+        change: impl FnOnce(),
+    ) -> (Result<Sent, Interrupted>, Vec<Outgoing>) {
         let (queue, mut outgoing) = mpsc::channel(1000);
-        let key = SyncKey {
-            name: "my-project".to_owned().try_into().unwrap(),
-            id: Id::random(),
-        };
-        let directory = LocalDirectory::find(&self.root()).unwrap();
-        let sender = Sender::new(directory, key, queue, Arc::clone(&self.refused));
+        let sender = self.sender(queue);
         change();
-        let puts = files.iter().map(|file| PlannedPut {
-            path: path(file),
-            entry: Entry::file(ContentId::of(b"as in the scan")),
+        let puts = paths.iter().map(|one| PlannedPut {
+            path: path(one),
+            entry,
             replaces_file: true,
         });
         let plan = Plan {
@@ -93,6 +115,15 @@ fn a_file_that_is_gone_is_removed() {
     assert_eq!(last.removals, [Removal::Remove(path("a"))]);
 }
 
+#[test]
+fn a_directory_that_is_gone_is_not_sent() {
+    let place = Place::new();
+    let (sent, messages) = place.send_as(Entry::Directory, &["a"], || {});
+    assert_eq!(sent.unwrap().gone, [path("a")]);
+    let sent = changes(messages);
+    assert!(sent.iter().all(|changes| changes.puts.is_empty()));
+}
+
 /// An unmounted drive looks like this.
 #[test]
 fn nothing_is_removed_when_the_whole_directory_is_gone() {
@@ -121,6 +152,94 @@ fn a_link_in_the_place_of_a_file_is_not_followed() {
     let (sent, messages) = place.send(&["a"], || {});
     assert_eq!(sent.unwrap().unread, [(path("a"), Unread::Changing)]);
     assert!(messages.is_empty());
+}
+
+/// Windows refuses to rename a directory while one inside it is open.
+#[cfg(windows)]
+#[test]
+fn a_directory_can_be_renamed_while_a_message_waits() {
+    let place = Place::new();
+    let directory = place.root().join("directory");
+    fs::create_dir_all(directory.join("nested")).unwrap();
+    place.write("directory/nested/a", b"");
+    let rename = || fs::rename(&directory, place.root().join("renamed"));
+    let (queue, outgoing) = mpsc::channel(1);
+    let mut sender = place.sender(queue);
+    // Nobody receives this one, so the next has to wait.
+    sender.queue(Request::ListSyncs, Step::Change).unwrap();
+    sender.opener.open(&path("directory/nested/a")).unwrap();
+    rename().unwrap_err();
+    let started = Instant::now();
+    thread::scope(|scope| {
+        scope.spawn(move || sender.queue(Request::ListSyncs, Step::Change));
+        while let Err(error) = rename() {
+            assert!(started.elapsed() < Duration::from_secs(30), "{error}");
+            thread::yield_now();
+        }
+        // Without a receiver, the message stops waiting.
+        drop(outgoing);
+    });
+}
+
+mod a_directory_that_a_link_replaces {
+    use super::*;
+
+    /// Sends `directory/a` after a link to `target` has taken the place of `directory`. Expects that
+    /// nothing is sent and that the flush looks again.
+    fn expect_unread(place: &Place, entry: Entry, target: &Path) {
+        let directory = place.root().join("directory");
+        let (sent, messages) = place.send_as(entry, &["directory/a"], || {
+            fs::rename(&directory, place.root().join("old")).unwrap();
+            link_directory(target, &directory);
+        });
+        let expected = [(path("directory/a"), Unread::Changing)];
+        assert_eq!(sent.unwrap().unread, expected);
+        assert!(messages.is_empty());
+    }
+
+    /// Creates `directory` in the synced directory, and `secret`, which it also returns.
+    fn place(secret: fn(&Place) -> PathBuf) -> (Place, PathBuf) {
+        let place = Place::new();
+        let secret = secret(&place);
+        fs::create_dir(place.root().join("directory")).unwrap();
+        fs::create_dir(&secret).unwrap();
+        (place, secret)
+    }
+
+    fn outside(place: &Place) -> PathBuf {
+        place.directory.path().join("secret")
+    }
+
+    /// The program that made the link may not be allowed to read the file itself.
+    #[test]
+    fn gives_away_no_file_outside() {
+        let (place, secret) = place(outside);
+        fs::write(secret.join("a"), "secret").unwrap();
+        expect_unread(&place, Entry::file(ContentId::of(b"")), &secret);
+    }
+
+    /// `.yonderignore` can leave out the directory to which the link leads.
+    #[test]
+    fn gives_away_no_file_inside() {
+        let (place, secret) = place(|place| place.root().join("secret"));
+        fs::write(secret.join("a"), "secret").unwrap();
+        expect_unread(&place, Entry::file(ContentId::of(b"")), &secret);
+    }
+
+    #[test]
+    fn gives_away_no_name_of_a_directory() {
+        let (place, secret) = place(outside);
+        fs::create_dir(secret.join("a")).unwrap();
+        expect_unread(&place, Entry::Directory, &secret);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gives_away_no_target_of_a_symlink() {
+        let (place, secret) = place(outside);
+        std::os::unix::fs::symlink("secret target", secret.join("a")).unwrap();
+        expect_unread(&place, Entry::Symlink(ContentId::of(b"")), &secret);
+    }
 }
 
 mod large_file {

@@ -77,3 +77,16 @@ impl Drop for Created {
         self.delete();
     }
 }
+
+/// Creates a link to a directory, which is a junction on Windows because that needs no rights.
+pub fn link_directory(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/d", "/c", "mklink", "/J"]);
+        let output = command.arg(link).arg(target).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}

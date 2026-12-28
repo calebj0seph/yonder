@@ -7,7 +7,10 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::Path,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::{Duration, SystemTime},
 };
@@ -21,7 +24,7 @@ use super::{
     ignore::{self as ignore_file, IgnoreFileError, Patterns},
     index::{ContentId, Entry, Index},
     path::WirePath,
-    source::{self, Opened, Stat, nanoseconds},
+    source::{self, Opened, Opener, Stat, nanoseconds},
 };
 use cache::{Cache, Known};
 
@@ -357,28 +360,35 @@ impl Walk<'_> {
         let mut walk = WalkBuilder::new(self.root);
         // Turns off the rules of git and of similar tools, which are not ours.
         walk.standard_filters(false);
-        walk.build_parallel().run(|| {
-            let sender = sender.clone();
-            Box::new(move |entry| {
-                if self.stop.is_cancelled() {
-                    return WalkState::Quit;
-                }
-                let found = match entry {
-                    // The root.
-                    Ok(entry) if entry.depth() == 0 => return WalkState::Continue,
-                    Ok(entry) => self.visit(&entry, cache),
-                    Err(error) => describe_error(self.root, &error),
-                };
-                let is_entered = matches!(found, Some(Found::Directory(_)));
-                if let Some(found) = found {
-                    sender.send(found).expect("the receiver outlives the walk");
-                }
-                if is_entered {
-                    WalkState::Continue
-                } else {
-                    WalkState::Skip
-                }
-            })
+        let openers = Mutex::new(Vec::new());
+        thread::scope(|scope| {
+            let (_ends_with_walk, end) = mpsc::channel();
+            scope.spawn(|| close_idle(&openers, end));
+            walk.build_parallel().run(|| {
+                let sender = sender.clone();
+                let opener = Arc::new(Mutex::new(Opener::new(self.root)));
+                openers.lock().unwrap().push(Arc::clone(&opener));
+                Box::new(move |entry| {
+                    if self.stop.is_cancelled() {
+                        return WalkState::Quit;
+                    }
+                    let found = match entry {
+                        // The root.
+                        Ok(entry) if entry.depth() == 0 => return WalkState::Continue,
+                        Ok(entry) => self.visit(&entry, cache, &mut opener.lock().unwrap()),
+                        Err(error) => describe_error(self.root, &error),
+                    };
+                    let is_entered = matches!(found, Some(Found::Directory(_)));
+                    if let Some(found) = found {
+                        sender.send(found).expect("the receiver outlives the walk");
+                    }
+                    if is_entered {
+                        WalkState::Continue
+                    } else {
+                        WalkState::Skip
+                    }
+                })
+            });
         });
         drop(sender);
         found
@@ -386,7 +396,7 @@ impl Walk<'_> {
 
     /// Finds out what is at an entry of a directory. Returns `None` when a pattern leaves it out or when
     /// it has gone meanwhile.
-    fn visit(&self, entry: &DirEntry, cache: &Cache) -> Option<Found> {
+    fn visit(&self, entry: &DirEntry, cache: &Cache, opener: &mut Opener) -> Option<Found> {
         let relative = relative(self.root, entry.path());
         let text = wire_text(relative);
         let kind = entry.file_type().expect("only standard input has no type");
@@ -434,7 +444,7 @@ impl Walk<'_> {
             };
             match known {
                 Some(known) => Ok(Some(known)),
-                None => self.read(entry.path(), kind.is_symlink()),
+                None => self.read(opener, &path, kind.is_symlink()),
             }
         });
         match known {
@@ -450,33 +460,52 @@ impl Walk<'_> {
     /// The size and the time are those of what we read, and not those in the listing, because another
     /// file can be in its place by now. The next scan then finds that they differ, and reads the file
     /// again.
-    fn read(&self, path: &Path, is_symlink: bool) -> io::Result<Option<Known>> {
-        let (stat, entry, after) = if is_symlink {
-            let before = fs::symlink_metadata(path)?;
-            let target = match fs::read_link(path) {
+    fn read(
+        &self,
+        opener: &mut Opener,
+        path: &WirePath,
+        is_symlink: bool,
+    ) -> io::Result<Option<Known>> {
+        if is_symlink {
+            let (target, stat) = match opener.read_link(path) {
                 // Something else is there now.
                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(None),
-                target => target?,
+                link => link?,
             };
-            let entry = Entry::Symlink(ContentId::of(target.as_os_str().as_encoded_bytes()));
-            (Stat::of(&before)?, entry, fs::symlink_metadata(path)?)
-        } else {
-            let (file, before) = match source::open(path)? {
-                Opened::File(file, before) => (file, before),
-                Opened::Gone => return Err(io::ErrorKind::NotFound.into()),
-                Opened::OtherKind => return Ok(None),
-            };
-            let mut file = Stoppable {
-                file,
-                stop: self.stop,
-            };
-            let mut hasher = blake3::Hasher::new();
-            hasher.update_reader(&mut file)?;
-            let entry = Entry::file(ContentId(hasher.finalize().into()));
-            (before, entry, file.file.metadata()?)
+            let entry = Entry::Symlink(ContentId::of(&target));
+            return Ok(Some(Known { stat, entry }));
+        }
+        let (file, stat) = match opener.open(path)? {
+            Opened::File(file, stat) => (file, stat),
+            Opened::Gone => return Err(io::ErrorKind::NotFound.into()),
+            Opened::OtherKind => return Ok(None),
         };
-        let is_unchanged = Stat::of(&after)? == stat;
+        let mut file = Stoppable {
+            file,
+            stop: self.stop,
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(&mut file)?;
+        let entry = Entry::file(ContentId(hasher.finalize().into()));
+        let is_unchanged = Stat::of(&file.file.metadata()?)? == stat;
         Ok(is_unchanged.then_some(Known { stat, entry }))
+    }
+}
+
+/// Closes the directories of idle threads again and again, until the walk ends.
+///
+/// A thread without work does not end before the walk, which can take minutes when another thread reads a
+/// large file. Nobody could rename the directories above an open one on Windows in that time.
+fn close_idle(openers: &Mutex<Vec<Arc<Mutex<Opener>>>>, end: mpsc::Receiver<()>) {
+    const INTERVAL: Duration = Duration::from_millis(100);
+
+    while end.recv_timeout(INTERVAL) == Err(RecvTimeoutError::Timeout) {
+        for opener in &*openers.lock().unwrap() {
+            // A thread that is working has locked its own.
+            if let Ok(mut opener) = opener.try_lock() {
+                opener.close();
+            }
+        }
     }
 }
 

@@ -1,12 +1,17 @@
 //! The patterns in `.yonderignore`, which say what Yonder does not sync.
 
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Read},
     path::Path,
 };
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+use super::{
+    path::WirePath,
+    source::{Opened, Opener},
+};
 
 #[cfg(test)]
 mod tests;
@@ -54,8 +59,7 @@ pub enum IgnoreFileError {
 /// The directory can come from someone else, so the file may not lead to another one, to an endless
 /// device or to a pipe that nobody writes to.
 pub fn read(root: &Path) -> Result<Option<Vec<u8>>, IgnoreFileError> {
-    let path = root.join(IGNORE_FILE);
-    let metadata = match fs::symlink_metadata(&path) {
+    let metadata = match fs::symlink_metadata(root.join(IGNORE_FILE)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         metadata => metadata?,
     };
@@ -66,21 +70,12 @@ pub fn read(root: &Path) -> Result<Option<Vec<u8>>, IgnoreFileError> {
         return Err(IgnoreFileError::NotAFile);
     }
     // Something else can have taken its place since then.
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        use rustix::fs::OFlags;
-
-        let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        options.custom_flags(flags.bits().cast_signed());
-    }
-    let file = options.open(&path)?;
-    if !file.metadata()?.is_file() {
-        return Err(IgnoreFileError::NotAFile);
-    }
+    let name = WirePath::try_from(IGNORE_FILE.to_owned()).expect("the name is a path");
+    let file = match Opener::new(root).open(&name)? {
+        Opened::File(file, _) => file,
+        Opened::Gone => return Ok(None),
+        Opened::OtherKind => return Err(IgnoreFileError::NotAFile),
+    };
     let mut content = Vec::new();
     file.take(MAX_SIZE + 1).read_to_end(&mut content)?;
     if content.len() as u64 > MAX_SIZE {

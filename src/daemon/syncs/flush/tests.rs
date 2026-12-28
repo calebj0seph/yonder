@@ -1,4 +1,4 @@
-use std::fs;
+use std::{cell::RefCell, fs};
 
 use tokio::time::timeout;
 
@@ -14,6 +14,7 @@ use crate::{
         message::{Failure, Reply, Request},
     },
     sync::index::ContentId,
+    test_directory::link_directory,
 };
 
 mod convergence;
@@ -49,6 +50,33 @@ async fn flush_all(syncs: &Arc<Syncs>) -> Vec<FlushedCopy> {
 /// Flushes `my-project`, which is on one server.
 async fn flush(syncs: &Arc<Syncs>) -> FlushedCopy {
     flush_all(syncs).await.remove(0)
+}
+
+/// Flushes `my-project` to a server that gives this answer to the first comparison, and then agrees with
+/// everything. The first comparison comes between the scan and the sending.
+async fn flush_after(
+    network: &Network,
+    first: impl FnOnce() -> Vec<Reply> + 'static,
+) -> FlushedCopy {
+    type First = Box<dyn FnOnce() -> Vec<Reply>>;
+
+    thread_local! {
+        static FIRST: RefCell<Option<First>> = const { RefCell::new(None) };
+    }
+
+    FIRST.set(Some(Box::new(first)));
+    let answer = |request: &Request| match request {
+        Request::CompareIndex { .. } => match FIRST.take() {
+            Some(first) => first(),
+            None => vec![Reply::IndexEqual],
+        },
+        _ => vec![Reply::Changed {
+            failed: Vec::new(),
+            overwritten: Vec::new(),
+        }],
+    };
+    network.set("devbox", Condition::Answers(answer));
+    flush(&network.syncs()).await
 }
 
 #[track_caller]
@@ -215,6 +243,33 @@ mod changes {
         assert!(!theirs.join("a").exists());
         expect_failure(&copy, "path-blocked", 6, "yonder path");
         assert_eq!(copy.changes.unwrap().restored.paths, ["src/a"]);
+    }
+
+    /// The test server cannot store these names on Windows, so another one takes its place.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn can_be_a_directory_whose_name_was_a_device_once() {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        drop(syncs);
+        let root = fs::canonicalize(network.path("my-project")).unwrap();
+        let names = ["aux", "con", "nul.d"];
+        for name in names {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let file = (
+            "aux".to_owned().try_into().unwrap(),
+            Entry::file(ContentId([0; 32])),
+        );
+        let copy = flush_after(&network, || {
+            vec![Reply::IndexPart(vec![file]), Reply::IndexEnd]
+        });
+        let copy = copy.await;
+        for name in names {
+            fs::remove_dir(root.join(name)).unwrap();
+        }
+        let changes = expect_success(&copy);
+        assert_eq!(changes.copied.paths, ["con/", "file", "nul.d/"]);
+        assert_eq!(changes.changed.paths, ["aux/"]);
     }
 
     /// Nobody can sync a socket, so it must not make every flush fail.
@@ -633,6 +688,31 @@ async fn what_a_flush_overwrote_is_shown_by_the_next_one_when_nobody_saw_it() {
     assert_eq!(expect_success(&copy).restored.paths, ["file"]);
     let copy = flush(&syncs).await;
     assert_eq!(expect_success(&copy), &CopyChanges::default());
+}
+
+/// The scan has only seen directories, so no file tells the flush that something is wrong.
+#[tokio::test]
+async fn a_directory_that_a_link_replaces_after_the_scan_is_not_copied() {
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    drop(syncs);
+    let directory = network.path("my-project").join("directory");
+    let secret = network.path("secret");
+    for parent in [&directory, &secret] {
+        fs::create_dir_all(parent.join("name")).unwrap();
+    }
+    let old = network.path("my-project/old");
+    let copy = flush_after(&network, move || {
+        fs::rename(&directory, old).unwrap();
+        link_directory(&secret, &directory);
+        vec![Reply::IndexEnd]
+    });
+    let copy = copy.await;
+    let copied = &expect_success(&copy).copied.paths;
+    assert!(copied.iter().any(|path| path == "old/name/"), "{copied:?}");
+    assert!(
+        copied.iter().all(|path| path != "directory/name/"),
+        "{copied:?}"
+    );
 }
 
 /// Servers that answer something that an honest one does not.

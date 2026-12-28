@@ -1,7 +1,9 @@
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::time::Instant;
 
 use super::*;
-use crate::test_directory::TestDirectory;
+use crate::test_directory::{TestDirectory, link_directory};
 
 /// A synced directory with a cache next to it.
 struct Place(TestDirectory);
@@ -230,7 +232,9 @@ mod repeated {
             reads: Reads::Changed,
             stop: &CancellationToken::new(),
         };
-        let Some(Found::File { path, known }) = scan.visit(&listed, &cache) else {
+        let Some(Found::File { path, known }) =
+            scan.visit(&listed, &cache, &mut Opener::new(&place.root()))
+        else {
             panic!("the file was not found");
         };
         cache.save([(path, known)].iter());
@@ -333,6 +337,66 @@ mod left_out {
         assert_eq!(directories(&scan), ["closed"]);
         assert_eq!(left_out(&scan), [("closed", Reason::Unreadable)]);
         assert_eq!(absence(&scan, "closed/file"), Absence::Unread);
+    }
+}
+
+mod a_directory_that_a_link_replaces {
+    use super::*;
+
+    /// Lists `directory/a`, puts a link to `target` in the place of `directory`, and then lets the scan
+    /// visit what was listed. Expects that the scan learns nothing about what is there now.
+    fn expect_changing(place: &Place, target: &Path) {
+        let root = place.root();
+        let directory = root.join("directory");
+        let mut entries = WalkBuilder::new(&root).standard_filters(false).build();
+        let listed = entries.find_map(|entry| {
+            let entry = entry.unwrap();
+            (entry.path() == directory.join("a")).then_some(entry)
+        });
+        drop(entries);
+        fs::rename(&directory, root.join("old")).unwrap();
+        link_directory(target, &directory);
+
+        let walk = Walk {
+            root: &root,
+            patterns: None,
+            reads: Reads::Changed,
+            stop: &CancellationToken::new(),
+        };
+        let found = walk.visit(
+            &listed.unwrap(),
+            &Cache::open(&place.cache()),
+            &mut Opener::new(&root),
+        );
+        let Some(Found::LeftOut(left_out)) = found else {
+            panic!("the scan read `directory/a` through the link");
+        };
+        assert_eq!(left_out.path, "directory/a");
+        assert_eq!(left_out.reason, Reason::Changing);
+    }
+
+    #[test]
+    fn gives_away_no_file_outside() {
+        let place = Place::new(&["directory/a", "../secret/a"]);
+        expect_changing(&place, &place.0.path().join("secret"));
+    }
+
+    /// `.yonderignore` can leave out the directory to which the link leads.
+    #[test]
+    fn gives_away_no_file_inside() {
+        let place = Place::new(&["directory/a", "secret/a"]);
+        expect_changing(&place, &place.root().join("secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gives_away_no_target_of_a_symlink() {
+        let place = Place::new(&["directory/b", "../secret/b"]);
+        for directory in ["directory", "../secret"] {
+            let link = place.root().join(directory).join("a");
+            std::os::unix::fs::symlink("b", link).unwrap();
+        }
+        expect_changing(&place, &place.0.path().join("secret"));
     }
 }
 
@@ -512,4 +576,32 @@ fn ends_when_nobody_waits_for_it() {
     stop.cancel();
     let scan = Scan::run(&place.root(), &place.cache(), Reads::Changed, &stop);
     assert!(matches!(scan, Err(ScanError::Stopped)));
+}
+
+/// Windows refuses to rename a directory while one inside it is open.
+#[cfg(windows)]
+#[test]
+fn closes_only_the_directories_of_idle_threads() {
+    let place = Place::new(&["busy/directory/file", "idle/directory/file"]);
+    let openers = ["busy/directory/file", "idle/directory/file"].map(|file| {
+        let mut opener = Opener::new(&place.root());
+        opener.open(&path(file)).unwrap();
+        Arc::new(Mutex::new(opener))
+    });
+    let rename = |name: &str| fs::rename(place.root().join(name), place.root().join("renamed"));
+    rename("idle").unwrap_err();
+    let started = Instant::now();
+    thread::scope(|scope| {
+        let _busy = openers[0].lock().unwrap();
+        let all = Mutex::new(openers.to_vec());
+        let (_ends, end) = mpsc::channel();
+        scope.spawn(move || close_idle(&all, end));
+        while let Err(error) = rename("idle") {
+            assert!(started.elapsed() < Duration::from_secs(30), "{error}");
+            thread::yield_now();
+        }
+        // The busy one comes first, so its turn is over.
+        fs::rename(place.root().join("renamed"), place.root().join("idle")).unwrap();
+        rename("busy").unwrap_err();
+    });
 }

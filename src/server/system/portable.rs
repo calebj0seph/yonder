@@ -7,6 +7,8 @@ use cap_std::fs::{Dir, OpenOptions};
 
 use super::{Kind, Status};
 
+pub use crate::sync::source::open_directory;
+
 pub fn status(directory: &Dir, name: &str) -> io::Result<Option<Status>> {
     match directory.symlink_metadata(name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -51,13 +53,6 @@ fn new_status(kind: Kind, size: u64, modified: SystemTime) -> Status {
         mode: 0,
         mount: 0,
     }
-}
-
-pub fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
-    if !parent.symlink_metadata(name)?.is_dir() {
-        return Err(io::ErrorKind::NotADirectory.into());
-    }
-    parent.open_dir(name)
 }
 
 pub fn open_file(directory: &Dir, name: &str) -> io::Result<File> {
