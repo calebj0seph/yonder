@@ -9,7 +9,7 @@ use crate::{
     config::ServerName,
     error::CliError,
     protocol::message::Failure,
-    sync::{name::SyncName, scan::LeftOut},
+    sync::{id::Id, name::SyncName, scan::LeftOut},
     transport::escape_controls,
 };
 
@@ -23,6 +23,7 @@ pub struct FlushReport {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FlushedSync {
     pub name: SyncName,
+    pub id: Id,
     /// The directory on the client.
     pub directory: String,
     pub servers: Vec<FlushedCopy>,

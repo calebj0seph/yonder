@@ -7,9 +7,9 @@
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    ffi::OsString,
-    fs,
-    path::{Path, PathBuf},
+    ffi::{OsStr, OsString},
+    future::pending,
+    ops::ControlFlow,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -17,28 +17,40 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{select, sync::mpsc, time::sleep};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     failure::{self, MAX_FAILED},
+    interruption,
     outgoing::{Interrupted, Outgoing, Sender, Sent, Step, Unread},
     plan::{Client, Plan},
+    postponed::PostponedFiles,
     unfinished::Unfinished,
 };
 use crate::{
     config::ServerName,
     daemon::{
+        local::OpenDirectory,
         primary::{Answer, Compared, Pending, Primary, index_lost, unexpected},
         registry::Sync,
-        syncs::{Syncs, blocking, local_root_missing, scan::Scanned},
+        servers::Caller,
+        syncs::{
+            Syncs, blocking,
+            claims::Claims,
+            local_root_missing,
+            scan::{Scanned, scan_failed},
+            turns::ServerCopy,
+        },
     },
     error::CliError,
     ipc::flush::FailedPath,
     protocol::{
         change::{FailedPath as FailedPathOnServer, FailureReason, Removal},
-        message::{FileCheck, Reply, SyncKey},
+        message::{FileCheck, Reply, Request, SyncKey},
     },
     sync::{
+        ignore::{IgnoreFile, IgnoreFileError},
         index::{Digest, Entry, Index},
         name::SyncName,
         path::WirePath,
@@ -66,6 +78,30 @@ pub struct Source<'a> {
     pub name: &'a SyncName,
     pub server: &'a ServerName,
     pub sync: &'a Sync,
+    /// The directory of the sync, from which the whole flush reads.
+    pub root: &'a Arc<OpenDirectory>,
+    pub caller: Caller,
+    pub copy: &'a ServerCopy,
+    /// The commands that work on the sync alone, for which a flush ends unless somebody waits for it.
+    pub lone_commands: &'a Claims,
+    /// Cancelled when the command that waited for the flush or the watch that caused it has gone.
+    pub abandoned: &'a CancellationToken,
+}
+
+/// Waits until a flush has to end for a command that works on the sync alone. Without this, a server that never
+/// gets to the end of its work would hold up `yonder sync stop` for ever. An automatic flush also ends with its
+/// watch, because only commands copy then.
+pub async fn gives_way(caller: Caller, abandoned: &CancellationToken, lone_commands: &Claims) {
+    if caller.is_automatic() {
+        select! {
+            () = abandoned.cancelled() => {}
+            () = lone_commands.any() => {}
+        }
+    } else {
+        // The user who waits can end the flush.
+        abandoned.cancelled().await;
+        lone_commands.any().await;
+    }
 }
 
 /// What a flush has found out and done so far. It outlasts a lost connection.
@@ -83,11 +119,77 @@ pub struct Progress {
     pub forgotten: BTreeSet<WirePath>,
     /// What the last scan left out.
     pub left_out: Vec<LeftOut>,
-    /// What keeps the server from being up to date.
+    /// What keeps the server from being up to date. Those on the server come first, and no more than
+    /// [`MAX_FAILED`] of them.
     pub failed: Vec<FailedPath>,
+    /// The number of other paths that failed on the server.
+    pub more_failed: usize,
+    /// Those in `sent_again` that the server has not restored, because they failed.
+    pub failed_again: BTreeSet<WirePath>,
     /// The number of messages that changed something on the server. The parts of a large file do not
     /// count, because a lost connection makes them useless.
     pub change_count: usize,
+    /// The number of [`Changes`](crate::daemon::syncs::watch::changes::Changes) that the last scan found.
+    pub scanned_changes: u64,
+    pub sent: SentContent,
+    /// The files that this flush leaves out if they are still the same, because they have failed a short
+    /// time ago.
+    pub postponed: PostponedFiles,
+    /// The files that the next automatic flushes leave out, with those that this one has left out.
+    pub to_postpone: PostponedFiles,
+}
+
+/// The files that went to the server, also those that the server then refused.
+#[derive(Default)]
+pub struct SentContent {
+    /// A path appears as often as it was sent.
+    pub paths: Vec<String>,
+    /// The size of the content after the compression. The server can take a part of a large file from the old
+    /// version there, which does not count.
+    pub bytes: u64,
+    /// The large file that was announced last, until a part of it or its end is sent.
+    announced: Option<String>,
+    /// Whether the last request was such a part or end.
+    continues: bool,
+}
+
+impl SentContent {
+    /// Returns what one request sends.
+    fn of(request: &Request) -> Self {
+        let mut content = Self::default();
+        match request {
+            Request::Apply { changes, .. } => {
+                let puts = changes.puts.iter();
+                let files = puts.filter(|put| put.entry != Entry::Directory);
+                content.paths = files.map(|put| put.path.as_str().to_owned()).collect();
+                // The compression of nothing also has a size.
+                if !content.paths.is_empty() {
+                    content.bytes = changes.contents.compressed_length() as u64;
+                }
+            }
+            Request::StartFile { path, .. } => {
+                content.announced = Some(path.as_str().to_owned());
+            }
+            Request::FileData { content: part, .. } => {
+                content.bytes = part.compressed_length() as u64;
+                content.continues = true;
+            }
+            Request::EndFile { .. } => content.continues = true,
+            _ => {}
+        }
+        content
+    }
+
+    fn add(&mut self, more: Self) {
+        if more.continues {
+            self.paths.extend(self.announced.take());
+        }
+        if more.announced.is_some() {
+            self.announced = more.announced;
+        }
+        self.paths.extend(more.paths);
+        self.bytes += more.bytes;
+    }
 }
 
 /// How a round ended.
@@ -97,8 +199,14 @@ struct Round {
     /// The paths where the server's files are not what its index says.
     drifted: BTreeSet<WirePath>,
     failed: Vec<FailedPath>,
+    /// As in [`Progress`].
+    more_failed: usize,
+    /// The paths that the server could not change for another reason than something in the way.
+    unchanged: HashSet<String>,
     /// Whether another round cannot do more.
     is_final: bool,
+    /// Whether the round ended early, because `.yonderignore` has changed since the scan.
+    is_outdated: bool,
 }
 
 /// Runs rounds until the server is up to date or until another round cannot help. `known` is the server's
@@ -111,46 +219,66 @@ pub async fn run(
 ) -> Result<(), CliError> {
     let mut server = known;
     let mut drifted = BTreeSet::new();
-    let mut without_room = Vec::new();
-    for round in 1.. {
+    let mut failures = Failures::default();
+    let mut postponed = progress.postponed.clone();
+    progress.to_postpone = PostponedFiles::default();
+    let mut unchanged = HashSet::new();
+    let mut round = 1;
+    let mut outdated_count = 0;
+    loop {
         let scanned = source.scan().await?;
         progress.left_out.clone_from(&scanned.scan.left_out);
+        progress.scanned_changes = scanned.change_count;
+        failures.leave_out(std::mem::take(&mut postponed), &scanned.scan.index);
         let index = match server {
             Some(index) => index,
             None => {
                 let digest = scanned.digest;
-                let check = FileCheck::Changed;
-                let compared = primary.compare_index(source.key(), digest, check).await?;
+                let check = source.check();
+                let compared = select! {
+                    compared = primary.compare_index(source.key(), digest, check) => compared?,
+                    () = source.gives_way() => return Err(interruption()),
+                };
                 drifted = compared.drifted;
                 let index = compared.index.map(Arc::new);
                 index.unwrap_or_else(|| Arc::clone(&scanned.scan.index))
             }
         };
+        if source.check() == FileCheck::None {
+            // The server does not say that someone has deleted or replaced one of our directories. Without
+            // it, nothing in it can be changed. The user can have undone the change since the last round.
+            drifted.extend(needed_directories(&scanned.scan.index, &index, &unchanged));
+        }
         progress.first.get_or_insert_with(|| Arc::clone(&index));
         progress.last = None;
         progress.failed.clear();
+        progress.more_failed = 0;
+        progress.failed_again.clear();
         let sent_before = progress.sent_again.clone();
         let known = drifted
             .iter()
             .filter(|path| scanned.scan.index.contains_key(path));
         progress.sent_again.extend(known.cloned());
         let done = source
-            .run_round(
-                primary,
-                &scanned,
-                index,
-                drifted,
-                &mut without_room,
-                progress,
-            )
+            .run_round(primary, &scanned, index, drifted, &mut failures, progress)
             .await?;
         progress.last = Some(Arc::clone(&done.index));
         progress.sent_again = sent_before;
         progress.failed = done.failed;
+        progress.more_failed = done.more_failed;
+        let sent_again = progress.sent_again.iter();
+        let failed_again = sent_again.filter(|path| failures.covers(path));
+        progress.failed_again = failed_again.cloned().collect();
         if done.is_final {
             break;
         }
-        if round == MAX_ROUNDS {
+        if done.is_outdated {
+            outdated_count += 1;
+            if outdated_count == MAX_ROUNDS {
+                let error = IgnoreFileError::Changing.into();
+                return Err(scan_failed(source.name, source.sync, &error));
+            }
+        } else if round == MAX_ROUNDS {
             if progress.failed.is_empty() {
                 progress.failed = failure::changing_on_server(&done.drifted);
             }
@@ -159,72 +287,144 @@ pub async fn run(
                 return Err(CliError::unexpected("server-failed", message.to_owned()));
             }
             break;
+        } else {
+            round += 1;
         }
         if progress.failed.iter().any(failure::is_unread) {
             sleep(UNREAD_DELAY).await;
         }
-        server = Some(done.index);
         drifted = done.drifted;
+        unchanged = done.unchanged;
+        server = Some(done.index);
     }
     Ok(())
 }
 
+/// Returns the directories, at these paths or below them, that hold something which the server does not have
+/// yet. A removal needs no directory.
+fn needed_directories(ours: &Index, server: &Index, paths: &HashSet<String>) -> BTreeSet<WirePath> {
+    let mut needed = BTreeSet::new();
+    if paths.is_empty() {
+        return needed;
+    }
+    let changed = ours
+        .iter()
+        .filter(|(path, entry)| server.get(path) != Some(entry));
+    for (path, _) in changed {
+        let mut parent = path.parent();
+        while let Some(directory) = parent {
+            parent = directory.parent();
+            if ours.get(&directory) == Some(&Entry::Directory)
+                && directory.with_parents().any(|part| paths.contains(part))
+            {
+                needed.insert(directory);
+            }
+        }
+    }
+    needed
+}
+
 impl Source<'_> {
     pub fn key(&self) -> SyncKey {
-        SyncKey {
-            name: self.name.clone(),
-            id: self.sync.id.clone(),
-        }
+        self.sync.key(self.name)
     }
 
     async fn scan(&self) -> Result<Arc<Scanned>, CliError> {
-        let scanned = self.syncs.scan(self.name, self.sync, Reads::Changed);
-        scanned
-            .await?
-            .ok_or_else(|| local_root_missing(self.name, self.sync))
+        let scanned = match self.caller {
+            Caller::Command | Caller::Viewer => {
+                let scan = self.syncs.scan(self.name, self.sync, Reads::Changed);
+                scan.await?
+            }
+            Caller::Watcher | Caller::Checker => select! {
+                scanned = self.syncs.scan_automatically(self.name, self.sync) => scanned?,
+                () = self.gives_way_early() => return Err(interruption()),
+            },
+        };
+        scanned.ok_or_else(|| local_root_missing(self.name, self.sync))
     }
 
-    /// Sends what differs from the server's `index`, and the paths in `drifted` again. `without_room` has the
-    /// large files for which the server had no room in an earlier round. They are not sent again, because
-    /// reading them takes long and the other files are probably still on their way.
+    /// Waits until the flush has to end for a command, or with its watch.
+    pub async fn gives_way(&self) {
+        gives_way(self.caller, self.abandoned, self.lone_commands).await;
+    }
+
+    /// As [`gives_way`](Self::gives_way), before the flush has done anything. It then also ends for a flush of
+    /// the same copy by a command, which does all of it.
+    pub async fn gives_way_early(&self) {
+        match self.caller {
+            Caller::Command | Caller::Viewer => self.gives_way().await,
+            Caller::Watcher | Caller::Checker => select! {
+                () = self.copy.commands.any() => {}
+                () = self.gives_way() => {}
+            },
+        }
+    }
+
+    /// Returns how the server looks at its files. An automatic flush does not ask for that, so it leaves
+    /// edits on the server alone that are not in the way of a change here.
+    fn check(&self) -> FileCheck {
+        match self.caller {
+            Caller::Command | Caller::Viewer => FileCheck::Changed,
+            Caller::Watcher | Caller::Checker => FileCheck::None,
+        }
+    }
+
+    /// Sends what differs from the server's `index`, and the paths in `drifted` again. `failures` has those
+    /// of the rounds before, and gets those of this one.
     async fn run_round(
         &self,
         primary: &Primary,
         scanned: &Arc<Scanned>,
         index: Arc<Index>,
         drifted: BTreeSet<WirePath>,
-        without_room: &mut Vec<FailedPathOnServer>,
+        failures: &mut Failures,
         progress: &mut Progress,
     ) -> Result<Round, CliError> {
-        let directory = self.sync.directory.clone();
+        let root = Arc::clone(self.root);
         let (scan, server) = (Arc::clone(scanned), Arc::clone(&index));
         let mut plan =
-            blocking(move || Plan::new(&scan.scan, &server, &drifted, &Now::new(directory.path())))
-                .await;
-        let forgotten = plan.removals.iter().filter_map(|removal| match removal {
-            Removal::Forget(path) => Some(path.clone()),
-            Removal::Remove(_) => None,
-        });
-        progress.forgotten.extend(forgotten);
+            blocking(move || Plan::new(&scan.scan, &server, &drifted, &Now::new(&root))).await;
+        for removal in &plan.removals {
+            // An earlier round can have ended before it sent another decision.
+            match removal {
+                Removal::Forget(path) => progress.forgotten.insert(path.clone()),
+                Removal::Remove(path) => progress.forgotten.remove(path),
+            };
+        }
         let kept = std::mem::take(&mut plan.kept);
         let unread = std::mem::take(&mut plan.unread);
 
-        let mut failures = Failures {
-            failed: Vec::new(),
-            paths: HashMap::new(),
-            known: [Arc::clone(&scanned.scan.index), Arc::clone(&index)],
-            refused: Arc::default(),
-        };
-        plan.puts
-            .retain(|put| without_room.iter().all(|failed| failed.path != put.path));
-        failures.add(without_room.clone());
+        if !self.caller.is_automatic() {
+            // The user can have saved the file only once, and waits for the result.
+            failures.changing.clear();
+        }
+        failures.start_round(&mut plan, &scanned.scan, &index);
         let mut unfinished = Unfinished::new(primary, self.key());
-        let (sent, answers) = if plan.is_empty() {
+        let (mut sent, answers) = if plan.is_empty() {
             (Sent::default(), Answers::new())
         } else {
-            self.send(primary, &mut unfinished, plan, &mut failures, progress)
-                .await?
+            let ignore_file = scanned.scan.ignore_file.clone();
+            self.send(
+                primary,
+                &mut unfinished,
+                plan,
+                ignore_file,
+                failures,
+                progress,
+            )
+            .await?
         };
+        let unread_paths = sent.unread.iter().map(|(path, _)| path);
+        let newer_paths = sent.newer.iter().map(|(path, _)| path);
+        let other_content: Vec<_> = unread_paths.chain(newer_paths).cloned().collect();
+        if !other_content.is_empty() {
+            self.syncs.forget_scanned(self.sync, other_content).await;
+        }
+        let skipped = failures.skipped.iter();
+        let skipped = skipped.map(|path| (path.clone(), Unread::Changing));
+        sent.unread.extend(skipped);
+        failures.changing.extend(std::mem::take(&mut sent.given_up));
+        let is_outdated = sent.is_outdated;
         let scan = Arc::clone(scanned);
         let (expected, digest, unread) = blocking(move || {
             let Expectation { index, unread } =
@@ -239,23 +439,39 @@ impl Source<'_> {
             (expected, digest, unread)
         })
         .await;
-        let check = FileCheck::Changed;
+        let check = self.check();
         let comparison = primary.start_comparison(self.key(), digest, check).await?;
-        // This gives up a file that changed too often.
-        unfinished.forget();
-        for (step, mut pending) in answers {
-            self.take_answer(step, pending.answer().await?.0, &mut failures, progress)?;
-        }
-        let failed = failures.failed.iter();
-        *without_room = failed
-            .filter(|failed| failed.reason == FailureReason::NoRoom)
-            .cloned()
-            .collect();
-        let compared = comparison.finish().await?;
+        self.take_answers(answers, failures, progress).await?;
+        let scan = &scanned.scan;
+        let refused = failures.to_postpone().into_iter();
+        progress.to_postpone = PostponedFiles {
+            refused: refused
+                .filter_map(|failed| {
+                    let entry = *scan.index.get(&failed.path)?;
+                    Some((failed, entry))
+                })
+                .collect(),
+            changing: failures.changing.clone(),
+        };
+        let compared = select! {
+            compared = comparison.finish() => compared?,
+            () = self.gives_way() => return Err(interruption()),
+        };
         let (name, server) = (self.name.clone(), self.server.clone());
         let describe =
             move |failed: &FailedPathOnServer| failure::on_server(failed, &name, &server);
-        Ok(blocking(move || Round::new(&expected, compared, &failures, unread, describe)).await)
+        let mut taken = std::mem::take(failures);
+        let round;
+        (round, *failures) = blocking(move || {
+            let round = Round::new(&expected, compared, &mut taken, unread, describe);
+            (round, taken)
+        })
+        .await;
+        Ok(Round {
+            is_final: round.is_final && !is_outdated,
+            is_outdated,
+            ..round
+        })
     }
 
     /// Sends everything in the plan. Returns what was sent, and the requests without an answer.
@@ -264,50 +480,103 @@ impl Source<'_> {
         primary: &Primary,
         unfinished: &mut Unfinished<'_>,
         plan: Plan,
+        ignore_file: Option<IgnoreFile>,
         failures: &mut Failures,
         progress: &mut Progress,
     ) -> Result<(Sent, Answers), CliError> {
         let (queue, mut outgoing) = mpsc::channel(QUEUE_LENGTH);
-        let directory = self.sync.directory.clone();
         // Dropping `missing` after an error ends the wait of the thread. It cannot travel in the queue, because
         // a message that arrives while the queue closes stays there.
         let (missing, awaited) = mpsc::channel(1);
         let sender = Sender::new(
-            directory,
-            self.key(),
+            Arc::clone(self.root),
+            ignore_file,
+            self.syncs.seen(self.name, self.sync),
             queue,
             Arc::clone(&primary.last_file),
             Arc::clone(&failures.refused),
             awaited,
         );
         let read = async {
-            let sent = blocking(move || sender.send(plan)).await;
-            sent.map_err(|interrupted| match interrupted {
-                Interrupted::RootMissing => local_root_missing(self.name, self.sync),
-                Interrupted::Closed => unreachable!("only an error closes the queue early"),
-            })
+            match blocking(move || sender.send(plan)).await {
+                Ok(sent) => Ok(sent),
+                Err(Interrupted::RootMissing) => Err(local_root_missing(self.name, self.sync)),
+                // The other future has closed the queue, and returns the reason.
+                Err(Interrupted::Closed) => pending().await,
+                Err(Interrupted::Outdated) => unreachable!("this is no error for the sender"),
+            }
         };
         let send = async {
             let mut answers = Answers::new();
             loop {
-                match next(&mut outgoing, &mut answers, primary).await? {
-                    Next::Request(Outgoing { request, step }) => {
-                        answers.push_back((step, unfinished.send(request).await?));
-                    }
-                    Next::Answer(step, reply, answer) => {
-                        self.take_answer(step, reply, failures, progress)?;
-                        if step == Step::EndRecipe {
-                            // Nobody waits when the thread has ended.
-                            let _ = missing.send(answer.missing).await;
+                let go_on = async {
+                    match next(&mut outgoing, &mut answers, primary).await? {
+                        Next::Request(Outgoing { request, step }) => {
+                            let content = SentContent::of(&request);
+                            answers.push_back((step, unfinished.send(request).await?));
+                            progress.sent.add(content);
                         }
+                        Next::Answer(step, reply, answer) => {
+                            if let Err(error) = self.take_answer(step, reply, failures, progress) {
+                                return Ok(ControlFlow::Break(Some(error)));
+                            }
+                            if step == Step::EndRecipe {
+                                // Nobody waits when the thread has ended.
+                                let _ = missing.send(answer.missing).await;
+                            }
+                        }
+                        Next::End => return Ok(ControlFlow::Break(None)),
                     }
-                    Next::End => break,
+                    Ok::<_, CliError>(ControlFlow::Continue(()))
+                };
+                let next_step = select! {
+                    // Nothing more may go to the server after that.
+                    biased;
+                    () = self.gives_way() => {
+                        // After the last change nothing changes there any more.
+                        while answers.back().is_some_and(|(step, _)| !step.changes_files()) {
+                            answers.pop_back();
+                        }
+                        ControlFlow::Break(Some(interruption()))
+                    }
+                    next_step = go_on => next_step?,
+                };
+                match next_step {
+                    ControlFlow::Continue(()) => {}
+                    ControlFlow::Break(None) => break,
+                    ControlFlow::Break(Some(error)) => {
+                        // This ends the thread at the next chunk of a file.
+                        outgoing.close();
+                        // The answers name the edits on the server that were overwritten.
+                        let _ = self.take_answers(answers, failures, progress).await;
+                        return Err(error);
+                    }
                 }
             }
             Ok(answers)
         };
         // An error drops the queue, which ends the thread that reads.
         tokio::try_join!(read, send)
+    }
+
+    /// Takes every answer that still comes, also after one that ends the flush, and returns the first error.
+    async fn take_answers(
+        &self,
+        answers: Answers,
+        failures: &mut Failures,
+        progress: &mut Progress,
+    ) -> Result<(), CliError> {
+        let mut result = Ok(());
+        for (step, mut pending) in answers {
+            match pending.answer().await {
+                Ok((reply, _)) => {
+                    result = result.and(self.take_answer(step, reply, failures, progress));
+                }
+                // The others do not come either.
+                Err(error) => return result.and(Err(error)),
+            }
+        }
+        result
     }
 
     /// Takes the answer to a request that changes files.
@@ -318,6 +587,9 @@ impl Source<'_> {
         failures: &mut Failures,
         progress: &mut Progress,
     ) -> Result<(), CliError> {
+        if let Step::StartFile(number) = step {
+            failures.receiving = Some(number);
+        }
         match reply {
             Reply::Changed {
                 failed,
@@ -326,14 +598,18 @@ impl Source<'_> {
                 let known = overwritten.into_iter().filter(|path| failures.knows(path));
                 progress.restored.extend(known);
                 let has_failed = !failed.is_empty();
-                match step {
-                    Step::StartFile(number) if has_failed => {
-                        failures.refused.store(number, Ordering::Relaxed);
+                match (&failures.receiving, step) {
+                    (_, Step::Change) if !has_failed => progress.change_count += 1,
+                    (_, Step::Change) | (None, _) => {}
+                    (Some(number), _) if has_failed => {
+                        failures.refused.store(*number, Ordering::Relaxed);
                     }
                     // The server takes the end of a file that it has refused, and does nothing.
-                    Step::EndFile(number) if number == failures.refused.load(Ordering::Relaxed) => {
+                    (Some(number), Step::EndFile(_))
+                        if *number != failures.refused.load(Ordering::Relaxed) =>
+                    {
+                        progress.change_count += 1;
                     }
-                    Step::Change | Step::EndFile(_) if !has_failed => progress.change_count += 1,
                     _ => {}
                 }
                 failures.add(failed);
@@ -384,24 +660,28 @@ impl Round {
     fn new(
         expected: &Arc<Index>,
         compared: Compared,
-        failures: &Failures,
+        failures: &mut Failures,
         unread: Vec<FailedPath>,
         describe: impl Fn(&FailedPathOnServer) -> FailedPath,
     ) -> Self {
         let Compared { drifted, index } = compared;
         if index.is_none() && drifted.is_empty() {
             // The server has everything, whatever failed on the way.
+            failures.paths.clear();
             return Self {
                 index: Arc::clone(expected),
                 drifted,
-                is_final: unread.is_empty(),
+                is_final: failures.has_skipped_all(&unread),
+                is_outdated: false,
                 failed: unread,
+                more_failed: 0,
+                unchanged: HashSet::new(),
             };
         }
         let index = index.map_or_else(|| Arc::clone(expected), Arc::new);
         // The rest decides about another round.
         let is_lasting = |path: &WirePath| failures.has_lasting(path);
-        let is_final = unread.is_empty()
+        let is_final = failures.has_skipped_all(&unread)
             && drifted.iter().all(is_lasting)
             && expected
                 .iter()
@@ -411,10 +691,16 @@ impl Round {
                 .keys()
                 .filter(|path| !expected.contains_key(path))
                 .all(is_lasting);
-        let on_server = failures.failed.iter().map(describe);
+        let more_failed = failures.failed.len().saturating_sub(MAX_FAILED);
+        let on_server = failures.failed.iter().take(MAX_FAILED).map(describe);
+        let unchanged = failures.paths.iter();
+        let unchanged = unchanged.filter(|(_, is_lasting)| !**is_lasting);
         Self {
+            unchanged: unchanged.map(|(path, _)| path.clone()).collect(),
             failed: on_server.chain(unread).collect(),
+            more_failed,
             is_final,
+            is_outdated: false,
             index,
             drifted,
         }
@@ -492,39 +778,40 @@ impl Expectation {
 }
 
 /// The client's directory as it is now.
-struct Now<'a> {
-    root: &'a Path,
-    /// The names in each directory that was listed.
-    listed: RefCell<HashMap<PathBuf, HashSet<OsString>>>,
+struct Now {
+    opener: RefCell<Opener>,
+    /// The names in each directory that was listed. The root is an empty path.
+    listed: RefCell<HashMap<String, HashSet<OsString>>>,
 }
 
-impl<'a> Now<'a> {
-    fn new(root: &'a Path) -> Self {
+impl Now {
+    fn new(root: &OpenDirectory) -> Self {
         Self {
-            root,
+            opener: RefCell::new(Opener::new(root.handle())),
             listed: RefCell::default(),
         }
     }
 }
 
-impl Client for Now<'_> {
+impl Client for Now {
     fn find(&self, path: &WirePath) -> Option<bool> {
-        let place = self.root.join(path.as_str());
-        let found = fs::symlink_metadata(&place).ok()?;
+        let mut opener = self.opener.borrow_mut();
+        let is_directory = opener.is_directory(path).ok()?;
         // Some file systems, such as that of Windows, also find a file under another capitalisation or a
         // short name. Only the listing has the name itself.
-        let (parent, name) = (place.parent()?, place.file_name()?);
+        let parent = path.parent();
+        let parent = parent.as_ref().map_or("", WirePath::as_str);
         let mut listed = self.listed.borrow_mut();
         if !listed.contains_key(parent) {
-            let names = fs::read_dir(parent).ok()?;
-            let names = names.filter_map(|entry| Some(entry.ok()?.file_name()));
-            listed.insert(parent.to_owned(), names.collect());
+            let names = opener.names_beside(path).ok()?;
+            listed.insert(parent.to_owned(), names.into_iter().collect());
         }
-        listed[parent].contains(name).then_some(found.is_dir())
+        let has_name = listed[parent].contains(OsStr::new(path.name()));
+        has_name.then_some(is_directory)
     }
 
     fn has_other_name(&self, path: &WirePath) -> bool {
-        let is_there = fs::symlink_metadata(self.root.join(path.as_str())).is_ok();
+        let is_there = self.opener.borrow_mut().is_directory(path).is_ok();
         let mut parts = path.with_parents().map(str::to_owned);
         is_there
             && parts.any(|part| {
@@ -534,46 +821,125 @@ impl Client for Now<'_> {
     }
 
     fn read_error(&self, path: &WirePath) -> Option<String> {
-        let opened = Opener::new(self.root).open(path);
+        let opened = self.opener.borrow_mut().open(path);
         opened.err().map(|error| error.to_string())
     }
 }
 
 /// The paths at which the server did not do what we asked.
+#[derive(Default)]
 struct Failures {
+    /// All of them. Only the first [`MAX_FAILED`] have the text of the server.
     failed: Vec<FailedPathOnServer>,
-    /// Whether another round cannot help each path that failed. Only a person can change what is in the way,
-    /// and room comes only with the end of other flushes.
+    /// All of them, with whether another round of this flush cannot help. Only a person can change what is in
+    /// the way, and space only comes when other files or flushes make some.
     paths: HashMap<String, bool>,
+    /// The large files that changed while they were sent. An automatic flush does not try them again, whatever
+    /// they have now, because it could send them in vain for ever. That of a command has a few rounds for them.
+    changing: BTreeSet<WirePath>,
+    /// Those in `changing` that this round would have to send.
+    skipped: BTreeSet<WirePath>,
     /// The indexes of the client and of the server. A path in neither is none of ours.
     known: [Arc<Index>; 2],
     /// The number of the last large file that the server refused, which the thread that reads also needs.
     refused: Arc<AtomicU64>,
+    /// The number of the large file to which the next answers belong.
+    receiving: Option<u64>,
 }
 
 impl Failures {
-    fn add(&mut self, failed: Vec<FailedPathOnServer>) {
-        for one in failed {
-            // The limit keeps a server from filling the memory of this machine.
-            if self.failed.len() == MAX_FAILED {
-                return;
+    /// Returns the paths that failed, for the next automatic flushes to leave out. They have no text, whose
+    /// memory nobody would count.
+    fn to_postpone(&self) -> Vec<FailedPathOnServer> {
+        let failed = self.failed.iter().cloned();
+        let failed = failed.map(|mut one| {
+            one.reason.forget_text();
+            one
+        });
+        failed.collect()
+    }
+
+    /// Adds the paths that failed in an earlier flush, if the client still has the same there.
+    fn leave_out(&mut self, postponed: PostponedFiles, index: &Index) {
+        self.changing.extend(postponed.changing);
+        for (failed, entry) in postponed.refused {
+            if index.get(&failed.path) == Some(&entry) {
+                self.paths.insert(failed.path.as_str().to_owned(), true);
+                self.failed.push(failed);
             }
-            if !self.knows(&one.path) {
-                continue;
-            }
-            // Each later message with something below a path that failed names the path again.
-            if !one
-                .path
+        }
+    }
+
+    /// Forgets the failures at which this round tries again, or that the user has undone. Takes the others out
+    /// of the plan, with everything below them.
+    fn start_round(&mut self, plan: &mut Plan, scan: &Scan, server: &Arc<Index>) {
+        let known = [&scan.index, server];
+        let [before, _] = std::mem::replace(&mut self.known, known.map(Arc::clone));
+        self.receiving = None;
+        // Something else at the path is another file. The first round knows nothing from before.
+        let is_same = |path: &str| {
+            let path: WirePath = path.to_owned().try_into().expect("it was a `WirePath`");
+            before.is_empty() || before.get(&path) == scan.index.get(&path)
+        };
+        self.paths
+            .retain(|path, is_lasting| *is_lasting && is_same(path));
+        if !self.paths.is_empty() {
+            let planned = plan.puts.iter().flat_map(|put| put.path.with_parents());
+            let planned: HashSet<_> = planned.collect();
+            self.paths.retain(|path, _| planned.contains(path.as_str()));
+        }
+        self.failed
+            .retain(|one| self.paths.contains_key(one.path.as_str()));
+        plan.puts.retain(|put| !self.covers(&put.path));
+        // A directory or a small file can have taken the place of one.
+        let skipped = plan.puts.iter();
+        let skipped = skipped.filter(|put| put.seen.is_some() && self.changing.contains(&put.path));
+        self.skipped = skipped.map(|put| put.path.clone()).collect();
+        // A scan can come to a file at a moment at which it changes, and then leaves it out.
+        let is_unread = |path: &WirePath| {
+            let mut left_out = scan.left_out.iter();
+            left_out.any(|one| one.path == path.as_str() && one.reason.is_unread())
+        };
+        self.changing
+            .retain(|path| self.skipped.contains(path) || is_unread(path));
+        plan.puts.retain(|put| !self.skipped.contains(&put.path));
+    }
+
+    /// Whether another round cannot read more, because it skips these files too.
+    fn has_skipped_all(&self, unread: &[FailedPath]) -> bool {
+        let skipped = |one: &FailedPath| {
+            let path = one.path.clone().try_into();
+            path.is_ok_and(|path| self.skipped.contains(&path))
+        };
+        unread.iter().all(skipped)
+    }
+
+    /// Whether the path or a directory that holds it has failed.
+    fn covers(&self, path: &WirePath) -> bool {
+        !self.paths.is_empty()
+            && path
                 .with_parents()
                 .any(|part| self.paths.contains_key(part))
-            {
-                let is_lasting = matches!(
-                    one.reason,
-                    FailureReason::Blocked(_) | FailureReason::NoRoom
-                );
-                self.paths.insert(one.path.as_str().to_owned(), is_lasting);
-                self.failed.push(one);
+    }
+
+    fn add(&mut self, failed: Vec<FailedPathOnServer>) {
+        for mut one in failed {
+            // Each later message with something below a path that failed names the path again.
+            if !self.knows(&one.path) || self.covers(&one.path) {
+                continue;
             }
+            let is_lasting = match one.reason {
+                FailureReason::Blocked(_) | FailureReason::NoRoom | FailureReason::DiskFull(_) => {
+                    true
+                }
+                FailureReason::Failed(_) => false,
+            };
+            self.paths.insert(one.path.as_str().to_owned(), is_lasting);
+            // The limit keeps a server from filling the memory of this machine with its reasons.
+            if self.failed.len() >= MAX_FAILED {
+                one.reason.forget_text();
+            }
+            self.failed.push(one);
         }
     }
 

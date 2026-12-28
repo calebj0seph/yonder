@@ -3,6 +3,9 @@
 //! A command that creates, stops, starts or deletes a sync waits until no other command works on it.
 //! The others run at the same time, except that the flushes to one server take turns. A server that is
 //! slow or gone therefore does not hold up a flush to another one.
+//!
+//! Automatic flushes take turns too, and give way to commands. What they left is done by the command, or
+//! by the next automatic flush.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -12,26 +15,38 @@ use std::{
     },
 };
 
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::{
+    sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch},
+    time::Instant,
+};
 
-use super::scan::LastScan;
+use super::{
+    claims::{Claim, Claims},
+    flush::postponed::Postponed,
+    scan::LastScan,
+    watch::{changes::Changes, history::History},
+};
 use crate::{
     config::ServerName,
-    daemon::primary::Primary,
-    ipc::flush::PathList,
-    sync::{index::Index, name::SyncName},
+    daemon::{
+        local::{LocalDirectory, OpenDirectory},
+        primary::Primary,
+    },
+    ipc::{flush::PathList, sync::Watching},
+    sync::{id::Id, index::Index, scan::ScanError},
 };
 
 #[cfg(test)]
 mod tests;
 
-/// The number of copies whose index we keep. One for 20,000 files takes about 3 MB, and a flush without
-/// it only has to get it from the server again.
+/// The number of copies whose index we keep, apart from those of watched syncs. One for 20,000 files takes
+/// about 3 MB, and a flush without it only has to get it from the server again.
 const MAX_KNOWN: usize = 16;
 
 #[derive(Default)]
 pub struct Turns {
-    syncs: Mutex<BTreeMap<SyncName, Arc<SyncTurns>>>,
+    /// By the ID, so that nobody who waited for a sync works with another one that has got the name.
+    syncs: Mutex<BTreeMap<Id, Arc<SyncTurns>>>,
     /// The copies that know their index. The one that was flushed last comes last.
     known: Mutex<VecDeque<Arc<ServerCopy>>>,
 }
@@ -39,9 +54,21 @@ pub struct Turns {
 #[derive(Default)]
 pub struct SyncTurns {
     sync: Arc<RwLock<()>>,
+    /// The commands that work on the sync alone, or wait for that.
+    pub lone_commands: Claims,
+    /// The scans for commands that run or wait.
+    pub command_scans: Claims,
     /// Held during a scan, because two scans cannot use the cache at the same time.
     pub scan: Arc<tokio::sync::Mutex<Option<LastScan>>>,
     copies: Mutex<BTreeMap<ServerName, Arc<ServerCopy>>>,
+    pub changes: Arc<Changes>,
+    pub watching: watch::Sender<Watching>,
+}
+
+/// Keeps every other command away from a sync.
+pub struct LoneTurn {
+    _turn: OwnedRwLockWriteGuard<()>,
+    _claim: Claim,
 }
 
 /// The copy of a sync on a server.
@@ -53,6 +80,22 @@ pub struct ServerCopy {
     pub unseen: Mutex<Unseen>,
     /// The number of flushes that run or wait for their turn.
     flush_count: AtomicUsize,
+    /// Those among them that a command asked for.
+    pub commands: Claims,
+    copied: Mutex<Option<Copied>>,
+    /// Tells the automatic flushes that a failure may have gone, because the server has the sync again.
+    pub repaired: Notify,
+    pub automatic: Mutex<History>,
+    pub postponed: Mutex<Postponed>,
+}
+
+/// What a server has, as an answer over one connection said. After another connection, the server can be
+/// another machine or have another data root.
+struct Copied {
+    /// The number of [`Changes`].
+    change_count: u64,
+    primary: Weak<Primary>,
+    at: Instant,
 }
 
 /// The number of paths that a copy can have in [`Unseen`].
@@ -110,19 +153,26 @@ impl KnownIndex {
 }
 
 impl Turns {
-    pub fn of(&self, name: &SyncName) -> Arc<SyncTurns> {
+    pub fn of(&self, sync: &Id) -> Arc<SyncTurns> {
         let mut syncs = self.syncs.lock().unwrap();
-        Arc::clone(syncs.entry(name.clone()).or_default())
+        Arc::clone(syncs.entry(sync.clone()).or_default())
+    }
+
+    /// Forgets everything about a sync that is gone.
+    pub fn forget(&self, sync: &Id) {
+        self.syncs.lock().unwrap().remove(sync);
     }
 
     /// Keeps the index of a copy, and drops that of the copy that was flushed the longest time ago when
-    /// there are too many.
+    /// there are too many. Those of watched syncs do not count, and stay until
+    /// [`SyncTurns::forget_automatic`].
     pub fn keep(
         &self,
         copy: &Arc<ServerCopy>,
         known: &mut Option<KnownIndex>,
         primary: &Arc<Primary>,
         index: Arc<Index>,
+        is_watched: bool,
     ) {
         *known = Some(KnownIndex {
             primary: Arc::downgrade(primary),
@@ -130,6 +180,9 @@ impl Turns {
         });
         let mut all = self.known.lock().unwrap();
         all.retain(|other| !Arc::ptr_eq(other, copy));
+        if is_watched {
+            return;
+        }
         all.push_back(Arc::clone(copy));
         if all.len() > MAX_KNOWN {
             // One that is in use, such as this one, keeps its place in the list.
@@ -143,9 +196,37 @@ impl Turns {
 }
 
 impl SyncTurns {
-    /// Waits until no other command works on the sync, and holds up the later ones.
-    pub async fn alone(&self) -> OwnedRwLockWriteGuard<()> {
-        Arc::clone(&self.sync).write_owned().await
+    /// Opens the directory of the sync. If it is not in its place, the watch learns that too, because it can
+    /// have missed it.
+    pub fn open_root(
+        &self,
+        directory: &LocalDirectory,
+    ) -> Result<Option<OpenDirectory>, ScanError> {
+        let root = directory.open();
+        let root = root.map_err(|error| ScanError::Root(error.to_string()))?;
+        if root.is_none() {
+            self.changes.report_missing_root();
+        }
+        Ok(root)
+    }
+
+    /// Waits until no other command works on the sync, and holds up the later ones. This interrupts
+    /// automatic flushes.
+    pub async fn alone(&self) -> LoneTurn {
+        let claim = self.lone_commands.claim();
+        LoneTurn {
+            _turn: Arc::clone(&self.sync).write_owned().await,
+            _claim: claim,
+        }
+    }
+
+    /// Returns the turn of a sync that nobody else knows yet.
+    pub fn first(&self) -> LoneTurn {
+        let turn = Arc::clone(&self.sync).try_write_owned();
+        LoneTurn {
+            _turn: turn.expect("nobody else knows the sync"),
+            _claim: self.lone_commands.claim(),
+        }
     }
 
     /// Waits until no command changes the sync itself.
@@ -158,9 +239,25 @@ impl SyncTurns {
         Arc::clone(copies.entry(server.clone()).or_default())
     }
 
-    /// Forgets the copies of a sync that was deleted.
-    pub fn forget_copies(&self) {
-        self.copies.lock().unwrap().clear();
+    /// Notes that a server can have got an empty directory for the sync, so that a flush has to look. Only
+    /// the holder of a [`LoneTurn`] may call this.
+    pub fn start_empty(&self, server: &ServerName) {
+        let copy = self.copy(server);
+        *copy.known.try_lock().expect("no flush runs") = None;
+        copy.forget_copied();
+        *copy.postponed.lock().unwrap() = Postponed::default();
+        copy.repaired.notify_one();
+    }
+
+    /// Forgets the server's indexes, and what automatic flushes did. Only the holder of a [`LoneTurn`] may
+    /// call this.
+    pub fn forget_automatic(&self) {
+        for copy in self.copies.lock().unwrap().values() {
+            let known = copy.known.try_lock();
+            *known.expect("no flush runs") = None;
+            *copy.automatic.lock().unwrap() = History::default();
+            *copy.postponed.lock().unwrap() = Postponed::default();
+        }
     }
 }
 
@@ -173,6 +270,36 @@ impl ServerCopy {
     pub fn start_flush(self: &Arc<Self>) -> Flushing {
         self.flush_count.fetch_add(1, Ordering::Relaxed);
         Flushing(Arc::clone(self))
+    }
+
+    /// Returns the number of changes of the sync that the server has, as far as we know. `current` is the
+    /// connection to the server now.
+    pub fn copied(&self, current: Option<&Arc<Primary>>) -> u64 {
+        let copied = self.copied.lock().unwrap();
+        let known = copied.as_ref().filter(|copied| {
+            current
+                .is_some_and(|current| std::ptr::eq(copied.primary.as_ptr(), Arc::as_ptr(current)))
+        });
+        known.map_or(0, |copied| copied.change_count)
+    }
+
+    /// Returns when a flush last found or made the server equal.
+    pub fn compared_at(&self) -> Option<Instant> {
+        self.copied.lock().unwrap().as_ref().map(|copied| copied.at)
+    }
+
+    /// Notes that the server lacks something, although no change was reported.
+    pub fn forget_copied(&self) {
+        *self.copied.lock().unwrap() = None;
+    }
+
+    /// Notes that a flush has brought the server up to date.
+    pub fn has_copied(&self, change_count: u64, primary: &Arc<Primary>) {
+        *self.copied.lock().unwrap() = Some(Copied {
+            change_count,
+            primary: Arc::downgrade(primary),
+            at: Instant::now(),
+        });
     }
 }
 

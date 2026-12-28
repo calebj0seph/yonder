@@ -23,6 +23,17 @@ mod tests;
 /// The directory in `.yonder` with a directory for each sync.
 const DIRECTORY: &str = "staging";
 
+/// The free space on the disk that new files leave to the index, in bytes. Without it, the new files of a
+/// message could take the space in which the index notes them, and then nothing in the message would arrive.
+///
+/// The largest message lets an index grow by up to 10 MiB in our measurements. A quota that the file system
+/// does not show in its free space can still be used up by new files. `DISK_FULL_HINT` names this size.
+const RESERVE: u64 = 16 * 1024 * 1024;
+
+/// The file in `.yonder` with which a test limits the size of new files.
+#[cfg(test)]
+pub const ROOM: &str = "test-room";
+
 /// The reason to refuse a file with another hash than its entry has.
 pub const OTHER_CONTENT: &str = "the content is not what the client announced";
 
@@ -31,6 +42,8 @@ pub struct Staging {
     pub directory: Dir,
     /// The number of files so far, which gives each one a name of its own.
     count: u64,
+    #[cfg(test)]
+    private: Dir,
 }
 
 /// A file or a link in the staging directory.
@@ -52,6 +65,8 @@ impl Staging {
         Ok(Self {
             directory,
             count: 0,
+            #[cfg(test)]
+            private: private.try_clone()?,
         })
     }
 
@@ -65,15 +80,21 @@ impl Staging {
 
     /// Writes a file or a link whose content has been checked.
     pub fn add(&mut self, entry: &Entry, content: &[u8]) -> io::Result<Staged> {
-        let name = self.next_name();
-        match entry {
-            Entry::Symlink(_) => system::create_symlink(content, &self.directory, &name)?,
-            _ => system::create_file(&self.directory, &name)?.write_all(content)?,
+        let size = content.len() as u64;
+        if let Entry::Symlink(_) = entry {
+            self.check_room(size)?;
+            let name = self.next_name();
+            system::create_symlink(content, &self.directory, &name)?;
+            return Ok(Staged { name, size });
         }
-        Ok(Staged {
-            name,
-            size: content.len() as u64,
-        })
+        let (mut file, staged) = self.create(size)?;
+        let written = file.write_all(content);
+        drop(file);
+        if written.is_err() {
+            // The disk can be full, and the next file smaller.
+            self.discard(&staged);
+        }
+        written.map(|()| staged)
     }
 
     /// Deletes a file that gets no place. One that is left takes up space until the next
@@ -96,9 +117,30 @@ impl Staging {
 
     /// Creates an empty file, which will have this size.
     pub fn create(&mut self, size: u64) -> io::Result<(File, Staged)> {
+        self.check_room(size)?;
         let name = self.next_name();
         let file = system::create_file(&self.directory, &name)?;
         Ok((file, Staged { name, size }))
+    }
+
+    /// Writes a part of a large file. Other uploads can have taken the space that was free at its start.
+    pub fn write(&self, file: &mut File, part: &[u8]) -> io::Result<()> {
+        self.check_room(part.len() as u64)?;
+        file.write_all(part)
+    }
+
+    /// Fails as on a full disk if new content of this size would not leave the [`RESERVE`].
+    fn check_room(&self, size: u64) -> io::Result<()> {
+        let room = system::free_space(&self.directory)?.saturating_sub(RESERVE);
+        #[cfg(test)]
+        let room = match self.private.read_to_string(ROOM) {
+            Ok(room) => room.parse().unwrap(),
+            Err(_) => room,
+        };
+        if size > room {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
     }
 
     fn next_name(&mut self) -> String {
@@ -119,11 +161,11 @@ pub struct Incoming {
 
 impl Incoming {
     /// Adds a part, unless it goes beyond the size that the client announced.
-    pub fn add(&mut self, part: &[u8]) -> io::Result<()> {
+    pub fn add(&mut self, part: &[u8], staging: &Staging) -> io::Result<()> {
         let Some(missing) = self.missing.checked_sub(part.len() as u64) else {
             return Err(io::Error::other("the client sent more than it announced"));
         };
-        self.file.write_all(part)?;
+        staging.write(&mut self.file, part)?;
         self.hasher.update(part);
         self.missing = missing;
         Ok(())

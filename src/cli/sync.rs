@@ -7,13 +7,19 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use status::status_text;
+use watching::{
+    after_creation, after_start, last_flush_text, unfinished_text, warnings, watched_text,
+};
 
 use super::{Output, parse, table::table};
 use crate::{
     config::ServerName,
     daemon::{self, Daemon, directory::StateDirectory},
     error::CliError,
-    ipc::sync::{Creation, Deletion, Reports, State, SyncReport, SyncRequest},
+    ipc::sync::{
+        Creation, Deletion, Reports, Started, State, Stopped, SyncReport, SyncRequest,
+        UnavailableServer, Watching,
+    },
     sync::name::SyncName,
     transport::escape_controls,
 };
@@ -21,17 +27,21 @@ use crate::{
 mod status;
 #[cfg(test)]
 mod tests;
+mod watching;
 
 const CREATE_EXAMPLES: &str = "\
 Examples:
   yonder sync create ./my-project --server devbox
   yonder sync create ./my-project --server devbox --server buildbox
   yonder sync create . --name my-feature --server devbox --json
+  yonder sync create ./my-project --server devbox --no-watch
 
 Error codes:
   directory-unusable       The directory does not exist, or cannot be read (exit code 2)
   directory-taken          Another sync has this directory, one inside it or one around it (2)
-  sync-exists              Another sync on this machine has the name (2)
+  directory-reserved       Yonder keeps files of its own in the directory or around it (2)
+  sync-exists              Another sync on this machine has the name, or this one is watched and the
+                           command has --no-watch (2)
   sync-being-deleted       The deletion of a sync with this name was interrupted (2)
   server-directory-exists  The server has a directory with this name that is not a sync (2)
   server-name-taken        The server has another sync with this name (2)
@@ -56,6 +66,27 @@ States of a sync on a server:
                       status` and `yonder flush` find this out, and this list does not
 
 To clean up, look for local-root-missing and orphan.
+
+WATCHED says whether Yonder notices changes in the directory and copies them by itself:
+  yes       It does
+  starting  The daemon has just started, and will do so in a moment
+  no        The sync is stopped, or it was created or started with --no-watch
+  failed    It cannot. The warning below the list says why, and what to do
+After its own start, the daemon copies nothing to a server until a command has tried to reach that server,
+as this one does. `yonder sync status` and `yonder verify` do not count, because they promise to change no
+file.
+
+LAST AUTOMATIC FLUSH says when Yonder last copied something by itself or found nothing new, and whether
+that failed. The warning below the list then says why. The flushes of `yonder flush` do not count.
+
+With --json, `watching` has the `state` on, starting, off or failed, and in the last case an `error`.
+`automatic_flushes` has the `error` of the last one, or null when it worked. Both have a code, a message
+and a hint.
+
+Error codes in these places, apart from those of `yonder flush` and `yonder server check`:
+  watch-unsupported   The directory is on a network drive or belongs to another system
+  watch-limit         This system does not let you watch more directories
+  watch-failed        This system could not watch the directory
 
 Examples:
   yonder sync list
@@ -89,6 +120,8 @@ The .yonderignore file:
 
   Yonder reads no other ignore file, neither `.gitignore` nor a `.yonderignore` further down. The
   file cannot be a link or larger than 1 MiB, and cannot have a `\\` inside `[...]` or after `**`.
+  If the file goes away, Yonder copies nothing until it is back or you say that nobody needs it.
+  `yonder flush --help` has more about that.
 
 What else is left out:
   Sockets, named pipes and devices, names that are not valid Unicode or too long for Linux, and files
@@ -101,6 +134,7 @@ Examples:
 
 Error codes:
   ignore-file-unusable   `.yonderignore` has a mistake or cannot be read (exit code 6)
+  ignore-file-gone       `.yonderignore` is gone, and a flush would copy what it left out (6)
   local-root-unreadable  The directory cannot be read (6)";
 
 const STOP_EXAMPLES: &str = "\
@@ -110,6 +144,7 @@ Examples:
 const START_EXAMPLES: &str = "\
 Examples:
   yonder sync start my-project
+  yonder sync start my-project --no-watch
 
 Error codes:
   local-root-missing  The directory is gone, or another one took its place (exit code 6)";
@@ -142,7 +177,13 @@ pub enum SyncCommand {
     /// checks that every server answers, and creates nothing if one does not. If a server refuses or
     /// fails after that, the sync can exist on some servers only. The error says what to do.
     ///
-    /// The command copies nothing. `yonder flush` does.
+    /// Yonder then watches the directory. It copies the files in the background, and every later change
+    /// about a second after it. The command does not wait for that. `yonder flush` does, and says whether
+    /// everything has arrived.
+    ///
+    /// This goes on until `yonder sync stop`, as long as the daemon runs. After a restart of this machine,
+    /// the next command that needs the daemon starts it again. A server gets changes again when a command
+    /// has tried to reach it.
     ///
     /// Running the command again for a sync that exists succeeds. It only creates what is missing on the
     /// servers, and does not start a sync that is stopped.
@@ -160,15 +201,37 @@ pub enum SyncCommand {
     /// run reads every file. Later ones read only the files that have a new size or time, or that were
     /// new in the last run.
     ///
+    /// For a sync that is watched, the command also says how much automatic flushes have sent, and which
+    /// paths most often. A path that changes all the time may be missing in `.yonderignore`. In `most_sent` of
+    /// the JSON, `count` can be lower than the real number, because Yonder counts only some paths at a time.
+    ///
     /// The states are those of `yonder sync list`.
     #[command(after_help = STATUS_HELP)]
     Status(NameArgument),
     /// Stop a sync, and keep its files on the servers
+    ///
+    /// Yonder no longer watches the directory, and copies nothing more. A flush that a command started
+    /// finishes first. An automatic one ends early, and what it has copied stays.
+    ///
+    /// The command waits up to a minute until the servers have confirmed the last changes. After a restart
+    /// of the daemon, it connects to them for that. It warns when one has not confirmed them, because files
+    /// can then still change there. With --json, `unfinished_servers` has
+    /// these servers.
+    ///
+    /// On Windows, the directories above one that is watched cannot be renamed. This command also lets go
+    /// of them, and so does `yonder daemon stop` until the next command starts the daemon.
     #[command(after_help = STOP_EXAMPLES)]
     Stop(NameArgument),
-    /// Start a sync that was stopped
+    /// Start a sync that was stopped, or change whether it is watched
+    ///
+    /// Yonder watches the directory, and copies what has changed and every later change. With --no-watch,
+    /// only `yonder flush` and `yonder exec` copy. The command can change that for a sync that is started
+    /// too. If watching has failed, the command tries again at once.
+    ///
+    /// The command connects to the servers of a sync that it watches, and succeeds even when one does not
+    /// answer. It warns about that server, and Yonder copies the files when the server is there again.
     #[command(after_help = START_EXAMPLES)]
-    Start(NameArgument),
+    Start(StartArguments),
     /// Delete a sync with its directory on every server
     ///
     /// The directory on the server is deleted with everything in it, including files that Yonder did
@@ -196,6 +259,26 @@ pub struct CreateArguments {
     /// It has only lower-case letters, digits, `.`, `_` and `-`, and does not start with `.` or `-`.
     #[arg(long, value_parser = parse::<SyncName>)]
     name: Option<SyncName>,
+    #[command(flatten)]
+    watch: WatchArgument,
+}
+
+#[derive(Debug, Args)]
+pub struct StartArguments {
+    #[command(flatten)]
+    sync: NameArgument,
+    #[command(flatten)]
+    watch: WatchArgument,
+}
+
+#[derive(Debug, Args)]
+struct WatchArgument {
+    /// Copy only with `yonder flush` and `yonder exec`, and do not watch the directory
+    ///
+    /// Use this when the files on the server must not change by themselves, for example during a long
+    /// test there.
+    #[arg(long)]
+    no_watch: bool,
 }
 
 #[derive(Debug, Args)]
@@ -252,18 +335,26 @@ pub async fn execute(command: SyncCommand) -> Result<Output, CliError> {
             })
         }
         SyncCommand::Stop(NameArgument { name }) => {
-            ask::<()>(SyncRequest::Stop { name: name.clone() }).await?;
+            let Stopped { unfinished_servers } =
+                ask(SyncRequest::Stop { name: name.clone() }).await?;
             Ok(Output {
-                text: format!("Stopped {name}. Its files stay on the servers."),
-                json: json!({ "stopped": name }),
+                text: format!(
+                    "Stopped {name}. Its files stay on the servers.{}",
+                    unfinished_text(&unfinished_servers)
+                ),
+                json: json!({ "stopped": name, "unfinished_servers": unfinished_servers }),
             })
         }
-        SyncCommand::Start(NameArgument { name }) => {
-            ask::<()>(SyncRequest::Start { name: name.clone() }).await?;
-            Ok(Output {
-                text: format!("Started {name}"),
-                json: json!({ "started": name }),
-            })
+        SyncCommand::Start(StartArguments {
+            sync: NameArgument { name },
+            watch,
+        }) => {
+            let request = SyncRequest::Start {
+                name: name.clone(),
+                is_watched: !watch.no_watch,
+            };
+            let started: Started = ask(request).await?;
+            Ok(started_output(&name, &started))
         }
         SyncCommand::Delete(arguments) => delete(arguments).await,
     }
@@ -283,7 +374,7 @@ pub async fn path(arguments: PathArguments) -> Result<Output, CliError> {
 
 async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
     let directory = std::path::absolute(&arguments.directory).map_err(|error| {
-        let path = arguments.directory.display();
+        let path = escape_controls(&arguments.directory.display().to_string());
         CliError::usage(format!("could not use the directory `{path}`: {error}"))
     })?;
     if directory.to_str().is_none() {
@@ -298,30 +389,42 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
         name,
         directory,
         servers: arguments.servers.into_iter().collect(),
+        is_watched: !arguments.watch.no_watch,
     };
     let created: Creation = ask(request).await?;
     Ok(Output {
         text: creation_text(&created),
-        json: json!({ "sync": created.sync, "created": created.is_new }),
+        json: json!({ "sync": sync_json(&created.sync), "created": created.is_new }),
     })
 }
 
-fn creation_text(Creation { sync, is_new }: &Creation) -> String {
-    let (name, text) = (&sync.name, sync_text(sync));
-    if *is_new {
-        return format!(
-            "Created {text}\n\nNothing has been copied yet. `yonder flush {name}` copies the files."
-        );
+fn started_output(name: &SyncName, started: &Started) -> Output {
+    let Started {
+        watching,
+        unavailable_servers,
+        unfinished_servers,
+    } = started;
+    let text = format!("Started {name}. {}", after_start(name, watching));
+    Output {
+        text: with_server_warnings(text, unavailable_servers)
+            + &unfinished_text(unfinished_servers),
+        json: json!({
+            "started": name,
+            "watching": watching_json(watching),
+            "unavailable_servers": unavailable_json(unavailable_servers),
+            "unfinished_servers": unfinished_servers,
+        }),
     }
-    let next = if sync.servers.iter().any(|on| on.state == State::Stopped) {
-        format!(
-            "It is stopped. After `yonder sync start {name}`, `yonder flush {name}` copies what its \
-             servers do not have."
-        )
+}
+
+fn creation_text(created: &Creation) -> String {
+    let text = sync_text(&created.sync);
+    let next = after_creation(created);
+    if created.is_new {
+        format!("Created {text}\n\n{next}")
     } else {
-        format!("`yonder flush {name}` copies what its servers do not have.")
-    };
-    format!("This sync exists already:\n\n{text}\n\n{next}")
+        format!("This sync exists already:\n\n{text}\n\n{next}")
+    }
 }
 
 fn name_of(directory: &Path) -> Result<SyncName, CliError> {
@@ -389,6 +492,8 @@ fn list_text(reports: &Reports) -> String {
                     sync.name.to_string(),
                     server.server.to_string(),
                     state_text(server.state),
+                    watched_text(sync.watching.as_ref()),
+                    last_flush_text(server.automatic_flushes.as_ref()),
                     escape_controls(sync.directory.as_deref().unwrap_or("-")),
                 ]
             })
@@ -398,7 +503,15 @@ fn list_text(reports: &Reports) -> String {
         "There are no syncs. Create one with `yonder sync create <DIRECTORY> --server <SERVER>`."
             .to_owned()
     } else {
-        table(["NAME", "SERVER", "STATE", "DIRECTORY"], &rows)
+        let header = [
+            "NAME",
+            "SERVER",
+            "STATE",
+            "WATCHED",
+            "LAST AUTOMATIC FLUSH",
+            "DIRECTORY",
+        ];
+        table(header, &rows)
     };
     with_warnings(text, reports)
 }
@@ -424,16 +537,30 @@ fn sync_text(sync: &SyncReport) -> String {
     )
 }
 
-/// Adds a warning for each server that did not answer.
-fn with_warnings(mut text: String, reports: &Reports) -> String {
-    for unavailable in &reports.unavailable_servers {
-        let (server, error) = (&unavailable.server, &unavailable.error);
-        text += &format!("\n\nwarning: {server}: {}", error.message);
-        if let Some(hint) = &error.hint {
-            text += &format!("\nhint: {hint}");
-        }
+/// Adds a warning for each server that did not answer, and for everything that keeps changes from being
+/// copied.
+fn with_warnings(text: String, reports: &Reports) -> String {
+    let mut text = with_server_warnings(text, &reports.unavailable_servers);
+    for (what, error) in warnings(reports) {
+        text += &warning_text(&what, &error);
     }
     text
+}
+
+fn with_server_warnings(mut text: String, unavailable: &[UnavailableServer]) -> String {
+    for UnavailableServer { server, error } in unavailable {
+        text += &warning_text(server.as_str(), error);
+    }
+    text
+}
+
+fn warning_text(what: &str, error: &CliError) -> String {
+    let hint = error.hint.iter().map(|hint| format!("\nhint: {hint}"));
+    format!(
+        "\n\nwarning: {what}: {}{}",
+        error.message,
+        hint.collect::<String>()
+    )
 }
 
 /// Returns the name that `--json` prints too.
@@ -443,14 +570,38 @@ fn state_text(state: State) -> String {
 }
 
 fn reports_json(reports: &Reports) -> Value {
-    let unavailable: Vec<_> = reports
-        .unavailable_servers
-        .iter()
-        .map(|unavailable| {
-            let mut fields = unavailable.error.json();
-            fields["server"] = json!(unavailable.server);
-            fields
-        })
-        .collect();
-    json!({ "syncs": reports.syncs, "unavailable_servers": unavailable })
+    let syncs: Vec<_> = reports.syncs.iter().map(sync_json).collect();
+    let unavailable = unavailable_json(&reports.unavailable_servers);
+    json!({ "syncs": syncs, "unavailable_servers": unavailable })
+}
+
+fn unavailable_json(unavailable: &[UnavailableServer]) -> Vec<Value> {
+    let unavailable = unavailable.iter().map(|unavailable| {
+        let mut fields = unavailable.error.json();
+        fields["server"] = json!(unavailable.server);
+        fields
+    });
+    unavailable.collect()
+}
+
+/// Returns the object that `--json` prints, with each error as everywhere else.
+fn sync_json(sync: &SyncReport) -> Value {
+    let mut document = json!(sync);
+    if let Some(watching) = &sync.watching {
+        document["watching"] = watching_json(watching);
+    }
+    for (index, on) in sync.servers.iter().enumerate() {
+        let flushes = on.automatic_flushes.as_ref();
+        if let Some(error) = flushes.and_then(|flushes| flushes.error.as_ref()) {
+            document["servers"][index]["automatic_flushes"]["error"] = error.json();
+        }
+    }
+    document
+}
+
+fn watching_json(watching: &Watching) -> Value {
+    match watching {
+        Watching::Failed { error } => json!({ "state": "failed", "error": error.json() }),
+        watching => json!(watching),
+    }
 }

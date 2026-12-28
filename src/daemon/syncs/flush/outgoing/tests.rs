@@ -6,7 +6,11 @@ use std::{
 };
 
 use super::*;
-use crate::sync::id::Id;
+use crate::daemon::{local::LocalDirectory, registry::Registry};
+use crate::sync::{
+    id::Id,
+    ignore::{self, IgnoreFileError},
+};
 use crate::test_directory::{TestDirectory, link_directory};
 
 /// A synced directory, and the messages that were sent from it.
@@ -44,7 +48,7 @@ impl Place {
         self.refused.store(number, Ordering::Relaxed);
     }
 
-    /// Returns what sends paths at which the scan has seen `entry`. `are_known` says whether the server has
+    /// Returns what sends paths at which the scan has seen `entry`, or a large file. `are_known` says whether the server has
     /// older versions of them. The queue holds at most `capacity` messages.
     pub fn sender(
         &self,
@@ -60,18 +64,35 @@ impl Place {
             id: Id::random(),
         };
         let directory = LocalDirectory::find(&self.root()).unwrap();
-        let sender = Sender::new(
-            directory,
+        let root = Arc::new(directory.open().unwrap().unwrap());
+        let ignore_file = ignore::read(root.handle(), || Ok::<_, IgnoreFileError>(())).unwrap();
+        let registry = Registry::open(self.directory.path().join("syncs.json")).unwrap();
+        let seen = Seen {
+            registry: Arc::new(tokio::sync::Mutex::new(registry)),
             key,
+        };
+        let sender = Sender::new(
+            root,
+            ignore_file,
+            seen,
             queue,
             Arc::default(),
             Arc::clone(&self.refused),
             awaited,
         );
-        let puts = paths.iter().map(|one| PlannedPut {
-            path: path(one),
-            entry,
-            replaces_file: are_known,
+        let puts = paths.iter().map(|one| {
+            // The scan has seen a large file as it is now.
+            let content = fs::read(self.root().join(one)).unwrap_or_default();
+            let seen = (content.len() as u64 > MAX_SMALL_FILE).then(|| {
+                let metadata = fs::metadata(self.root().join(one)).unwrap();
+                Stat::of(&metadata).unwrap()
+            });
+            PlannedPut {
+                path: path(one),
+                entry: seen.map_or(entry, |_| Entry::file(ContentId::of(&content))),
+                replaces_file: are_known,
+                seen,
+            }
         });
         let plan = Plan {
             puts: puts.collect(),
@@ -149,6 +170,30 @@ fn a_file_that_changed_after_the_scan_is_sent_as_it_is_now() {
 }
 
 #[test]
+fn a_small_file_that_only_grows_is_sent_as_it_was_at_the_start() {
+    let place = Place::new();
+    place.write("log", b"start");
+    let known = LocalDirectory::find(&place.root())
+        .unwrap()
+        .path()
+        .to_owned();
+    let log = place.root().join("log");
+    let grow = move |moment| {
+        if moment == Moment::FileRead {
+            let mut log = fs::File::options().append(true).open(&log).unwrap();
+            std::io::Write::write_all(&mut log, b" and more").unwrap();
+        }
+    };
+    let (sent, messages) = place.send(&["log"], || {
+        test_moments::set(&known, Some(Arc::new(grow)));
+    });
+    test_moments::set(&known, None);
+    assert_eq!(sent.unwrap().unread, []);
+    let [changes] = changes(messages).try_into().unwrap();
+    assert_eq!(changes.contents.decompress().unwrap(), b"start");
+}
+
+#[test]
 fn a_file_that_is_gone_is_removed() {
     let place = Place::new();
     place.write("b", b"");
@@ -222,6 +267,39 @@ fn a_directory_can_be_renamed_while_a_message_waits() {
         // Without a receiver, the message stops waiting.
         drop(queues);
     });
+}
+
+/// The directory is still open from the file before.
+#[cfg(unix)]
+#[test]
+fn a_file_in_a_directory_that_was_moved_is_not_sent() {
+    let place = Place::new();
+    let root = place.root();
+    fs::create_dir_all(root.join("d")).unwrap();
+    for file in ["d/1", "d/2"] {
+        place.write(file, b"content");
+    }
+    let known = LocalDirectory::find(&root).unwrap().path().to_owned();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let move_away = move |moment| {
+        // The first moment is before the first file, and the second one before the other.
+        if moment == Moment::Between && count.fetch_add(1, Ordering::Relaxed) == 1 {
+            fs::rename(root.join("d"), root.join("hidden")).unwrap();
+            fs::write(root.join("hidden/2"), "secret").unwrap();
+        }
+    };
+    let (sent, messages) = place.send(&["d/1", "d/2"], || {
+        test_moments::set(&known, Some(Arc::new(move_away)));
+    });
+    test_moments::set(&known, None);
+    assert_eq!(sent.unwrap().gone, [path("d/2")]);
+    let contents = changes(messages)
+        .into_iter()
+        .map(|changes| changes.contents);
+    for content in contents {
+        let content = content.decompress().unwrap();
+        assert!(!content.ends_with(b"secret"));
+    }
 }
 
 mod a_directory_that_a_link_replaces {

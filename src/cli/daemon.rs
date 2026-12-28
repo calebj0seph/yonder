@@ -28,6 +28,8 @@ pub enum DaemonCommand {
     /// keep the daemon, start it outside such a program first.
     Start,
     /// Stop the daemon. The next command that needs it starts it again
+    ///
+    /// Until then, Yonder watches no directory and copies no changes.
     Stop,
     /// Stop the daemon if it is running, and start this build of it
     Restart,

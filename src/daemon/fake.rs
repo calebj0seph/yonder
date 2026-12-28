@@ -1,26 +1,36 @@
-//! Servers for tests, which run in the test's own process on temporary directories.
+//! Servers for tests, which run in the test's own process on temporary directories, and a watcher that
+//! reports what a test says.
 
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
     future::pending,
-    path::PathBuf,
+    panic::{catch_unwind, resume_unwind},
+    path::{Path, PathBuf},
     pin::pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    thread,
+    time::Duration,
 };
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, duplex, split},
     sync::{Notify, mpsc},
     task::JoinHandle,
+    time::{Instant, sleep, sleep_until},
 };
 use tokio_io_timeout::TimeoutReader;
 use tokio_util::io::{InspectReader, InspectWriter};
 
-use super::{registry::Registry, servers::Dial, syncs::Syncs};
+use super::{
+    registry::Registry,
+    servers::Dial,
+    syncs::Syncs,
+    watcher::{Change, ChangeKind, Notice, OnNotice, StartWatcher, Watch, WatchError},
+};
 use crate::{
     config::Config,
     protocol::{
@@ -28,20 +38,51 @@ use crate::{
         hello::{ClientDetails, Role, ServerDetails, SessionId, greet_client, greet_server},
         message::{Reply, Request},
     },
-    server::{self, ServeError},
+    server::{self, ServeError, staging::ROOM},
     test_directory::TestDirectory,
     transport::{
-        Connection,
+        CONNECT_TIME_LIMIT, Connection,
         error::ConnectError,
         link::{Link, link},
     },
 };
 
 /// A client's state and configuration, and the servers that it can reach.
+///
+/// Dropping this fails the test if a server's answer has panicked. Only the task of that server would otherwise
+/// end, which looks like a lost connection.
 pub struct Network {
     directory: TestDirectory,
     hosts: Arc<Mutex<BTreeMap<String, Host>>>,
+    pub watchers: FakeWatchers,
+    has_panicked: Arc<AtomicBool>,
 }
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        let has_panicked = self.has_panicked.load(Ordering::Relaxed);
+        assert!(
+            !has_panicked || thread::panicking(),
+            "the answer of a server has panicked"
+        );
+    }
+}
+
+/// The directories that are watched, and what the next attempt to watch one gives.
+#[derive(Clone, Default)]
+pub struct FakeWatchers(Arc<Mutex<Watched>>);
+
+#[derive(Default)]
+struct Watched {
+    /// By number, because the next daemon can watch a directory before the last one has stopped.
+    running: BTreeMap<usize, (PathBuf, OnNotice)>,
+    /// The number of times that a watch started.
+    start_count: usize,
+    error: Option<WatchError>,
+}
+
+/// Says for which request to do something, and what.
+type Before = (fn(&Request) -> bool, Box<dyn FnOnce() + Send>);
 
 struct Host {
     condition: Condition,
@@ -51,6 +92,13 @@ struct Host {
     freeze: Arc<Notify>,
     /// The number of bytes from the client after which each of the next connections breaks.
     cuts: VecDeque<u64>,
+    /// What happens before a request of this kind leaves the client.
+    before: Option<Before>,
+    /// What no file that goes to the server may contain, and the path of the first one that did.
+    forbidden: Option<&'static [u8]>,
+    leak: Arc<Mutex<Option<String>>>,
+    /// How long each request is on its way, also after the client has closed the connection.
+    delay: Duration,
     /// The number of requests that could change files, over all connections.
     change_count: Arc<AtomicUsize>,
     /// The number of bytes in both directions, over all connections.
@@ -62,7 +110,11 @@ pub enum Condition {
     Up,
     Down,
     RefusesLogins,
-    /// Up, with a server that opens the data root and then answers each request like this.
+    /// A login ends without an answer after 15 seconds.
+    Hangs,
+    /// Up, with a server that opens the data root and then answers each request like this. After
+    /// [`Reply::Working`], it sends the same again and again. A check of the open data root succeeds, unless this
+    /// answers it with [`Reply::Working`].
     Answers(fn(&Request) -> Vec<Reply>),
 }
 
@@ -70,6 +122,7 @@ impl Network {
     /// Creates servers with these names, which are up and in the configuration.
     pub fn new(names: &[&str]) -> Self {
         let directory = TestDirectory::new();
+        fs::create_dir(directory.path().join("client")).unwrap();
         let hosts = names.iter().map(|name| {
             let root = directory.path().join(name);
             fs::create_dir(&root).unwrap();
@@ -80,6 +133,10 @@ impl Network {
                 served: None,
                 freeze: Arc::default(),
                 cuts: VecDeque::new(),
+                before: None,
+                forbidden: None,
+                leak: Arc::default(),
+                delay: Duration::ZERO,
                 change_count: Arc::default(),
                 transferred: Arc::default(),
             };
@@ -87,6 +144,8 @@ impl Network {
         });
         let network = Self {
             hosts: Arc::new(Mutex::new(hosts.collect())),
+            watchers: FakeWatchers::default(),
+            has_panicked: Arc::default(),
             directory,
         };
         network.configure(names);
@@ -101,8 +160,8 @@ impl Network {
         fs::write(self.config_path(), servers.collect::<String>()).unwrap();
     }
 
-    fn config_path(&self) -> PathBuf {
-        self.path("config.toml")
+    pub fn config_path(&self) -> PathBuf {
+        self.path("client/config.toml")
     }
 
     pub fn config(&self) -> Config {
@@ -117,12 +176,31 @@ impl Network {
 
     /// Starts a daemon's part that manages syncs, with the registry that the last one left.
     pub fn syncs(&self) -> Arc<Syncs> {
-        let registry = Registry::open(self.path("syncs.json")).unwrap();
+        self.syncs_with(self.watchers.start())
+    }
+
+    /// As [`syncs`](Self::syncs), with the regular check, which would otherwise hide a change that nobody
+    /// noticed.
+    pub fn syncs_with_check(&self, interval: Duration) -> Arc<Syncs> {
+        self.start_syncs(self.watchers.start(), interval)
+    }
+
+    /// As [`syncs`](Self::syncs), with another watcher.
+    pub fn syncs_with(&self, start_watcher: StartWatcher) -> Arc<Syncs> {
+        const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
+        self.start_syncs(start_watcher, NEVER)
+    }
+
+    fn start_syncs(&self, start_watcher: StartWatcher, check_interval: Duration) -> Arc<Syncs> {
+        let registry = Registry::open(self.path("client/syncs.json")).unwrap();
         Arc::new(Syncs::new(
             registry,
             self.config_path(),
-            self.path("indexes"),
+            self.path("client/indexes"),
             self.dial(),
+            start_watcher,
+            check_interval,
         ))
     }
 
@@ -134,6 +212,54 @@ impl Network {
     pub fn cut_after(&self, name: &str, cuts: &[u64]) {
         let mut hosts = self.hosts.lock().unwrap();
         hosts.get_mut(name).unwrap().cuts = cuts.iter().copied().collect();
+    }
+
+    /// Does something once, right before the next request of a kind leaves the client.
+    pub fn before(
+        &self,
+        name: &str,
+        is_meant: fn(&Request) -> bool,
+        action: impl FnOnce() + Send + 'static,
+    ) {
+        let mut hosts = self.hosts.lock().unwrap();
+        hosts.get_mut(name).unwrap().before = Some((is_meant, Box::new(action)));
+    }
+
+    /// Looks for this in the path and the content of every file that leaves the client.
+    pub fn forbid(&self, name: &str, forbidden: &'static [u8]) {
+        let mut hosts = self.hosts.lock().unwrap();
+        hosts.get_mut(name).unwrap().forbidden = Some(forbidden);
+    }
+
+    /// Returns where something forbidden was found.
+    pub fn leak(&self, name: &str) -> Option<String> {
+        let leak = Arc::clone(&self.hosts.lock().unwrap()[name].leak);
+        leak.lock().unwrap().clone()
+    }
+
+    /// Sets the size of the largest file for which the disk has room, or `None` for all.
+    pub fn set_room(&self, name: &str, room: Option<u64>) {
+        let file = self.path(name).join(".yonder").join(ROOM);
+        match room {
+            Some(room) => fs::write(file, room.to_string()).unwrap(),
+            None => {
+                let _ = fs::remove_file(file);
+            }
+        }
+    }
+
+    pub fn has_room(&self, name: &str) -> bool {
+        !self.path(name).join(".yonder").join(ROOM).exists()
+    }
+
+    /// Forgets the action of [`before`](Self::before), if it has not happened.
+    pub fn cancel_before(&self, name: &str) {
+        self.hosts.lock().unwrap().get_mut(name).unwrap().before = None;
+    }
+
+    /// Delays every request from now on.
+    pub fn set_delay(&self, name: &str, delay: Duration) {
+        self.hosts.lock().unwrap().get_mut(name).unwrap().delay = delay;
     }
 
     pub fn change_count(&self, name: &str) -> usize {
@@ -165,6 +291,14 @@ impl Network {
         let _ = served.await;
     }
 
+    /// Ends the server process if there is one.
+    pub async fn cut_if_connected(&self, name: &str) {
+        let served = self.hosts.lock().unwrap()[name].served.is_some();
+        if served {
+            self.cut(name).await;
+        }
+    }
+
     /// Makes the server of the open connection silent, as a lost network does.
     pub fn freeze(&self, name: &str) {
         self.hosts.lock().unwrap()[name].freeze.notify_one();
@@ -172,11 +306,19 @@ impl Network {
 
     pub fn dial(&self) -> Dial {
         let hosts = Arc::clone(&self.hosts);
+        let has_panicked = Arc::clone(&self.has_panicked);
         Box::new(move |ssh, _| {
             // The destination comes before the remote command.
             let name = ssh.arguments[ssh.arguments.len() - 2].clone();
             let hosts = Arc::clone(&hosts);
+            let has_panicked = Arc::clone(&has_panicked);
             Box::pin(async move {
+                let hangs = matches!(hosts.lock().unwrap()[&name].condition, Condition::Hangs);
+                if hangs {
+                    hosts.lock().unwrap().get_mut(&name).unwrap().login_count += 1;
+                    sleep(CONNECT_TIME_LIMIT).await;
+                    return Err(ConnectError::Closed(Default::default()));
+                }
                 let (stream, server) = duplex(1024);
                 {
                     let mut hosts = hosts.lock().unwrap();
@@ -184,7 +326,9 @@ impl Network {
                     host.login_count += 1;
                     match host.condition {
                         Condition::Up | Condition::Answers(_) => {}
-                        Condition::Down => return Err(ConnectError::Closed(Default::default())),
+                        Condition::Hangs | Condition::Down => {
+                            return Err(ConnectError::Closed(Default::default()));
+                        }
                         Condition::RefusesLogins => {
                             return Err(ConnectError::LoginFailed(Default::default()));
                         }
@@ -208,7 +352,7 @@ impl Network {
                     let condition = host.condition;
                     host.served = Some(tokio::spawn(async move {
                         if let Condition::Answers(answer) = condition {
-                            serve_strangely(reader, writer, &details, answer).await;
+                            serve_strangely(reader, writer, &details, answer, &has_panicked).await;
                             return Ok(());
                         }
                         let mut served = pin!(server::serve(reader, writer, Ok(details)));
@@ -230,12 +374,34 @@ impl Network {
                 let (outgoing, mut requests) = mpsc::channel::<Frame<Request>>(1);
                 let sent = std::mem::replace(&mut link.outgoing, outgoing);
                 let count = Arc::clone(&hosts.lock().unwrap()[&name].change_count);
+                let (depart, mut on_the_way) = mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    while let Some((at, request)) = on_the_way.recv().await {
+                        sleep_until(at).await;
+                        let _ = sent.send(request).await;
+                    }
+                });
                 tokio::spawn(async move {
                     while let Some(request) = requests.recv().await {
                         if let Request::Apply { .. } | Request::StartFile { .. } = request.message {
                             count.fetch_add(1, Ordering::Relaxed);
                         }
-                        let _ = sent.send(request).await;
+                        let (delay, action) = {
+                            let mut hosts = hosts.lock().unwrap();
+                            let host = hosts.get_mut(&name).unwrap();
+                            if let Some(forbidden) = host.forbidden {
+                                let found = find_forbidden(&request.message, forbidden);
+                                let mut leak = host.leak.lock().unwrap();
+                                *leak = leak.take().or(found);
+                            }
+                            let before = &mut host.before;
+                            let action = before.take_if(|(is_meant, _)| is_meant(&request.message));
+                            (host.delay, action)
+                        };
+                        if let Some((_, action)) = action {
+                            action();
+                        }
+                        let _ = depart.send((Instant::now() + delay, request));
                     }
                 });
                 Ok(Connection {
@@ -251,27 +417,149 @@ impl Network {
     }
 }
 
+impl FakeWatchers {
+    fn start(&self) -> StartWatcher {
+        /// Ends the watch of a directory when it is dropped.
+        struct Watching(FakeWatchers, usize);
+
+        impl Watch for Watching {
+            fn finish_new_watches(&mut self) {}
+        }
+
+        impl Drop for Watching {
+            fn drop(&mut self) {
+                self.0.0.lock().unwrap().running.remove(&self.1);
+            }
+        }
+
+        let watchers = self.clone();
+        Box::new(move |root, on_notice| {
+            let mut watched = watchers.0.lock().unwrap();
+            if let Some(error) = &watched.error {
+                return Err(error.clone());
+            }
+            watched.start_count += 1;
+            let number = watched.start_count;
+            let watch = (root.to_owned(), on_notice);
+            watched.running.insert(number, watch);
+            Ok(Box::new(Watching(watchers.clone(), number)))
+        })
+    }
+
+    /// Makes every later attempt fail, or work again.
+    pub fn set_error(&self, error: Option<WatchError>) {
+        self.0.lock().unwrap().error = error;
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.lock().unwrap().running.len()
+    }
+
+    pub fn start_count(&self) -> usize {
+        self.0.lock().unwrap().start_count
+    }
+
+    /// Reports something to everyone who watches a directory.
+    pub fn report(&self, notice: impl Fn() -> Notice) {
+        for (_, on_notice) in self.0.lock().unwrap().running.values() {
+            on_notice(notice());
+        }
+    }
+
+    /// Reports a change to who watches the directory with this name.
+    pub fn report_change_in(&self, directory: &str, path: &str, kind: ChangeKind) {
+        for (root, on_notice) in self.0.lock().unwrap().running.values() {
+            if root.ends_with(directory) {
+                let path = path.into();
+                on_notice(Notice::Change(Change { path, kind }));
+            }
+        }
+    }
+
+    pub fn report_change(&self, path: impl AsRef<Path>, kind: ChangeKind) {
+        let path = path.as_ref().to_owned();
+        self.report(|| {
+            let path = path.clone();
+            Notice::Change(Change { path, kind })
+        });
+    }
+}
+
+/// Returns where a request has something in a path or in a content.
+fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
+    let is_in = |bytes: &[u8]| bytes.windows(forbidden.len()).any(|part| part == forbidden);
+    match request {
+        Request::Apply { changes, .. } => {
+            let contents = changes.contents.decompress().unwrap();
+            let mut start = 0;
+            changes.puts.iter().find_map(|put| {
+                let content = &contents[start..start + put.length as usize];
+                start += put.length as usize;
+                let path = put.path.as_str();
+                (is_in(content) || is_in(path.as_bytes())).then(|| path.to_owned())
+            })
+        }
+        Request::StartFile { path, .. } => {
+            let path = path.as_str();
+            is_in(path.as_bytes()).then(|| path.to_owned())
+        }
+        Request::FileData { content, .. } => {
+            let content = content.decompress().unwrap();
+            is_in(&content).then(|| "a large file".to_owned())
+        }
+        _ => None,
+    }
+}
+
 async fn serve_strangely(
     reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     details: &ServerDetails,
     answer: fn(&Request) -> Vec<Reply>,
+    has_panicked: &AtomicBool,
 ) {
     let reader = Box::pin(TimeoutReader::new(reader));
     let greeting = greet_client(reader, &mut writer, details).await.unwrap();
     let (mut link, carry): (Link<Reply, Request>, _) = link(greeting.frames, writer);
     let answered = async {
+        let mut is_open = false;
         while let Some(request) = link.incoming.recv().await {
-            let replies = match &request.message {
-                Request::OpenRoot { .. } => vec![Reply::RootOpened],
-                message => answer(message),
-            };
+            let is_opening = matches!(request.message, Request::OpenRoot { .. });
+            let mut replies = Vec::new();
+            if is_open || !is_opening {
+                let answered = catch_unwind(|| answer(&request.message));
+                replies = answered.unwrap_or_else(|panic| {
+                    has_panicked.store(true, Ordering::Relaxed);
+                    resume_unwind(panic)
+                });
+            }
+            if is_opening && replies != [Reply::Working] {
+                is_open = true;
+                replies = vec![Reply::RootOpened];
+            }
             for message in replies {
                 let reply = Frame {
                     request_id: request.request_id,
                     message,
                 };
+                let is_working = reply.message == Reply::Working;
                 let _ = link.outgoing.send(reply).await;
+                if is_working {
+                    let (outgoing, request_id) = (link.outgoing.clone(), request.request_id);
+                    tokio::spawn(async move {
+                        loop {
+                            sleep(Duration::from_secs(10)).await;
+                            let message = Reply::Working;
+                            let reply = Frame {
+                                request_id,
+                                message,
+                            };
+                            if outgoing.send(reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
             }
         }
     };

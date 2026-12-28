@@ -27,9 +27,9 @@ use super::{decode_exact, frame::FrameCodec};
 #[cfg(test)]
 mod tests;
 
-/// The version of everything that both sides must agree on. Raise it when the encoding or the
-/// meaning of any message changes.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// The version of everything that both sides must agree on. From the first release on, raise it when the
+/// encoding or the meaning of any message changes. Nobody has two versions of Yonder before that.
+pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Marks the start of a hello. Text never starts with a NUL byte, and the newline exposes a
 /// connection that rewrites line endings.

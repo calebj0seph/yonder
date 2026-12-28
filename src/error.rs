@@ -19,11 +19,11 @@ is gone for good, run `yonder sync delete <NAME> --skip-unreachable` for each sy
 it. That also deletes the sync on its other servers.";
 
 /// What to do about a full disk on a server.
-pub const DISK_FULL_HINT: &str = "Free some space on the server's disk, and run the command again.";
+pub const DISK_FULL_HINT: &str = "Free some space on the server's disk, and try again. Yonder leaves 16 MiB of it free for its own lists of files.";
 
 /// An error with a stable code for scripts, and a message and a hint for people. The daemon sends
 /// its errors to the command in this form.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliError {
     pub code: Cow<'static, str>,
     pub message: String,

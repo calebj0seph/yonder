@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     daemon::{
         fake::Network,
-        syncs::tests::{create, expect_error, name, network, replace_directory, states},
+        syncs::tests::{create, expect_error, key, name, network, replace_directory, states},
     },
     server::index::tests::{many_files, write},
     sync::index::{ContentId, Entry},
@@ -34,7 +34,7 @@ async fn with_sync() -> (Network, Arc<Syncs>) {
 
 /// Adds files to the server's index of the sync.
 async fn write_on_server(network: &Network, syncs: &Syncs, files: &Index) {
-    let id = syncs.sync(&name("my-project")).await.unwrap().id;
+    let id = key(syncs, "my-project").await.unwrap().id;
     write(&network.path("devbox/.yonder"), &id, files);
 }
 
@@ -100,8 +100,9 @@ mod differences {
         );
     }
 
-    /// The index takes more frames than the queues on the way can hold.
-    #[tokio::test]
+    /// The index takes more frames than the queues on the way can hold. On a busy machine that takes longer than
+    /// a connection may be silent.
+    #[tokio::test(start_paused = true)]
     async fn can_come_from_an_index_with_many_parts() {
         let (network, syncs) = with_sync().await;
         write_on_server(&network, &syncs, &many_files(12_000)).await;
@@ -153,7 +154,7 @@ mod differences {
         assert_eq!(reports.syncs[0].servers[0].differences, None);
         assert!(reports.syncs[0].local_files.is_none());
         // Nothing read the new directory.
-        assert!(!network.path("indexes").exists());
+        assert!(!network.path("client/indexes").exists());
     }
 
     #[tokio::test]
@@ -207,7 +208,7 @@ mod index_on_the_server {
 async fn deleting_a_sync_leaves_no_index() {
     let (network, syncs) = with_sync().await;
     status(&syncs).await;
-    let places = ["indexes", "devbox/.yonder/indexes"].map(|place| network.path(place));
+    let places = ["client/indexes", "devbox/.yonder/indexes"].map(|place| network.path(place));
     let count = |place| fs::read_dir(place).unwrap().count();
     assert_eq!(places.each_ref().map(count), [1, 1]);
     syncs.delete(name("my-project"), false, true).await.unwrap();

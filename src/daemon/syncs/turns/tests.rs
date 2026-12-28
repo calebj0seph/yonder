@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
-    config::Config,
-    daemon::{fake::Network, servers::Servers},
+    daemon::{
+        fake::Network,
+        servers::{Caller, Servers},
+    },
     sync::id::Id,
 };
 
@@ -9,17 +11,17 @@ use crate::{
 #[tokio::test]
 async fn only_the_copies_that_were_flushed_last_keep_their_index() {
     let network = Network::new(&["devbox"]);
-    let servers = Servers::new(Id::random(), network.dial());
-    let config: Config = network.config();
+    let servers = Servers::new(Id::random(), network.config_path(), network.dial());
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
-    let primary = servers.primary(&config, &server).await.ok().unwrap();
+    let primary = servers
+        .primary(&server, Caller::Command)
+        .await
+        .ok()
+        .unwrap();
 
     let turns = Turns::default();
     let copies: Vec<_> = (0..=MAX_KNOWN)
-        .map(|number| {
-            let name = format!("sync-{number}").try_into().unwrap();
-            turns.of(&name).copy(&server)
-        })
+        .map(|_| turns.of(&Id::random()).copy(&server))
         .collect();
     // The first one is flushed again before there are too many.
     for copy in copies[..MAX_KNOWN]
@@ -27,7 +29,7 @@ async fn only_the_copies_that_were_flushed_last_keep_their_index() {
         .chain([&copies[0], &copies[MAX_KNOWN]])
     {
         let mut known = copy.known.lock().await;
-        turns.keep(copy, &mut known, &primary, Arc::default());
+        turns.keep(copy, &mut known, &primary, Arc::default(), false);
     }
     let is_known: Vec<_> = copies
         .iter()
@@ -41,21 +43,18 @@ async fn only_the_copies_that_were_flushed_last_keep_their_index() {
 #[tokio::test]
 async fn a_copy_that_is_in_use_does_not_raise_the_limit() {
     let network = Network::new(&["devbox"]);
-    let servers = Servers::new(Id::random(), network.dial());
+    let servers = Servers::new(Id::random(), network.config_path(), network.dial());
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
-    let primary = servers.primary(&network.config(), &server).await;
+    let primary = servers.primary(&server, Caller::Command).await;
     let primary = primary.ok().unwrap();
     let turns = Turns::default();
     let copies: Vec<_> = (0..MAX_KNOWN + 5)
-        .map(|number| {
-            let name = format!("sync-{number}").try_into().unwrap();
-            turns.of(&name).copy(&server)
-        })
+        .map(|_| turns.of(&Id::random()).copy(&server))
         .collect();
     let keep = async |copy| {
         let copy: &Arc<ServerCopy> = copy;
         let mut known = copy.known.lock().await;
-        turns.keep(copy, &mut known, &primary, Arc::default());
+        turns.keep(copy, &mut known, &primary, Arc::default(), false);
     };
     keep(&copies[0]).await;
     let verification = copies[0].known.lock().await;
@@ -69,15 +68,42 @@ async fn a_copy_that_is_in_use_does_not_raise_the_limit() {
     assert_eq!(known.count(), MAX_KNOWN);
 }
 
+/// Without its index, each automatic flush would get it from the server again.
+#[tokio::test]
+async fn every_copy_of_a_watched_sync_keeps_its_index() {
+    let network = Network::new(&["devbox"]);
+    let servers = Servers::new(Id::random(), network.config_path(), network.dial());
+    let server: ServerName = "devbox".to_owned().try_into().unwrap();
+    let primary = servers.primary(&server, Caller::Command).await;
+    let primary = primary.ok().unwrap();
+    let turns = Turns::default();
+    let syncs: Vec<_> = (0..=MAX_KNOWN).map(|_| turns.of(&Id::random())).collect();
+    for sync in &syncs {
+        let copy = sync.copy(&server);
+        let mut known = copy.known.lock().await;
+        turns.keep(&copy, &mut known, &primary, Arc::default(), true);
+    }
+    let is_known = |sync: &Arc<SyncTurns>| sync.copy(&server).known.try_lock().unwrap().is_some();
+    assert!(syncs.iter().all(is_known));
+
+    syncs[0].forget_automatic();
+    assert!(!is_known(&syncs[0]));
+}
+
 #[tokio::test]
 async fn an_index_is_known_only_from_the_same_connection() {
     let network = Network::new(&["buildbox", "devbox"]);
-    let servers = Servers::new(Id::random(), network.dial());
-    let config = network.config();
+    let servers = Servers::new(Id::random(), network.config_path(), network.dial());
     let mut primaries = Vec::new();
     for server in ["buildbox", "devbox"] {
         let server = server.to_owned().try_into().unwrap();
-        primaries.push(servers.primary(&config, &server).await.ok().unwrap());
+        primaries.push(
+            servers
+                .primary(&server, Caller::Command)
+                .await
+                .ok()
+                .unwrap(),
+        );
     }
     for (primary, is_known) in primaries.iter().zip([true, false]) {
         let known = KnownIndex {

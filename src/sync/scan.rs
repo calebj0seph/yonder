@@ -4,9 +4,10 @@
 //! [`cache`], so it reads only the files that can have changed.
 
 use std::{
+    collections::HashMap,
     fs::{self, File},
-    io::{self, Read},
-    path::Path,
+    io::{self, Read, Seek},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         mpsc::{self, RecvTimeoutError},
@@ -15,23 +16,28 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use cap_std::fs::Dir;
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     compare::Absence,
-    ignore::{self as ignore_file, IgnoreFileError, Patterns},
+    ignore::{IgnoreFile, IgnoreFileError, Patterns},
     index::{ContentId, Entry, Index},
     path::WirePath,
     source::{self, Opened, Opener, Stat, nanoseconds},
 };
+pub use cache::forget_in_cache;
 use cache::{Cache, Known};
 
 mod cache;
 mod listing;
 #[cfg(test)]
-mod tests;
+use crate::test_moments::{self, Moment};
+
+#[cfg(test)]
+pub mod tests;
 
 /// The largest step between two modification times in the file systems that we expect, which is that
 /// of FAT.
@@ -39,6 +45,9 @@ const TIME_RESOLUTION: Duration = Duration::from_secs(2);
 
 /// The number of scans after which we give up on a `.yonderignore` or a directory that keeps changing.
 const MAX_ATTEMPTS: usize = 3;
+
+/// The size above which a flush sends a file on its own.
+pub const MAX_SMALL_FILE: u64 = 64 * 1024;
 
 /// Which files a scan reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,15 +57,28 @@ pub enum Reads {
     All,
 }
 
+/// How many threads list the directory and read files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Threads {
+    /// One, for a scan that nobody waits for.
+    One,
+    /// As many as the machine can run at the same time.
+    Many,
+}
+
 /// The files and directories in a synced directory at one moment.
 pub struct Scan {
     /// Shared, because it is also what a server has after a flush.
     pub index: Arc<Index>,
     /// The size of all files in the index together, in bytes.
     pub size: u64,
+    /// How the files above [`MAX_SMALL_FILE`] looked when we read them.
+    pub large: Arc<HashMap<WirePath, Stat>>,
     pub left_out: Vec<LeftOut>,
     /// `None` when there is no `.yonderignore`.
-    pub patterns: Option<Patterns>,
+    pub patterns: Option<Arc<Patterns>>,
+    /// Where the patterns come from.
+    pub ignore_file: Option<IgnoreFile>,
 }
 
 /// A path that Yonder does not sync, although no pattern leaves it out.
@@ -94,6 +116,34 @@ impl Reason {
     }
 }
 
+/// The directory that a scan lists.
+#[derive(Clone, Copy)]
+pub struct Root<'a> {
+    pub handle: &'a Arc<Dir>,
+    /// The path that led to it.
+    pub path: &'a Path,
+}
+
+impl Root<'_> {
+    /// Returns a path that leads to the open directory itself, whatever is at its old path now. The walk needs
+    /// a path.
+    #[cfg(target_os = "linux")]
+    fn place(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+
+        // The dot makes it a directory. Without it, the walk would find a link.
+        format!("/proc/self/fd/{}/.", self.handle.as_raw_fd()).into()
+    }
+
+    /// Returns the path that led to the directory, because this system has no other one. If something else is
+    /// there during the walk, the scan can miss names and find others. We read every file through the handle,
+    /// and a flush looks there again before it deletes something or sends the name of a directory.
+    #[cfg(not(target_os = "linux"))]
+    fn place(&self) -> PathBuf {
+        self.path.to_owned()
+    }
+}
+
 /// The reason that a scan found nothing out.
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
@@ -101,6 +151,12 @@ pub enum ScanError {
     IgnoreFile(#[from] IgnoreFileError),
     #[error("{0}")]
     Root(String),
+    /// There was a `.yonderignore`, and nobody has said that the sync goes on without it.
+    #[error("`.yonderignore` is gone")]
+    IgnoreFileGone,
+    /// Nobody could note that there is a `.yonderignore`.
+    #[error(transparent)]
+    NotNoted(io::Error),
     /// Nobody waits for the scan any more.
     #[error("the scan was stopped")]
     Stopped,
@@ -120,55 +176,69 @@ enum Found {
 }
 
 impl Scan {
-    /// Scans the directory `root`. The file `cache` keeps what the scan learns for the next one. The scan
-    /// ends early after `stop` is cancelled.
+    /// Scans a directory. The file `cache` keeps what the scan learns for the next one. The scan ends early
+    /// after `stop` is cancelled. `read_ignore_file` returns the `.yonderignore` as it is now, or ends the
+    /// scan.
     pub fn run(
-        root: &Path,
+        root: Root<'_>,
         cache: &Path,
         reads: Reads,
+        threads: Threads,
         stop: &CancellationToken,
+        read_ignore_file: impl Fn() -> Result<Option<IgnoreFile>, ScanError>,
     ) -> Result<Self, ScanError> {
-        Self::with_stable_patterns(root, |patterns| {
-            Self::with_patterns(root, cache, patterns, reads, stop)
+        Self::with_stable_patterns(read_ignore_file, |ignore_file| {
+            let scan = Self::with_patterns(root, cache, ignore_file, reads, threads, stop)?;
+            #[cfg(test)]
+            test_moments::reach(root.path, Moment::Between);
+            Ok(scan)
         })
     }
 
     fn with_patterns(
-        root: &Path,
+        root: Root<'_>,
         cache: &Path,
-        patterns: Option<Patterns>,
+        ignore_file: Option<IgnoreFile>,
         reads: Reads,
+        threads: Threads,
         stop: &CancellationToken,
     ) -> Result<Self, ScanError> {
+        let patterns = ignore_file.as_ref();
+        let patterns = patterns.map(|file| Patterns::parse(&file.content));
+        let patterns = patterns.transpose()?;
         let walk = Walk {
-            root,
+            root: &root.place(),
+            directory: root,
             patterns: patterns.as_ref(),
             reads,
+            threads,
             stop,
         };
         let files = walk.repeat_until_complete(cache)?;
         Ok(Self {
             index: Arc::new(files.index),
             size: files.size,
+            large: Arc::new(files.large),
             left_out: files.left_out,
-            patterns,
+            patterns: patterns.map(Arc::new),
+            ignore_file,
         })
     }
 
     /// Repeats a scan until `.yonderignore` was the same before and after it. Otherwise the index could
     /// have a file that no version of `.yonderignore` allowed while the file existed.
     fn with_stable_patterns(
-        root: &Path,
-        mut scan: impl FnMut(Option<Patterns>) -> Result<Self, ScanError>,
+        read_ignore_file: impl Fn() -> Result<Option<IgnoreFile>, ScanError>,
+        mut scan: impl FnMut(Option<IgnoreFile>) -> Result<Self, ScanError>,
     ) -> Result<Self, ScanError> {
-        let mut content = ignore_file::read(root)?;
+        let mut before = read_ignore_file()?;
         for _ in 0..MAX_ATTEMPTS {
-            let scan = scan(content.as_deref().map(Patterns::parse).transpose()?)?;
-            let content_after = ignore_file::read(root)?;
-            if content_after == content {
+            let scan = scan(before.clone())?;
+            let after = read_ignore_file()?;
+            if after == before {
                 return Ok(scan);
             }
-            content = content_after;
+            before = after;
         }
         Err(IgnoreFileError::Changing.into())
     }
@@ -213,15 +283,19 @@ impl Scan {
 struct Files {
     index: Index,
     size: u64,
+    large: HashMap<WirePath, Stat>,
     left_out: Vec<LeftOut>,
     /// The directories in which something can be that we did not find. The root is an empty path.
     incomplete: Vec<String>,
 }
 
 struct Walk<'a> {
+    directory: Root<'a>,
+    /// What [`Root::place`] returns.
     root: &'a Path,
     patterns: Option<&'a Patterns>,
     reads: Reads,
+    threads: Threads,
     stop: &'a CancellationToken,
 }
 
@@ -277,6 +351,10 @@ impl Walk<'_> {
         files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
         let size = files.iter().map(|(_, known)| known.stat.size).sum();
+        let large = files.iter();
+        let large = large.filter(|(_, known)| known.stat.size > MAX_SMALL_FILE);
+        let large = large.map(|(path, known)| (path.clone(), known.stat));
+        let large = large.collect();
         // A file could change again without a new modification time while that time lasts. The next
         // scan therefore reads a file that was this young again.
         let settled = nanoseconds(started - TIME_RESOLUTION);
@@ -289,6 +367,7 @@ impl Walk<'_> {
         let mut files = Files {
             index,
             size,
+            large,
             left_out,
             incomplete: Vec::new(),
         };
@@ -354,19 +433,22 @@ impl Walk<'_> {
         })
     }
 
-    /// Lists everything with several threads, which also read the files that can have changed.
+    /// Lists everything with [`Threads`], which also read the files that can have changed.
     fn start(&self, cache: &Cache) -> mpsc::Receiver<Found> {
         let (sender, found) = mpsc::channel();
         let mut walk = WalkBuilder::new(self.root);
         // Turns off the rules of git and of similar tools, which are not ours.
         walk.standard_filters(false);
+        if self.threads == Threads::One {
+            walk.threads(1);
+        }
         let openers = Mutex::new(Vec::new());
         thread::scope(|scope| {
             let (_ends_with_walk, end) = mpsc::channel();
             scope.spawn(|| close_idle(&openers, end));
             walk.build_parallel().run(|| {
                 let sender = sender.clone();
-                let opener = Arc::new(Mutex::new(Opener::new(self.root)));
+                let opener = Arc::new(Mutex::new(Opener::new(self.directory.handle)));
                 openers.lock().unwrap().push(Arc::clone(&opener));
                 Box::new(move |entry| {
                     if self.stop.is_cancelled() {
@@ -397,6 +479,8 @@ impl Walk<'_> {
     /// Finds out what is at an entry of a directory. Returns `None` when a pattern leaves it out or when
     /// it has gone meanwhile.
     fn visit(&self, entry: &DirEntry, cache: &Cache, opener: &mut Opener) -> Option<Found> {
+        #[cfg(test)]
+        test_moments::reach(self.directory.path, Moment::Between);
         let relative = relative(self.root, entry.path());
         let text = wire_text(relative);
         let kind = entry.file_type().expect("only standard input has no type");
@@ -455,7 +539,8 @@ impl Walk<'_> {
         }
     }
 
-    /// Reads a file or a link and hashes its content. Returns `None` when it changed meanwhile.
+    /// Reads a file or a link and hashes its content. Returns `None` when it changed meanwhile. A file that
+    /// only grows counts as it was when we opened it.
     ///
     /// The size and the time are those of what we read, and not those in the listing, because another
     /// file can be in its place by now. The next scan then finds that they differ, and reads the file
@@ -484,11 +569,19 @@ impl Walk<'_> {
             file,
             stop: self.stop,
         };
-        let mut hasher = blake3::Hasher::new();
-        hasher.update_reader(&mut file)?;
-        let entry = Entry::file(ContentId(hasher.finalize().into()));
-        let is_unchanged = Stat::of(&file.file.metadata()?)? == stat;
-        Ok(is_unchanged.then_some(Known { stat, entry }))
+        let content = file.hash_start(stat.size)?;
+        #[cfg(test)]
+        test_moments::reach(self.directory.path, Moment::FileRead);
+        let now = Stat::of(&file.file.metadata()?)?;
+        let is_same_again = || {
+            file.file.rewind()?;
+            Ok(file.hash_start(stat.size)? == content)
+        };
+        let is_steady = stat.is_steady(now, is_same_again)?;
+        Ok(content.filter(|_| is_steady).map(|content| Known {
+            stat,
+            entry: Entry::file(content),
+        }))
     }
 }
 
@@ -513,6 +606,16 @@ fn close_idle(openers: &Mutex<Vec<Arc<Mutex<Opener>>>>, end: mpsc::Receiver<()>)
 struct Stoppable<'a> {
     file: File,
     stop: &'a CancellationToken,
+}
+
+impl Stoppable<'_> {
+    /// Returns the hash of the next `size` bytes, or `None` when the file has fewer.
+    fn hash_start(&mut self, size: u64) -> io::Result<Option<ContentId>> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(self.take(size))?;
+        let is_complete = hasher.count() == size;
+        Ok(is_complete.then(|| ContentId(hasher.finalize().into())))
+    }
 }
 
 impl Read for Stoppable<'_> {

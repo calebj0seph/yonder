@@ -10,8 +10,10 @@ fn every_entry_that_an_expectation_takes_from_the_server_has_a_name() {
     let scan = Scan {
         index: Arc::new([(path("a"), file(b"new")), (path("b"), file(b"new"))].into()),
         size: 0,
+        large: Arc::default(),
         left_out: Vec::new(),
         patterns: None,
+        ignore_file: None,
     };
     let server = [
         (path("a"), Entry::Directory),
@@ -28,4 +30,30 @@ fn every_entry_that_an_expectation_takes_from_the_server_has_a_name() {
     assert_eq!(expected.index, Some(server));
     let names: Vec<_> = expected.unread.iter().map(|one| &one.path).collect();
     assert_eq!(names, ["b", "a"]);
+}
+
+/// A server can refuse a large file before any of its content is sent, or fail in the middle of it.
+#[test]
+fn a_large_file_counts_as_sent_from_its_first_content() {
+    let key = SyncKey {
+        name: "my-project".to_owned().try_into().unwrap(),
+        id: crate::sync::id::Id::random(),
+    };
+    let start = |path: &str| Request::StartFile {
+        key: key.clone(),
+        number: 1,
+        path: path.to_owned().try_into().unwrap(),
+        size: 1,
+        transfer: crate::protocol::message::Transfer::Whole,
+    };
+    let part = Request::FileData {
+        key: key.clone(),
+        content: crate::protocol::content::Compressed::new(b"content"),
+    };
+    let mut sent = SentContent::default();
+    for request in [start("refused"), start("broken-off"), part.clone(), part] {
+        sent.add(SentContent::of(&request));
+    }
+    assert_eq!(sent.paths, ["broken-off"]);
+    assert!(sent.bytes > 0);
 }

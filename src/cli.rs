@@ -100,8 +100,9 @@ enum Command {
     Server(ServerCommand),
     /// Create, compare, list, stop, start and delete syncs
     ///
-    /// A sync joins a directory on this machine to a directory on one or more servers. `yonder flush`
-    /// copies the files, and nothing is copied without it.
+    /// A sync joins a directory on this machine to a directory on one or more servers. Yonder watches the
+    /// directory and copies every change in the background. `yonder flush` waits until the servers have
+    /// them all.
     #[command(subcommand)]
     Sync(SyncCommand),
     /// Copy every change to the servers, and return when they have it
@@ -109,6 +110,11 @@ enum Command {
     /// When the command succeeds, every change that was complete before it started is on every server that
     /// it was for, and every file that Yonder put there is as on this machine. Yonder never replaces or
     /// deletes anything else there. If something is in the way, the command names it and fails.
+    ///
+    /// Yonder also copies changes by itself, unless the sync was created or started with --no-watch. That
+    /// makes this command quicker and does not replace it, because only this command says that everything
+    /// has arrived. It also undoes every change that something else made to these files on the server.
+    /// Yonder by itself undoes only what is in the way of a change on this machine.
     ///
     /// The first flush of a sync copies everything, which can take long. The flush goes on in the
     /// background when the command ends early, and the next flush of the sync continues from there. To

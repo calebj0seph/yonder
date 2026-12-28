@@ -1,4 +1,11 @@
-use std::{cell::RefCell, collections::BTreeMap, fs};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    pin::pin,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use tokio::time::{advance, timeout};
 
@@ -11,20 +18,27 @@ use super::{
 use crate::{
     daemon::{
         fake::{Condition, Network},
+        local::LocalDirectory,
         primary::Primary,
-        syncs::tests::{create, expect_error, name, network, replace_directory, states},
+        syncs::tests::{create, expect_error, key, name, network, replace_directory, states},
     },
     ipc::{flush::PathList, sync::State},
     protocol::{
         change::{self, FailureReason},
         message::{Failure, MAX_OPEN_SYNCS, Reply, Request},
     },
-    sync::index::ContentId,
+    sync::{id::Id, index::ContentId},
     test_directory::link_directory,
+    test_moments::{self, Moment},
 };
 
+mod changes_meanwhile;
 mod convergence;
+mod convergence_with_changes_meanwhile;
 use convergence::Locked;
+
+/// Ends a test that waits for something that never ends. A busy disk can make a flush take many seconds.
+pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 fn server(name: &str) -> ServerName {
     name.to_owned().try_into().unwrap()
@@ -53,11 +67,16 @@ async fn flush_all(syncs: &Arc<Syncs>) -> Vec<FlushedCopy> {
     flushed.syncs.remove(0).servers
 }
 
+/// Connects as a command does.
+async fn command_connection(syncs: &Syncs) -> Arc<Primary> {
+    let server = server("devbox");
+    syncs.primary(&server, Caller::Command).await.unwrap()
+}
+
 /// Creates a sync, and returns the connection to its server.
 async fn connect() -> (Network, Arc<Primary>) {
     let (network, syncs) = with_sync(&["devbox"]).await;
-    let config = syncs.config().unwrap();
-    let primary = syncs.primary(&config, &server("devbox")).await.unwrap();
+    let primary = command_connection(&syncs).await;
     (network, primary)
 }
 
@@ -460,6 +479,13 @@ mod unfinished_file {
     async fn start_flush(
         on_recipe: impl Fn(&std::path::Path) -> Vec<Reply> + 'static,
     ) -> tokio::task::JoinHandle<FlushedCopy> {
+        start_flush_for(Caller::Command, on_recipe).await.1
+    }
+
+    async fn start_flush_for(
+        caller: Caller,
+        on_recipe: impl Fn(&std::path::Path) -> Vec<Reply> + 'static,
+    ) -> (Arc<Syncs>, tokio::task::JoinHandle<FlushedCopy>) {
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
         let root = network.path("my-project");
@@ -492,11 +518,20 @@ mod unfinished_file {
             }),
         );
         let syncs = network.syncs();
-        tokio::spawn(async move {
-            syncs
-                .flush_copy(&name("my-project"), &server("devbox"))
-                .await
-        })
+        // An automatic flush connects only after a command.
+        command_connection(&syncs).await;
+        let flush = tokio::spawn({
+            let syncs = Arc::clone(&syncs);
+            async move {
+                let key = key(&syncs, "my-project").await.unwrap();
+                let server = server("devbox");
+                syncs
+                    .flush_copy(&key, &server, caller, &CancellationToken::new())
+                    .await
+                    .0
+            }
+        });
+        (syncs, flush)
     }
 
     fn changed() -> Reply {
@@ -554,12 +589,43 @@ mod unfinished_file {
         expect_given_up().await;
     }
 
+    /// The comparison of an automatic flush does not end the file, unlike that of a command.
+    #[tokio::test]
+    async fn is_given_up_when_it_changes_during_every_attempt_of_an_automatic_flush() {
+        let content = std::cell::Cell::new(2);
+        let flush = start_flush_for(Caller::Watcher, move |root| {
+            fs::write(root.join("file"), noise(content.get(), 100_000)).unwrap();
+            content.set(content.get() + 1);
+            let mut missing = crate::protocol::recipe::ChunkSet::default();
+            missing.insert(0);
+            vec![Reply::Missing(missing), changed()]
+        });
+        let copy = flush.await.1.await.unwrap();
+        assert!(copy.error.is_some());
+        wait_until(|[started, given_up]| given_up.last() == started.last()).await;
+    }
+
+    /// The server can need minutes to look for the chunks in its old file, and changes nothing meanwhile.
+    #[tokio::test]
+    async fn is_given_up_at_once_when_a_command_needs_the_sync() {
+        let (syncs, flush) = start_flush_for(Caller::Watcher, |_| Vec::new()).await;
+        wait_until(|[started, _]| !started.is_empty()).await;
+        let sync = key(&syncs, "my-project").await.unwrap();
+        let turn = timeout(Duration::from_secs(10), syncs.turn(&sync.id)).await;
+        turn.expect("the command waits for the server");
+        let copy = flush.await.unwrap();
+        assert_eq!(copy.error.unwrap().code, INTERRUPTED);
+        expect_given_up().await;
+    }
+
     /// Windows does not let anyone move the directory while the file is open.
     #[cfg(unix)]
     #[tokio::test]
     async fn is_given_up_when_the_local_directory_goes() {
         let flush = start_flush(|root| {
+            // The client sees that its open file has changed, and then finds no other.
             fs::write(root.join("file"), noise(2, 100_000)).unwrap();
+            fs::remove_file(root.join("file")).unwrap();
             fs::rename(root, root.with_file_name("moved")).unwrap();
             let mut missing = crate::protocol::recipe::ChunkSet::default();
             missing.insert(0);
@@ -592,9 +658,12 @@ mod unfinished_file {
         let cancelled = tokio::spawn({
             let syncs = Arc::clone(&syncs);
             async move {
+                let key = key(&syncs, "my-project").await.unwrap();
+                let server = server("devbox");
                 syncs
-                    .flush_copy(&name("my-project"), &server("devbox"))
+                    .flush_copy(&key, &server, Caller::Command, &CancellationToken::new())
                     .await
+                    .0
             }
         });
         while network.change_count("devbox") == before {
@@ -605,6 +674,139 @@ mod unfinished_file {
         // This must not keep the file either.
         syncs.status(name("my-project")).await.unwrap();
         expect_success(&flush_named(&syncs, "other").await);
+    }
+}
+
+/// The client still has files to read when a command needs the sync, and waits for the answer to the last
+/// change.
+#[tokio::test]
+async fn an_interrupted_flush_ends_after_the_answers() {
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    expect_success(&flush(&syncs).await);
+    // This is more than can wait for an answer.
+    for number in 0..200 {
+        let file = network.path(&format!("my-project/{number}"));
+        fs::write(file, crate::sync::chunks::tests::noise(number, 60_000)).unwrap();
+    }
+    network.set_delay("devbox", Duration::from_secs(1));
+    let before = network.change_count("devbox");
+    let interrupted = tokio::spawn({
+        let syncs = Arc::clone(&syncs);
+        async move {
+            let key = key(&syncs, "my-project").await.unwrap();
+            let server = server("devbox");
+            syncs
+                .flush_copy(&key, &server, Caller::Watcher, &CancellationToken::new())
+                .await
+                .0
+        }
+    });
+    while network.change_count("devbox") == before {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let _turn = syncs
+        .turn(&key(&syncs, "my-project").await.unwrap().id)
+        .await;
+    let copy = interrupted.await.expect("the flush panicked");
+    assert_eq!(copy.error.unwrap().code, INTERRUPTED);
+}
+
+/// The server can hang in its work, or do this on purpose.
+#[tokio::test(start_paused = true)]
+async fn a_flush_whose_command_has_gone_gives_way_to_a_stop() {
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    network.set(
+        "devbox",
+        Condition::Answers(|request| match request {
+            Request::CompareIndex { .. } => vec![Reply::Working],
+            _ => Vec::new(),
+        }),
+    );
+    drop(syncs);
+    let syncs = network.syncs();
+    let flush = tokio::spawn({
+        let syncs = Arc::clone(&syncs);
+        async move { flush(&syncs).await }
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let my_project = name("my-project");
+    let mut stop = pin!(syncs.stop(&my_project));
+    let while_the_command_waits = timeout(Duration::from_secs(600), &mut stop).await;
+    assert!(while_the_command_waits.is_err());
+    flush.abort();
+    let after_that = timeout(2 * INTERRUPTION_LIMIT, stop).await;
+    after_that.expect("the flush gave way").unwrap();
+}
+
+/// Two branches can have different patterns.
+#[tokio::test]
+async fn files_that_a_pattern_left_out_for_a_while_get_their_new_content() {
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    // Each one is sent in another way.
+    let files = [("small", 10), ("large", 90_000), ("chunks", 200_000)];
+    let write = |seed| {
+        for (file, size) in files {
+            let content = crate::sync::chunks::tests::noise(seed, size + seed as usize);
+            fs::write(network.path("my-project").join(file), content).unwrap();
+        }
+    };
+    let ignore_file = network.path("my-project/.yonderignore");
+    write(1);
+    fs::write(&ignore_file, "# none\n").unwrap();
+    expect_success(&flush(&syncs).await);
+    fs::write(&ignore_file, "small\nlarge\nchunks\n").unwrap();
+    let copy = flush(&syncs).await;
+    assert_eq!(expect_success(&copy).kept.count, 3);
+    write(2);
+    fs::write(&ignore_file, "# none\n").unwrap();
+    expect_success(&flush(&syncs).await);
+    for (file, _) in files {
+        let [ours, theirs] = ["my-project", "devbox/my-project"]
+            .map(|root| fs::read(network.path(root).join(file)).unwrap());
+        assert!(ours == theirs, "{file}");
+    }
+}
+
+/// Programs that unpack archives or build can do that, so a scan takes the file for the old one.
+#[tokio::test]
+async fn files_that_another_one_with_the_same_size_and_time_replaced_arrive_once() {
+    use std::time::SystemTime;
+
+    // The last one is sent in chunks when the server has an older version.
+    for (size, is_known) in [
+        (100, false),
+        (100, true),
+        (90_000, false),
+        (200_000, false),
+        (200_000, true),
+    ] {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        let path = network.path("my-project/file");
+        let write = |seed| {
+            fs::write(&path, crate::sync::chunks::tests::noise(seed, size)).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        };
+        if is_known {
+            fs::write(&path, crate::sync::chunks::tests::noise(1, size)).unwrap();
+            expect_success(&flush(&syncs).await);
+        }
+        write(2);
+        syncs.status(name("my-project")).await.unwrap();
+        write(3);
+        expect_success(&flush(&syncs).await);
+        let copy = fs::read(network.path("devbox/my-project/file")).unwrap();
+        assert!(copy == fs::read(&path).unwrap(), "{size}");
+        let before = network.change_count("devbox");
+        assert_eq!(
+            expect_success(&flush(&syncs).await),
+            &CopyChanges::default()
+        );
+        assert_eq!(
+            network.change_count("devbox"),
+            before,
+            "{size} was sent again"
+        );
     }
 }
 
@@ -676,6 +878,77 @@ mod selection {
 
 mod failure {
     use super::*;
+
+    #[tokio::test]
+    async fn counts_all_paths_and_names_some() {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        network.set_room("devbox", Some(100));
+        for number in 0..1200 {
+            let file = network.path("my-project").join(number.to_string());
+            fs::write(file, [0; 200]).unwrap();
+        }
+        let copy = flush(&syncs).await;
+        expect_failure(&copy, "server-disk-full", 6, "Free some space");
+        assert_eq!(copy.failed.len(), 1000);
+        let message = copy.error.unwrap().message;
+        assert!(message.ends_with("and 1199 more paths failed"), "{message}");
+    }
+
+    /// The server could have restored the edits before the connection broke, and nobody would know.
+    #[tokio::test]
+    async fn is_not_taken_for_a_restored_path_after_a_lost_connection() {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        let paths = || (0..1200).map(|number| number.to_string());
+        for path in paths() {
+            fs::write(network.path("my-project").join(path), [0; 200]).unwrap();
+        }
+        expect_success(&flush(&syncs).await);
+        for path in paths() {
+            fs::write(network.path("devbox/my-project").join(path), "theirs").unwrap();
+        }
+        network.set_room("devbox", Some(100));
+        network.cut("devbox").await;
+        // The comparison still gets through.
+        network.cut_after("devbox", &[2000]);
+        let copy = flush(&syncs).await;
+        let error = expect_failure(&copy, "server-disk-full", 6, "Free some space");
+        assert!(
+            error.message.ends_with("and 1199 more paths failed"),
+            "{error:?}"
+        );
+        assert_eq!(copy.changes.unwrap().restored.count, 0);
+    }
+
+    /// Each description takes up more memory than its path, and nobody sees more than the first ones.
+    #[tokio::test]
+    async fn describes_only_the_paths_that_it_names() {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        network.set_room("devbox", Some(100));
+        for number in 0..1200 {
+            let file = network.path("my-project").join(number.to_string());
+            fs::write(file, [0; 200]).unwrap();
+        }
+        let key = key(&syncs, "my-project").await.unwrap();
+        let name = key.name.clone();
+        let sync = syncs.sync(&key).await.unwrap();
+        let turns = syncs.turns.of(&key.id);
+        let source = rounds::Source {
+            syncs: &syncs,
+            name: &name,
+            server: &server("devbox"),
+            sync: &sync,
+            root: &Arc::new(sync.directory.open().unwrap().unwrap()),
+            caller: Caller::Command,
+            copy: &turns.copy(&server("devbox")),
+            lone_commands: &turns.lone_commands,
+            abandoned: &CancellationToken::new(),
+        };
+        let primary = command_connection(&syncs).await;
+        let mut progress = rounds::Progress::default();
+        let flushed = rounds::run(&source, &primary, None, &mut progress).await;
+        flushed.unwrap();
+        assert_eq!(progress.failed.len(), MAX_FAILED);
+    }
 
     #[tokio::test]
     async fn names_a_path_that_is_blocked() {
@@ -752,33 +1025,22 @@ mod failure {
 
     #[tokio::test(start_paused = true)]
     async fn names_a_file_that_changes_all_the_time() {
-        use std::io::Write;
-
         let (network, syncs) = with_sync(&["devbox"]).await;
-        let path = network.path("my-project/log");
-        fs::write(&path, vec![0; 1024 * 1024]).unwrap();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = std::thread::spawn({
-            let stop = Arc::clone(&stop);
-            move || {
-                let mut log = fs::File::options().append(true).open(path).unwrap();
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    log.write_all(b"x").unwrap();
-                }
+        let path = network.path("my-project/database");
+        fs::write(&path, "0").unwrap();
+        let known = LocalDirectory::find(&network.path("my-project")).unwrap();
+        let count = AtomicUsize::new(1);
+        let rewrite = move |moment| {
+            if moment == Moment::FileRead {
+                let number = count.fetch_add(1, Ordering::Relaxed);
+                fs::write(&path, format!("{number} and more")).unwrap();
             }
-        });
-        // On a busy machine the writer pauses now and then, and the flush then succeeds.
-        let mut copy = flush(&syncs).await;
-        for _ in 0..200 {
-            if !copy.up_to_date {
-                break;
-            }
-            copy = flush(&syncs).await;
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        writer.join().unwrap();
+        };
+        test_moments::set(known.path(), Some(Arc::new(rewrite)));
+        let copy = flush(&syncs).await;
+        test_moments::set(known.path(), None);
         expect_failure(&copy, "file-changing", 6, "`.yonderignore`");
-        assert_eq!(copy.failed[0].path, "log");
+        assert_eq!(copy.failed[0].path, "database");
         expect_success(&flush(&syncs).await);
     }
 
@@ -805,6 +1067,21 @@ mod failure {
             "Put the original directory back",
         );
         assert!(network.path("devbox/my-project/file").exists());
+    }
+
+    /// They have the secret with which a command proves who it is.
+    #[tokio::test]
+    async fn never_copies_the_files_of_yonder() {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        // Someone keeps them in the project from now on.
+        let moved = network.path("my-project/client");
+        fs::rename(network.path("client"), &moved).unwrap();
+        link_directory(&moved, &network.path("client"));
+        let copy = flush(&syncs).await;
+        expect_failure(&copy, "directory-reserved", 2, "Choose a directory");
+        assert!(!network.path("devbox/my-project/client").exists());
+        let created = create(&network, &syncs, "my-project", &["devbox"]).await;
+        expect_error(created, "directory-reserved");
     }
 
     #[tokio::test]
@@ -839,8 +1116,8 @@ mod failure {
             .await
             .unwrap();
         let copy = flush(&syncs).await;
-        let restored = ["a/", "a/b/", "a/b/large", "file"];
-        assert_eq!(expect_success(&copy).restored.paths, restored);
+        let copied = ["a/", "a/b/", "a/b/large", "file"];
+        assert_eq!(expect_success(&copy).copied.paths, copied);
         let large = fs::read(network.path("devbox/my-project/a/b/large")).unwrap();
         assert!(large == noise);
     }
@@ -900,7 +1177,11 @@ mod lost_connection {
             let mut copy = flush(&syncs).await;
             if copy.error.is_some() {
                 // The connection broke before the data root was open.
-                syncs.servers.forget_failure(&server("devbox")).await;
+                syncs
+                    .servers
+                    .forget_failure(&server("devbox"))
+                    .await
+                    .unwrap();
                 copy = flush(&syncs).await;
             }
             let restored = &expect_success(&copy).restored.paths;
@@ -914,7 +1195,7 @@ mod lost_connection {
         let (network, syncs) = with_sync(&["devbox"]).await;
         cut_connections(&network, 10).await;
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "server-connection-lost", 4, "Run the command again");
+        expect_failure(&copy, "server-connection-lost", 4, "Try again");
         assert_eq!(network.login_count("devbox"), 2 + MAX_RECONNECTIONS);
     }
 
@@ -984,10 +1265,10 @@ async fn a_lost_connection_ends_the_wait_for_a_place() {
     let (network, primary) = connect().await;
     let mut places = Vec::new();
     for _ in 0..MAX_OPEN_SYNCS {
-        places.push(primary.place_for_flush().await.unwrap());
+        places.push(primary.place_for_flush(false).await.unwrap());
     }
     network.cut("devbox").await;
-    let place = timeout(Duration::from_secs(5), primary.place_for_flush()).await;
+    let place = timeout(Duration::from_secs(5), primary.place_for_flush(false)).await;
     expect_error(place.expect("the wait goes on"), CONNECTION_LOST);
 }
 
@@ -1021,17 +1302,20 @@ async fn a_refused_file_does_not_count_as_a_change() {
     };
     network.set("devbox", Condition::Answers(answer));
     let syncs = network.syncs();
-    let copy = timeout(Duration::from_secs(10), flush(&syncs)).await;
+    let copy = timeout(TIME_LIMIT, flush(&syncs)).await;
     let copy = copy.expect("the flush connects again for ever");
     assert_eq!(copy.error.unwrap().code, ROOT_REPLACED);
     assert_eq!(network.login_count("devbox"), 2 + MAX_RECONNECTIONS);
 }
 
-/// The server keeps a place for each sync with a large file on its way. A flush without one would only fill
-/// the limits for unanswered requests.
-#[tokio::test]
-async fn only_as_many_flushes_run_at_once_as_the_server_has_places() {
-    thread_local!(static STARTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+mod places {
+    use super::*;
+    use crate::daemon::primary::MAX_AUTOMATIC_FLUSHES;
+
+    thread_local! {
+        /// The syncs that have started to send a large file.
+        static STARTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
 
     async fn wait_for(count: usize) {
         let started = std::time::Instant::now();
@@ -1041,50 +1325,103 @@ async fn only_as_many_flushes_run_at_once_as_the_server_has_places() {
         }
     }
 
-    let network = network(&["devbox"]);
-    let syncs = network.syncs();
-    let names: Vec<_> = (0..MAX_OPEN_SYNCS + 3)
-        .map(|number| format!("sync-{number}"))
-        .collect();
-    for name in &names {
-        fs::create_dir(network.path(name)).unwrap();
-        fs::write(network.path(name).join("file"), vec![7; 70_000]).unwrap();
-        create(&network, &syncs, name, &["devbox"]).await.unwrap();
+    /// Checks that no more than this number of flushes have a place.
+    async fn expect_only(count: usize) {
+        wait_for(count).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(STARTED.with_borrow(Vec::len), count);
     }
-    drop(syncs);
-    network.set(
-        "devbox",
-        Condition::Answers(|request| {
-            match request {
-                Request::CompareIndex { .. } => return vec![Reply::IndexEnd],
-                Request::StartFile { key, .. } => {
-                    STARTED.with_borrow_mut(|started| started.push(key.name.to_string()));
-                }
-                _ => {}
-            }
-            Vec::new()
-        }),
-    );
-    let syncs = network.syncs();
-    let mut flushes = BTreeMap::new();
-    for one in names {
-        let (syncs, sync) = (Arc::clone(&syncs), name(&one));
-        let flush = async move { syncs.flush_copy(&sync, &server("devbox")).await };
-        flushes.insert(one, tokio::spawn(flush));
-    }
-    wait_for(MAX_OPEN_SYNCS).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(STARTED.with_borrow(Vec::len), MAX_OPEN_SYNCS);
 
-    // A flush that ends makes place for another, and the end of the connection ends the wait of the rest.
-    let first = STARTED.with_borrow(|started| started[0].clone());
-    flushes.remove(&first).unwrap().abort();
-    wait_for(MAX_OPEN_SYNCS + 1).await;
-    network.set("devbox", Condition::Down);
-    network.cut("devbox").await;
-    for flush in flushes.into_values() {
-        let copy = timeout(Duration::from_secs(20), flush).await.unwrap();
-        assert!(copy.unwrap().error.is_some());
+    /// Returns a server that never answers to a large file, and this number of syncs that have one.
+    async fn with_stuck_server(count: usize) -> (Network, Arc<Syncs>, Vec<String>) {
+        STARTED.take();
+        let network = network(&["devbox"]);
+        let syncs = network.syncs();
+        let names: Vec<_> = (0..count).map(|number| format!("sync-{number}")).collect();
+        for name in &names {
+            fs::create_dir(network.path(name)).unwrap();
+            fs::write(network.path(name).join("file"), vec![7; 70_000]).unwrap();
+            create(&network, &syncs, name, &["devbox"]).await.unwrap();
+        }
+        drop(syncs);
+        network.set(
+            "devbox",
+            Condition::Answers(|request| {
+                match request {
+                    Request::CompareIndex { .. } => return vec![Reply::IndexEnd],
+                    Request::StartFile { key, .. } => {
+                        STARTED.with_borrow_mut(|started| started.push(key.name.to_string()));
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            }),
+        );
+        let syncs = network.syncs();
+        // An automatic flush connects only after a command.
+        command_connection(&syncs).await;
+        (network, syncs, names)
+    }
+
+    fn start(
+        syncs: &Arc<Syncs>,
+        names: &[String],
+        caller: Caller,
+    ) -> BTreeMap<String, tokio::task::JoinHandle<FlushedCopy>> {
+        let flushes = names.iter().map(|one| {
+            let (syncs, name) = (Arc::clone(syncs), one.clone());
+            let flush = async move {
+                let sync = key(&syncs, &name).await.unwrap();
+                syncs
+                    .flush_copy(&sync, &server("devbox"), caller, &CancellationToken::new())
+                    .await
+                    .0
+            };
+            (one.clone(), tokio::spawn(flush))
+        });
+        flushes.collect()
+    }
+
+    /// The server keeps a place for each sync with a large file on its way. A flush without one would only
+    /// fill the limits for unanswered requests.
+    #[tokio::test]
+    async fn are_as_many_as_the_server_has() {
+        let (network, syncs, names) = with_stuck_server(MAX_OPEN_SYNCS + 3).await;
+        let mut flushes = start(&syncs, &names, Caller::Command);
+        expect_only(MAX_OPEN_SYNCS).await;
+
+        // A flush that ends makes place for another, and the end of the connection ends the wait of the rest.
+        let first = STARTED.with_borrow(|started| started[0].clone());
+        flushes.remove(&first).unwrap().abort();
+        wait_for(MAX_OPEN_SYNCS + 1).await;
+        network.set("devbox", Condition::Down);
+        network.cut("devbox").await;
+        for flush in flushes.into_values() {
+            let copy = timeout(Duration::from_secs(20), flush).await.unwrap();
+            assert!(copy.unwrap().error.is_some());
+        }
+    }
+
+    /// The first automatic flushes of many syncs can take hours.
+    #[tokio::test]
+    async fn are_there_for_a_command_while_40_watched_syncs_are_flushed() {
+        let (_network, syncs, names) = with_stuck_server(40).await;
+        let mut automatic = start(&syncs, &names, Caller::Watcher);
+        expect_only(MAX_AUTOMATIC_FLUSHES).await;
+
+        // The automatic flush of the same sync still waits for its place.
+        let is_waiting = |name: &&String| STARTED.with_borrow(|started| !started.contains(*name));
+        let waiting = names.iter().find(is_waiting).unwrap();
+        let _command = start(&syncs, std::slice::from_ref(waiting), Caller::Command);
+        wait_for(MAX_AUTOMATIC_FLUSHES + 1).await;
+        assert_eq!(
+            STARTED
+                .with_borrow(|started| started.last().cloned())
+                .as_ref(),
+            Some(waiting)
+        );
+        let copy = automatic.remove(waiting).unwrap().await.unwrap();
+        assert_eq!(copy.error.unwrap().code, INTERRUPTED);
     }
 }
 
@@ -1095,6 +1432,14 @@ mod time_limit {
     #[tokio::test]
     async fn ends_only_the_wait() {
         let (_network, syncs) = with_sync(&["devbox"]).await;
+        // The flush cannot end before this is dropped.
+        let scan = Arc::clone(
+            &syncs
+                .turns
+                .of(&key(&syncs, "my-project").await.unwrap().id)
+                .scan,
+        );
+        let scan = scan.lock_owned().await;
         let limit = Some(Duration::ZERO);
         let report = syncs.flush(named(&["my-project"]), BTreeSet::new(), limit);
         let report = report.await.unwrap();
@@ -1107,6 +1452,7 @@ mod time_limit {
         let list = syncs.list().await.unwrap();
         assert_eq!(states(&list), [("my-project", "devbox", State::Flushing)]);
 
+        drop(scan);
         expect_success(&flush(&syncs).await);
         let list = syncs.list().await.unwrap();
         assert_eq!(states(&list), [("my-project", "devbox", State::Connected)]);
@@ -1206,6 +1552,9 @@ mod strange_server {
     /// The client reads only what its own scan found.
     #[tokio::test]
     async fn cannot_ask_for_files_outside_the_directory() {
+        thread_local!(static PUTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+
+        PUTS.take();
         let copy = flush_to(|request| match request {
             Request::CompareIndex { .. } => {
                 let paths = ["../config.toml", "C:\\file", "missing"];
@@ -1220,8 +1569,9 @@ mod strange_server {
                 ]
             }
             Request::Apply { changes, .. } => {
-                let puts = changes.puts.iter().map(|put| put.path.as_str());
-                assert!(puts.eq(["file"]));
+                // A message can also have only removals, which name what the server has.
+                let puts = changes.puts.iter().map(|put| put.path.as_str().to_owned());
+                PUTS.with_borrow_mut(|all| all.extend(puts));
                 vec![Reply::Changed {
                     failed: Vec::new(),
                     overwritten: Vec::new(),
@@ -1231,6 +1581,11 @@ mod strange_server {
         })
         .await;
         assert!(!copy.up_to_date);
+        let puts = PUTS.take();
+        assert!(
+            !puts.is_empty() && puts.iter().all(|path| path == "file"),
+            "{puts:?}"
+        );
     }
 
     /// Reading a very large file again takes minutes, and other files are still on their way then. Another
@@ -1375,4 +1730,35 @@ mod turns {
             expect_success(&copy);
         }
     }
+}
+
+/// The user could not know the other sync, and the report would name the old directory.
+#[tokio::test(start_paused = true)]
+async fn a_flush_leaves_another_sync_alone_that_got_the_name_while_it_waited() {
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    let key = key(&syncs, "my-project").await.unwrap();
+    let turn = syncs.turn(&key.id).await;
+    let flushed = tokio::spawn({
+        let syncs = Arc::clone(&syncs);
+        let names = FlushedSyncs::Named([key.name.clone()].into());
+        async move { syncs.flush(names, BTreeSet::new(), None).await }
+    });
+    sleep(Duration::from_secs(1)).await;
+    let other = Sync {
+        id: Id::random(),
+        ..syncs.sync(&key).await.unwrap()
+    };
+    let changed = syncs.change(move |syncs| {
+        syncs.insert(key.name, other);
+    });
+    changed.await.unwrap();
+    drop(turn);
+    let report = flushed.await.unwrap().unwrap();
+    let error = report.syncs[0].servers[0].error.as_ref().unwrap();
+    assert_eq!(error.code, "sync-not-found");
+    assert!(
+        error.message.contains("another sync has its name"),
+        "{error:?}"
+    );
+    assert!(!network.path("devbox/my-project/file").exists());
 }

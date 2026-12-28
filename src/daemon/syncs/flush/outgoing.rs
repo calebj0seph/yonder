@@ -16,7 +16,8 @@ use tokio::sync::mpsc;
 
 use super::plan::{Plan, PlannedPut};
 use crate::{
-    daemon::local::LocalDirectory,
+    daemon::local::OpenDirectory,
+    daemon::syncs::scan::Seen,
     protocol::{
         change::{Changes, MAX_CHANGES, MAX_PATHS_LENGTH, Put, Removal},
         content::{Compressed, MAX_CONTENT_LENGTH},
@@ -24,9 +25,11 @@ use crate::{
         recipe::ChunkSet,
     },
     sync::{
+        ignore::IgnoreFile,
         index::{ContentId, Entry},
         path::WirePath,
-        source::{Opened, Opener, Stat, is_gone},
+        scan::MAX_SMALL_FILE,
+        source::{self, Opened, Opener, Stat, is_gone},
     },
 };
 
@@ -34,16 +37,16 @@ use parts::{Reading, Recipe};
 
 mod parts;
 #[cfg(test)]
-pub mod tests;
+use crate::test_moments::{self, Moment};
 
-/// The size above which a file is sent on its own.
-const MAX_SMALL_FILE: u64 = 64 * 1024;
+#[cfg(test)]
+pub mod tests;
 
 /// The size from which we ask the server which chunks of a changed file it has. That takes a round trip, in
 /// which a smaller file has often arrived already.
 const MIN_COMPARED_FILE: u64 = if cfg!(test) { 96 * 1024 } else { 1024 * 1024 };
 
-/// How often we read a file that changes while we read it.
+/// How often we read a small file that changes while we read it.
 const MAX_ATTEMPTS: usize = 3;
 
 pub struct Outgoing {
@@ -65,6 +68,16 @@ pub enum Step {
     EndRecipe,
 }
 
+impl Step {
+    /// Whether the server changes files that others see for the request.
+    pub fn changes_files(self) -> bool {
+        match self {
+            Self::Change | Self::EndFile(_) => true,
+            Self::StartFile(_) | Self::FilePart | Self::EndRecipe => false,
+        }
+    }
+}
+
 /// How the files that were sent differ from the plan.
 #[derive(Debug, Default)]
 pub struct Sent {
@@ -73,6 +86,10 @@ pub struct Sent {
     /// Paths where the client has nothing any more.
     pub gone: Vec<WirePath>,
     pub unread: Vec<(WirePath, Unread)>,
+    /// Those in `unread` of which the server has got a part for nothing.
+    pub given_up: Vec<WirePath>,
+    /// Whether the plan ended early, because it relies on a `.yonderignore` that is not there any more.
+    pub is_outdated: bool,
 }
 
 /// The reason that the content of a file is not known.
@@ -89,11 +106,16 @@ pub enum Interrupted {
     Closed,
     /// The synced directory is not in its place any more, so a file that is missing means nothing.
     RootMissing,
+    /// `.yonderignore` is not what it was during the scan.
+    Outdated,
 }
 
 pub struct Sender {
-    directory: LocalDirectory,
+    root: Arc<OpenDirectory>,
     opener: Opener,
+    /// The `.yonderignore` of the scan on which the plan relies.
+    ignore_file: Option<IgnoreFile>,
+    seen: Seen,
     key: SyncKey,
     queue: mpsc::Sender<Outgoing>,
     batch: Batch,
@@ -103,33 +125,47 @@ pub struct Sender {
     refused: Arc<AtomicU64>,
     /// Gets the chunks that the server needs, once for each recipe.
     missing: mpsc::Receiver<ChunkSet>,
+    /// Whether a part of the current large file has been sent.
+    has_sent_data: bool,
     sent: Sent,
 }
 
 impl Sender {
     pub fn new(
-        directory: LocalDirectory,
-        key: SyncKey,
+        root: Arc<OpenDirectory>,
+        ignore_file: Option<IgnoreFile>,
+        seen: Seen,
         queue: mpsc::Sender<Outgoing>,
         last_file: Arc<AtomicU64>,
         refused: Arc<AtomicU64>,
         missing: mpsc::Receiver<ChunkSet>,
     ) -> Self {
         Self {
-            opener: Opener::new(directory.path()),
-            directory,
-            key,
+            opener: Opener::new(root.handle()),
+            root,
+            ignore_file,
+            key: seen.key.clone(),
+            seen,
             queue,
             batch: Batch::default(),
             last_file,
             refused,
             missing,
+            has_sent_data: false,
             sent: Sent::default(),
         }
     }
 
-    /// Reads and sends everything in the plan.
+    /// Reads and sends everything in the plan, as long as nothing changes `.yonderignore`.
     pub fn send(mut self, plan: Plan) -> Result<Sent, Interrupted> {
+        match self.send_all(plan) {
+            Err(Interrupted::Outdated) => self.sent.is_outdated = true,
+            done => done?,
+        }
+        Ok(self.sent)
+    }
+
+    fn send_all(&mut self, plan: Plan) -> Result<(), Interrupted> {
         for removal in plan.removals {
             self.remove(removal)?;
         }
@@ -147,7 +183,9 @@ impl Sender {
                 gone.push(put);
             }
         }
-        if !gone.is_empty() && !self.directory.is_in_place() {
+        // Windows refuses access to a directory that someone has deleted while it is open.
+        let is_incomplete = !gone.is_empty() || !self.sent.unread.is_empty();
+        if is_incomplete && !self.root.is_in_place() {
             return Err(Interrupted::RootMissing);
         }
         self.send_batch()?;
@@ -157,8 +195,7 @@ impl Sender {
             }
             self.sent.gone.push(put.path);
         }
-        self.send_batch()?;
-        Ok(self.sent)
+        self.send_batch()
     }
 
     fn remove(&mut self, removal: Removal) -> Result<(), Interrupted> {
@@ -199,6 +236,8 @@ impl Sender {
 
     /// Returns whether there is still something at the path.
     fn send_link(&mut self, put: &PlannedPut) -> Result<bool, Interrupted> {
+        // A directory that is open can have moved with the link.
+        self.opener.close();
         let target = match self.opener.read_link(&put.path) {
             Ok((target, _)) => target,
             Err(error) if is_gone(&error) => return Ok(false),
@@ -220,7 +259,10 @@ impl Sender {
 
     /// Returns whether there is still something at the path.
     fn send_file(&mut self, put: &PlannedPut) -> Result<bool, Interrupted> {
+        #[cfg(test)]
+        test_moments::reach(self.root.path(), Moment::Between);
         let mut unread = Unread::Changing;
+        self.has_sent_data = false;
         for _ in 0..MAX_ATTEMPTS {
             let opened = self.opener.open(&put.path);
             let read = match opened {
@@ -228,7 +270,11 @@ impl Sender {
                 // Only another scan can say what is there now.
                 Ok(Opened::OtherKind) => break,
                 Ok(Opened::File(file, stat)) if stat.size > MAX_SMALL_FILE => {
-                    self.send_large_file(put, file, stat)
+                    match self.send_large_file(put, file, stat) {
+                        // Only another scan can say what to send.
+                        Ok(None) => break,
+                        read => read,
+                    }
                 }
                 Ok(Opened::File(file, stat)) => self.send_small_file(&put.path, file, stat),
                 Err(error) => Err(Failure::Read(error)),
@@ -238,7 +284,8 @@ impl Sender {
                     self.report_newer(put, entry);
                     return Ok(true);
                 }
-                Ok(None) => {}
+                // A directory that is open can have moved with the file.
+                Ok(None) => self.opener.close(),
                 Err(Failure::Read(error)) => {
                     unread = Unread::Unreadable(error.to_string());
                     break;
@@ -246,11 +293,16 @@ impl Sender {
                 Err(Failure::Interrupted(interrupted)) => return Err(interrupted),
             }
         }
+        // A directory that is open can have moved with the file.
+        self.opener.close();
+        if self.has_sent_data {
+            self.sent.given_up.push(put.path.clone());
+        }
         self.report_unread(put, unread);
         Ok(true)
     }
 
-    /// Returns the entry that was sent, or `None` when the file changed meanwhile.
+    /// Returns the entry that was sent, or `None` when the file changed or moved meanwhile.
     fn send_small_file(
         &mut self,
         path: &WirePath,
@@ -258,61 +310,109 @@ impl Sender {
         before: Stat,
     ) -> Result<Option<Entry>, Failure> {
         let mut content = Vec::with_capacity(before.size as usize);
-        file.by_ref()
-            .take(MAX_SMALL_FILE + 1)
-            .read_to_end(&mut content)?;
-        if content.len() as u64 != before.size || Stat::of(&file.metadata()?)? != before {
+        file.by_ref().take(before.size).read_to_end(&mut content)?;
+        #[cfg(test)]
+        test_moments::reach(self.root.path(), Moment::FileRead);
+        let now = Stat::of(&file.metadata()?)?;
+        let is_same_again = || {
+            file.rewind()?;
+            let mut again = Vec::with_capacity(content.len());
+            file.by_ref().take(before.size).read_to_end(&mut again)?;
+            Ok(again == content)
+        };
+        let is_steady = before.is_steady(now, is_same_again)?;
+        if content.len() as u64 != before.size || !is_steady {
             return Ok(None);
         }
+        if !source::leads_to(self.root.handle(), path, &file)? {
+            return Ok(None);
+        }
+        // The connection can be slow, and Windows renames no directory in which something is open.
+        drop(file);
         let entry = Entry::file(ContentId::of(&content));
         self.put(path.clone(), entry, &content)?;
         Ok(Some(entry))
     }
 
-    /// Sends a file on its own. Without its end, the server gives it up when the next one starts. Returns
-    /// the entry that was sent, or `None` when the file changed meanwhile.
+    /// Sends a file on its own, exactly as the scan saw it. Without its end, the server gives it up when the next
+    /// one starts. Returns the entry that was sent, or `None` when the file has changed or moved since the scan.
+    ///
+    /// A program can add to the file all the time, for example to a log. What the scan saw is then still there,
+    /// and the next flush sends the rest.
     fn send_large_file(
         &mut self,
         put: &PlannedPut,
         mut file: fs::File,
-        before: Stat,
+        now: Stat,
     ) -> Result<Option<Entry>, Failure> {
-        if put.replaces_file && before.size >= MIN_COMPARED_FILE {
-            // Reading the whole file can take long.
-            self.opener.close();
+        // A file that was small during the scan has none.
+        let Some(seen) = put.seen else {
+            return Ok(None);
+        };
+        // Reading the whole file can take long.
+        self.opener.close();
+        if put.replaces_file && seen.size >= MIN_COMPARED_FILE {
             let is_wanted = || !self.queue.is_closed();
-            match Recipe::read(&mut file, before, is_wanted)? {
+            match Recipe::read(put, &mut file, seen.size, is_wanted)? {
                 Reading::Complete(recipe) => {
-                    return self.send_parts(put, &mut file, before.size, &recipe);
+                    return self.send_parts(put, &mut file, seen.size, &recipe);
                 }
                 Reading::Changed => return Ok(None),
                 Reading::TooMany => file.rewind()?,
             }
         }
-        let number = self.start_file(put, before.size, Transfer::Whole)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut missing = before.size;
-        while missing > 0 {
-            if self.is_refused(number) {
-                // The answer to the start of the file has the reason.
-                return Ok(Some(put.entry));
-            }
-            let mut part = Vec::with_capacity(missing.min(MAX_CONTENT_LENGTH as u64) as usize);
-            let limit = part.capacity() as u64;
-            file.by_ref().take(limit).read_to_end(&mut part)?;
-            if (part.len() as u64) < limit {
+        // This keeps us from sending a file for nothing that has changed already.
+        if now != seen {
+            let mut hasher = blake3::Hasher::new();
+            self.read_parts(&mut file, seen.size, |_, part| {
+                hasher.update(part);
+                Ok(true)
+            })?;
+            if !put.has_hash(&hasher) {
                 return Ok(None);
             }
-            missing -= limit;
-            hasher.update(&part);
-            self.send_data(&part)?;
+            file.rewind()?;
         }
-        if Stat::of(&file.metadata()?)? != before {
+        let number = self.start_file(put, seen.size, Transfer::Whole)?;
+        let mut hasher = blake3::Hasher::new();
+        let handle = file.try_clone()?;
+        let is_complete = self.read_parts(&mut file, seen.size, |sender, part| {
+            hasher.update(part);
+            // The answer to the start of the file has the reason of a refusal.
+            Ok(!sender.is_refused(number) && sender.send_data(put, &handle, part)?)
+        })?;
+        if self.is_refused(number) {
+            return Ok(Some(put.entry));
+        }
+        if !is_complete || !put.has_hash(&hasher) {
             return Ok(None);
         }
-        let entry = Entry::file(ContentId(hasher.finalize().into()));
-        self.end_file(number, entry)?;
-        Ok(Some(entry))
+        self.end_file(number, put.entry)?;
+        Ok(Some(put.entry))
+    }
+
+    /// Reads the first `size` bytes of a file in parts. Returns whether `use_part` took all of them. A shorter
+    /// file ends earlier.
+    fn read_parts(
+        &mut self,
+        file: &mut fs::File,
+        size: u64,
+        mut use_part: impl FnMut(&mut Self, &[u8]) -> Result<bool, Failure>,
+    ) -> Result<bool, Failure> {
+        let mut missing = size;
+        while missing > 0 {
+            if self.queue.is_closed() {
+                return Err(Interrupted::Closed.into());
+            }
+            let limit = missing.min(MAX_CONTENT_LENGTH as u64);
+            let mut part = Vec::with_capacity(limit as usize);
+            file.by_ref().take(limit).read_to_end(&mut part)?;
+            if (part.len() as u64) < limit || !use_part(self, &part)? {
+                return Ok(false);
+            }
+            missing -= limit;
+        }
+        Ok(true)
     }
 
     /// Announces a large file, and returns its number.
@@ -340,12 +440,24 @@ impl Sender {
         self.refused.load(Ordering::Relaxed) == number
     }
 
-    fn send_data(&mut self, content: &[u8]) -> Result<(), Interrupted> {
+    /// Sends a part that was just read from a large file. Returns `false` and sends nothing when the file has
+    /// moved, because the user can have changed it after that.
+    fn send_data(
+        &mut self,
+        put: &PlannedPut,
+        file: &fs::File,
+        content: &[u8],
+    ) -> Result<bool, Failure> {
+        if !source::leads_to(self.root.handle(), &put.path, file)? {
+            return Ok(false);
+        }
         let data = Request::FileData {
             key: self.key.clone(),
             content: Compressed::new(content),
         };
-        self.queue(data, Step::FilePart)
+        self.queue(data, Step::FilePart)?;
+        self.has_sent_data = true;
+        Ok(true)
     }
 
     fn end_file(&mut self, number: u64, entry: Entry) -> Result<(), Interrupted> {
@@ -372,7 +484,24 @@ impl Sender {
         self.queue(request, Step::Change)
     }
 
+    /// Gives a message to the connection, unless the plan is outdated.
+    ///
+    /// The checks come after everything in the message was read. If `.yonderignore` is still the same, no
+    /// pattern left out a file while we read it. A check before the reading would miss a file that the user
+    /// leaves out and writes in between. If the synced directory is still in its place, everything comes from
+    /// before a move, after which no flush could correct what the server has.
     fn queue(&mut self, request: Request, step: Step) -> Result<(), Interrupted> {
+        #[cfg(test)]
+        test_moments::reach(self.root.path(), Moment::Between);
+        let now = self.seen.read_ignore_file(&self.root);
+        if !now.is_ok_and(|now| now == self.ignore_file) {
+            return Err(Interrupted::Outdated);
+        }
+        if !self.root.is_in_place() {
+            return Err(Interrupted::RootMissing);
+        }
+        #[cfg(test)]
+        test_moments::reach(self.root.path(), Moment::Between);
         // The connection can be slow.
         self.opener.close();
         self.queue
@@ -388,6 +517,13 @@ impl Sender {
 
     fn report_unread(&mut self, put: &PlannedPut, reason: Unread) {
         self.sent.unread.push((put.path.clone(), reason));
+    }
+}
+
+impl PlannedPut {
+    /// Whether what was read is the content that the scan saw.
+    fn has_hash(&self, hasher: &blake3::Hasher) -> bool {
+        self.entry == Entry::file(ContentId(hasher.finalize().into()))
     }
 }
 

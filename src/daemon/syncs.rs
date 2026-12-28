@@ -1,25 +1,40 @@
-//! What the daemon does for the `yonder sync` commands.
+//! What the daemon does for the `yonder sync` commands, and for the syncs that it watches.
 
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::future::join_all;
 use serde_json::json;
-use tokio::{sync::OwnedRwLockWriteGuard, task::spawn_blocking};
+use tokio::{
+    sync::Semaphore,
+    task::spawn_blocking,
+    time::{Instant, timeout},
+};
 
 use super::{
-    primary::{Primary, ROOT_REPLACED},
-    registry::{self, Registry, Sync, SyncState},
-    servers::{Dial, Servers},
+    primary::{Primary, RESPONSE_LIMIT, ROOT_REPLACED, not_responding},
+    registry::{self, Registry, Sync, SyncState, sync_mut},
+    servers::{Caller, Dial, Servers},
+    watcher::StartWatcher,
 };
 use crate::{
     config::{Config, ConfigError, ServerName},
     error::{CliError, MISSING_SERVER_ADVICE},
-    ipc::{flush::FlushReport, sync::SyncRequest},
+    ipc::{
+        flush::FlushReport,
+        sync::{Started, Stopped, SyncRequest, UnavailableServer},
+    },
     protocol::message::{RecordState, ServerSync, SyncKey},
-    sync::name::SyncName,
+    sync::{id::Id, name::SyncName},
 };
-use turns::Turns;
+use flush::INTERRUPTION_LIMIT;
+use turns::{LoneTurn, Turns};
 
+mod claims;
 mod create;
 mod delete;
 mod flush;
@@ -30,16 +45,23 @@ mod status;
 mod tests;
 mod turns;
 mod verify;
+pub mod watch;
 
 /// The syncs of this client and the servers that have them.
 pub struct Syncs {
-    /// We read the file for each command, so an edit applies to the next command.
-    config: PathBuf,
+    /// The directories with files of Yonder itself, which no sync may have.
+    own_directories: Vec<PathBuf>,
     /// The directory with a [cache](crate::sync::scan) for each sync.
     caches: PathBuf,
     registry: Arc<tokio::sync::Mutex<Registry>>,
     servers: Servers,
     turns: Turns,
+    start_watcher: Arc<StartWatcher>,
+    watches: Mutex<BTreeMap<Id, watch::Tasks>>,
+    /// How long a watched sync goes without a comparison. See [`watch::CHECK_INTERVAL`].
+    check_interval: Duration,
+    /// Lets one automatic flush at a time scan a directory.
+    automatic_scans: Semaphore,
 }
 
 /// What the daemon sends to a command.
@@ -63,13 +85,28 @@ impl From<String> for Response {
 type Answer<T> = (ServerName, Result<T, CliError>);
 
 impl Syncs {
-    pub fn new(registry: Registry, config: PathBuf, caches: PathBuf, dial: Dial) -> Self {
+    pub fn new(
+        registry: Registry,
+        config: PathBuf,
+        caches: PathBuf,
+        dial: Dial,
+        start_watcher: StartWatcher,
+        check_interval: Duration,
+    ) -> Self {
         Self {
-            config,
+            // Both files have a directory of their own.
+            own_directories: [&config, &caches]
+                .into_iter()
+                .filter_map(|path| path.parent().map(PathBuf::from))
+                .collect(),
             caches,
-            servers: Servers::new(registry.client().clone(), dial),
+            servers: Servers::new(registry.client().clone(), config, dial),
+            check_interval,
             registry: Arc::new(tokio::sync::Mutex::new(registry)),
             turns: Turns::default(),
+            start_watcher: Arc::new(start_watcher),
+            watches: Mutex::default(),
+            automatic_scans: Semaphore::new(1),
         }
     }
 
@@ -79,7 +116,8 @@ impl Syncs {
                 name,
                 directory,
                 servers,
-            } => json!(self.create(name, directory, servers).await),
+                is_watched,
+            } => json!(self.create(name, directory, servers, is_watched).await),
             SyncRequest::List => json!(self.list().await),
             SyncRequest::Status { name } => {
                 // The answer can name every file, so writing it would stop the pings.
@@ -103,7 +141,7 @@ impl Syncs {
                 return blocking(move || json!(verification).to_string().into()).await;
             }
             SyncRequest::Stop { name } => json!(self.stop(&name).await),
-            SyncRequest::Start { name } => json!(self.start(&name).await),
+            SyncRequest::Start { name, is_watched } => json!(self.start(&name, is_watched).await),
             SyncRequest::Delete {
                 name,
                 skips_unreachable,
@@ -120,26 +158,80 @@ impl Syncs {
         answer.to_string().into()
     }
 
-    async fn stop(&self, name: &SyncName) -> Result<(), CliError> {
-        let _turn = self.turn(name).await;
-        let sync = self.sync(name).await?;
+    async fn stop(self: &Arc<Self>, name: &SyncName) -> Result<Stopped, CliError> {
+        let deadline = Instant::now() + INTERRUPTION_LIMIT;
+        let key = self.find(name).await?;
+        let _turn = self.turn(&key.id).await;
+        let sync = self.sync(&key).await?;
         refuse_while_deleting(name, &sync)?;
-        self.set_state(name, SyncState::Stopped).await
+        self.set_state(&key, SyncState::Stopped).await?;
+        self.update_watch(&key).await;
+        let unfinished_servers = self.unfinished_servers(name, &sync, deadline).await;
+        Ok(Stopped { unfinished_servers })
     }
 
-    async fn start(&self, name: &SyncName) -> Result<(), CliError> {
-        let _turn = self.turn(name).await;
-        let sync = self.sync(name).await?;
+    /// Waits until the servers have answered to every change that they got, at most until `deadline`.
+    /// Returns those that can still change files afterwards.
+    async fn unfinished_servers(
+        &self,
+        name: &SyncName,
+        sync: &Sync,
+        deadline: Instant,
+    ) -> Vec<ServerName> {
+        let finished = sync.servers.iter().map(async |server| {
+            let is_finished = self.servers.finish_changes(server, name, deadline).await;
+            (!is_finished).then(|| server.clone())
+        });
+        join_all(finished).await.into_iter().flatten().collect()
+    }
+
+    async fn start(
+        self: &Arc<Self>,
+        name: &SyncName,
+        is_watched: bool,
+    ) -> Result<Started, CliError> {
+        let deadline = Instant::now() + INTERRUPTION_LIMIT;
+        let key = self.find(name).await?;
+        self.config()?;
+        let turn = self.turn(&key.id).await;
+        let sync = self.sync(&key).await?;
         refuse_while_deleting(name, &sync)?;
         let directory = sync.directory.clone();
         if !blocking(move || directory.is_in_place()).await {
             return Err(local_root_missing(name, &sync));
         }
-        self.set_state(name, SyncState::Started).await
+        self.set_state(&key, SyncState::started(is_watched)).await?;
+        self.update_watch(&key).await;
+        let watching = self.watching(&key.id).await;
+        if !is_watched {
+            return Ok(Started {
+                watching,
+                unavailable_servers: Vec::new(),
+                unfinished_servers: self.unfinished_servers(name, &sync, deadline).await,
+            });
+        }
+        // An automatic flush can go on with the servers that answer.
+        drop(turn);
+        // The daemon connects by itself only to servers that a command has tried to reach.
+        let checked = self.check(&sync.servers).await;
+        let unavailable = checked.into_iter().filter_map(|(server, answer)| {
+            Some(UnavailableServer {
+                server,
+                error: answer.err()?,
+            })
+        });
+        // The user can have deleted the directory meanwhile.
+        self.sync(&key).await?;
+        Ok(Started {
+            watching,
+            unavailable_servers: unavailable.collect(),
+            unfinished_servers: Vec::new(),
+        })
     }
 
     async fn path(&self, name: &SyncName, server: Option<ServerName>) -> Result<String, CliError> {
-        let sync = self.sync(name).await?;
+        let key = self.find(name).await?;
+        let sync = self.sync(&key).await?;
         refuse_while_deleting(name, &sync)?;
         let server = match server {
             Some(server) => {
@@ -155,10 +247,6 @@ impl Syncs {
                 return Err(CliError::usage(message));
             }
         };
-        let key = SyncKey {
-            name: name.clone(),
-            id: sync.id.clone(),
-        };
         // Something else can have the name on a server that refused the sync.
         let created = ServerSync {
             key,
@@ -168,8 +256,8 @@ impl Syncs {
             let is_created = primary.list_syncs().await?.contains(&created);
             Ok(is_created.then(|| remote_path(&primary.root, name)))
         };
-        let config = self.config()?;
-        if let Some(path) = self.ask_one(&config, &server, &find_path).await? {
+        let caller = Caller::Command;
+        if let Some(path) = self.ask_one(&server, caller, &find_path).await? {
             return Ok(path);
         }
         Err(not_created(name, &sync, &server))
@@ -178,8 +266,7 @@ impl Syncs {
     /// Applies the configuration at once and not at the next command, and allows a new connection to
     /// a server that failed before. Returns the syncs that use the server.
     async fn server_changed(&self, server: &ServerName) -> Result<Vec<SyncName>, CliError> {
-        self.config()?;
-        self.servers.forget_failure(server).await;
+        self.servers.forget_failure(server).await?;
         let registry = self.registry.lock().await;
         let syncs = registry.syncs().iter();
         let users = syncs.filter(|(_, sync)| sync.servers.contains(server));
@@ -187,32 +274,37 @@ impl Syncs {
     }
 
     /// Waits until no other command works on the sync.
-    async fn turn(&self, name: &SyncName) -> OwnedRwLockWriteGuard<()> {
-        self.turns.of(name).alone().await
+    async fn turn(&self, sync: &Id) -> LoneTurn {
+        self.turns.of(sync).alone().await
     }
 
     fn config(&self) -> Result<Config, CliError> {
-        let config = Config::load(&self.config)?;
-        self.servers.keep_only(&config);
-        Ok(config)
+        self.servers.config()
     }
 
-    async fn sync(&self, name: &SyncName) -> Result<Sync, CliError> {
+    /// Finds out which sync a command means. The command calls this once, before it waits for anything, and uses
+    /// the key from then on, because another sync can get the name.
+    async fn find(&self, name: &SyncName) -> Result<SyncKey, CliError> {
         let registry = self.registry.lock().await;
-        registry.syncs().get(name).cloned().ok_or_else(|| {
-            CliError::new(
-                "sync-not-found",
-                3,
-                format!("there is no sync called `{name}`"),
-                "Run `yonder sync list` to see the names.".to_owned(),
-            )
-        })
+        let sync = registry.syncs().get(name);
+        let sync = sync.ok_or_else(|| not_found(name))?;
+        Ok(sync.key(name))
     }
 
-    async fn set_state(&self, name: &SyncName, state: SyncState) -> Result<(), CliError> {
-        let name = name.clone();
+    /// Returns a sync for a command.
+    async fn sync(&self, key: &SyncKey) -> Result<Sync, CliError> {
+        let registry = self.registry.lock().await;
+        match registry.sync(key) {
+            Some(sync) => Ok(sync.clone()),
+            None if registry.syncs().contains_key(&key.name) => Err(replaced(&key.name)),
+            None => Err(not_found(&key.name)),
+        }
+    }
+
+    async fn set_state(&self, key: &SyncKey, state: SyncState) -> Result<(), CliError> {
+        let key = key.clone();
         self.change(move |syncs| {
-            if let Some(sync) = syncs.get_mut(&name) {
+            if let Some(sync) = sync_mut(syncs, &key) {
                 sync.state = state;
             }
         })
@@ -229,26 +321,36 @@ impl Syncs {
         changed.map_err(|error| registry_unavailable(&error))
     }
 
-    /// Checks that several servers answer now, before a command changes something on any of them.
-    async fn check(&self, config: &Config, servers: &BTreeSet<ServerName>) -> Vec<Answer<()>> {
-        self.ask(config, servers, async |primary| {
-            self.servers.check(&primary).await
-        })
-        .await
+    /// Checks that several servers answer now, before a command changes something on any of them. A server that
+    /// only says that it still works, which it can do for ever, has failed after [`RESPONSE_LIMIT`].
+    async fn check(&self, servers: &BTreeSet<ServerName>) -> Vec<Answer<()>> {
+        let check = async |primary: Arc<Primary>| self.servers.check(&primary).await;
+        let checked = servers.iter().map(async |server| {
+            let answer = self.ask_one(server, Caller::Command, &check);
+            let answer = timeout(RESPONSE_LIMIT, answer).await;
+            let answer = answer.unwrap_or_else(|_| {
+                Err(not_responding(format!(
+                    "the server was not ready within {} seconds",
+                    RESPONSE_LIMIT.as_secs()
+                )))
+            });
+            (server.clone(), answer)
+        });
+        join_all(checked).await
     }
 
     /// Asks several servers at the same time. A server that cannot be reached gives an error.
     async fn ask<T, Asked: Future<Output = Result<T, CliError>>>(
         &self,
-        config: &Config,
         servers: impl IntoIterator<Item = &ServerName>,
+        caller: Caller,
         ask: impl Fn(Arc<Primary>) -> Asked,
     ) -> Vec<Answer<T>> {
         let ask = &ask;
         join_all(
             servers
                 .into_iter()
-                .map(async |server| (server.clone(), self.ask_one(config, server, ask).await)),
+                .map(async |server| (server.clone(), self.ask_one(server, caller, ask).await)),
         )
         .await
     }
@@ -257,28 +359,25 @@ impl Syncs {
     /// connection.
     async fn ask_one<T, Asked: Future<Output = Result<T, CliError>>>(
         &self,
-        config: &Config,
         server: &ServerName,
+        caller: Caller,
         ask: &impl Fn(Arc<Primary>) -> Asked,
     ) -> Result<T, CliError> {
-        match ask(self.primary(config, server).await?).await {
+        match ask(self.primary(server, caller).await?).await {
             Err(error) if error.code == ROOT_REPLACED => {
-                ask(self.primary(config, server).await?).await
+                ask(self.primary(server, caller).await?).await
             }
             answer => answer,
         }
     }
 
     /// Returns the connection to a server of a sync.
-    async fn primary(
-        &self,
-        config: &Config,
-        server: &ServerName,
-    ) -> Result<Arc<Primary>, CliError> {
-        if !config.servers.contains_key(server) {
-            return Err(missing_server(server));
-        }
-        self.servers.primary(config, server).await
+    async fn primary(&self, server: &ServerName, caller: Caller) -> Result<Arc<Primary>, CliError> {
+        let primary = self.servers.primary(server, caller).await;
+        primary.map_err(|error| match &*error.code {
+            "server-not-found" => missing_server(server),
+            _ => error,
+        })
     }
 }
 
@@ -286,6 +385,25 @@ impl Syncs {
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let finished = spawn_blocking(work).await;
     finished.expect("the work does not panic")
+}
+
+fn not_found(name: &SyncName) -> CliError {
+    CliError::new(
+        "sync-not-found",
+        3,
+        format!("there is no sync called `{name}`"),
+        "Run `yonder sync list` to see the names.".to_owned(),
+    )
+}
+
+/// Returns the error for a command that began with a sync whose name another sync has now.
+fn replaced(name: &SyncName) -> CliError {
+    CliError::new(
+        "sync-not-found",
+        3,
+        format!("`{name}` has been deleted, and another sync has its name now"),
+        "Nothing has been done with the new sync. `yonder sync list` shows it.".to_owned(),
+    )
 }
 
 fn remote_path(root: &str, name: &SyncName) -> String {
@@ -342,7 +460,7 @@ fn not_created(name: &SyncName, sync: &Sync, server: &ServerName) -> CliError {
         .servers
         .iter()
         .map(|server| format!(" --server {server}"));
-    let directory = sync.directory.display_path();
+    let directory = &sync.directory;
     CliError::new(
         "sync-not-created",
         6,
@@ -370,7 +488,7 @@ fn local_root_missing(name: &SyncName, sync: &Sync) -> CliError {
         6,
         format!(
             "the directory `{}` of `{name}` is missing, or another directory has taken its place",
-            sync.directory.display_path()
+            sync.directory
         ),
         format!(
             "Put the original directory back. If it is gone for good, first save the files that you \

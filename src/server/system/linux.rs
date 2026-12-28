@@ -5,8 +5,8 @@ use std::{fs::File, io, os::fd::AsFd};
 use cap_std::fs::Dir;
 use rustix::{
     fs::{
-        AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags, fchmod, openat, readlinkat,
-        renameat_with, statx, symlinkat,
+        AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags, fchmod, fstatvfs, openat,
+        readlinkat, renameat_with, statx, symlinkat,
     },
     io::Errno,
     path::Arg,
@@ -70,6 +70,16 @@ fn read_status(directory: impl AsFd, name: impl Arg) -> io::Result<Status> {
         mode: mode & 0o777,
         mount: status.stx_mnt_id,
     })
+}
+
+/// Returns the number of bytes that the user can still write to the file system of a directory.
+pub fn free_space(directory: &Dir) -> io::Result<u64> {
+    let found = fstatvfs(directory)?;
+    // A `tmpfs` without a limit gives 0 for everything.
+    if found.f_blocks == 0 {
+        return Ok(u64::MAX);
+    }
+    Ok(found.f_bavail.saturating_mul(found.f_frsize))
 }
 
 /// Opens a file for reading, and does not wait for the other end of a named pipe. A link gives

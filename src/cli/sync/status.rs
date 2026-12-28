@@ -1,6 +1,9 @@
 //! The text of `yonder sync status`.
 
-use super::state_text;
+use super::{
+    state_text,
+    watching::{automatic_text, watched_text},
+};
 use crate::{
     cli::{
         paths::{is_directory, left_out_text, path_lines},
@@ -16,9 +19,10 @@ mod tests;
 pub fn status_text(sync: &SyncReport) -> String {
     let directory = sync.directory.as_deref().unwrap_or("-");
     let mut text = format!(
-        "{}\n  directory    {}",
+        "{}\n  directory    {}\n  watched      {}",
         sync.name,
-        escape_controls(directory)
+        escape_controls(directory),
+        watched_text(sync.watching.as_ref()),
     );
     if let Some(files) = &sync.local_files {
         let ignore_file = if files.has_ignore_file {
@@ -69,6 +73,7 @@ pub fn status_text(sync: &SyncReport) -> String {
             format!("\n\n`yonder flush {name}` makes the servers equal.")
         };
     }
+    text += &automatic_text(sync);
     if let Some(files) = &sync.local_files {
         text += &left_out_text(&files.left_out);
     }
@@ -113,7 +118,7 @@ fn difference_lines(differences: &DifferentPaths) -> Vec<String> {
     ])
 }
 
-fn size_text(bytes: u64) -> String {
+pub fn size_text(bytes: u64) -> String {
     let units = [(1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "kB")];
     match units.into_iter().find(|&(unit, _)| bytes >= unit) {
         Some((unit, name)) => format!("{:.1} {name}", bytes as f64 / unit as f64),

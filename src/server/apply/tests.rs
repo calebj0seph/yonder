@@ -12,6 +12,7 @@ use crate::{
         recipe::MAX_CHUNKS,
     },
     server::{
+        check::{Learned, check},
         open_sync::{LargeFile, OpenSync},
         records::Records,
     },
@@ -229,6 +230,141 @@ mod our_paths {
         assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
         assert_eq!(place.read("file"), "content");
         assert_eq!(place.indexed(), [""; 0]);
+    }
+
+    pub fn forgotten() -> Place {
+        let mut place = Place::with(&[("file", File("content"))]);
+        assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+        place
+    }
+
+    /// A pattern left them out for a while.
+    #[test]
+    fn are_replaced_when_they_come_back_after_they_were_forgotten() {
+        let mut place = forgotten();
+        place.put(&[("file", File("new"))]);
+        assert_eq!(place.read("file"), "new");
+        assert_eq!(place.indexed(), ["file"]);
+    }
+
+    #[test]
+    fn are_someones_when_they_changed_after_they_were_forgotten() {
+        let mut place = forgotten();
+        place.write("file", "someone's");
+        let failed = place.apply(&[], &[("file", File("new"))]);
+        let FailureReason::Blocked(reason) = &failed[0].reason else {
+            panic!("{failed:?}");
+        };
+        assert!(reason.0.contains("changed it"), "{reason:?}");
+        assert_eq!(place.read("file"), "someone's");
+    }
+
+    #[test]
+    fn can_become_a_directory_after_they_were_forgotten() {
+        let mut place = forgotten();
+        place.put(&[("file", Directory), ("file/nested", File("new"))]);
+        assert_eq!(place.read("file/nested"), "new");
+        assert_eq!(place.indexed(), ["file", "file/nested"]);
+
+        // An edit stays.
+        let mut place = forgotten();
+        place.write("file", "someone's");
+        let failed = place.apply(&[], &[("file", Directory), ("file/nested", File("new"))]);
+        assert!(
+            matches!(failed[0].reason, FailureReason::Blocked(_)),
+            "{failed:?}"
+        );
+        assert_eq!(place.read("file"), "someone's");
+    }
+
+    /// Yonder has deleted it, so a file that comes later is someone's.
+    #[test]
+    fn are_not_known_any_more_after_a_directory_took_their_place() {
+        let mut place = forgotten();
+        place.put(&[("file", Directory)]);
+        fs::remove_dir(place.path("file")).unwrap();
+        assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+        place.write("file", "content");
+        place.expect_blocked(&[], &[("file", File("new"))], "file");
+    }
+
+    #[cfg(has_server)]
+    #[test]
+    fn can_change_between_a_link_and_other_things_after_they_were_forgotten() {
+        use Wanted::Link;
+
+        for (old, new) in [
+            (File("content"), Link("z")),
+            (Link("z"), File("new")),
+            (Link("z"), Directory),
+        ] {
+            let mut place = Place::with(&[("a", old), ("z", Directory)]);
+            assert_eq!(place.apply(&[Removal::Forget(path("a"))], &[]), []);
+            place.put(&[("a", new)]);
+            let found = fs::symlink_metadata(place.path("a")).unwrap();
+            assert_eq!(found.is_symlink(), matches!(new, Link(_)));
+            assert_eq!(found.is_dir(), matches!(new, Directory));
+            assert!(place.path("z").is_dir());
+        }
+    }
+
+    /// The file has gone on the client, and Yonder does not delete a forgotten file because of that.
+    #[test]
+    fn stay_in_their_directory_after_they_were_forgotten() {
+        let mut place = Place::with(&[("a", Directory), ("a/b", File("content"))]);
+        assert_eq!(
+            place.apply(&["a/b", "a"].map(|one| Removal::Forget(path(one))), &[]),
+            []
+        );
+        place.expect_blocked(&[], &[("a", File("new"))], "a");
+        assert_eq!(place.read("a/b"), "content");
+    }
+
+    /// An editor can keep the size, the time and the inode.
+    #[test]
+    fn are_someones_when_only_their_content_changed_after_they_were_forgotten() {
+        for new in ["another", "longer than the old one"] {
+            let mut place = Place::with(&[("file", File("content"))]);
+            let set_time = |place: &Place| {
+                let file = fs::File::options().write(true).open(place.path("file"));
+                file.unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+            };
+            set_time(&place);
+            // The record gets the size and the time from a check.
+            let mut learned = Learned::default();
+            check(
+                &place.directory(),
+                &place.sync.index,
+                false,
+                &mut learned,
+                |_| true,
+            )
+            .unwrap();
+            place.sync.index.set_all(&learned.confirmed).unwrap();
+            assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+            place.write("file", "someone");
+            set_time(&place);
+            place.expect_blocked(&[], &[("file", File(new))], "file");
+            place.expect_blocked(&[], &[("file", Directory)], "file");
+            let (directory, room) = (place.directory(), Arc::clone(&place.recipe_room));
+            let large = place
+                .sync
+                .start_file(&directory, path("file"), 99, Transfer::Whole, &room);
+            let failed = large.unwrap().failed;
+            assert!(matches!(failed[0].reason, FailureReason::Blocked(_)));
+            assert_eq!(place.read("file"), "someone");
+        }
+    }
+
+    /// Someone can put a file there later that happens to have the old content.
+    #[test]
+    fn are_someones_after_yonder_has_deleted_them() {
+        let mut place = forgotten();
+        place.put(&[("file", File("new"))]);
+        assert_eq!(place.apply(&[remove("file")], &[]), []);
+        place.write("file", "content");
+        place.expect_blocked(&[], &[("file", File("new"))], "file");
+        assert_eq!(place.read("file"), "content");
     }
 }
 
@@ -586,6 +722,14 @@ mod on_a_server {
         place.put(&[("link", Link("../missing"))]);
         let target = fs::read_link(place.path("link")).unwrap();
         assert_eq!(target, PathBuf::from("../missing"));
+    }
+
+    #[test]
+    fn a_link_can_take_the_place_of_a_file_that_was_forgotten() {
+        let mut place = our_paths::forgotten();
+        place.put(&[("file", Link("target"))]);
+        let target = fs::read_link(place.path("file")).unwrap();
+        assert_eq!(target, PathBuf::from("target"));
     }
 
     #[test]

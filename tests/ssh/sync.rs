@@ -37,8 +37,10 @@ impl Client {
         document
     }
 
+    /// Creates a sync that only a command flushes, so that each test knows what a flush has to do.
     pub fn create(&self) -> (i32, Value) {
-        self.json(&["sync", "create", "my-project", "--server", "devbox"])
+        let create = ["sync", "create", "my-project", "--server", "devbox"];
+        self.json(&[&create[..], &["--no-watch"]].concat())
     }
 
     /// Returns the state of the only sync.

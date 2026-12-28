@@ -86,6 +86,18 @@ pub enum FailureReason {
     Failed(Failure),
 }
 
+impl FailureReason {
+    /// Forgets what the server says, and keeps the kind of the failure.
+    pub fn forget_text(&mut self) {
+        match self {
+            Self::Blocked(text) | Self::DiskFull(text) | Self::Failed(text) => {
+                *text = Failure(String::new());
+            }
+            Self::NoRoom => {}
+        }
+    }
+}
+
 /// Reads a list, and stops at an item too many before it takes up memory.
 fn at_most_max_changes<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where

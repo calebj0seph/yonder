@@ -19,6 +19,7 @@ fn add_sync(registry: &mut Registry) -> io::Result<()> {
         servers: BTreeSet::from(["devbox".to_owned().try_into().unwrap()]),
         direction: Direction::ClientToServer,
         state: SyncState::Started,
+        has_seen_ignore_file: false,
     };
     registry.change(|syncs| {
         syncs.insert("my-project".to_owned().try_into().unwrap(), sync);
@@ -67,11 +68,12 @@ fn is_never_missing_during_a_change() {
             }
             missing_count
         });
-        for _ in 0..200 {
-            add_sync(&mut registry).unwrap();
-        }
+        let added = (0..200).try_for_each(|_| add_sync(&mut registry));
+        // The thread would otherwise go on for ever after a failure.
         is_done.store(true, Ordering::Relaxed);
-        watcher.join().unwrap()
+        let missing_count = watcher.join().unwrap();
+        added.unwrap();
+        missing_count
     });
     assert_eq!(missing_count, 0);
 }

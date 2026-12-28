@@ -24,6 +24,9 @@ pub enum SyncRequest {
         /// An absolute path, because the daemon has another working directory.
         directory: PathBuf,
         servers: BTreeSet<ServerName>,
+        /// Whether the daemon copies changes by itself. An existing sync must not differ in this, unless it
+        /// is stopped or this is `true`.
+        is_watched: bool,
     },
     /// Returns [`Reports`] of every sync, including those that only a server knows.
     List,
@@ -43,10 +46,10 @@ pub enum SyncRequest {
         name: SyncName,
         servers: BTreeSet<ServerName>,
     },
-    /// Returns nothing.
+    /// Returns [`Stopped`].
     Stop { name: SyncName },
-    /// Returns nothing.
-    Start { name: SyncName },
+    /// Returns [`Started`], also when a server cannot be reached.
+    Start { name: SyncName, is_watched: bool },
     /// Returns a [`Deletion`].
     Delete {
         name: SyncName,
@@ -78,10 +81,27 @@ pub struct Creation {
     pub is_new: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Stopped {
+    /// The servers that have not confirmed the last changes, so files can still change there.
+    pub unfinished_servers: Vec<ServerName>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Started {
+    pub watching: Watching,
+    /// The servers to which nothing is copied until they can be reached.
+    pub unavailable_servers: Vec<UnavailableServer>,
+    /// As in [`Stopped`], for a sync that is not watched any more.
+    pub unfinished_servers: Vec<ServerName>,
+}
+
 /// The syncs that a flush is for.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FlushedSyncs {
+    /// This one, which goes on without the `.yonderignore` that is gone, on all its servers.
+    WithoutIgnoreFile(SyncName),
     Named(BTreeSet<SyncName>),
     /// The one whose directory holds this absolute path.
     Around(PathBuf),
@@ -90,12 +110,16 @@ pub enum FlushedSyncs {
 }
 
 impl SyncRequest {
-    /// Whether nobody needs the request any more when the command has gone.
-    pub fn only_reads(&self) -> bool {
+    /// Whether the daemon stops waiting for the answer when the command has gone. A flush that has started then
+    /// goes on until a command needs the sync alone.
+    pub fn ends_with_command(&self) -> bool {
         match self {
-            Self::List | Self::Status { .. } | Self::Path { .. } | Self::Verify { .. } => true,
+            Self::List
+            | Self::Status { .. }
+            | Self::Path { .. }
+            | Self::Verify { .. }
+            | Self::Flush { .. } => true,
             Self::Create { .. }
-            | Self::Flush { .. }
             | Self::Stop { .. }
             | Self::Start { .. }
             | Self::Delete { .. }
@@ -125,9 +149,27 @@ pub struct SyncReport {
     /// Missing for an orphan, because only the client that created a sync knows this.
     pub directory: Option<String>,
     pub direction: Option<Direction>,
+    /// Missing for an orphan.
+    pub watching: Option<Watching>,
     /// Missing unless the request was [`SyncRequest::Status`] and the directory is in place.
     pub local_files: Option<LocalFiles>,
     pub servers: Vec<ServerReport>,
+}
+
+/// Whether the daemon notices changes in the directory of a sync, and copies them by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum Watching {
+    On,
+    /// The daemon has just started, and watches the directory in a moment.
+    Starting,
+    /// The user wants it so, or the sync is not started.
+    #[default]
+    Off,
+    /// The daemon cannot watch the directory, and tries again from time to time.
+    Failed {
+        error: CliError,
+    },
 }
 
 /// What a sync covers on this machine.
@@ -152,6 +194,31 @@ pub struct ServerReport {
     pub path: Option<String>,
     /// Missing unless the files were compared.
     pub differences: Option<DifferentPaths>,
+    /// Missing until there was one.
+    pub automatic_flushes: Option<AutomaticFlushes>,
+}
+
+/// The flushes of a sync to one server that no command asked for, since the daemon started or the sync was
+/// started.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomaticFlushes {
+    /// Missing when a command has flushed the sync after the last one failed.
+    pub last_seconds_ago: Option<u64>,
+    /// The reason that the last one failed.
+    pub error: Option<CliError>,
+    pub flush_count: u64,
+    pub sent_files: u64,
+    /// The size of the content of these files after the compression.
+    pub sent_bytes: u64,
+    /// The paths that were sent most often, and at least twice.
+    pub most_sent: Vec<SentPath>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentPath {
+    pub path: String,
+    /// The path was sent at least so often. The number can be too low after many other paths were sent.
+    pub count: u64,
 }
 
 /// The paths that differ, as [`compare`](crate::sync::compare) describes them. Those of directories end

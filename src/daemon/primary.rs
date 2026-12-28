@@ -26,9 +26,21 @@ use crate::{
     transport::Connection,
 };
 use requests::Requests;
-pub use requests::{Answer, CONNECTION_LOST, Pending, ROOT_REPLACED};
+pub use requests::{
+    Answer, CONNECTION_LOST, Pending, RESPONSE_LIMIT, ROOT_REPLACED, not_responding,
+};
 
 mod requests;
+
+/// The most automatic flushes that use a connection at once. The first flushes of many syncs can take long,
+/// and the rest of [`MAX_OPEN_SYNCS`] is always there for commands.
+pub const MAX_AUTOMATIC_FLUSHES: usize = MAX_OPEN_SYNCS / 2;
+
+/// The right to flush over a connection.
+pub struct FlushPlace<'a> {
+    _place: SemaphorePermit<'a>,
+    _automatic: Option<SemaphorePermit<'a>>,
+}
 
 /// A connection that can have many requests in progress. Dropping it closes the connection.
 pub struct Primary {
@@ -38,6 +50,8 @@ pub struct Primary {
     pub last_file: Arc<AtomicU64>,
     /// One for each sync that the server can have open.
     flush_places: Semaphore,
+    /// One for each automatic flush among these.
+    automatic_places: Semaphore,
     outgoing: mpsc::Sender<Frame<Request>>,
     requests: Arc<Requests>,
 }
@@ -80,6 +94,7 @@ impl Primary {
             root: server.root,
             last_file: Arc::default(),
             flush_places: Semaphore::new(MAX_OPEN_SYNCS),
+            automatic_places: Semaphore::new(MAX_AUTOMATIC_FLUSHES),
             outgoing: link.outgoing,
             requests,
         }
@@ -89,6 +104,17 @@ impl Primary {
         self.requests.is_open()
     }
 
+    /// Returns the syncs for which the server can still change files.
+    pub fn unfinished_changes(&self) -> BTreeSet<SyncName> {
+        self.requests.unfinished_changes()
+    }
+
+    /// Waits until the server has answered to every change of a sync. Returns `false` when the connection
+    /// ended before that.
+    pub async fn finish_changes(&self, sync: &SyncName) -> bool {
+        self.requests.finish_changes(sync).await
+    }
+
     /// Waits until the connection has ended, and returns the error for that.
     pub async fn ended(&self) -> CliError {
         self.requests.ended().await
@@ -96,11 +122,23 @@ impl Primary {
 
     /// Waits until fewer flushes use the connection than the server can have syncs open. Without this, the
     /// requests of the others would wait there and use up what can be unanswered.
-    pub async fn place_for_flush(&self) -> Result<SemaphorePermit<'_>, CliError> {
+    pub async fn place_for_flush(&self, is_automatic: bool) -> Result<FlushPlace<'_>, CliError> {
+        const ENDLESS: &str = "nothing closes the semaphore";
+        let place = async {
+            let automatic = if is_automatic {
+                Some(self.automatic_places.acquire().await.expect(ENDLESS))
+            } else {
+                None
+            };
+            FlushPlace {
+                _place: self.flush_places.acquire().await.expect(ENDLESS),
+                _automatic: automatic,
+            }
+        };
         tokio::select! {
             biased;
             error = self.ended() => Err(error),
-            place = self.flush_places.acquire() => Ok(place.expect("nothing closes the semaphore")),
+            place = place => Ok(place),
         }
     }
 
@@ -276,7 +314,7 @@ pub fn unexpected(reply: &Reply) -> CliError {
                 "the server could not do what this command needs. {}",
                 failure.quoted()
             ),
-            "Correct the cause on the server, and run the command again.".to_owned(),
+            "Correct the cause on the server, and try again.".to_owned(),
         ),
         _ => {
             let message = "the server sent a reply that does not fit the request";

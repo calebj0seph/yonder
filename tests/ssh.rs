@@ -429,6 +429,8 @@ mod daemon {
 mod copy;
 #[path = "ssh/sync.rs"]
 mod syncs;
+#[path = "ssh/watch.rs"]
+mod watch;
 
 /// Tests of clients that use the library itself, because no command keeps a connection open.
 mod connection {

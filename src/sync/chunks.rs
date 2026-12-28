@@ -2,8 +2,9 @@
 //!
 //! The content decides where a chunk ends, so an insertion changes only the chunks near it. Both sides
 //! split in the same way, and then compare the hashes of the chunks to find out what a file shares with
-//! an older version. Raise [`PROTOCOL_VERSION`](crate::protocol::hello::PROTOCOL_VERSION) with every
-//! change here, because the two sides would otherwise find nothing in common.
+//! an older version. From the first release on, raise
+//! [`PROTOCOL_VERSION`](crate::protocol::hello::PROTOCOL_VERSION) with every change here, because the two
+//! sides would otherwise find nothing in common.
 
 use std::io::{self, Read};
 

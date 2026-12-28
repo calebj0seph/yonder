@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom},
     vec,
 };
 
@@ -112,8 +112,12 @@ impl Assembly {
         let (mut file, staged) = staging.create(size)?;
         for content in old.into_iter().flat_map(chunks::split) {
             let Ok(content) = content else { break };
-            if let Some(places) = places.remove(&Chunk::of(&content)) {
-                write(&mut file, &content, &places, steps)?;
+            if let Some(places) = places.remove(&Chunk::of(&content))
+                && let Err(error) = write(&mut file, &content, &places, staging, steps)
+            {
+                drop(file);
+                staging.discard(&staged);
+                return Err(error);
             }
             if places.is_empty() {
                 break;
@@ -136,7 +140,7 @@ impl Assembly {
     }
 
     /// Adds the next of the missing chunks.
-    pub fn add(&mut self, mut content: &[u8], steps: &Steps) -> io::Result<()> {
+    pub fn add(&mut self, mut content: &[u8], staging: &Staging, steps: &Steps) -> io::Result<()> {
         while !content.is_empty() {
             let Some((chunk, places)) = self.missing.next() else {
                 return Err(io::Error::other("the client sent more than was missing"));
@@ -144,7 +148,7 @@ impl Assembly {
             let Some(content) = content.split_off(..chunk.length as usize) else {
                 return Err(io::Error::other("the client sent only a part of a chunk"));
             };
-            write(&mut self.file, content, &places, steps)?;
+            write(&mut self.file, content, &places, staging, steps)?;
         }
         Ok(())
     }
@@ -172,11 +176,17 @@ impl Assembly {
 }
 
 /// Writes a chunk to all of its places. Each one counts as a step, because there can be a million.
-fn write(file: &mut File, content: &[u8], places: &Places, steps: &Steps) -> io::Result<()> {
+fn write(
+    file: &mut File,
+    content: &[u8],
+    places: &Places,
+    staging: &Staging,
+    steps: &Steps,
+) -> io::Result<()> {
     for offset in &places.offsets {
         steps.add();
         file.seek(SeekFrom::Start(*offset))?;
-        file.write_all(content)?;
+        staging.write(file, content)?;
     }
     Ok(())
 }

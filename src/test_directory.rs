@@ -8,9 +8,14 @@ use std::{
     cell::RefCell,
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
+
+use cap_std::fs::Dir;
+
+use crate::daemon::local::LocalDirectory;
 
 pub struct TestDirectory(PathBuf);
 
@@ -78,15 +83,25 @@ impl Drop for Created {
     }
 }
 
-/// Creates a link to a directory, which is a junction on Windows because that needs no rights.
+/// Makes a link that every user can make, which is a junction on Windows.
+#[cfg(windows)]
 pub fn link_directory(target: &Path, link: &Path) {
-    #[cfg(unix)]
+    let output = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        // It takes a `/` for the start of an option.
+        .args([link, target].map(|path| path.to_str().unwrap().replace('/', r"\")))
+        .output();
+    assert!(output.unwrap().status.success());
+}
+
+#[cfg(unix)]
+pub fn link_directory(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
-    #[cfg(windows)]
-    {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/d", "/c", "mklink", "/J"]);
-        let output = command.arg(link).arg(target).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-    }
+}
+
+/// Opens a synced directory as [`LocalDirectory`](crate::daemon::local::LocalDirectory) does.
+pub fn open(directory: &Path) -> Arc<Dir> {
+    let found = LocalDirectory::find(directory).unwrap();
+    let open = found.open().unwrap().unwrap();
+    Arc::clone(open.handle())
 }

@@ -38,11 +38,6 @@ impl<'a> Unfinished<'a> {
         self.number = number;
         Ok(pending)
     }
-
-    /// Says that something else has told the server.
-    pub fn forget(&mut self) {
-        self.number = None;
-    }
 }
 
 impl Drop for Unfinished<'_> {

@@ -1,7 +1,7 @@
 //! The requests on a connection that wait for an answer.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -63,8 +63,9 @@ pub struct Requests {
 
 enum State {
     Open(Open),
-    /// The connection has ended, for this reason.
-    Ended(String),
+    /// The connection has ended, for this reason. The server had not answered to every change of these
+    /// syncs.
+    Ended(String, BTreeSet<SyncName>),
 }
 
 struct Open {
@@ -78,6 +79,8 @@ struct Open {
 
 struct Waiting {
     sync: Option<SyncName>,
+    /// Whether the request can change files that others see.
+    is_change: bool,
     weight: usize,
     /// `None` when the answer was too large, so that the rest of it is dropped.
     asker: Option<oneshot::Sender<Answered>>,
@@ -119,6 +122,7 @@ impl Requests {
         message: Request,
     ) -> Result<Pending, CliError> {
         let sync = message.key().map(|key| key.name.clone());
+        let is_change = matches!(message, Request::Apply { .. } | Request::EndFile { .. });
         let weight = message.weight();
         let limits = message.limits();
         let is_unlimited = matches!(message, Request::GiveUpFile { .. });
@@ -146,7 +150,7 @@ impl Requests {
                 // The reason comes with the end of the connection.
                 Ok(Some(Err(_))) => return Err(self.ended().await),
                 Ok(None) => continue,
-                Err(_) if deadline()? <= Instant::now() => return Err(not_responding()),
+                Err(_) if deadline()? <= Instant::now() => return Err(stuck()),
                 Err(_) => continue,
             };
 
@@ -161,6 +165,7 @@ impl Requests {
             let (asker, answered) = oneshot::channel();
             let waiting = Waiting {
                 sync,
+                is_change,
                 weight,
                 asker: Some(asker),
                 answer: Answer::default(),
@@ -219,8 +224,34 @@ impl Requests {
     /// Fails every request that waits, and every later one.
     pub fn end(&self, reason: String) {
         // This drops the askers, which tells those that wait.
-        *self.lock() = State::Ended(reason);
+        let mut state = self.lock();
+        let unfinished = state.unfinished_changes();
+        *state = State::Ended(reason, unfinished);
+        drop(state);
         self.changed.notify_waiters();
+    }
+
+    /// Returns the syncs for which the server can still change files, because it has not answered yet.
+    pub fn unfinished_changes(&self) -> BTreeSet<SyncName> {
+        self.lock().unfinished_changes()
+    }
+
+    /// Waits until the server has answered to every change of a sync. Returns `false` when the connection
+    /// ended before that.
+    pub async fn finish_changes(&self, sync: &SyncName) -> bool {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let state = self.lock();
+                let is_finished = !state.unfinished_changes().contains(sync);
+                if is_finished || matches!(*state, State::Ended(..)) {
+                    return is_finished;
+                }
+            }
+            changed.await;
+        }
     }
 
     /// Waits for the end of the connection, and returns the error for it.
@@ -238,17 +269,27 @@ impl Requests {
 }
 
 impl State {
+    fn unfinished_changes(&self) -> BTreeSet<SyncName> {
+        match self {
+            Self::Open(open) => {
+                let changes = open.waiting.values().filter(|waiting| waiting.is_change);
+                changes.filter_map(|change| change.sync.clone()).collect()
+            }
+            Self::Ended(_, unfinished) => unfinished.clone(),
+        }
+    }
+
     fn open(&self) -> Result<&Open, CliError> {
         match self {
             Self::Open(open) => Ok(open),
-            Self::Ended(reason) => Err(lost(reason)),
+            Self::Ended(reason, _) => Err(lost(reason)),
         }
     }
 
     fn open_mut(&mut self) -> Result<&mut Open, CliError> {
         match self {
             Self::Open(open) => Ok(open),
-            Self::Ended(reason) => Err(lost(reason)),
+            Self::Ended(reason, _) => Err(lost(reason)),
         }
     }
 }
@@ -365,7 +406,7 @@ impl Pending {
             {
                 deadline = waiting.last_progress + RESPONSE_LIMIT;
                 if deadline <= Instant::now() {
-                    return Err(not_responding());
+                    return Err(stuck());
                 }
             }
         }
@@ -392,7 +433,7 @@ impl Pending {
                 ROOT_REPLACED,
                 4,
                 message,
-                "Run the command again. It uses the data root that is there now, or creates it."
+                "Try again. Yonder then uses the data root that is there now, or creates it."
                     .to_owned(),
             ));
         }
@@ -401,7 +442,7 @@ impl Pending {
 
     fn lost(&self) -> CliError {
         match &*self.requests.lock() {
-            State::Ended(reason) => lost(reason),
+            State::Ended(reason, _) => lost(reason),
             State::Open(_) => unreachable!("only the end drops a request before its last reply"),
         }
     }
@@ -412,21 +453,24 @@ fn lost(reason: &str) -> CliError {
         CONNECTION_LOST,
         4,
         format!("the connection ended before the server answered: {reason}"),
-        "Run the command again, which connects again. A command that was interrupted continues \
-         where it stopped."
+        "Try again, which connects again. What was interrupted continues where it stopped."
             .to_owned(),
     )
 }
 
-fn not_responding() -> CliError {
+fn stuck() -> CliError {
+    not_responding(format!(
+        "the connection works, but the server has not got further with a request for {} seconds",
+        RESPONSE_LIMIT.as_secs()
+    ))
+}
+
+pub fn not_responding(message: String) -> CliError {
     CliError::new(
         "server-not-responding",
         4,
-        format!(
-            "the connection works, but the server has not got further with a request for {} seconds",
-            RESPONSE_LIMIT.as_secs()
-        ),
-        "Check on the server whether its disk still answers. When it does, run the command again. If \
+        message,
+        "Check on the server whether its disk still answers. When it does, try again. If \
          that does not help, `yonder daemon restart` connects again, and also ends what other \
          commands have in progress."
             .to_owned(),

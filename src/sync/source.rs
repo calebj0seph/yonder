@@ -6,13 +6,14 @@
 
 use std::{
     collections::VecDeque,
+    ffi::OsString,
     fs::{File, Metadata},
     io::{self, ErrorKind},
-    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use cap_std::{ambient_authority, fs::Dir};
+use cap_std::fs::Dir;
 #[cfg(unix)]
 use rustix::fs::{Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,20 @@ impl Stat {
             modified: nanoseconds(metadata.modified()?),
         })
     }
+
+    /// Whether the content that was read from a file, up to the size that it had at first, was there at one
+    /// moment. `self` is how the file looked at first, and `now` how it looks after that.
+    ///
+    /// A program can add to the file all the time, for example to a log. When the file has only grown, the
+    /// same part must be the same again, for which `is_same_again` reads it a second time. Otherwise the
+    /// program could also have changed it while we read.
+    pub fn is_steady(
+        self,
+        now: Self,
+        is_same_again: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        Ok(now == self || now.size > self.size && is_same_again()?)
+    }
 }
 
 /// What is at the path of a file that we want to read.
@@ -56,26 +71,26 @@ const MAX_OPEN: usize = 4;
 ///
 /// The last directories on the way to the last file stay open for the next one, because opening them for
 /// each file takes several times as long as reading small files. On Windows, nobody can rename a directory
-/// while one inside it is open, so [`close`](Self::close) them before anything that takes long.
+/// while one inside it is open, so [`close`](Self::close) them before anything that takes long. The root
+/// itself stays open, because its path can lead to another directory later.
 pub struct Opener {
-    root: PathBuf,
-    /// The names of the directories that lead to the last file, from the root down. The name of the root
-    /// is empty.
+    root: Arc<Dir>,
+    /// The names of the directories that lead to the last file, from the root down.
     names: Vec<String>,
     /// The last directories in `names`.
     open: VecDeque<Dir>,
 }
 
 impl Opener {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Arc<Dir>) -> Self {
         Self {
-            root: root.to_owned(),
+            root: Arc::clone(root),
             names: Vec::new(),
             open: VecDeque::new(),
         }
     }
 
-    /// Closes the directories.
+    /// Closes the directories below the root.
     pub fn close(&mut self) {
         self.names.clear();
         self.open.clear();
@@ -133,6 +148,12 @@ impl Opener {
         }
     }
 
+    /// Returns the names in the directory that holds a path.
+    pub fn names_beside(&mut self, path: &WirePath) -> io::Result<Vec<OsString>> {
+        let entries = self.open_parent(path)?.entries()?;
+        entries.map(|entry| Ok(entry?.file_name())).collect()
+    }
+
     /// Reads the target of a symlink. Gives [`InvalidInput`](ErrorKind::InvalidInput) when something else
     /// is there, or a link in the place of a directory above it.
     pub fn read_link(&mut self, path: &WirePath) -> io::Result<(Vec<u8>, Stat)> {
@@ -177,11 +198,10 @@ impl Opener {
         }
     }
 
-    /// Opens the directory that holds a path. Only the root itself may be reached through links.
+    /// Opens the directory that holds a path.
     fn open_parent(&mut self, path: &WirePath) -> io::Result<&Dir> {
         let mut names: Vec<_> = path.as_str().split('/').collect();
         names.pop();
-        names.insert(0, "");
         let shared = self.names.iter().zip(&names);
         let shared = shared.take_while(|(open, name)| open == *name).count();
         let left = self.names.len() - shared;
@@ -192,17 +212,47 @@ impl Opener {
             self.names.clear();
         }
         for name in &names[self.names.len()..] {
-            let directory = match self.open.back() {
-                None => Dir::open_ambient_dir(&self.root, ambient_authority())?,
-                Some(parent) => open_directory(parent, name)?,
-            };
+            let directory = open_directory(self.open.back().unwrap_or(&self.root), name)?;
             if self.open.len() == MAX_OPEN {
                 self.open.pop_front();
             }
             self.names.push((*name).to_owned());
             self.open.push_back(directory);
         }
-        Ok(self.open.back().expect("the last directory is open"))
+        Ok(self.open.back().unwrap_or(&self.root))
+    }
+}
+
+/// Whether a path in the synced directory still leads to an open file, also in its capitalisation. Otherwise
+/// the file can be where `.yonderignore` leaves it out.
+#[cfg(windows)]
+pub fn leads_to(root: &Arc<Dir>, path: &WirePath, file: &File) -> io::Result<bool> {
+    // Windows writes the paths of both handles in the same way, whatever paths led to them.
+    let mut expected = winx::file::get_file_path(&root.try_clone()?.into_std_file())?;
+    expected.extend(path.as_str().split('/'));
+    // `==` would also be true for different forms of a path.
+    Ok(winx::file::get_file_path(file)?.as_os_str() == expected.as_os_str())
+}
+
+/// Whether a path in the synced directory still leads to an open file. Otherwise the file can be where
+/// `.yonderignore` leaves it out.
+#[cfg(unix)]
+pub fn leads_to(root: &Arc<Dir>, path: &WirePath, file: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    use cap_std::fs::MetadataExt as _;
+
+    // A directory that is open already can have moved with the file.
+    let mut opener = Opener::new(root);
+    let found = opener
+        .open_parent(path)
+        .and_then(|parent| parent.symlink_metadata(path.name()));
+    match found {
+        Err(error) if is_gone(&error) => Ok(false),
+        found => {
+            let (found, file) = (found?, file.metadata()?);
+            Ok((found.dev(), found.ino()) == (file.dev(), file.ino()))
+        }
     }
 }
 

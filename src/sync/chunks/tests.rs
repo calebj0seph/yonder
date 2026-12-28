@@ -36,8 +36,8 @@ fn an_insertion_changes_only_the_chunks_near_it() {
 }
 
 /// A new version of the crate can move the ends of the chunks. A client and a server with different
-/// versions would then send every file as a whole without an error. When this test fails, raise the
-/// protocol version.
+/// versions would then send every file as a whole without an error. When this test fails after
+/// the first release, raise the protocol version.
 #[test]
 fn the_ends_of_the_chunks_never_move_within_a_protocol_version() {
     let lengths = split_all(&noise(1, 500_000)).into_iter();

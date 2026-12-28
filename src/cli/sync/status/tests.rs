@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     daemon::registry::Direction,
-    ipc::sync::{LocalFiles, ServerReport, State},
+    ipc::sync::{LocalFiles, ServerReport, State, Watching},
     sync::{
         id::Id,
         scan::{LeftOut, Reason},
@@ -19,6 +19,7 @@ fn report(differences: Option<DifferentPaths>) -> SyncReport {
         id: Id::random(),
         directory: Some("/work/my-project".to_owned()),
         direction: Some(Direction::ClientToServer),
+        watching: Some(Watching::Off),
         local_files: Some(LocalFiles {
             count: 12,
             size: 1_250_000,
@@ -30,6 +31,7 @@ fn report(differences: Option<DifferentPaths>) -> SyncReport {
             state: State::Connected,
             path: Some("/srv/yonder/my-project".to_owned()),
             differences,
+            automatic_flushes: None,
         }],
     }
 }
@@ -49,6 +51,7 @@ fn names_some_files_of_each_kind() {
     let expected = format!(
         "my-project
   directory    /work/my-project
+  watched      no
   files        12 (1.2 MB)
   ignore file  .yonderignore
 

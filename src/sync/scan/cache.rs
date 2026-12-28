@@ -86,13 +86,17 @@ impl Cache {
     }
 }
 
+/// Forgets files whose content is not what the cache at `path` says, so that the next scan reads them. Nobody
+/// else may use the cache meanwhile.
+pub fn forget_in_cache(path: &Path, files: &[WirePath]) {
+    let forgotten = open_database(path).and_then(|database| write(&database, files.iter(), &[]));
+    if let Err(error) = forgotten {
+        warn!("could not write the cache `{}`: {error}", path.display());
+    }
+}
+
 fn load(path: &Path) -> Result<(Database, HashMap<WirePath, Known>), redb::Error> {
-    let directory = path.parent().expect("the cache is in a directory");
-    fs::create_dir_all(directory)?;
-    // Without the check, a damaged file can cause a panic.
-    let database = Database::builder()
-        .set_check_integrity_on_open(true)
-        .create(path)?;
+    let database = open_database(path)?;
     let files = match database.begin_read()?.open_table(FILES) {
         Err(redb::TableError::TableDoesNotExist(_)) => HashMap::new(),
         table => {
@@ -110,6 +114,16 @@ fn load(path: &Path) -> Result<(Database, HashMap<WirePath, Known>), redb::Error
         }
     };
     Ok((database, files))
+}
+
+fn open_database(path: &Path) -> Result<Database, redb::Error> {
+    let directory = path.parent().expect("the cache is in a directory");
+    fs::create_dir_all(directory)?;
+    // Without the check, a damaged file can cause a panic.
+    let database = Database::builder()
+        .set_check_integrity_on_open(true)
+        .create(path)?;
+    Ok(database)
 }
 
 fn write<'a>(

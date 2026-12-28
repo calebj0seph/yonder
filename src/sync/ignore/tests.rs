@@ -1,5 +1,7 @@
+use std::fs;
+
 use super::*;
-use crate::test_directory::TestDirectory;
+use crate::test_directory::{TestDirectory, open};
 
 /// Returns a synced directory whose `.yonderignore` has this content.
 fn root(content: impl AsRef<[u8]>) -> TestDirectory {
@@ -175,7 +177,11 @@ mod file {
 
     #[test]
     fn can_have_one_mebibyte() {
-        let read = |size| read(root("#".repeat(size)).path());
+        let read = |size| {
+            read(&open(root("#".repeat(size)).path()), || {
+                Ok::<_, IgnoreFileError>(())
+            })
+        };
         assert!(read(1024 * 1024).is_ok());
         let error = read(1024 * 1024 + 1).unwrap_err();
         assert!(matches!(error, IgnoreFileError::TooLarge), "{error}");
@@ -188,7 +194,7 @@ mod file {
         let root = TestDirectory::new();
         fs::write(root.path().join("patterns"), "target\n").unwrap();
         std::os::unix::fs::symlink("patterns", root.path().join(IGNORE_FILE)).unwrap();
-        let error = read(root.path()).unwrap_err();
+        let error = read(&open(root.path()), || Ok::<_, IgnoreFileError>(())).unwrap_err();
         assert!(matches!(error, IgnoreFileError::Link), "{error}");
     }
 
@@ -200,14 +206,18 @@ mod file {
         let path = root.path().join(IGNORE_FILE);
         let made = std::process::Command::new("mkfifo").arg(path).status();
         assert!(made.unwrap().success());
-        let error = read(root.path()).unwrap_err();
+        let error = read(&open(root.path()), || Ok::<_, IgnoreFileError>(())).unwrap_err();
         assert!(matches!(error, IgnoreFileError::NotAFile), "{error}");
     }
 
     #[test]
     fn can_be_missing() {
         let root = TestDirectory::new();
-        assert!(read(root.path()).unwrap().is_none());
+        assert!(
+            read(&open(root.path()), || Ok::<_, IgnoreFileError>(()))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

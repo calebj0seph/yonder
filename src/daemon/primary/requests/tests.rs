@@ -427,3 +427,37 @@ mod time_limit {
         assert!(answered.is_ok());
     }
 }
+
+/// The server only prepares a large file until its end arrives.
+#[tokio::test]
+async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
+    let line = Line::new();
+    let sync = key("my-project");
+    let entry = Entry::file(crate::sync::index::ContentId::of(b""));
+    let start = Request::StartFile {
+        key: sync.clone(),
+        number: 1,
+        path: "file".to_owned().try_into().unwrap(),
+        size: 1,
+        transfer: crate::protocol::message::Transfer::Whole,
+    };
+    let recipe = Request::AddToRecipe {
+        key: sync.clone(),
+        chunks: Vec::new(),
+    };
+    let give_up = Request::GiveUpFile {
+        key: sync.clone(),
+        number: 1,
+    };
+    for request in [start, recipe, part("my-project"), give_up] {
+        line.send(request).await.unwrap();
+    }
+    assert!(line.requests.finish_changes(&sync.name).await);
+    let end = Request::EndFile {
+        key: sync.clone(),
+        entry,
+    };
+    line.send(end).await.unwrap();
+    line.requests.end("reason".to_owned());
+    assert_eq!(line.requests.unfinished_changes(), [sync.name].into());
+}

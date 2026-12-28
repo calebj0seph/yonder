@@ -371,11 +371,11 @@ impl Worker {
             }
             Request::AddToRecipe { chunks, .. } => {
                 let add = |sync: &mut OpenSync, directory: &_, _: &mut _| {
-                    let missing = sync.add_to_recipe(directory, &chunks)?;
+                    let (missing, applied) = sync.add_to_recipe(directory, &chunks)?;
                     if missing != ChunkSet::default() {
                         send(Reply::Missing(missing));
                     }
-                    Ok(Applied::default())
+                    Ok(applied)
                 };
                 ("receive a file of", self.change(&key, add))
             }
@@ -418,6 +418,8 @@ impl Worker {
     }
 
     fn create(&mut self, key: &SyncKey) -> Result<Reply, IndexError> {
+        // It can replace the index of a directory that someone has deleted.
+        self.close();
         let created = self.root.records.create(&self.root.client, key)?;
         Ok(match created {
             Ok(()) => Reply::SyncCreated,

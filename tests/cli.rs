@@ -111,6 +111,15 @@ mod errors {
         expect("", &add, "usage", 2);
     }
 
+    /// Nobody may accept by accident that a sync copies what its `.yonderignore` left out.
+    #[test]
+    fn reports_a_missing_ignore_file_accepted_for_other_than_one_sync() {
+        for names in [&[][..], &["--all"], &["one", "two"]] {
+            let flush = [&["flush", "--without-ignore-file"], names].concat();
+            expect("", &flush, "usage", 2);
+        }
+    }
+
     #[test]
     fn reports_a_configuration_file_that_is_not_valid() {
         expect("servers = 1", &["server", "list"], "config-invalid", 2);

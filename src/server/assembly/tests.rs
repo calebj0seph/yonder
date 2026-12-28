@@ -13,6 +13,7 @@ use crate::{
     server::{
         apply::tests::{Place, Wanted, path},
         index::IndexError,
+        staging::ROOM,
     },
     sync::{
         chunks::{MAX_LENGTH, tests::noise},
@@ -48,7 +49,8 @@ fn start(place: &mut Place, size: u64, recipe: &[Chunk]) -> Result<ChunkSet, Ind
     place
         .sync
         .start_file(&directory, path("file"), size, transfer, &place.recipe_room)?;
-    place.sync.add_to_recipe(&directory, recipe)
+    let (missing, _) = place.sync.add_to_recipe(&directory, recipe)?;
+    Ok(missing)
 }
 
 fn add(place: &mut Place, content: &[u8]) -> Result<(), IndexError> {
@@ -227,6 +229,20 @@ fn someone_elses_file_is_no_old_version() {
     assert!(place.sync.index.get(&path("file")).unwrap().is_some());
 }
 
+/// The space was there when the file started, and another upload has taken it.
+#[test]
+fn a_disk_that_fills_up_meanwhile_ends_the_file() {
+    let content = noise(1, 3 * MAX_LENGTH);
+    let (recipe, contents) = split(&content);
+    let mut place = with_old(b"");
+    start(&mut place, content.len() as u64, &recipe).unwrap();
+    add(&mut place, &contents[0]).unwrap();
+    assert_eq!(staged_count(&place), 1);
+    fs::write(place.path("../.yonder").join(ROOM), "0").unwrap();
+    add(&mut place, &contents[1]).unwrap();
+    assert_eq!(staged_count(&place), 0);
+}
+
 /// The client gives up a request that seems stuck, and a file can have one chunk a million times.
 #[test]
 fn each_place_of_a_chunk_counts_as_a_step() {
@@ -237,7 +253,7 @@ fn each_place_of_a_chunk_counts_as_a_step() {
     let old = Some(io::empty());
     let started = Assembly::start(recipe, old, &mut place.sync.staging, &steps);
     let (mut assembly, _) = started.unwrap();
-    assembly.add(b"chunk", &steps).unwrap();
+    assembly.add(b"chunk", &place.sync.staging, &steps).unwrap();
     assert_eq!(steps.count(), 100);
 }
 

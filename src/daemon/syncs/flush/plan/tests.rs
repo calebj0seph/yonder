@@ -50,8 +50,10 @@ fn scan(index: Index) -> Scan {
     Scan {
         index: Arc::new(index),
         size: 0,
+        large: Arc::default(),
         left_out: Vec::new(),
         patterns: None,
+        ignore_file: None,
     }
 }
 
@@ -129,7 +131,7 @@ fn removes_nothing_that_is_there_after_all() {
 #[test]
 fn removes_a_file_whose_place_an_ignored_directory_took() {
     let mut client = scan(Index::new());
-    client.patterns = Some(Patterns::parse(b"a/\n").unwrap());
+    client.patterns = Some(Arc::new(Patterns::parse(b"a/\n").unwrap()));
     let now = Now {
         existing: vec!["a"],
         ..Now::default()

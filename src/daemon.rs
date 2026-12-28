@@ -25,7 +25,7 @@ pub mod directory;
 #[cfg(test)]
 mod fake;
 mod launch;
-mod local;
+pub mod local;
 mod log;
 mod primary;
 pub(crate) mod registry;
@@ -33,6 +33,7 @@ mod servers;
 mod syncs;
 #[cfg(test)]
 mod tests;
+mod watcher;
 
 /// The reason that a command could not use the daemon, or that the daemon could not run.
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +89,8 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
         config::default_path()?,
         directory.caches(),
         servers::dial_with_ssh(),
+        watcher::watch_with_notify(),
+        syncs::watch::CHECK_INTERVAL,
     ));
 
     let endpoint = Endpoint::new(directory.path()).map_err(DaemonError::Start)?;
@@ -97,6 +100,9 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
         .map_err(|source| directory.error(source))?;
     info!("started {} as process {}", crate::BUILD, std::process::id());
 
+    // This can take a while, and the first command must not wait for it.
+    let watching = Arc::clone(&syncs);
+    tokio::spawn(async move { watching.watch_all().await });
     let last_connection = serve(listener, endpoint, syncs).await;
     // A file that stays behind only costs the next command an attempt to connect.
     let _ = fs::remove_file(directory.endpoint());
@@ -153,19 +159,19 @@ async fn answer(
                 };
                 connection.send(&status).await?;
             }
-            Request::Sync(request) if request.only_reads() => {
+            Request::Sync(request) if request.ends_with_command() => {
                 let answer = tokio::select! {
                     answer = syncs.answer(request) => answer,
                     // The command sends nothing before the answer, so it has gone.
                     _ = connection.receive::<Request>() => break,
                 };
+                flushed = answer.flushed;
                 connection.send_line(answer.text).await?;
             }
             // Nothing cancels this when the command goes away, so a sync is never left half created
             // or half deleted because of that.
             Request::Sync(request) => {
                 let answer = syncs.answer(request).await;
-                flushed = answer.flushed;
                 connection.send_line(answer.text).await?;
             }
             Request::Received => {

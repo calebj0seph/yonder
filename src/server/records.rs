@@ -150,7 +150,12 @@ impl Records {
                 RecordState::Created => {
                     self.claim(client)?;
                     return match &existing {
-                        None => self.root.create_dir(name).map(Ok),
+                        None => {
+                            // The client would otherwise take the files for copied. This comes first, so
+                            // that an interruption leaves a directory that is still missing.
+                            index::create(&self.private, &key.id)?;
+                            self.root.create_dir(name).map(Ok)
+                        }
                         Some(existing) if existing.is_dir() => Ok(Ok(())),
                         Some(_) => Ok(Err(CreationRefusal::DirectoryExists)),
                     };

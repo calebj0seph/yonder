@@ -1,9 +1,11 @@
 //! Deleting a sync.
 
+use std::sync::Arc;
+
 use super::{Syncs, create::failure, remote_path};
 use crate::{
     config::{Config, Server, ServerName},
-    daemon::registry::SyncState,
+    daemon::{primary::Primary, registry::SyncState, servers::Caller},
     error::CliError,
     ipc::sync::{Deletion, RemoteDirectory},
     protocol::message::SyncKey,
@@ -14,19 +16,20 @@ impl Syncs {
     /// Deletes a sync on its servers, and then from the registry. An interrupted deletion leaves the
     /// sync in the registry, so that the command can be repeated.
     pub(super) async fn delete(
-        &self,
+        self: &Arc<Self>,
         name: SyncName,
         skips_unreachable: bool,
         is_confirmed: bool,
     ) -> Result<Deletion, CliError> {
-        let _turn = self.turn(&name).await;
-        let sync = self.sync(&name).await?;
+        let key = self.find(&name).await?;
+        let _turn = self.turn(&key.id).await;
+        let sync = self.sync(&key).await?;
         let config = self.config()?;
         if !is_confirmed {
             return Err(unconfirmed(&config, &name, &sync.servers));
         }
 
-        let reached = self.check(&config, &sync.servers).await;
+        let reached = self.check(&sync.servers).await;
         let (reachable, unreachable): (Vec<_>, Vec<_>) =
             reached.into_iter().partition(|(_, answer)| answer.is_ok());
         let skipped = unreachable
@@ -45,14 +48,11 @@ impl Syncs {
             return Err(error);
         }
 
-        self.set_state(&name, SyncState::Deleting).await?;
-        let key = SyncKey {
-            name: name.clone(),
-            id: sync.id,
-        };
+        self.set_state(&key, SyncState::Deleting).await?;
+        self.update_watch(&key).await;
         let reachable = reachable.iter().map(|(server, _)| server);
-        let deleted = self.delete_on(&config, reachable, &key).await?;
-        self.forget(&name).await?;
+        let deleted = self.delete_on(reachable, &key).await?;
+        self.forget(&key).await?;
         Ok(Deletion { deleted, skipped })
     }
 
@@ -62,47 +62,45 @@ impl Syncs {
         server: ServerName,
         is_confirmed: bool,
     ) -> Result<Deletion, CliError> {
-        let _turn = self.turn(&name).await;
+        // This needs no turn, because no sync can get the ID of an orphan.
         let config = self.config()?;
         config.server(&server)?;
-        let syncs = self
-            .ask_one(&config, &server, &async |primary| {
-                primary.list_syncs().await
-            })
-            .await?;
-        let registry = self.registry.lock().await;
-        let is_ours = |key: &SyncKey| registry.syncs().values().any(|sync| sync.id == key.id);
-        let mut orphans = syncs.into_iter().map(|sync| sync.key);
-        let orphan = orphans.find(|key| key.name == name && !is_ours(key));
-        drop(registry);
-        let Some(key) = orphan else {
-            return Err(CliError::new(
-                "sync-not-found",
-                3,
-                format!("there is no orphan called `{name}` on {server}"),
-                "Run `yonder sync list` to see the orphans.".to_owned(),
-            ));
+        // Everything goes over one connection, because the name of the server can lead to another machine later.
+        let delete = async |primary: Arc<Primary>| {
+            let syncs = primary.list_syncs().await?;
+            let registry = self.registry.lock().await;
+            let is_ours = |key: &SyncKey| registry.syncs().values().any(|sync| sync.id == key.id);
+            let mut keys = syncs.into_iter().map(|sync| sync.key);
+            let orphan = keys.find(|key| key.name == name && !is_ours(key));
+            drop(registry);
+            let Some(key) = orphan else {
+                return Err(CliError::new(
+                    "sync-not-found",
+                    3,
+                    format!("there is no orphan called `{name}` on {server}"),
+                    "Run `yonder sync list` to see the orphans.".to_owned(),
+                ));
+            };
+            if !is_confirmed {
+                return Err(unconfirmed(&config, &name, [&server]));
+            }
+            delete_through(&primary, &key).await.map_err(incomplete)
         };
-        if !is_confirmed {
-            return Err(unconfirmed(&config, &name, [&server]));
-        }
-        let deleted = self.delete_on(&config, [&server], &key).await?;
+        let path = self.ask_one(&server, Caller::Command, &delete).await?;
         Ok(Deletion {
-            deleted,
+            deleted: Vec::from_iter(path.map(|path| RemoteDirectory { server, path })),
             skipped: Vec::new(),
         })
     }
 
     async fn delete_on(
         &self,
-        config: &Config,
         servers: impl IntoIterator<Item = &ServerName>,
         key: &SyncKey,
     ) -> Result<Vec<RemoteDirectory>, CliError> {
         let answers = self
-            .ask(config, servers, async |primary| {
-                let had_directory = primary.delete_sync(key.clone()).await?;
-                Ok(had_directory.then(|| remote_path(&primary.root, &key.name)))
+            .ask(servers, Caller::Command, async |primary| {
+                delete_through(&primary, key).await
             })
             .await;
         let deleted = answers
@@ -114,17 +112,22 @@ impl Syncs {
                 })
             })
             .collect();
-        match failure(answers) {
-            None => Ok(deleted),
-            Some(mut error) => {
-                error.message = format!(
-                    "{}\nThe deletion is not complete until the same command succeeds",
-                    error.message
-                );
-                Err(error)
-            }
-        }
+        failure(answers).map_or(Ok(deleted), |error| Err(incomplete(error)))
     }
+}
+
+/// Asks a server for a deletion. Returns the directory that this deleted, if the server had it.
+async fn delete_through(primary: &Primary, key: &SyncKey) -> Result<Option<String>, CliError> {
+    let had_directory = primary.delete_sync(key.clone()).await?;
+    Ok(had_directory.then(|| remote_path(&primary.root, &key.name)))
+}
+
+fn incomplete(mut error: CliError) -> CliError {
+    error.message = format!(
+        "{}\nThe deletion is not complete until the same command succeeds",
+        error.message
+    );
+    error
 }
 
 /// Says what a deletion would remove.

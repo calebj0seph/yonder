@@ -39,6 +39,9 @@ pub mod tests;
 
 const FILE_IN_THE_WAY: &str = "something that Yonder did not put there is in the way. Move it away \
                                on the server, or delete it there if nobody needs it";
+const CHANGED_IN_THE_WAY: &str = "a file that a pattern in `.yonderignore` left out for a while has come \
+                                  back, and something has changed it on the server meanwhile. Move it away \
+                                  there, or delete it if nobody needs it";
 const DIRECTORY_IN_THE_WAY: &str = "a directory that Yonder did not make, or that holds something \
                                     else, is in the way. Move it away on the server, or delete it \
                                     there if nobody needs what is in it";
@@ -220,6 +223,8 @@ fn remove(
         Removal::Forget(_) => Ok(false),
     };
     if deleted.is_ok() {
+        let is_kept = matches!(removal, Removal::Forget(_)) && record.entry != Entry::Directory;
+        entries.set_forgotten(path, is_kept.then_some(&record))?;
         entries.set(path, None)?;
     }
     Ok(deleted)
@@ -309,7 +314,7 @@ fn flush_deletions(directory: &SyncDirectory, deleted: &[WirePath]) -> io::Resul
 /// Returns what the last step has to do, and the record to go back to if it fails.
 fn plan(
     position: &mut Position<'_>,
-    entries: &Entries<'_>,
+    entries: &mut Entries<'_>,
     new: &New,
     staging: &Staging,
     deleted: &mut Vec<WirePath>,
@@ -363,9 +368,22 @@ fn plan(
     if place.is_mount_point {
         return Ok(Err(blocked(path, MOUNT_IN_THE_WAY)));
     }
+    let are_files = found.kind == Kind::File && matches!(entry, Entry::File { .. });
+    // Yonder has to read the file later, to see whether something changed it.
+    let mode = are_files.then_some(found.mode | 0o400);
     let Some(record) = previous else {
-        return Ok(match is_same(&place, &found, new) {
-            Ok(true) => {
+        let forgotten = entries.get_forgotten(path)?;
+        let is_same_size = |staged: &Staged| found.kind != Kind::File || staged.size == found.size;
+        let there = if forgotten.is_some() || new.staged.as_ref().is_some_and(is_same_size) {
+            read_unowned(&place, path, &found, forgotten.as_ref())
+        } else {
+            Ok(None)
+        };
+        let has_content = |there: Option<Entry>, entry: &Entry| {
+            there.is_some_and(|there| there.has_content_of(entry))
+        };
+        return Ok(match there {
+            Ok(there) if has_content(there, entry) => {
                 discard(staging, new.staged.as_ref());
                 Ok(Decision {
                     placement: Placement::Adopt,
@@ -373,16 +391,34 @@ fn plan(
                     is_undoing: false,
                 })
             }
-            Ok(false) if is_directory => Err(blocked(path, DIRECTORY_IN_THE_WAY)),
-            Ok(false) => Err(blocked(path, FILE_IN_THE_WAY)),
+            Ok(_) if is_directory => Err(blocked(path, DIRECTORY_IN_THE_WAY)),
+            Ok(there) => match forgotten {
+                Some(record) if has_content(there, &record.entry) => {
+                    let placement = if *entry == Entry::Directory {
+                        // A rename cannot put a directory in the place of a file.
+                        if let Err(failure) = delete_file(parent, path) {
+                            return Ok(Err(failure));
+                        }
+                        deleted.push(path.clone());
+                        entries.set_forgotten(path, None)?;
+                        Placement::Create
+                    } else {
+                        Placement::Replace { mode }
+                    };
+                    Ok(Decision {
+                        placement,
+                        previous: None,
+                        is_undoing: false,
+                    })
+                }
+                Some(_) => Err(blocked(path, CHANGED_IN_THE_WAY)),
+                None => Err(blocked(path, FILE_IN_THE_WAY)),
+            },
             Err(failure) => Err(failure),
         });
     };
     let is_undoing = has_changed(&place, path, &found, &record);
     if !is_directory && *entry != Entry::Directory {
-        let are_files = found.kind == Kind::File && matches!(entry, Entry::File { .. });
-        // Yonder has to read the file later, to see whether something changed it.
-        let mode = are_files.then_some(found.mode | 0o400);
         return Ok(Ok(Decision {
             placement: Placement::Replace { mode },
             previous,
@@ -429,17 +465,20 @@ fn has_changed(place: &Place<'_>, path: &WirePath, found: &Status, record: &Reco
     !read.is_ok_and(|read| read.is_some_and(|(entry, _)| entry.has_content_of(&record.entry)))
 }
 
-/// Whether someone else's file has the content of the new one.
-fn is_same(place: &Place<'_>, found: &Status, new: &New) -> Result<bool, FailedPath> {
-    let path = &new.path;
-    let is_same_size = |staged: &Staged| found.kind != Kind::File || staged.size == found.size;
-    if !new.staged.as_ref().is_some_and(is_same_size) {
-        return Ok(false);
-    }
+/// Reads what is at a path that is not ours, or that we have `forgotten`. The size and the time cannot show
+/// that a forgotten file is still the same, because a program can keep both when it changes a file.
+fn read_unowned(
+    place: &Place<'_>,
+    path: &WirePath,
+    found: &Status,
+    forgotten: Option<&Record>,
+) -> Result<Option<Entry>, FailedPath> {
     match place.read(path.name(), found.kind) {
-        Ok(read) => Ok(read.is_some_and(|(entry, _)| entry.has_content_of(&new.entry))),
-        // Without reading it, we cannot tell that it is the same.
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(false),
+        Ok(read) => Ok(read.map(|(entry, _)| entry)),
+        // Without reading it, only our record of it can tell what it is.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(forgotten
+            .filter(|record| record.seen == Some(found.into()))
+            .map(|record| record.entry)),
         Err(error) => Err(failed(path, format!("could not read it: {error}"))),
     }
 }
@@ -479,11 +518,8 @@ fn place(
         ErrorKind::AlreadyExists | ErrorKind::NotADirectory => blocked(path, FILE_IN_THE_WAY),
         ErrorKind::IsADirectory => blocked(path, DIRECTORY_IN_THE_WAY),
         ErrorKind::CrossesDevices | ErrorKind::ResourceBusy => blocked(path, MOUNT_IN_THE_WAY),
-        _ if is_disk_full(&error) => FailedPath {
-            path: path.clone(),
-            reason: FailureReason::DiskFull(Failure(format!("could not create it: {error}"))),
-        },
-        _ => failed(path, format!("could not create it: {error}")),
+        _ => disk_full(path, &error)
+            .unwrap_or_else(|| failed(path, format!("could not create it: {error}"))),
     })
 }
 
@@ -496,6 +532,7 @@ pub fn find_blocked(
     size: u64,
 ) -> Result<Option<FailedPath>, IndexError> {
     let is_ours = index.get(path)?.is_some();
+    let forgotten = index.get_forgotten(path)?;
     Ok(match directory.position().find(path) {
         Ok(Place {
             is_mount_point: true,
@@ -506,11 +543,18 @@ pub fn find_blocked(
         }) if !is_ours && found.kind == Kind::Directory => {
             Some(blocked(path, DIRECTORY_IN_THE_WAY))
         }
-        Ok(Place {
-            found: Some(found), ..
-        }) if !is_ours && (found.kind != Kind::File || found.size != size) => {
-            Some(blocked(path, FILE_IN_THE_WAY))
-        }
+        Ok(
+            place @ Place {
+                found: Some(found), ..
+            },
+        ) if !is_ours && (found.kind != Kind::File || found.size != size) => match forgotten {
+            Some(record) => match read_unowned(&place, path, &found, Some(&record)) {
+                Ok(Some(there)) if there.has_content_of(&record.entry) => None,
+                Ok(_) => Some(blocked(path, CHANGED_IN_THE_WAY)),
+                Err(failure) => Some(failure),
+            },
+            None => Some(blocked(path, FILE_IN_THE_WAY)),
+        },
         Ok(_) => None,
         Err(obstacle) => Some(obstacle.into()),
     })
@@ -521,6 +565,15 @@ fn blocked(path: &WirePath, reason: &str) -> FailedPath {
         path: path.clone(),
         reason: FailureReason::Blocked(Failure(reason.to_owned())),
     }
+}
+
+/// Returns the failure of one file if the error says that the disk has no space for it. Smaller files can
+/// still have a place.
+pub fn disk_full(path: &WirePath, error: &io::Error) -> Option<FailedPath> {
+    is_disk_full(error).then(|| FailedPath {
+        path: path.clone(),
+        reason: FailureReason::DiskFull(Failure(format!("could not write it: {error}"))),
+    })
 }
 
 pub fn failed(path: &WirePath, reason: String) -> FailedPath {

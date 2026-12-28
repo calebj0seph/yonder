@@ -1,9 +1,10 @@
-use std::{collections::BTreeSet, fs};
+use std::{collections::BTreeSet, fs, path::Path, time::Duration};
 
 use super::*;
 use crate::{
     daemon::fake::{Condition, Network},
     ipc::sync::{Reports, State, SyncReport},
+    protocol::message::{Reply, Request},
 };
 
 /// A network with a directory called `my-project` on the client.
@@ -21,16 +22,23 @@ fn server(name: &str) -> ServerName {
     name.to_owned().try_into().unwrap()
 }
 
-/// Creates a sync that has the name of its directory.
+/// Returns the key of the sync that has a name now.
+pub async fn key(syncs: &Syncs, sync: &str) -> Option<SyncKey> {
+    let registry = syncs.registry.lock().await;
+    let name = name(sync);
+    registry.syncs().get(&name).map(|sync| sync.key(&name))
+}
+
+/// Creates a sync that has the name of its directory, and that nothing watches.
 pub async fn create(
     network: &Network,
-    syncs: &Syncs,
+    syncs: &Arc<Syncs>,
     directory: &str,
     servers: &[&str],
 ) -> Result<SyncReport, CliError> {
     let servers: BTreeSet<_> = servers.iter().map(|name| server(name)).collect();
     let path = network.path(directory);
-    let created = syncs.create(name(directory), path, servers).await;
+    let created = syncs.create(name(directory), path, servers, false).await;
     created.map(|created| created.sync)
 }
 
@@ -87,7 +95,7 @@ mod create {
         for is_new in [true, false] {
             let servers = BTreeSet::from([server("devbox")]);
             let path = network.path("my-project");
-            let created = syncs.create(name("my-project"), path, servers).await;
+            let created = syncs.create(name("my-project"), path, servers, false).await;
             assert_eq!(created.unwrap().is_new, is_new);
         }
     }
@@ -100,7 +108,7 @@ mod create {
         let syncs = network.syncs();
         let create = async |directory: &str| {
             let servers = BTreeSet::from([server("devbox")]);
-            let created = syncs.create(name("my-project"), network.path(directory), servers);
+            let created = syncs.create(name("my-project"), network.path(directory), servers, false);
             created.await
         };
         create("my-project").await.unwrap();
@@ -153,8 +161,24 @@ mod create {
         let inside = network.path("my-project/inside");
         fs::create_dir(&inside).unwrap();
         let servers = BTreeSet::from([server("devbox")]);
-        let created = syncs.create(name("inside"), inside, servers).await;
+        let created = syncs.create(name("inside"), inside, servers, false).await;
         expect_error(created, "directory-taken");
+    }
+
+    /// Each scan changes the state, which would then be sent again and again.
+    #[tokio::test]
+    async fn refuses_a_directory_with_files_of_yonder() {
+        let network = network(&["devbox"]);
+        let syncs = network.syncs();
+        fs::create_dir(network.path("client/inside")).unwrap();
+        for directory in ["", "client", "client/inside"] {
+            let servers = BTreeSet::from([server("devbox")]);
+            let path = network.path(directory);
+            let created = syncs.create(name("my-project"), path, servers, true).await;
+            let error = expect_error(created, "directory-reserved");
+            assert!(error.message.contains("client"), "{error:?}");
+        }
+        assert_eq!(network.login_count("devbox"), 0);
     }
 
     #[tokio::test]
@@ -254,7 +278,7 @@ mod create {
         fs::write(&record, "{").unwrap();
         let created = create(&network, &syncs, "my-project", &["devbox"]).await;
         expect_error(created, "server-failed");
-        let id = syncs.sync(&name("my-project")).await.unwrap().id;
+        let id = key(&syncs, "my-project").await.unwrap().id;
 
         drop(syncs);
         fs::remove_file(&record).unwrap();
@@ -268,7 +292,7 @@ mod create {
         create(&network, &network.syncs(), "my-project", &["devbox"])
             .await
             .unwrap();
-        fs::remove_file(network.path("syncs.json")).unwrap();
+        fs::remove_file(network.path("client/syncs.json")).unwrap();
         let created = create(&network, &network.syncs(), "my-project", &["devbox"]).await;
         expect_error(created, "server-root-of-other-client");
     }
@@ -430,7 +454,7 @@ mod stop {
         let stopped = [("my-project", "devbox", State::Stopped)];
         assert_eq!(states(&syncs.list().await.unwrap()), stopped);
 
-        syncs.start(&name("my-project")).await.unwrap();
+        syncs.start(&name("my-project"), false).await.unwrap();
         let started = [("my-project", "devbox", State::Connected)];
         assert_eq!(states(&syncs.list().await.unwrap()), started);
     }
@@ -447,7 +471,7 @@ mod start {
             .await
             .unwrap();
         replace_directory(&network);
-        let started = syncs.start(&name("my-project")).await;
+        let started = syncs.start(&name("my-project"), false).await;
         expect_error(started, "local-root-missing");
     }
 }
@@ -545,7 +569,7 @@ mod delete {
         let deleted = syncs.delete(name("my-project"), false, true).await;
         expect_error(deleted, "server-failed");
         for refused in [
-            syncs.start(&name("my-project")).await,
+            syncs.start(&name("my-project"), false).await.map(drop),
             syncs
                 .path(&name("my-project"), Some(server("devbox")))
                 .await
@@ -560,6 +584,34 @@ mod delete {
         fs::write(&record, content).unwrap();
         syncs.delete(name("my-project"), false, true).await.unwrap();
         assert!(!network.path("devbox/my-project").exists());
+    }
+
+    /// The server gives signs of life for ever, which it can do on purpose.
+    #[tokio::test(start_paused = true)]
+    async fn treats_a_server_that_only_works_as_unreachable() {
+        let network = network(&["buildbox", "devbox"]);
+        create(
+            &network,
+            &network.syncs(),
+            "my-project",
+            &["buildbox", "devbox"],
+        )
+        .await
+        .unwrap();
+        network.set("devbox", Condition::Answers(|_| vec![Reply::Working]));
+        let syncs = network.syncs();
+        let deleted = async |skips_unreachable| {
+            let deleted = syncs.delete(name("my-project"), skips_unreachable, true);
+            let deleted = tokio::time::timeout(Duration::from_secs(100), deleted).await;
+            deleted.expect("the command still waits")
+        };
+        let error = expect_error(deleted(false).await, "server-not-responding");
+        assert!(error.message.contains("Nothing has been deleted"));
+        assert!(error.hint.unwrap().contains("--skip-unreachable"));
+        assert!(network.path("buildbox/my-project").exists());
+
+        assert_eq!(deleted(true).await.unwrap().skipped, [server("devbox")]);
+        assert!(!network.path("buildbox/my-project").exists());
     }
 
     /// Creates a sync on `buildbox` and `devbox`, and restarts the daemon without `devbox`.
@@ -606,6 +658,30 @@ mod delete_orphan {
         let deleted = syncs.delete_orphan(name("my-project"), server("devbox"), true);
         expect_error(deleted.await, "sync-not-found");
         assert!(network.path("devbox/my-project").is_dir());
+    }
+
+    /// The backup has the same sync.
+    #[tokio::test]
+    async fn deletes_only_where_it_has_found_the_orphan() {
+        let network = network(&["devbox", "backup"]);
+        make_orphan(&network).await;
+        // A server that runs has a file open.
+        network.cut("devbox").await;
+        fs::remove_dir(network.path("backup")).unwrap();
+        copy_directory(&network.path("devbox"), &network.path("backup"));
+        let config = network.config_path();
+        let is_meant = |request: &Request| matches!(request, Request::ListSyncs);
+        network.before("devbox", is_meant, move || {
+            let content = fs::read_to_string(&config).unwrap();
+            let to_backup = content.replace("destination = \"devbox\"", "destination = \"backup\"");
+            assert_ne!(to_backup, content);
+            fs::write(&config, to_backup).unwrap();
+        });
+        let syncs = network.syncs();
+        let deleted = syncs.delete_orphan(name("my-project"), server("devbox"), true);
+        deleted.await.unwrap();
+        assert!(!network.path("devbox/my-project").exists());
+        assert!(network.path("backup/my-project").is_dir());
     }
 }
 
@@ -730,7 +806,8 @@ async fn make_orphan(network: &Network) {
     create(network, &syncs, "my-project", &["devbox"])
         .await
         .unwrap();
-    syncs.forget(&name("my-project")).await.unwrap();
+    let key = key(&syncs, "my-project").await.unwrap();
+    syncs.forget(&key).await.unwrap();
 }
 
 /// Puts a new directory in the place of the synced one.
@@ -738,4 +815,17 @@ pub fn replace_directory(network: &Network) {
     let directory = network.path("my-project");
     fs::rename(&directory, network.path("moved")).unwrap();
     fs::create_dir(&directory).unwrap();
+}
+
+pub fn copy_directory(from: &Path, to: &Path) {
+    fs::create_dir(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_directory(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
 }

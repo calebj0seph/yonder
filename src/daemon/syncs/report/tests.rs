@@ -16,6 +16,7 @@ fn registry(id: &Id) -> registry::Syncs {
         servers: BTreeSet::new(),
         direction: Direction::ClientToServer,
         state: SyncState::Started,
+        has_seen_ignore_file: false,
     };
     registry::Syncs::from([(name(), sync)])
 }

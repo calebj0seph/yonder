@@ -16,13 +16,14 @@ use crate::{
     daemon::{
         primary::{Compared, Primary},
         registry::SyncState,
+        servers::Caller,
     },
     error::CliError,
     ipc::{
         flush::{Verification, VerificationResult, VerifiedCopy},
         sync::DifferentPaths,
     },
-    protocol::message::{FileCheck, SyncKey},
+    protocol::message::FileCheck,
     sync::{
         compare::Absence,
         index::Index,
@@ -45,10 +46,11 @@ impl Syncs {
         name: &SyncName,
         servers: BTreeSet<ServerName>,
     ) -> Result<Verification, CliError> {
-        let turns = self.turns.of(name);
+        let key = self.find(name).await?;
+        let turns = self.turns.of(&key.id);
         let _turn = turns.shared().await;
-        let config = self.config()?;
-        let sync = self.sync(name).await?;
+        self.config()?;
+        let sync = self.sync(&key).await?;
         refuse_while_deleting(name, &sync)?;
         for server in &servers {
             refuse_other_server(name, &sync, server)?;
@@ -57,10 +59,6 @@ impl Syncs {
             &sync.servers
         } else {
             &servers
-        };
-        let key = SyncKey {
-            name: name.clone(),
-            id: sync.id.clone(),
         };
         // Each server has its own turn and its own scan after that, so a slow one holds up only the
         // flushes to itself. The scans that start together are one.
@@ -75,7 +73,7 @@ impl Syncs {
                 let scanned = Arc::clone(&scanned);
                 Ok(blocking(move || Judgement::new(&scanned.scan, index, drifted)).await)
             };
-            let (judgement, error) = match self.ask_one(&config, server, &compare).await {
+            let (judgement, error) = match self.ask_one(server, Caller::Viewer, &compare).await {
                 Ok(judgement) => (judgement, None),
                 Err(error) => (Judgement::default(), Some(error)),
             };

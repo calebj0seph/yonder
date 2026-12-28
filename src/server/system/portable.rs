@@ -55,6 +55,10 @@ fn new_status(kind: Kind, size: u64, modified: SystemTime) -> Status {
     }
 }
 
+pub fn free_space(_directory: &Dir) -> io::Result<u64> {
+    Ok(u64::MAX)
+}
+
 pub fn open_file(directory: &Dir, name: &str) -> io::Result<File> {
     Ok(directory.open(name)?.into_std())
 }

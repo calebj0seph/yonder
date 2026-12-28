@@ -12,11 +12,7 @@ use crate::{
         message::{Request, Transfer},
         recipe::{Chunk, ChunkSet, MAX_CHUNKS},
     },
-    sync::{
-        chunks,
-        index::{ContentId, Entry},
-        source::Stat,
-    },
+    sync::{chunks, index::Entry},
 };
 
 #[cfg(test)]
@@ -29,31 +25,30 @@ const CHUNKS_PER_MESSAGE: usize = if cfg!(test) { 2 } else { 1000 };
 /// What reading a file for its recipe gave.
 pub(super) enum Reading {
     Complete(Recipe),
-    /// The file changed meanwhile.
+    /// The file is not what the scan saw.
     Changed,
     /// The file has more chunks than a recipe can have.
     TooMany,
 }
 
-/// The chunks of one version of a file.
+/// The chunks of a file as the scan saw it.
 pub(super) struct Recipe {
     chunks: Vec<Chunk>,
-    entry: Entry,
 }
 
 impl Recipe {
-    /// Reads the whole file, which can take long on a slow disk. Do it before the server hears of the file,
-    /// because the server then keeps room for the recipe. `is_wanted` says between two chunks whether to go
-    /// on.
+    /// Reads as much of the file as the scan saw, which can take long on a slow disk. Do it before the server
+    /// hears of the file, because the server then keeps room for the recipe. `is_wanted` says between two chunks
+    /// whether to go on.
     pub(super) fn read(
+        put: &PlannedPut,
         file: &mut File,
-        before: Stat,
+        size: u64,
         is_wanted: impl Fn() -> bool,
     ) -> Result<Reading, Failure> {
         let mut hasher = blake3::Hasher::new();
         let mut chunks = Vec::new();
-        let mut length = 0;
-        for content in chunks::split(file.by_ref().take(before.size)) {
+        for content in chunks::split(file.by_ref().take(size)) {
             let content = content?;
             if !is_wanted() {
                 return Err(Interrupted::Closed.into());
@@ -62,14 +57,13 @@ impl Recipe {
                 return Ok(Reading::TooMany);
             }
             hasher.update(&content);
-            length += content.len() as u64;
             chunks.push(Chunk::of(&content));
         }
-        if length != before.size || Stat::of(&file.metadata()?)? != before {
-            return Ok(Reading::Changed);
-        }
-        let entry = Entry::file(ContentId(hasher.finalize().into()));
-        Ok(Reading::Complete(Self { chunks, entry }))
+        Ok(if put.has_hash(&hasher) {
+            Reading::Complete(Self { chunks })
+        } else {
+            Reading::Changed
+        })
     }
 }
 
@@ -99,14 +93,15 @@ impl Sender {
         }
         self.send_recipe(last, Step::EndRecipe)?;
         let missing = self.missing.blocking_recv().ok_or(Interrupted::Closed)?;
+        let has_all = self.send_chunks(number, put, file, chunks, &missing)?;
         if self.is_refused(number) {
             return Ok(Some(put.entry));
         }
-        if !self.send_chunks(file, chunks, &missing)? {
+        if !has_all {
             return Ok(None);
         }
-        self.end_file(number, recipe.entry)?;
-        Ok(Some(recipe.entry))
+        self.end_file(number, put.entry)?;
+        Ok(Some(put.entry))
     }
 
     fn send_recipe(&mut self, chunks: &[Chunk], step: Step) -> Result<(), Interrupted> {
@@ -117,9 +112,12 @@ impl Sender {
         self.queue(request, step)
     }
 
-    /// Reads the chunks again and sends them. Returns whether the file still has all of them.
+    /// Reads the chunks again and sends them, until the server refuses the file. Returns whether the file still
+    /// has all that were read, and its path.
     fn send_chunks(
         &mut self,
+        number: u64,
+        put: &PlannedPut,
         file: &mut File,
         chunks: &[Chunk],
         missing: &ChunkSet,
@@ -130,11 +128,16 @@ impl Sender {
             let start = offset;
             let length = u64::from(chunk.length);
             offset += length;
+            if self.is_refused(number) {
+                return Ok(true);
+            }
             if !missing.contains(position) {
                 continue;
             }
             if part.len() + chunk.length as usize > MAX_CONTENT_LENGTH {
-                self.send_data(&part)?;
+                if !self.send_data(put, file, &part)? {
+                    return Ok(false);
+                }
                 part.clear();
             }
             let part_length = part.len();
@@ -144,9 +147,6 @@ impl Sender {
                 return Ok(false);
             }
         }
-        if !part.is_empty() {
-            self.send_data(&part)?;
-        }
-        Ok(true)
+        Ok(part.is_empty() || self.send_data(put, file, &part)?)
     }
 }

@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     ipc::flush::FailedPath,
-    sync::scan::{LeftOut, Reason},
+    sync::{
+        id::Id,
+        scan::{LeftOut, Reason},
+    },
 };
 
 fn copy(server: &str) -> FlushedCopy {
@@ -23,6 +26,7 @@ fn report(servers: Vec<FlushedCopy>) -> FlushReport {
     FlushReport {
         syncs: vec![FlushedSync {
             name: "my-project".to_owned().try_into().unwrap(),
+            id: Id::random(),
             directory: "/work/my-project".to_owned(),
             servers,
         }],

@@ -29,6 +29,12 @@ const DIRECTORY: &str = "indexes";
 /// client's cache, so that neither file can be taken for the other.
 const ENTRIES: TableDefinition<&str, &[u8]> = TableDefinition::new("entries");
 
+/// The files that a pattern on the client leaves out now, with what the index said about them. They stay on the
+/// server, and Yonder may replace them if they come back. A comparison does not see them.
+///
+/// A path can also be here while the index has it. The index counts then.
+const FORGOTTEN: TableDefinition<&str, &[u8]> = TableDefinition::new("forgotten");
+
 /// The memory that an open index can take, however large the index is.
 const CACHE_SIZE: usize = 16 * 1024 * 1024;
 
@@ -99,6 +105,7 @@ pub fn create(private: &Dir, id: &Id) -> io::Result<()> {
         let database = Builder::new().create_with_backend(FileBackend::new(file))?;
         let transaction = begin_write(&database)?;
         transaction.open_table(ENTRIES)?;
+        transaction.open_table(FORGOTTEN)?;
         transaction.commit()?;
         Ok(database.close()?)
     };
@@ -190,10 +197,14 @@ impl ServerIndex {
         let unusable = |error| unusable(&self.place, error);
         let transaction = begin_write(&self.database).map_err(unusable)?;
         let changed = {
-            let table = transaction.open_table(ENTRIES);
+            let open = |table| {
+                let table = transaction.open_table(table);
+                table.map_err(|error| unusable(error.into()))
+            };
             let mut entries = Entries {
                 place: &self.place,
-                table: table.map_err(|error| unusable(error.into()))?,
+                table: open(ENTRIES)?,
+                forgotten: open(FORGOTTEN)?,
             };
             change(&mut entries)?
         };
@@ -222,8 +233,21 @@ impl ServerIndex {
     }
 
     pub fn get(&self, path: &WirePath) -> Result<Option<Record>, IndexError> {
+        self.get_from(ENTRIES, path)
+    }
+
+    /// Returns what the index said about a file before it was forgotten.
+    pub fn get_forgotten(&self, path: &WirePath) -> Result<Option<Record>, IndexError> {
+        self.get_from(FORGOTTEN, path)
+    }
+
+    fn get_from(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        path: &WirePath,
+    ) -> Result<Option<Record>, IndexError> {
         let read = || -> Result<_, redb::Error> {
-            let table = self.database.begin_read()?.open_table(ENTRIES)?;
+            let table = self.database.begin_read()?.open_table(table)?;
             Ok(table
                 .get(path.as_str())?
                 .map(|record| record.value().to_vec()))
@@ -290,15 +314,39 @@ impl ServerIndex {
 pub struct Entries<'a> {
     place: &'a str,
     table: Table<'a, &'static str, &'static [u8]>,
+    forgotten: Table<'a, &'static str, &'static [u8]>,
 }
 
 impl Entries<'_> {
     pub fn get(&self, path: &WirePath) -> Result<Option<Record>, IndexError> {
-        let record = self.table.get(path.as_str());
+        self.get_from(&self.table, path)
+    }
+
+    /// As [`ServerIndex::get_forgotten`].
+    pub fn get_forgotten(&self, path: &WirePath) -> Result<Option<Record>, IndexError> {
+        self.get_from(&self.forgotten, path)
+    }
+
+    fn get_from(
+        &self,
+        table: &Table<'_, &'static str, &'static [u8]>,
+        path: &WirePath,
+    ) -> Result<Option<Record>, IndexError> {
+        let record = table.get(path.as_str());
         let record = record.map_err(|error| unusable(self.place, error.into()))?;
         record
             .map(|record| decode(self.place, record.value()))
             .transpose()
+    }
+
+    /// Keeps what the index says about a file that a pattern leaves out now, or with `None` nothing, because the
+    /// file has gone.
+    pub fn set_forgotten(
+        &mut self,
+        path: &WirePath,
+        record: Option<&Record>,
+    ) -> Result<(), IndexError> {
+        set(self.place, &mut self.forgotten, path, record)
     }
 
     /// Whether a directory holds a path that has a record.
@@ -322,17 +370,24 @@ impl Entries<'_> {
     }
 
     pub fn set(&mut self, path: &WirePath, record: Option<&Record>) -> Result<(), IndexError> {
-        let changed = match record {
-            Some(record) => {
-                let record = postcard::to_stdvec(record).expect("the value has a fixed shape");
-                self.table
-                    .insert(path.as_str(), record.as_slice())
-                    .map(drop)
-            }
-            None => self.table.remove(path.as_str()).map(drop),
-        };
-        changed.map_err(|error| unusable(self.place, error.into()))
+        set(self.place, &mut self.table, path, record)
     }
+}
+
+fn set(
+    place: &str,
+    table: &mut Table<'_, &'static str, &'static [u8]>,
+    path: &WirePath,
+    record: Option<&Record>,
+) -> Result<(), IndexError> {
+    let changed = match record {
+        Some(record) => {
+            let record = postcard::to_stdvec(record).expect("the value has a fixed shape");
+            table.insert(path.as_str(), record.as_slice()).map(drop)
+        }
+        None => table.remove(path.as_str()).map(drop),
+    };
+    changed.map_err(|error| unusable(place, error.into()))
 }
 
 /// Returns the start and the end of the range that has every path in a directory.

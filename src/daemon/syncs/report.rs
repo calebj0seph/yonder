@@ -2,12 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Syncs, blocking, remote_path, turns::SyncTurns};
+use super::{Syncs, blocking, remote_path, turns::SyncTurns, watch};
 use crate::{
-    config::{Config, ServerName},
-    daemon::registry::{self, Sync, SyncState},
+    config::ServerName,
+    daemon::{
+        registry::{self, Sync, SyncState},
+        servers::Caller,
+        watcher::WatchError,
+    },
     error::CliError,
-    ipc::sync::{Reports, ServerReport, State, SyncReport, UnavailableServer},
+    ipc::sync::{Reports, ServerReport, State, SyncReport, UnavailableServer, Watching},
     protocol::message::{RecordState, ServerSync, SyncKey},
     sync::name::SyncName,
 };
@@ -41,7 +45,7 @@ impl Syncs {
         let before = self.registry.lock().await.syncs().clone();
         let in_syncs = before.values().flat_map(|sync| &sync.servers);
         let servers: BTreeSet<_> = config.servers.keys().chain(in_syncs).collect();
-        let answers = self.holdings(&config, servers).await;
+        let answers = self.holdings(servers, Caller::Command).await;
         let after = self.registry.lock().await.syncs().clone();
 
         let mut reports = Vec::new();
@@ -56,26 +60,25 @@ impl Syncs {
 
     pub(super) async fn report(
         &self,
-        config: &Config,
         name: &SyncName,
         sync: &Sync,
     ) -> Result<SyncReport, CliError> {
-        let answers = self.holdings(config, &sync.servers).await;
+        let answers = self.holdings(&sync.servers, Caller::Command).await;
         Ok(self.report_on(name, sync, &answers).await)
     }
 
     async fn report_on(&self, name: &SyncName, sync: &Sync, answers: &Answers) -> SyncReport {
         let directory = sync.directory.clone();
         let is_in_place = blocking(move || directory.is_in_place()).await;
-        report_with(name, sync, answers, is_in_place, &self.turns.of(name))
+        report_with(name, sync, answers, is_in_place, &self.turns.of(&sync.id))
     }
 
     pub(super) async fn holdings(
         &self,
-        config: &Config,
         servers: impl IntoIterator<Item = &ServerName>,
+        caller: Caller,
     ) -> Answers {
-        let answers = self.ask(config, servers, async |primary| {
+        let answers = self.ask(servers, caller, async |primary| {
             Ok(Holdings {
                 syncs: primary.list_syncs().await?,
                 root: primary.root.clone(),
@@ -93,28 +96,35 @@ pub(super) fn report_with(
     is_in_place: bool,
     turns: &SyncTurns,
 ) -> SyncReport {
-    let key = SyncKey {
-        name: name.clone(),
-        id: sync.id.clone(),
-    };
+    let key = sync.key(name);
     let servers = sync.servers.iter().map(|server| {
         let holdings = answers.get(server).and_then(|answer| answer.as_ref().ok());
         let state = match state(&key, sync.state, is_in_place, holdings) {
             State::Connected if turns.copy(server).is_flushing() => State::Flushing,
             state => state,
         };
+        let automatic = turns.copy(server).automatic.lock().unwrap().report();
         ServerReport {
             server: server.clone(),
             state,
             path: holdings.and_then(|holdings| holdings.path(&key)),
             differences: None,
+            automatic_flushes: automatic,
         }
     });
+    let watching = match &*turns.watching.borrow() {
+        // The system does not always say that the directory was moved.
+        Watching::On if !is_in_place => Watching::Failed {
+            error: watch::not_watched(name, sync, &WatchError::RootGone),
+        },
+        watching => watching.clone(),
+    };
     SyncReport {
         name: name.clone(),
         id: sync.id.clone(),
         directory: Some(sync.directory.display_path()),
         direction: Some(sync.direction),
+        watching: Some(watching),
         local_files: None,
         servers: servers.collect(),
     }
@@ -131,7 +141,7 @@ fn state(
         SyncState::Deleting => return State::Deleting,
         _ if !is_in_place => return State::LocalRootMissing,
         SyncState::Stopped => return State::Stopped,
-        SyncState::Started => {}
+        SyncState::Started | SyncState::StartedWithoutWatching => {}
     }
     let Some(holdings) = holdings else {
         return State::Disconnected;
@@ -162,12 +172,14 @@ fn orphans(answers: &Answers, known: [&registry::Syncs; 2]) -> Vec<SyncReport> {
                 id: key.id.clone(),
                 directory: None,
                 direction: None,
+                watching: None,
                 local_files: None,
                 servers: vec![ServerReport {
                     server: server.clone(),
                     state: State::Orphan,
                     path: holdings.path(key),
                     differences: None,
+                    automatic_flushes: None,
                 }],
             });
         }

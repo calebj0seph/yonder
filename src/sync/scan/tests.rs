@@ -3,7 +3,29 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use super::*;
-use crate::test_directory::{TestDirectory, link_directory};
+use crate::test_directory::{TestDirectory, link_directory, open};
+
+/// Scans a directory by its path.
+pub fn scan_directory(
+    path: &Path,
+    cache: &Path,
+    reads: Reads,
+    threads: Threads,
+    stop: &CancellationToken,
+) -> Result<Scan, ScanError> {
+    let handle = open(path);
+    let root = Root {
+        handle: &handle,
+        path,
+    };
+    Scan::run(root, cache, reads, threads, stop, || {
+        read_ignore_file(&handle)
+    })
+}
+
+fn read_ignore_file(root: &Arc<Dir>) -> Result<Option<IgnoreFile>, ScanError> {
+    crate::sync::ignore::read(root, || Ok(()))
+}
 
 /// A synced directory with a cache next to it.
 struct Place(TestDirectory);
@@ -30,12 +52,11 @@ impl Place {
     }
 
     fn try_scan(&self) -> Result<Scan, ScanError> {
-        Scan::run(
-            &self.root(),
-            &self.cache(),
-            Reads::Changed,
-            &CancellationToken::new(),
-        )
+        self.scan_with(Reads::Changed, &CancellationToken::new())
+    }
+
+    fn scan_with(&self, reads: Reads, stop: &CancellationToken) -> Result<Scan, ScanError> {
+        scan_directory(&self.root(), &self.cache(), reads, Threads::Many, stop)
     }
 
     fn cache(&self) -> PathBuf {
@@ -227,13 +248,18 @@ mod repeated {
         file.unwrap().set_modified(time).unwrap();
         let cache = Cache::open(&place.cache());
         let scan = Walk {
+            threads: Threads::Many,
+            directory: Root {
+                handle: &open(&place.root()),
+                path: &place.root(),
+            },
             root: &place.root(),
             patterns: None,
             reads: Reads::Changed,
             stop: &CancellationToken::new(),
         };
         let Some(Found::File { path, known }) =
-            scan.visit(&listed, &cache, &mut Opener::new(&place.root()))
+            scan.visit(&listed, &cache, &mut Opener::new(&open(&place.root())))
         else {
             panic!("the file was not found");
         };
@@ -242,6 +268,63 @@ mod repeated {
         write_old(&place, "old");
         let old = ContentId(blake3::hash(b"old").into());
         assert_eq!(place.scan().index[&super::path("file")], Entry::file(old));
+    }
+}
+
+mod a_file_that_changes_while_it_is_read {
+    use super::*;
+    use std::io::Write;
+
+    /// Scans the file `log` with the content `old`. `change` gets the file each time that the scan has read it.
+    fn scan_while_changing(
+        change: impl Fn(&Path) + Send + std::marker::Sync + 'static,
+    ) -> (Place, Scan) {
+        let place = Place::new(&[]);
+        place.write("log", "old");
+        let log = place.root().join("log");
+        let change = move |moment| {
+            if moment == Moment::FileRead {
+                change(&log);
+            }
+        };
+        test_moments::set(&place.root(), Some(Arc::new(change)));
+        let scan = place.scan();
+        test_moments::set(&place.root(), None);
+        (place, scan)
+    }
+
+    fn append(file: &Path) {
+        let mut file = File::options().append(true).open(file).unwrap();
+        file.write_all(b" new").unwrap();
+    }
+
+    /// A program can add to a log all the time.
+    #[test]
+    fn counts_as_it_was_at_the_start_when_it_only_grows() {
+        let (place, scan) = scan_while_changing(append);
+        let content = |scan: &Scan| scan.index[&path("log")];
+        assert!(content(&scan).has_content_of(&Entry::file(ContentId::of(b"old"))));
+        assert_eq!(left_out(&scan), []);
+        // The next scan does not take it for the same file.
+        let now = fs::read(place.root().join("log")).unwrap();
+        assert!(content(&place.scan()).has_content_of(&Entry::file(ContentId::of(&now))));
+    }
+
+    #[test]
+    fn is_left_out_when_its_start_changes() {
+        let rewrite = |content: &'static str| move |file: &Path| fs::write(file, content).unwrap();
+        let count = std::sync::atomic::AtomicU8::new(0);
+        let rewrite_and_grow = move |file: &Path| {
+            let number = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            fs::write(file, format!("{number}ld and more")).unwrap();
+        };
+        for (_, scan) in [
+            scan_while_changing(rewrite("ol")),
+            scan_while_changing(rewrite("other")),
+            scan_while_changing(rewrite_and_grow),
+        ] {
+            assert_eq!(left_out(&scan), [("log", Reason::Changing)]);
+        }
     }
 }
 
@@ -358,15 +441,20 @@ mod a_directory_that_a_link_replaces {
         link_directory(target, &directory);
 
         let walk = Walk {
+            directory: Root {
+                handle: &open(&root),
+                path: &root,
+            },
             root: &root,
             patterns: None,
             reads: Reads::Changed,
+            threads: Threads::One,
             stop: &CancellationToken::new(),
         };
         let found = walk.visit(
             &listed.unwrap(),
             &Cache::open(&place.cache()),
-            &mut Opener::new(&root),
+            &mut Opener::new(&open(&root)),
         );
         let Some(Found::LeftOut(left_out)) = found else {
             panic!("the scan read `directory/a` through the link");
@@ -406,15 +494,25 @@ mod changing_patterns {
     /// Scans the directory, and gives `.yonderignore` the next content after each walk.
     fn scan_while_changing(place: &Place, contents: &[&str]) -> Result<Scan, ScanError> {
         let mut contents = contents.iter();
-        Scan::with_stable_patterns(&place.root(), |patterns| {
-            let stop = CancellationToken::new();
-            let (root, cache) = (place.root(), place.cache());
-            let scan = Scan::with_patterns(&root, &cache, patterns, Reads::Changed, &stop);
-            if let Some(content) = contents.next() {
-                place.write(".yonderignore", content);
-            }
-            scan
-        })
+        let path = place.root();
+        let handle = open(&path);
+        let root = Root {
+            handle: &handle,
+            path: &path,
+        };
+        Scan::with_stable_patterns(
+            || read_ignore_file(&handle),
+            |ignore_file| {
+                let stop = CancellationToken::new();
+                let (cache, reads) = (place.cache(), Reads::Changed);
+                let scan =
+                    Scan::with_patterns(root, &cache, ignore_file, reads, Threads::Many, &stop);
+                if let Some(content) = contents.next() {
+                    place.write(".yonderignore", content);
+                }
+                scan
+            },
+        )
     }
 
     #[test]
@@ -436,14 +534,6 @@ mod changing_patterns {
 
 mod failure {
     use super::*;
-
-    #[test]
-    fn comes_from_a_missing_root() {
-        let place = Place::new(&[]);
-        fs::remove_dir(place.root()).unwrap();
-        let error = place.try_scan().err().unwrap();
-        assert!(matches!(error, ScanError::Root(_)));
-    }
 
     /// Yonder would otherwise copy what the file is meant to leave out.
     #[test]
@@ -467,6 +557,11 @@ mod incomplete_listing {
         let place = Place::new(&["nested/other"]);
         std::thread::sleep(Duration::from_millis(30));
         let walk = Walk {
+            threads: Threads::Many,
+            directory: Root {
+                handle: &open(&place.root()),
+                path: &place.root(),
+            },
             root: &place.root(),
             patterns,
             reads: Reads::Changed,
@@ -563,7 +658,7 @@ fn reads_a_file_that_shows_no_change_only_when_it_reads_all() {
     write("new");
     assert_eq!(place.scan().index, old.index);
     let stop = CancellationToken::new();
-    let all = Scan::run(&place.root(), &place.cache(), Reads::All, &stop).unwrap();
+    let all = place.scan_with(Reads::All, &stop).unwrap();
     assert_ne!(all.index, old.index);
     // What it learned replaces what the earlier scans believed.
     assert_eq!(place.scan().index, all.index);
@@ -574,7 +669,7 @@ fn ends_when_nobody_waits_for_it() {
     let place = Place::new(&["file"]);
     let stop = CancellationToken::new();
     stop.cancel();
-    let scan = Scan::run(&place.root(), &place.cache(), Reads::Changed, &stop);
+    let scan = place.scan_with(Reads::Changed, &stop);
     assert!(matches!(scan, Err(ScanError::Stopped)));
 }
 
@@ -584,7 +679,7 @@ fn ends_when_nobody_waits_for_it() {
 fn closes_only_the_directories_of_idle_threads() {
     let place = Place::new(&["busy/directory/file", "idle/directory/file"]);
     let openers = ["busy/directory/file", "idle/directory/file"].map(|file| {
-        let mut opener = Opener::new(&place.root());
+        let mut opener = Opener::new(&open(&place.root()));
         opener.open(&path(file)).unwrap();
         Arc::new(Mutex::new(opener))
     });

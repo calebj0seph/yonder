@@ -1,16 +1,19 @@
 //! The patterns in `.yonderignore`, which say what Yonder does not sync.
 
 use std::{
-    fs,
+    fs::Metadata,
     io::{self, Read},
     path::Path,
+    sync::Arc,
 };
+
+use cap_std::fs::Dir;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use super::{
     path::WirePath,
-    source::{Opened, Opener},
+    source::{Opened, Opener, Stat},
 };
 
 #[cfg(test)]
@@ -26,6 +29,13 @@ const MAX_SIZE: u64 = 1024 * 1024;
 ///
 /// Upper and lower case differ on every system, so that a pattern means the same for each client.
 pub struct Patterns(Gitignore);
+
+/// There are none.
+impl Default for Patterns {
+    fn default() -> Self {
+        Self(Gitignore::empty())
+    }
+}
 
 /// The reason that the patterns cannot be used. Without all of them, Yonder could copy files that the
 /// user wants to keep on this machine.
@@ -54,15 +64,58 @@ pub enum IgnoreFileError {
     Changing,
 }
 
-/// Reads the `.yonderignore` of a synced directory, or returns `None` when there is none.
+/// A `.yonderignore` as it was at one moment. Two are equal only if nobody has written the file or put another
+/// one into its place in between, even if the content is the same again.
+///
+/// Whoever reads a file and then finds the `.yonderignore` still equal knows that no pattern left the file
+/// out while it was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IgnoreFile {
+    pub content: Vec<u8>,
+    stat: Stat,
+    identity: [i128; 2],
+}
+
+/// Returns numbers that differ after a change that leaves the size and the modification time alone.
+#[cfg(unix)]
+fn identity(metadata: &Metadata) -> [i128; 2] {
+    use std::os::unix::fs::MetadataExt;
+
+    let changed = i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
+    [metadata.ino().into(), changed]
+}
+
+/// Returns a number that differs for another file. Windows has no time that a program cannot set.
+#[cfg(windows)]
+fn identity(metadata: &Metadata) -> [i128; 2] {
+    use std::os::windows::fs::MetadataExt;
+
+    [metadata.creation_time().into(), 0]
+}
+
+/// Reads the `.yonderignore` of a synced directory, or returns `None` when there is none. Calls `on_found`
+/// first when there is something with this name, even if nobody can use it.
 ///
 /// The directory can come from someone else, so the file may not lead to another one, to an endless
 /// device or to a pipe that nobody writes to.
-pub fn read(root: &Path) -> Result<Option<Vec<u8>>, IgnoreFileError> {
-    let metadata = match fs::symlink_metadata(root.join(IGNORE_FILE)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        metadata => metadata?,
-    };
+pub fn read<E: From<IgnoreFileError>>(
+    root: &Arc<Dir>,
+    on_found: impl FnOnce() -> Result<(), E>,
+) -> Result<Option<IgnoreFile>, E> {
+    match root.symlink_metadata(IGNORE_FILE) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(IgnoreFileError::from(error).into()),
+        Ok(metadata) => {
+            on_found()?;
+            Ok(read_found(root, &metadata)?)
+        }
+    }
+}
+
+fn read_found(
+    root: &Arc<Dir>,
+    metadata: &cap_std::fs::Metadata,
+) -> Result<Option<IgnoreFile>, IgnoreFileError> {
     if metadata.is_symlink() {
         return Err(IgnoreFileError::Link);
     }
@@ -71,17 +124,22 @@ pub fn read(root: &Path) -> Result<Option<Vec<u8>>, IgnoreFileError> {
     }
     // Something else can have taken its place since then.
     let name = WirePath::try_from(IGNORE_FILE.to_owned()).expect("the name is a path");
-    let file = match Opener::new(root).open(&name)? {
-        Opened::File(file, _) => file,
+    let (file, stat) = match Opener::new(root).open(&name)? {
+        Opened::File(file, stat) => (file, stat),
         Opened::Gone => return Ok(None),
         Opened::OtherKind => return Err(IgnoreFileError::NotAFile),
     };
+    let identity = identity(&file.metadata()?);
     let mut content = Vec::new();
     file.take(MAX_SIZE + 1).read_to_end(&mut content)?;
     if content.len() as u64 > MAX_SIZE {
         return Err(IgnoreFileError::TooLarge);
     }
-    Ok(Some(content))
+    Ok(Some(IgnoreFile {
+        content,
+        stat,
+        identity,
+    }))
 }
 
 impl Patterns {

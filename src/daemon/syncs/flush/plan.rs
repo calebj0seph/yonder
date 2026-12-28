@@ -10,6 +10,7 @@ use crate::{
         index::{Entry, Index},
         path::WirePath,
         scan::Scan,
+        source::Stat,
     },
 };
 
@@ -34,6 +35,8 @@ pub struct PlannedPut {
     pub entry: Entry,
     /// Whether the server has a file or a link there. A directory is removed before the put.
     pub replaces_file: bool,
+    /// How the scan saw a file that is sent on its own.
+    pub seen: Option<Stat>,
 }
 
 /// What a plan needs to know about the client's directory as it is now.
@@ -125,6 +128,7 @@ impl Plan {
             replaces_file: server
                 .get(path)
                 .is_some_and(|entry| *entry != Entry::Directory),
+            seen: scan.large.get(path).copied(),
         });
         Self {
             puts: puts.collect(),

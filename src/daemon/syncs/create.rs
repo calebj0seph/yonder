@@ -2,17 +2,22 @@
 
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
-use super::{Answer, Syncs, being_deleted, blocking, combine, join, local_root_missing};
+use super::{
+    Answer, Syncs, being_deleted, blocking, combine, join, local_root_missing, scan::reserved,
+    turns::LoneTurn,
+};
 use crate::{
     config::ServerName,
     daemon::{
         local::LocalDirectory,
         registry::{Direction, Sync, SyncState},
+        servers::Caller,
     },
     error::CliError,
     ipc::sync::Creation,
     protocol::message::{CreationRefusal, SyncKey},
-    sync::{id::Id, name::SyncName},
+    sync::{id::Id, ignore::IGNORE_FILE, name::SyncName},
+    transport::escape_controls,
 };
 
 impl Syncs {
@@ -22,32 +27,55 @@ impl Syncs {
     /// same ID, with which a server recognises what the first one left there. When no server can have
     /// anything of a new sync, the registry forgets it again. Otherwise the sync stays, so that the
     /// user can repeat the command or delete the sync.
+    ///
+    /// The files are not copied yet when this returns. A sync that stays after a failure is watched too,
+    /// because some servers can have it.
     pub(super) async fn create(
-        &self,
+        self: &Arc<Self>,
         name: SyncName,
         directory: PathBuf,
         servers: BTreeSet<ServerName>,
+        is_watched: bool,
     ) -> Result<Creation, CliError> {
-        let _turn = self.turn(&name).await;
         let config = self.config()?;
         for server in &servers {
             config.server(server)?;
         }
-        let (sync, is_new) = self.register(&name, directory, servers).await?;
+        let state = SyncState::started(is_watched);
+        let (key, first_turn) = self.register(name, directory, servers, state).await?;
+        let is_new = first_turn.is_some();
+        let _turn = match first_turn {
+            Some(turn) => turn,
+            None => self.turn(&key.id).await,
+        };
+        let sync = self.sync(&key).await?;
+        let created = self.create_on_servers(&key, &sync, is_new).await;
+        self.update_watch(&key).await;
+        created?;
+        self.watching(&key.id).await;
+        let report = self.report(&key.name, &sync).await?;
+        Ok(Creation {
+            sync: report,
+            is_new,
+        })
+    }
 
-        if let Some(error) = failure(self.check(&config, &sync.servers).await) {
+    async fn create_on_servers(
+        self: &Arc<Self>,
+        key: &SyncKey,
+        sync: &Sync,
+        is_new: bool,
+    ) -> Result<(), CliError> {
+        let name = &key.name;
+        if let Some(error) = failure(self.check(&sync.servers).await) {
             if is_new {
-                self.forget(&name).await?;
+                self.forget(key).await?;
             }
             return Err(error);
         }
 
-        let key = SyncKey {
-            name: name.clone(),
-            id: sync.id.clone(),
-        };
         let created = self
-            .ask(&config, &sync.servers, async |primary| {
+            .ask(&sync.servers, Caller::Command, async |primary| {
                 primary.create_sync(key.clone()).await
             })
             .await;
@@ -69,8 +97,11 @@ impl Syncs {
             .into_iter()
             .map(|(server, answer)| {
                 let answer = answer.and_then(|created| {
-                    created.map_err(|refusal| refused(refusal, &name, &server, &next_step))
+                    created.map_err(|refusal| refused(refusal, name, &server, &next_step))
                 });
+                // The server may have made the directory again, even if its answer was lost, or be another
+                // one now.
+                self.turns.of(&key.id).start_empty(&server);
                 (server, answer)
             })
             .collect::<Vec<_>>();
@@ -81,7 +112,7 @@ impl Syncs {
             .collect();
         if let Some(mut error) = failure(created) {
             if !is_kept {
-                self.forget(&name).await?;
+                self.forget(key).await?;
             } else if !is_somewhere.is_empty() {
                 error.message = format!(
                     "{}\nThe sync exists on {}. Run the same command again to finish it",
@@ -97,19 +128,19 @@ impl Syncs {
             }
             return Err(error);
         }
-        let sync = self.report(&config, &name, &sync).await?;
-        Ok(Creation { sync, is_new })
+        Ok(())
     }
 
-    /// Puts a new sync into the registry, and returns it with `true`. An equal sync that is there
-    /// already is returned with `false`.
+    /// Puts a new sync into the registry, and returns it with its first turn. An equal sync that is there
+    /// already is returned without a turn.
     async fn register(
-        &self,
-        name: &SyncName,
+        self: &Arc<Self>,
+        name: SyncName,
         path: PathBuf,
         servers: BTreeSet<ServerName>,
-    ) -> Result<(Sync, bool), CliError> {
-        let shown_path = path.display().to_string();
+        state: SyncState,
+    ) -> Result<(SyncKey, Option<LoneTurn>), CliError> {
+        let shown_path = escape_controls(&path.display().to_string());
         let found = blocking(move || LocalDirectory::find(&path)).await;
         let directory = found.map_err(|error| {
             CliError::new(
@@ -121,14 +152,21 @@ impl Syncs {
         })?;
 
         let mut registry = Arc::clone(&self.registry).lock_owned().await;
-        let name = name.clone();
+        let syncs = Arc::clone(self);
         blocking(move || {
+            if let Some(own) = directory.find_overlap(&syncs.own_directories) {
+                return Err(reserved(&directory, own));
+            }
             if let Some(existing) = registry.syncs().get(&name) {
                 if existing.state == SyncState::Deleting {
                     return Err(being_deleted(&name));
                 }
                 if existing.directory.is_same(&directory) && existing.servers == servers {
-                    return Ok((existing.clone(), false));
+                    let wants_no_watch = state == SyncState::StartedWithoutWatching;
+                    if wants_no_watch && existing.state == SyncState::Started {
+                        return Err(already_watched(&name));
+                    }
+                    return Ok((existing.key(&name), None));
                 }
                 if !existing.directory.is_in_place() {
                     return Err(local_root_missing(&name, existing));
@@ -146,14 +184,14 @@ impl Syncs {
                     2,
                     format!(
                         "there is already a sync called `{name}`, from `{}` to {}",
-                        existing.directory.display_path(),
+                        existing.directory,
                         join(&existing.servers)
                     ),
                     hint,
                 ));
             }
-            let mut syncs = registry.syncs().iter();
-            if let Some((other, sync)) = syncs.find(|(_, sync)| sync.directory.overlaps(&directory))
+            let mut others = registry.syncs().iter();
+            if let Some((other, sync)) = others.find(|(_, sync)| sync.directory.overlaps(&directory))
             {
                 return Err(CliError::new(
                     "directory-taken",
@@ -161,7 +199,7 @@ impl Syncs {
                     format!(
                         "the sync `{other}` already has the directory `{}`, and no directory can \
                          be in two syncs",
-                        sync.directory.display_path()
+                        sync.directory
                     ),
                     format!(
                         "Use `{other}`. If nobody needs it, `yonder sync delete {other}` shows what \
@@ -169,36 +207,51 @@ impl Syncs {
                     ),
                 ));
             }
+            let ignore_file = directory.path().join(IGNORE_FILE);
             let sync = Sync {
                 id: Id::random(),
+                has_seen_ignore_file: ignore_file.symlink_metadata().is_ok(),
                 directory,
                 servers,
                 direction: Direction::ClientToServer,
-                state: SyncState::Started,
+                state,
             };
+            let key = sync.key(&name);
             registry
                 .change(|syncs| {
-                    syncs.insert(name, sync.clone());
+                    syncs.insert(name, sync);
                 })
                 .map_err(|error| super::registry_unavailable(&error))?;
-            Ok((sync, true))
+            // Nobody can look the sync up before this has the turn, because the registry is still locked.
+            let turn = syncs.turns.of(&key.id).first();
+            Ok((key, Some(turn)))
         })
         .await
     }
 
-    /// Removes a sync from the registry, with what this machine keeps for it.
-    pub(super) async fn forget(&self, name: &SyncName) -> Result<(), CliError> {
-        let cache = self.cache(&self.sync(name).await?);
-        self.turns.of(name).forget_copies();
-        let name = name.clone();
+    /// Removes a sync from the registry, with its watch and what this machine keeps for it.
+    pub(super) async fn forget(self: &Arc<Self>, key: &SyncKey) -> Result<(), CliError> {
+        let cache = self.cache(&self.sync(key).await?);
+        let removed = key.name.clone();
         self.change(move |syncs| {
-            syncs.remove(&name);
+            syncs.remove(&removed);
         })
         .await?;
+        self.update_watch(key).await;
         // A sync that was never scanned has no cache. A cache that stays only takes some space.
         let _ = blocking(move || std::fs::remove_file(cache)).await;
         Ok(())
     }
+}
+
+/// Without this error, the user would believe that nothing changes on the servers.
+fn already_watched(name: &SyncName) -> CliError {
+    CliError::new(
+        "sync-exists",
+        2,
+        format!("there is already a sync called `{name}`, whose changes Yonder copies by itself"),
+        format!("`yonder sync start {name} --no-watch` turns that off and keeps the sync."),
+    )
 }
 
 /// Returns the errors among the answers as one error.

@@ -36,14 +36,23 @@ What the command did on a server:
             something that Yonder did not put there, such as build output
   restored  Something had changed or deleted it on the server, and the flush undid that. The text names
             all of these, up to 10,000 for a server. They include those of an earlier flush whose result
-            no command got, for example after a timeout
+            no command got, for example after a timeout, and those of automatic flushes
   kept      A pattern in `.yonderignore` leaves it out now. It stays there, and Yonder does not touch
-            it any more
+            it any more, unless it comes back into the sync
+
+What an automatic flush has copied before does not appear, apart from `restored`. An automatic flush
+undoes a change on the server only when that is in the way of a change on this machine.
 
 What a success does not cover:
   Changes that were made after the command started, and files that were being written.
   What the command lists as left out, such as sockets, and symlinks on Windows.
   On Windows, what a program wrote to a file that it still has open.
+
+Without the .yonderignore file:
+  A sync that never had the file needs no option. Once Yonder has seen the file and it is gone, every
+  flush of the sync fails with ignore-file-gone, because it would also copy what the file left out.
+  Put the file back, or use --without-ignore-file, which counts for all servers of the sync and until
+  Yonder sees such a file again.
 
 With --json, `syncs` has an entry for each sync and server, also when the command fails. `up_to_date`
 says whether the server has every change, `changes` has the paths, and `failed` has the paths that failed
@@ -55,6 +64,7 @@ Examples:
   yonder flush my-project --timeout 100s
   yonder flush my-project --server devbox && ssh devbox 'cd yonder/my-project && make test'
   yonder flush --all --json
+  yonder flush my-project --without-ignore-file
 
 Error codes:
   sync-not-found         There is no such sync, or none has the current directory (exit code 3)
@@ -69,7 +79,10 @@ Error codes:
   sync-stopped           `yonder sync stop` stopped the sync (6)
   sync-not-created       The server does not have the sync or its directory (6)
   local-root-missing     The directory on this machine is gone, or another one took its place (6)
+  directory-reserved     Yonder keeps files of its own in the directory or around it (2)
   ignore-file-unusable   `.yonderignore` has a mistake or cannot be read (6)
+  ignore-file-gone       `.yonderignore` is gone, and the flush would copy what it left out (6)
+  ignore-file-exists     `.yonderignore` is there, so --without-ignore-file has nothing to do (2)
   index-lost             The server has lost its list of the files that Yonder copied (6)
   server-not-responding  The server is connected, and has not got further for a minute (4)
 
@@ -95,10 +108,11 @@ Examples:
   yonder verify my-project --server devbox --json
 
 Error codes:
-  files-differ     A server has something else than this machine (exit code 6)
-  files-unclear    Yonder cannot tell, because it has not copied something yet or because something
-                   changed on both sides (6)
-  file-unreadable  A file on this machine could not be compared (6)";
+  files-differ      A server has something else than this machine (exit code 6)
+  files-unclear     Yonder cannot tell, because it has not copied something yet or because something
+                    changed on both sides (6)
+  file-unreadable   A file on this machine could not be compared (6)
+  ignore-file-gone  `.yonderignore` is gone, and a flush would copy what it left out (6)";
 
 #[derive(Debug, Args)]
 #[command(after_help = FLUSH_HELP)]
@@ -109,6 +123,9 @@ pub struct FlushArguments {
     /// Flush every sync that is started
     #[arg(long, conflicts_with = "names")]
     all: bool,
+    /// Go on without the `.yonderignore` that is gone, and copy what it left out. This needs one name
+    #[arg(long)]
+    without_ignore_file: bool,
     /// Flush only to this server. Repeat the option for several servers
     #[arg(long = "server", value_name = "SERVER", value_parser = parse::<ServerName>)]
     servers: Vec<ServerName>,
@@ -132,7 +149,13 @@ pub struct VerifyArguments {
 type Result = std::result::Result<(Output, Option<CliError>), CliError>;
 
 pub async fn flush(arguments: FlushArguments) -> Result {
-    let syncs = if arguments.all {
+    let syncs = if arguments.without_ignore_file {
+        let Ok([name]) = <[_; 1]>::try_from(arguments.names) else {
+            let message = "`--without-ignore-file` needs the name of exactly one sync";
+            return Err(CliError::usage(message.to_owned()));
+        };
+        FlushedSyncs::WithoutIgnoreFile(name)
+    } else if arguments.all {
         FlushedSyncs::All
     } else if arguments.names.is_empty() {
         let directory = std::env::current_dir().map_err(|error| {

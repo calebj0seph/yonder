@@ -141,3 +141,49 @@ fn shows_a_path_without_the_long_path_prefix() {
     assert!(!shown.starts_with(r"\\"), "{shown}");
     assert!(Path::new(&shown).is_dir());
 }
+
+mod an_open_directory {
+    use super::*;
+
+    fn open(path: &Path) -> OpenDirectory {
+        let found = LocalDirectory::find(path).unwrap();
+        found.open().unwrap().unwrap()
+    }
+
+    fn names(directory: &OpenDirectory) -> Vec<String> {
+        let entries = directory.handle().entries().unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.collect()
+    }
+
+    #[test]
+    fn stays_the_same_when_another_takes_its_place() {
+        let place = TestDirectory::new();
+        let [root, moved] = ["root", "moved"].map(|name| place.path().join(name));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("ours"), "").unwrap();
+        let directory = open(&root);
+        assert!(directory.is_in_place());
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("theirs"), "").unwrap();
+        assert!(!directory.is_in_place());
+        assert_eq!(names(&directory), ["ours"]);
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::rename(&moved, &root).unwrap();
+        assert!(directory.is_in_place());
+    }
+
+    #[test]
+    fn can_be_deleted() {
+        let place = TestDirectory::new();
+        let root = place.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let directory = open(&root);
+        fs::remove_dir(&root).unwrap();
+        assert!(!directory.is_in_place());
+        fs::create_dir(&root).unwrap();
+        assert!(!directory.is_in_place());
+    }
+}

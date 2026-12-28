@@ -39,7 +39,7 @@ mod open_sync;
 mod records;
 #[cfg(has_server)]
 mod root;
-mod staging;
+pub(crate) mod staging;
 mod system;
 #[cfg(test)]
 mod tests;

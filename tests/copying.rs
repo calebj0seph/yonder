@@ -111,7 +111,8 @@ impl World {
         write("directory-to-file/file", "old");
         write("replaced/file", "old");
         let source = world.source.to_str().unwrap();
-        let created = world.run(&["sync", "create", source, "--server", "devbox"]);
+        let create = ["sync", "create", source, "--server", "devbox", "--no-watch"];
+        let created = world.run(&create);
         assert_eq!(created.0, 0, "{:#}", created.1);
         world.flush().unwrap();
         for path in ["build", "left/build"] {

@@ -141,7 +141,8 @@ mod start {
             .unwrap();
         let id = process_id(&result(&output));
         let open = fs::read_dir(format!("/proc/{id}/fd")).unwrap();
-        let mut open = open.map(|entry| fs::read_link(entry.unwrap().path()).unwrap());
+        // The daemon can close a file while we look, but not one that it has inherited.
+        let mut open = open.filter_map(|entry| fs::read_link(entry.unwrap().path()).ok());
         assert!(!open.any(|target| target == file));
     }
 

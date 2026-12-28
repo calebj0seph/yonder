@@ -1,0 +1,38 @@
+//! Counting who needs something, so that others can wait until nobody or somebody does.
+
+use tokio::sync::watch;
+
+#[derive(Clone, Default)]
+pub struct Claims(watch::Sender<usize>);
+
+/// Counts until it is dropped.
+pub struct Claim(watch::Sender<usize>);
+
+impl Claims {
+    pub fn claim(&self) -> Claim {
+        self.0.send_modify(|count| *count += 1);
+        Claim(self.0.clone())
+    }
+
+    /// Waits until there is no claim.
+    pub async fn none(&self) {
+        self.wait_for(|count| count == 0).await;
+    }
+
+    /// Waits until there is a claim.
+    pub async fn any(&self) {
+        self.wait_for(|count| count > 0).await;
+    }
+
+    async fn wait_for(&self, condition: impl Fn(usize) -> bool) {
+        let mut count = self.0.subscribe();
+        let waited = count.wait_for(|count| condition(*count)).await;
+        waited.expect("this holds the sender");
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}

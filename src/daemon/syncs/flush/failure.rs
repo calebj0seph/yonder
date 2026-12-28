@@ -36,8 +36,7 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
              mounted there",
             Some(reason),
             format!(
-                "Look at the path {place}. Move what is there somewhere else, or unmount it, and run the \
-                 command again."
+                "Look at the path {place}. Move what is there somewhere else, or unmount it, and try again."
             ),
         ),
         FailureReason::DiskFull(reason) => (
@@ -50,21 +49,19 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
             "server-busy",
             "too many large files are on their way to the server at once",
             None,
-            "Wait until the other flushes to this server have ended, and run the command again. It then \
-             sends the file."
+            "Wait until the other flushes to this server have ended, and try again. Yonder then sends the \
+             file."
                 .to_owned(),
         ),
         FailureReason::Failed(reason) => (
             "path-failed",
             "the server could not change it",
             Some(reason),
-            format!(
-                "Look at the path {place}, for example at who can write there, and run the command again."
-            ),
+            format!("Look at the path {place}, for example at who can write there, and try again."),
         ),
     };
     FailedPath {
-        server_message: reason.map(Failure::text),
+        server_message: reason.map(Failure::text).filter(|text| !text.is_empty()),
         ..new(failed.path.as_str(), code, message.to_owned(), &hint)
     }
 }
@@ -95,10 +92,10 @@ pub fn is_unread(failed: &FailedPath) -> bool {
 
 fn new_unread(path: &str, code: &'static str, message: String) -> FailedPath {
     let hint = if code == CHANGING {
-        "Run the command again when nothing writes there. If the server does not need it, leave it out \
+        "Try again when nothing writes there. If the server does not need it, leave it out \
          with `.yonderignore`."
     } else {
-        "Close the program that uses it, or change its permissions, and run the command again. If the \
+        "Close the program that uses it, or change its permissions, and try again. If the \
          server does not need it, leave it out with `.yonderignore`."
     };
     new(path, code, message, hint)
@@ -112,7 +109,7 @@ pub fn changing_on_server(paths: &BTreeSet<WirePath>) -> Vec<FailedPath> {
             "server-file-changing",
             "something on the server changes or deletes it as soon as Yonder has restored it"
                 .to_owned(),
-            "Stop the program on the server that does this, and run the command again. If that program \
+            "Stop the program on the server that does this, and try again. If that program \
              makes the file, leave it out with `.yonderignore`.",
         )
     });
@@ -129,10 +126,16 @@ fn new(path: &str, code: &'static str, message: String, hint: &str) -> FailedPat
     }
 }
 
-/// Makes one error of the paths that failed, with the code and the hint of the first.
-pub fn error(name: &SyncName, server: &ServerName, failed: &[FailedPath]) -> Option<CliError> {
+/// Makes one error of the paths that failed, with the code and the hint of the first. `more_failed` is the
+/// number of those that `failed` does not have.
+pub fn error(
+    name: &SyncName,
+    server: &ServerName,
+    failed: &[FailedPath],
+    more_failed: usize,
+) -> Option<CliError> {
     let first = failed.first()?;
-    let more = match failed.len() - 1 {
+    let more = match failed.len() - 1 + more_failed {
         0 => String::new(),
         1 => ", and 1 more path failed".to_owned(),
         count => format!(", and {count} more paths failed"),

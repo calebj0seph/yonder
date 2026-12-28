@@ -4,9 +4,10 @@ use cap_std::ambient_authority;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::sync::scan::tests::scan_directory;
 use crate::sync::{
     index::{ContentId, Index},
-    scan::{Reads, Scan},
+    scan::{Reads, Threads},
 };
 use crate::test_directory::TestDirectory;
 
@@ -145,10 +146,11 @@ mod loss {
         // A client keeps nothing about a file that is new.
         file.set_modified(std::time::UNIX_EPOCH).unwrap();
         fs::remove_file(private.file()).unwrap();
-        Scan::run(
+        scan_directory(
             directory.path(),
             &private.file(),
             Reads::Changed,
+            Threads::Many,
             &CancellationToken::new(),
         )
         .unwrap();

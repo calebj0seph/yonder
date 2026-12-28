@@ -8,10 +8,10 @@ use super::{
     report::{report_with, with_errors},
 };
 use crate::{
-    daemon::{primary::INDEX_LOST, registry::SyncState},
+    daemon::{primary::INDEX_LOST, registry::SyncState, servers::Caller},
     error::CliError,
     ipc::sync::{DifferentPaths, Reports, State, UnavailableServer},
-    protocol::message::{FileCheck, SyncKey},
+    protocol::message::FileCheck,
     sync::{
         compare::compare,
         index::Index,
@@ -26,11 +26,12 @@ mod tests;
 
 impl Syncs {
     pub(super) async fn status(&self, name: SyncName) -> Result<Reports, CliError> {
-        let turns = self.turns.of(&name);
+        let key = self.find(&name).await?;
+        let turns = self.turns.of(&key.id);
         let _turn = turns.shared().await;
-        let config = self.config()?;
-        let sync = self.sync(&name).await?;
-        let (answers, scan) = tokio::join!(self.holdings(&config, &sync.servers), async {
+        self.config()?;
+        let sync = self.sync(&key).await?;
+        let (answers, scan) = tokio::join!(self.holdings(&sync.servers, Caller::Viewer), async {
             match sync.state {
                 SyncState::Deleting => Ok(None),
                 _ => self.scan(&name, &sync, Reads::Changed).await,
@@ -45,15 +46,11 @@ impl Syncs {
         };
 
         let report = &mut reports.syncs[0];
-        let key = SyncKey {
-            name: name.clone(),
-            id: sync.id,
-        };
         // A server has a path only if it has the sync's directory.
         let servers = report.servers.iter().filter(|server| server.path.is_some());
         let servers: Vec<_> = servers.map(|server| server.server.clone()).collect();
         let compared = self
-            .ask(&config, &servers, async |primary| {
+            .ask(&servers, Caller::Viewer, async |primary| {
                 let compared = primary
                     .compare_index(key.clone(), scanned.digest, FileCheck::None)
                     .await?;

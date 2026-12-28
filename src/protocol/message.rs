@@ -6,8 +6,8 @@
 //! another order than their requests. Several replies come only to [`Request::CompareIndex`] and
 //! [`Request::AddToRecipe`], and [`Reply::Working`] can come before the reply to any request about a sync.
 //!
-//! Raise [`PROTOCOL_VERSION`](super::hello::PROTOCOL_VERSION) with every change here. A side that
-//! receives a message that it does not know ends the connection.
+//! From the first release on, raise [`PROTOCOL_VERSION`](super::hello::PROTOCOL_VERSION) with every change
+//! here. A side that receives a message that it does not know ends the connection.
 
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +54,9 @@ pub enum Request {
     /// Asks for the record of every sync in the data root.
     ListSyncs,
     /// Creates a sync's record and directory. Repeating the request finishes an attempt that was
-    /// interrupted, and changes nothing after one that succeeded.
+    /// interrupted, and changes nothing after one that succeeded. If someone has deleted the directory since
+    /// then, it is created again and the index becomes empty too, because a client can rely on the index
+    /// without a look at the files.
     ///
     /// The first sync makes the data root belong to the client.
     CreateSync(SyncKey),
@@ -78,8 +80,9 @@ pub enum Request {
     Apply { key: SyncKey, changes: Changes },
     /// Starts to send a file that is too large for [`Apply`](Self::Apply). The server answers with
     /// [`Reply::Changed`], which already names the path when the server refuses the file, for example because
-    /// something is in the way. The client does not have to wait for that, because the server then takes the
-    /// parts and the end of the file without storing anything, and names no other failure for them.
+    /// something is in the way. An answer to a later part names it when the disk has no space for the file.
+    /// The client does not have to wait for that, because the server then takes the other parts and the end of
+    /// the file without storing anything, and names no other failure for them.
     ///
     /// Only one such file of a sync can be on its way. The next request of the flush that is no part of
     /// the file gives it up, as [`gives_up_file`](Self::gives_up_file) says. Without one, the server keeps
@@ -273,7 +276,8 @@ pub enum Reply {
     /// The file is not on its way any more. This leaves the paths for [`Changed`](Self::Changed) to the next
     /// request, because the client does not read this answer.
     FileGivenUp,
-    /// The server could not do what the request asks, because its disk is full. Otherwise this is like
+    /// The server could not do anything of what the request asks, because its disk is full, for example for the
+    /// index. A disk without space for one file gives [`Changed`](Self::Changed). Otherwise this is like
     /// [`Failed`](Self::Failed).
     DiskFull(Failure),
     /// The server could not do what the request asks, for a reason that only a person can use.

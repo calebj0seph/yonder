@@ -8,12 +8,11 @@ use std::{
 use tokio::sync::Semaphore;
 
 use super::{
-    apply::{Applied, New, apply, failed, find_blocked},
+    apply::{Applied, New, apply, disk_full, failed, find_blocked},
     assembly::{Assembly, Recipe},
     directory::SyncDirectory,
     index::{IndexError, ServerIndex},
     staging::{Incoming, OTHER_CONTENT, Staging},
-    system::is_disk_full,
 };
 use crate::{
     protocol::{
@@ -40,7 +39,7 @@ pub struct OpenSync {
 /// The large file that is on its way.
 pub enum LargeFile {
     None,
-    /// Something is in its way, or there is no room for its recipe. The client can have sent parts of it
+    /// Something is in its way, or there is no room for its recipe or its content. The client can have sent parts of it
     /// before it learns that.
     Refused,
     Whole(Box<Incoming>),
@@ -96,15 +95,19 @@ impl OpenSync {
                 Entry::File { content: id, .. } | Entry::Symlink(id)
                     if id != ContentId::of(content) =>
                 {
-                    Err(OTHER_CONTENT.to_owned())
+                    Err(failed(&put.path, OTHER_CONTENT.to_owned()))
                 }
-                Entry::File { .. } => Ok(Some(self.staging.add(&put.entry, content)?)),
-                // Linux does not accept every text as the target of a link.
-                Entry::Symlink(_) => match self.staging.add(&put.entry, content) {
-                    Err(error) if is_disk_full(&error) => return Err(error.into()),
-                    added => added
-                        .map(Some)
-                        .map_err(|error| format!("could not create the link: {error}")),
+                _ => match self.staging.add(&put.entry, content) {
+                    Ok(staged) => Ok(Some(staged)),
+                    Err(error) => match (disk_full(&put.path, &error), put.entry) {
+                        (Some(failure), _) => Err(failure),
+                        // Linux does not accept every text as the target of a link.
+                        (None, Entry::Symlink(_)) => {
+                            let reason = format!("could not create the link: {error}");
+                            Err(failed(&put.path, reason))
+                        }
+                        (None, _) => return Err(error.into()),
+                    },
                 },
             };
             match staged {
@@ -113,7 +116,7 @@ impl OpenSync {
                     entry: put.entry,
                     staged,
                 }),
-                Err(reason) => refused.push(failed(&put.path, reason)),
+                Err(failure) => refused.push(failure),
             }
         }
         if !rest.is_empty() {
@@ -136,7 +139,13 @@ impl OpenSync {
         let mut refusal = find_blocked(directory, &self.index, &path, size)?;
         self.incoming = match transfer {
             _ if refusal.is_some() => LargeFile::Refused,
-            Transfer::Whole => LargeFile::Whole(Box::new(self.staging.receive(path, size)?)),
+            Transfer::Whole => match self.staging.receive(path.clone(), size) {
+                Ok(incoming) => LargeFile::Whole(Box::new(incoming)),
+                Err(error) => {
+                    refusal = Some(disk_full(&path, &error).ok_or(error)?);
+                    LargeFile::Refused
+                }
+            },
             Transfer::Missing { chunk_count } => {
                 if chunk_count as usize > MAX_CHUNKS {
                     return Err(io::Error::other("the client announced too many chunks").into());
@@ -165,19 +174,19 @@ impl OpenSync {
         &mut self,
         directory: &SyncDirectory,
         chunks: &[Chunk],
-    ) -> Result<ChunkSet, IndexError> {
+    ) -> Result<(ChunkSet, Applied), IndexError> {
         let mut recipe = match self.take_incoming() {
             LargeFile::Recipe(recipe) => recipe,
             LargeFile::Refused => {
                 self.incoming = LargeFile::Refused;
-                return Ok(ChunkSet::default());
+                return Ok(Default::default());
             }
             _ => return Err(unexpected().into()),
         };
         recipe.add(chunks)?;
         if !recipe.is_complete() {
             self.incoming = LargeFile::Recipe(recipe);
-            return Ok(ChunkSet::default());
+            return Ok(Default::default());
         }
         let path = recipe.path.clone();
         // The missing chunks tell the client what a file has, so it must be ours.
@@ -194,9 +203,13 @@ impl OpenSync {
         // Another program can write to the file faster than we read it.
         let old = old.map(|(file, status)| file.take(status.size));
         let steps = &directory.steps;
-        let (assembly, missing) = Assembly::start(*recipe, old, &mut self.staging, steps)?;
-        self.incoming = LargeFile::Assembly(Box::new(assembly));
-        Ok(missing)
+        match Assembly::start(*recipe, old, &mut self.staging, steps) {
+            Ok((assembly, missing)) => {
+                self.incoming = LargeFile::Assembly(Box::new(assembly));
+                Ok((missing, Applied::default()))
+            }
+            Err(error) => Ok((ChunkSet::default(), self.refuse(&path, error)?)),
+        }
     }
 
     pub fn add_to_file(
@@ -205,13 +218,33 @@ impl OpenSync {
         content: &Compressed,
     ) -> Result<Applied, IndexError> {
         let part = content.decompress().map_err(io::Error::other)?;
-        match &mut self.incoming {
+        let (path, added) = match &mut self.incoming {
             LargeFile::None | LargeFile::Recipe(_) => return Err(unexpected().into()),
-            LargeFile::Refused => {}
-            LargeFile::Whole(incoming) => incoming.add(&part)?,
-            LargeFile::Assembly(assembly) => assembly.add(&part, &directory.steps)?,
+            LargeFile::Refused => return Ok(Applied::default()),
+            LargeFile::Whole(incoming) => {
+                (incoming.path.clone(), incoming.add(&part, &self.staging))
+            }
+            LargeFile::Assembly(assembly) => (
+                assembly.path.clone(),
+                assembly.add(&part, &self.staging, &directory.steps),
+            ),
+        };
+        match added {
+            Ok(()) => Ok(Applied::default()),
+            Err(error) => self.refuse(&path, error),
         }
-        Ok(Applied::default())
+    }
+
+    /// Gives up the large file when the disk has no space for it, which frees what it has taken. The client
+    /// can have sent more parts of it already. Any other error is one of the disk or of the client.
+    fn refuse(&mut self, path: &WirePath, error: io::Error) -> Result<Applied, IndexError> {
+        let failure = disk_full(path, &error).ok_or(error)?;
+        self.give_up_file();
+        self.incoming = LargeFile::Refused;
+        Ok(Applied {
+            failed: vec![failure],
+            ..Applied::default()
+        })
     }
 
     /// Puts the large file into its place, if it is what the client says.

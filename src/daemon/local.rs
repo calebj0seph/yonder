@@ -1,8 +1,18 @@
 //! The synced directories on this machine.
 
-use std::{fs, io, path::Path, time::SystemTime};
+use std::{
+    fmt,
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
 
+use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
+
+use crate::transport::escape_controls;
 
 #[cfg(test)]
 mod tests;
@@ -48,6 +58,31 @@ impl LocalDirectory {
             .is_ok_and(|now| (now.file_id, now.created) == (self.file_id, self.created))
     }
 
+    /// Opens the directory, or returns `None` when it is not in its place.
+    pub fn open(&self) -> io::Result<Option<OpenDirectory>> {
+        let handle = match open_handle(self.path()) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            handle => handle?,
+        };
+        // The path can lead to another directory a moment later, so only the handle counts.
+        let (_, file_id) = place_of(&handle)?;
+        let created = handle.metadata()?.created().ok();
+        if (file_id, created) != (self.file_id, self.created) {
+            return Ok(None);
+        }
+        Ok(Some(OpenDirectory {
+            directory: self.clone(),
+            handle: Arc::new(Dir::from_std_file(handle)),
+        }))
+    }
+
     /// Whether both are one directory, which can have been renamed only in its capitalisation.
     pub fn is_same(&self, other: &Self) -> bool {
         (self.file_id, self.created) == (other.file_id, other.created)
@@ -67,12 +102,18 @@ impl LocalDirectory {
             || contains(other.path.as_ref(), self.path.as_ref())
     }
 
+    /// Returns the first of these paths that leads to this directory, into it or to a directory around it.
+    pub fn find_overlap<'a>(&self, paths: &'a [PathBuf]) -> Option<&'a Path> {
+        let mut paths = paths.iter().map(PathBuf::as_path);
+        paths.find(|path| Self::find(path).is_ok_and(|other| self.overlaps(&other)))
+    }
+
     /// Whether a path is this directory or inside it.
     pub fn holds(&self, path: &Path) -> bool {
         contains(self.path.as_ref(), path)
     }
 
-    /// Returns the path in the form that people and programs expect.
+    /// Returns the path in the form that people and programs expect. A message shows the directory itself.
     pub fn display_path(&self) -> String {
         match self.path.strip_prefix(r"\\?\UNC\") {
             Some(share) => format!(r"\\{share}"),
@@ -82,6 +123,38 @@ impl LocalDirectory {
                 .unwrap_or(&self.path)
                 .to_owned(),
         }
+    }
+}
+
+/// A synced directory that is open. Whatever takes the place of the directory, this leads to what is in the
+/// directory itself.
+///
+/// The user can rename or delete the directory meanwhile. On Windows, nobody can rename one that holds it.
+pub struct OpenDirectory {
+    directory: LocalDirectory,
+    handle: Arc<Dir>,
+}
+
+impl OpenDirectory {
+    pub fn handle(&self) -> &Arc<Dir> {
+        &self.handle
+    }
+
+    /// Returns the path that led to the directory, which can lead to something else now.
+    pub fn path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    /// Whether the path still leads to this directory.
+    pub fn is_in_place(&self) -> bool {
+        self.directory.is_in_place()
+    }
+}
+
+/// Writes the path on one line for a message, whatever its names have in them.
+impl fmt::Display for LocalDirectory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&escape_controls(&self.display_path()))
     }
 }
 
@@ -108,25 +181,43 @@ fn place(path: &Path) -> io::Result<(u64, u64)> {
 /// Returns the numbers of a directory's volume and of the directory in it.
 #[cfg(windows)]
 fn place(path: &Path) -> io::Result<(u64, u64)> {
-    use winsafe::{HFILE, co};
+    place_of(&open_handle(path)?)
+}
 
-    let not_unicode = || io::Error::other("its path is not valid Unicode");
-    let information = HFILE::CreateFile(
-        path.to_str().ok_or_else(not_unicode)?,
-        co::GENERIC::default(),
-        Some(co::FILE_SHARE::READ | co::FILE_SHARE::WRITE | co::FILE_SHARE::DELETE),
-        None,
-        co::DISPOSITION::OPEN_EXISTING,
-        co::FILE_ATTRIBUTE::default(),
-        // Windows opens a directory only with this flag.
-        Some(co::FILE_FLAG::BACKUP_SEMANTICS),
-        None,
-        None,
-    )
-    .and_then(|(directory, _)| directory.GetFileInformationByHandle())
-    .map_err(crate::windows::os_error)?;
-    Ok((
-        information.dwVolumeSerialNumber.into(),
-        information.nFileIndex(),
-    ))
+#[cfg(unix)]
+fn place_of(directory: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = directory.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn place_of(directory: &File) -> io::Result<(u64, u64)> {
+    let information = winapi_util::file::information(directory)?;
+    Ok((information.volume_serial_number(), information.file_index()))
+}
+
+#[cfg(unix)]
+fn open_handle(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    Ok(open(path, flags, Mode::empty())?.into())
+}
+
+/// The standard library lets others rename and delete what it has open. `Dir::open_ambient_dir` does not.
+#[cfg(windows)]
+fn open_handle(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use winsafe::co::FILE_FLAG;
+
+    // Windows opens a directory only with this flag.
+    let flags = FILE_FLAG::BACKUP_SEMANTICS.raw();
+    let directory = File::options().read(true).custom_flags(flags).open(path)?;
+    if !directory.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(directory)
 }

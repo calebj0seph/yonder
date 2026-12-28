@@ -297,8 +297,8 @@ mod failure {
         copy.client.on_server(&format!("rm -r {place}"));
         copy.expect_failure("sync-not-created", 6, "`yonder sync create");
         assert_eq!(copy.client.create().0, 0);
-        let restored = copy.expect_success();
-        assert_eq!(restored["changes"]["restored"]["count"], 1);
+        let copied = copy.expect_success();
+        assert_eq!(copied["changes"]["copied"]["count"], 1);
         copy.expect_equal(&[]);
 
         copy.client.on_server(&format!("rm -r {}", copy.root));
@@ -399,7 +399,7 @@ mod mounts {
 
     #[track_caller]
     fn expect_blocked(copy: &Copy, path: &str) {
-        let document = copy.expect_failure("path-blocked", 6, "run the command again");
+        let document = copy.expect_failure("path-blocked", 6, "try again");
         let failed = &document["syncs"][0]["servers"][0]["failed"];
         assert_eq!(failed.as_array().unwrap().len(), 1, "{document:#}");
         assert_eq!(failed[0]["path"], path);
@@ -491,19 +491,30 @@ mod mounts {
         path
     }
 
+    fn free_space(root: &str) -> u64 {
+        let output = Command::new("df")
+            .args(["--block-size=1", "--output=avail", root])
+            .output();
+        let output = String::from_utf8(output.unwrap().stdout).unwrap();
+        output.lines().last().unwrap().trim().parse().unwrap()
+    }
+
+    /// The space that new files leave to the index.
+    const RESERVE: u64 = 16 * 1024 * 1024;
+
     const DISK_FULL_HINT: &str = "Free some space";
 
-    /// Flushes changes with more and more space, so that the disk is full at one step after another.
-    /// `change` makes the changes of a round. Returns the errors.
-    fn flush_on_full_disks(name: &str, change: impl Fn(&Copy, u64)) -> String {
-        let (_mount, root) = small_disk(name, "size=8m");
+    /// Flushes changes with more and more space from `left` on, so that the disk is full at one step after
+    /// another. `change` makes the changes of a round. Returns the errors.
+    fn flush_on_full_disks(name: &str, left: u64, change: impl Fn(&Copy, u64)) -> String {
+        let (_mount, root) = small_disk(name, "size=32m");
         let copy = Copy::new(name);
         let someones = Path::new(&root).join("my-project/build");
         fs::write(&someones, "someone's").unwrap();
         let mut errors = String::new();
         for round in 0..100 {
             change(&copy, round);
-            let filler = fill(&root, round * 4096);
+            let filler = fill(&root, left + round * 4096);
             let (exit_code, document) = copy.flush();
             fs::remove_file(filler).unwrap();
             if exit_code != 0 {
@@ -524,7 +535,7 @@ mod mounts {
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn of_a_full_disk_leave_the_sync_in_order_after_files() {
-        let errors = flush_on_full_disks("full-files", |copy, round| {
+        let errors = flush_on_full_disks("full-files", RESERVE, |copy, round| {
             for file in 0..40 {
                 let content = format!("{round} {file}").repeat(100);
                 copy.write(&format!("{}/{file}", round % 3), content.as_bytes());
@@ -533,15 +544,86 @@ mod mounts {
             let old = ((round + 1) % 3).to_string();
             let _ = fs::remove_dir_all(copy.path(&old));
         });
-        assert!(errors.contains("could not change the files"), "{errors}");
-        assert!(errors.contains("could not receive a file"), "{errors}");
+        assert!(errors.contains("could not write it"), "{errors}");
+        assert!(!errors.contains(".yonder/indexes/"), "{errors}");
+    }
+
+    /// Files that fit on the disk could leave no space for the index, and then nothing would arrive.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn of_an_almost_full_disk_name_the_files_that_do_not_fit() {
+        let (_mount, root) = small_disk("almost-full", "size=32m");
+        let copy = Copy::new("almost-full");
+        copy.write("old", b"content");
+        copy.expect_success();
+        fs::remove_file(copy.path("old")).unwrap();
+        copy.write("a", b"tiny");
+        for number in 10..27 {
+            copy.write(&format!("b{number}"), &[7; 4096]);
+        }
+        let theirs = Path::new(&root).join("my-project");
+        for (left, arrived) in [(0, 0), (RESERVE, 16)] {
+            let filler = fill(&root, left + 64 * 1024);
+            let document = copy.expect_failure("server-disk-full", 6, DISK_FULL_HINT);
+            fs::remove_file(filler).unwrap();
+            let failed = &document["syncs"][0]["servers"][0]["failed"];
+            let failed = failed.as_array().unwrap().len();
+            assert!(failed.abs_diff(18 - arrived) <= 3, "{left}: {document:#}");
+            assert_eq!(theirs.join("a").exists(), left > 0);
+            assert!(!theirs.join("old").exists());
+        }
+        copy.expect_success();
+        copy.expect_equal(&[]);
+    }
+
+    /// Each file alone would leave enough space.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn of_a_disk_that_two_uploads_fill_leave_space_to_the_index() {
+        let (_mount, root) = small_disk("two-uploads", "size=80m");
+        let copy = Copy::new("two-uploads");
+        let other = copy.client.directory.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let create = [
+            "sync",
+            "create",
+            "other",
+            "--server",
+            "devbox",
+            "--no-watch",
+        ];
+        copy.client.succeed(&create);
+        copy.client.succeed(&["flush", "--all"]);
+        let mut content = vec![0; 24 * 1024 * 1024];
+        for file in [copy.path("large"), other.join("large")] {
+            getrandom::fill(&mut content).unwrap();
+            fs::write(file, &content).unwrap();
+        }
+        let filler = fill(&root, 48 * 1024 * 1024);
+        let mut least = u64::MAX;
+        let (exit_code, document) = thread::scope(|scope| {
+            let flush = scope.spawn(|| copy.client.json(&["flush", "--all"]));
+            while !flush.is_finished() {
+                least = least.min(free_space(&root));
+            }
+            flush.join().unwrap()
+        });
+        assert_eq!(
+            document["error"]["code"], "server-disk-full",
+            "{document:#}"
+        );
+        assert_eq!(exit_code, 6);
+        // Parts that both write at the same moment can take a little of it.
+        assert!(least > RESERVE - 2 * 1024 * 1024, "{least}");
+        fs::remove_file(filler).unwrap();
+        copy.client.succeed(&["flush", "--all"]);
     }
 
     /// The new version grows next to the old one, which has most of its content.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn of_a_full_disk_keep_the_old_version_of_a_large_file() {
-        let (_mount, root) = small_disk("full-large", "size=8m");
+        let (_mount, root) = small_disk("full-large", "size=32m");
         let copy = Copy::new("full-large");
         let mut content = vec![0; 1_500_000];
         getrandom::fill(&mut content).unwrap();
@@ -552,7 +634,7 @@ mod mounts {
             let old = content.clone();
             content[700_000 + round] ^= 1;
             copy.write("large", &content);
-            let filler = fill(&root, round as u64 * 100_000);
+            let filler = fill(&root, RESERVE + round as u64 * 100_000);
             let (exit_code, document) = copy.flush();
             fs::remove_file(filler).unwrap();
             if exit_code == 0 {
@@ -573,7 +655,7 @@ mod mounts {
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn of_a_full_disk_leave_the_sync_in_order_after_directories() {
-        let errors = flush_on_full_disks("full-directories", |copy, round| {
+        let errors = flush_on_full_disks("full-directories", 0, |copy, round| {
             let long = "directory".repeat(20);
             for number in 0..200 {
                 let path = |round| format!("{round}-{number}-{long}");
@@ -652,7 +734,7 @@ mod mounts {
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn of_a_full_disk_do_not_stop_a_deletion() {
-        let (_mount, root) = small_disk("full-deleted", "size=8m");
+        let (_mount, root) = small_disk("full-deleted", "size=32m");
         let copy = Copy::new("full-deleted");
         copy.write("file", b"content");
         copy.expect_success();
