@@ -1,15 +1,20 @@
 //! The control socket, through which commands talk to the client daemon.
 //!
 //! It is a named pipe on Windows and a Unix socket elsewhere. Both sides send lines of JSON. The
-//! daemon starts with a [`Greeting`], and then answers one [`Request`] after another.
+//! daemon starts with a [`Greeting`], which the command answers with a [`Proof`]. The daemon then
+//! answers one [`Request`] after another.
 //!
-//! The endpoint file, the greeting and [`Request::Stop`] must stay the same in every build, so
-//! that a command can replace a daemon from any other build.
+//! The endpoint file, the greeting, the proof and [`Request::Stop`] must stay the same in every
+//! build, so that a command can replace a daemon from any other build.
 //!
 //! Only the current user can connect to the daemon. In the other direction, another user could
 //! wait for the daemon to crash and then create a pipe with the same name. The daemon therefore
 //! writes a new secret to the endpoint file, which only the current user can read, and repeats it
 //! in the greeting. A command sends nothing until it has compared the two.
+//!
+//! A sandbox can keep a program of the same user away from the private files of Yonder, and still let
+//! it connect. The endpoint file therefore has another secret, which only a command sends, and the
+//! daemon answers nothing without it.
 
 use std::{
     fs::{self, File},
@@ -43,19 +48,27 @@ pub use platform::ClientStream;
 /// the length of a request. The real daemon can send longer lines, such as the paths of many files.
 const MAX_LINE_LENGTH: usize = 1024 * 1024;
 
-/// Where the daemon listens, and how it proves that it is the daemon.
+/// Where the daemon listens, and what each side has to know.
 #[derive(Serialize, Deserialize)]
 pub struct Endpoint {
     address: String,
+    /// What the daemon sends to anyone who connects.
     secret: String,
+    command_secret: String,
 }
 
 /// The first line that the daemon sends on a connection.
 #[derive(Serialize, Deserialize)]
-pub struct Greeting {
+struct Greeting {
     secret: String,
     /// The daemon's [`crate::BUILD`].
-    pub build: String,
+    build: String,
+}
+
+/// The first line that a command sends on a connection.
+#[derive(Serialize, Deserialize)]
+struct Proof {
+    command_secret: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -84,6 +97,7 @@ impl Endpoint {
         Ok(Self {
             address: platform::address(state_directory)?,
             secret: random_hex()?,
+            command_secret: random_hex()?,
         })
     }
 
@@ -105,10 +119,19 @@ impl Endpoint {
         platform::restrict(ListenerOptions::new().name(name))?.create_tokio()
     }
 
-    pub fn greeting(&self) -> Greeting {
-        Greeting {
+    /// Greets a program that has connected to the daemon, and waits for its proof that it is a command of
+    /// the current user.
+    pub async fn greet(&self, connection: &mut Connection<Stream>) -> io::Result<()> {
+        let greeting = Greeting {
             secret: self.secret.clone(),
             build: crate::BUILD.to_owned(),
+        };
+        connection.send(&greeting).await?;
+        let proof: Option<Proof> = connection.receive().await?;
+        if proof.is_some_and(|proof| proof.command_secret == self.command_secret) {
+            Ok(())
+        } else {
+            Err(io::Error::other("it does not know the secret of commands"))
         }
     }
 
@@ -121,12 +144,13 @@ impl Endpoint {
             .receive()
             .await?
             .ok_or(io::ErrorKind::UnexpectedEof)?;
-        if greeting.secret == self.secret {
-            *connection.0.codec_mut() = LinesCodec::new();
-            Ok((connection, greeting.build))
-        } else {
-            Err(io::Error::other("another program answered"))
+        if greeting.secret != self.secret {
+            return Err(io::Error::other("another program answered"));
         }
+        let command_secret = self.command_secret.clone();
+        connection.send(&Proof { command_secret }).await?;
+        *connection.0.codec_mut() = LinesCodec::new();
+        Ok((connection, greeting.build))
     }
 }
 

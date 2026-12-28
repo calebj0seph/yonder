@@ -17,7 +17,7 @@ async fn serving(syncs: Arc<Syncs>) -> (TestDirectory, StateDirectory) {
     let lock = directory.lock().await.unwrap();
     let listener = endpoint.listen().unwrap();
     tokio::spawn(async move {
-        serve(listener, endpoint.greeting(), syncs).await;
+        serve(listener, endpoint, syncs).await;
         drop(lock);
     });
     (parent, directory)
@@ -35,6 +35,21 @@ async fn answers_many_commands_that_stay_connected() {
         let status = command.status().await.unwrap();
         assert_eq!(status.process_id, std::process::id());
     }
+}
+
+/// A sandbox can hide the endpoint file from a program and still let it connect.
+#[tokio::test]
+async fn answers_nothing_to_a_program_that_does_not_know_the_secret_of_commands() {
+    let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
+    let file = std::fs::read(directory.endpoint()).unwrap();
+    let mut endpoint: serde_json::Value = serde_json::from_slice(&file).unwrap();
+    endpoint["command_secret"] = "guessed".into();
+    let endpoint: Endpoint = serde_json::from_value(endpoint).unwrap();
+    let (mut program, _) = endpoint.connect().await.unwrap();
+    // Sending fails when the daemon has closed the connection already.
+    let _ = program.send(&Request::Status).await;
+    let answer = program.receive::<Status>().await;
+    assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
 }
 
 #[tokio::test]

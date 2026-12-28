@@ -28,7 +28,7 @@ async fn stop_waits_for_a_daemon_that_is_starting() {
     endpoint.write(&directory.endpoint()).unwrap();
     let syncs = Network::new(&[]).syncs();
     let daemon = async {
-        let last_connection = serve(listener, endpoint.greeting(), syncs).await;
+        let last_connection = serve(listener, endpoint, syncs).await;
         drop(lock);
         drop(last_connection);
     };
@@ -78,7 +78,7 @@ mod silence {
         let listener = endpoint.listen().unwrap();
         let greet = async {
             let mut connection = ipc::accept(&listener).await.unwrap();
-            connection.send(&endpoint.greeting()).await.unwrap();
+            endpoint.greet(&mut connection).await.unwrap();
             connection
         };
         let (_connection, daemon) = tokio::join!(greet, connect(&directory));

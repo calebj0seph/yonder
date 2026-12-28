@@ -9,8 +9,12 @@ async fn a_command_sends_nothing_to_a_program_that_does_not_know_the_secret() {
     let listener = endpoint.listen().unwrap();
     let impostor = async {
         let mut connection = accept(&listener).await.unwrap();
-        connection.send(&other.greeting()).await.unwrap();
-        connection.receive::<Request>().await
+        let greeting = Greeting {
+            secret: other.secret,
+            build: crate::BUILD.to_owned(),
+        };
+        connection.send(&greeting).await.unwrap();
+        connection.receive::<serde_json::Value>().await
     };
     let command = async { endpoint.connect().await.map(|_| ()) };
     let (received, connected) = tokio::join!(impostor, command);
@@ -27,7 +31,7 @@ async fn a_command_receives_a_long_answer_of_the_daemon() {
     let answer = "a".repeat(2 * MAX_LINE_LENGTH);
     let daemon = async {
         let mut connection = accept(&listener).await.unwrap();
-        connection.send(&endpoint.greeting()).await.unwrap();
+        endpoint.greet(&mut connection).await.unwrap();
         connection.send(&answer).await.unwrap();
     };
     let command = async {

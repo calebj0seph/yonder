@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::{
     config::{self, ConfigError},
-    ipc::{self, Connection, Endpoint, Greeting, Request, Status},
+    ipc::{self, Connection, Endpoint, Request, Status},
 };
 use directory::StateDirectory;
 use registry::Registry;
@@ -97,7 +97,7 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
         .map_err(|source| directory.error(source))?;
     info!("started {} as process {}", crate::BUILD, std::process::id());
 
-    let last_connection = serve(listener, endpoint.greeting(), syncs).await;
+    let last_connection = serve(listener, endpoint, syncs).await;
     // A file that stays behind only costs the next command an attempt to connect.
     let _ = fs::remove_file(directory.endpoint());
     info!("stopped");
@@ -108,18 +108,18 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
 }
 
 /// Answers commands until one asks the daemon to stop, and returns the connection of that command.
-async fn serve(listener: Listener, greeting: Greeting, syncs: Arc<Syncs>) -> Connection<Stream> {
-    let greeting = Arc::new(greeting);
+async fn serve(listener: Listener, endpoint: Endpoint, syncs: Arc<Syncs>) -> Connection<Stream> {
+    let endpoint = Arc::new(endpoint);
     let started = Instant::now();
     let (stop, mut stopped) = mpsc::channel(1);
     loop {
         select! {
             connection = ipc::accept(&listener) => match connection {
                 Ok(connection) => {
-                    let (greeting, stop) = (Arc::clone(&greeting), stop.clone());
+                    let (endpoint, stop) = (Arc::clone(&endpoint), stop.clone());
                     let syncs = Arc::clone(&syncs);
                     tokio::spawn(async move {
-                        if let Err(error) = answer(connection, &greeting, started, &syncs, stop).await {
+                        if let Err(error) = answer(connection, &endpoint, started, &syncs, stop).await {
                             warn!("lost the connection to a command: {error}");
                         }
                     });
@@ -137,12 +137,12 @@ async fn serve(listener: Listener, greeting: Greeting, syncs: Arc<Syncs>) -> Con
 
 async fn answer(
     mut connection: Connection<Stream>,
-    greeting: &Greeting,
+    endpoint: &Endpoint,
     started: Instant,
     syncs: &Arc<Syncs>,
     stop: mpsc::Sender<Connection<Stream>>,
 ) -> io::Result<()> {
-    connection.send(greeting).await?;
+    endpoint.greet(&mut connection).await?;
     let mut flushed = None;
     while let Some(request) = connection.receive().await? {
         match request {
