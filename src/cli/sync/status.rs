@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     cli::{
-        paths::{is_directory, left_out_text, path_lines},
+        paths::{executable_problem_text, is_directory, left_out_text, path_lines},
         table::table,
     },
     ipc::sync::{DifferentPaths, State, SyncReport},
@@ -76,6 +76,7 @@ pub fn status_text(sync: &SyncReport) -> String {
     text += &automatic_text(sync);
     if let Some(files) = &sync.local_files {
         text += &left_out_text(&files.left_out);
+        text += &executable_problem_text(files);
     }
     text
 }

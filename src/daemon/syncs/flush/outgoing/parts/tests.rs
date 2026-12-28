@@ -1,5 +1,5 @@
 use crate::daemon::syncs::flush::tests::TIME_LIMIT;
-use crate::sync::{index::ContentId, source::Stat};
+use crate::sync::source::{Stat, tests::plain_file};
 use std::{fs, thread};
 
 use super::*;
@@ -69,7 +69,7 @@ fn only_the_chunks_that_the_server_needs_are_sent() {
     let content = noise(1, 1_000_000);
     place.write("a", &content);
     let (sent, received) = send(&place, |_, _| set([1, 3, 4]));
-    let entry = Entry::file(ContentId::of(&content));
+    let entry = plain_file(&content);
     assert_eq!(received.end, Some(entry));
     assert_eq!(sent.newer, []);
     let chunks: Vec<_> = chunks::split(&*content).map(Result::unwrap).collect();

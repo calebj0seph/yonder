@@ -18,10 +18,10 @@ use cap_std::fs::Dir;
 use rustix::fs::{Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
 
-use super::path::WirePath;
+use super::{index::Executable, path::WirePath};
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 /// What shows without reading a file that its content is probably the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +52,24 @@ impl Stat {
     ) -> io::Result<bool> {
         Ok(now == self || now.size > self.size && is_same_again()?)
     }
+}
+
+/// Returns whether the file system says that a file can be run, for which only `0o100` counts.
+#[cfg(unix)]
+pub fn executable(metadata: &Metadata) -> Executable {
+    use std::os::unix::fs::PermissionsExt;
+
+    if metadata.permissions().mode() & 0o100 != 0 {
+        Executable::Yes
+    } else {
+        Executable::No
+    }
+}
+
+/// Windows has no such bit.
+#[cfg(not(unix))]
+pub fn executable(_metadata: &Metadata) -> Executable {
+    Executable::NotSpecified
 }
 
 /// What is at the path of a file that we want to read.
@@ -111,7 +129,7 @@ impl Opener {
             Err(error) if error.kind() == ErrorKind::NotADirectory => return Ok(Opened::OtherKind),
             parent => parent?,
         };
-        let opened = open_entry(parent, path.name()).and_then(|file| {
+        let opened = open_entry(parent, path.name(), true).and_then(|file| {
             let metadata = file.metadata()?;
             if !metadata.is_file() {
                 return Ok(Opened::OtherKind);
@@ -269,7 +287,7 @@ pub fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
 /// directory.
 #[cfg(windows)]
 pub fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
-    let directory = open_entry(parent, name)?;
+    let directory = open_entry(parent, name, true)?;
     if !directory.metadata()?.is_dir() {
         return Err(ErrorKind::NotADirectory.into());
     }
@@ -278,15 +296,16 @@ pub fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
 
 /// Opens what has a name in a directory. A link gives an error.
 #[cfg(unix)]
-fn open_entry(directory: &Dir, name: &str) -> io::Result<File> {
+pub fn open_entry(directory: &Dir, name: &str, _reads: bool) -> io::Result<File> {
     // Without `NONBLOCK`, opening a named pipe waits for its other end.
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     Ok(openat(directory, name, flags, Mode::empty())?.into())
 }
 
-/// Opens what has a name in a directory. A link is opened itself, and leads nowhere.
+/// Opens what has a name in a directory. A link is opened itself, and leads nowhere. Without `reads`, the user
+/// needs no rights for what is there, and can use it only to open something in it.
 #[cfg(windows)]
-fn open_entry(directory: &Dir, name: &str) -> io::Result<File> {
+pub fn open_entry(directory: &Dir, name: &str, reads: bool) -> io::Result<File> {
     use cap_std::fs::{OpenOptions, OpenOptionsExt};
     use winsafe::co::FILE_FLAG;
 
@@ -294,6 +313,9 @@ fn open_entry(directory: &Dir, name: &str) -> io::Result<File> {
     let flags = FILE_FLAG::OPEN_REPARSE_POINT | FILE_FLAG::BACKUP_SEMANTICS;
     let mut options = OpenOptions::new();
     options.read(true).custom_flags(flags.raw());
+    if !reads {
+        options.access_mode(0);
+    }
     let opened = match directory.open_with(name, &options) {
         // `cap-std` reports each name that was a device once, such as `aux.c`, as missing, although
         // Windows has files with these names. It accepts them in a path that ends in `..`, which leads to
@@ -306,15 +328,21 @@ fn open_entry(directory: &Dir, name: &str) -> io::Result<File> {
     Ok(opened?.into_std())
 }
 
-/// Gives an error for a file whose content a driver of Windows keeps elsewhere, as deduplication does. We
-/// open a file in a way that shows links, and the driver does not provide the content then.
+/// Whether a file that is no link has its content elsewhere.
 #[cfg(windows)]
-fn refuse_replaced_content(metadata: &Metadata) -> io::Result<()> {
+pub fn has_replaced_content(metadata: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
 
     use winsafe::co::FILE_ATTRIBUTE;
 
-    if metadata.file_attributes() & FILE_ATTRIBUTE::REPARSE_POINT.raw() != 0 {
+    metadata.file_attributes() & FILE_ATTRIBUTE::REPARSE_POINT.raw() != 0
+}
+
+/// Gives an error for a file whose content a driver of Windows keeps elsewhere, as deduplication does. We
+/// open a file in a way that shows links, and the driver does not provide the content then.
+#[cfg(windows)]
+fn refuse_replaced_content(metadata: &Metadata) -> io::Result<()> {
+    if has_replaced_content(metadata) {
         let message = "Windows keeps its content in another place, for example because of \
                        deduplication, and Yonder cannot read it there. Leave it out with \
                        `.yonderignore`";

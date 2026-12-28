@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use super::*;
-use crate::test_directory::{TestDirectory, link_directory, open};
+use crate::{
+    sync::source::tests::plain_file,
+    test_directory::{TestDirectory, link_directory, open},
+};
 
 /// Scans a directory by its path.
 pub fn scan_directory(
@@ -110,10 +113,7 @@ mod index {
     fn has_every_file_and_directory() {
         let place = Place::new(&["file", "nested/directory/file"]);
         let scan = place.scan();
-        let file = |file: &str| {
-            let content = ContentId(blake3::hash(file.as_bytes()).into());
-            (path(file), Entry::file(content))
-        };
+        let file = |file: &str| (path(file), plain_file(file.as_bytes()));
         let expected = [
             file("file"),
             (path("nested"), Entry::Directory),
@@ -220,6 +220,28 @@ mod repeated {
         assert_ne!(place.scan().index, first.index);
     }
 
+    /// The size and the time stay the same.
+    #[cfg(unix)]
+    #[test]
+    fn has_a_new_executable_bit_of_a_file_that_it_does_not_read_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::sync::index::Executable;
+
+        let place = Place::new(&[]);
+        write_old(&place, "old");
+        for (mode, expected) in [(0o644, Executable::No), (0o755, Executable::Yes)] {
+            // One that could be read again would have the bit from there.
+            for mode in [mode, mode & 0o311] {
+                let permissions = fs::Permissions::from_mode(mode);
+                fs::set_permissions(place.root().join("file"), permissions).unwrap();
+                let scan = place.scan();
+                assert_eq!(scan.left_out, []);
+                assert_eq!(scan.index[&path("file")].executable(), expected);
+            }
+        }
+    }
+
     #[test]
     fn forgets_a_file_that_is_gone() {
         let place = Place::new(&["kept"]);
@@ -266,8 +288,8 @@ mod repeated {
         cache.save([(path, known)].iter());
 
         write_old(&place, "old");
-        let old = ContentId(blake3::hash(b"old").into());
-        assert_eq!(place.scan().index[&super::path("file")], Entry::file(old));
+        let index = place.scan().index;
+        assert_eq!(index[&super::path("file")], plain_file(b"old"));
     }
 }
 

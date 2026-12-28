@@ -164,6 +164,7 @@ mod verification {
                 size: 1,
                 has_ignore_file: false,
                 left_out: Vec::new(),
+                executable_problem: None,
             },
             servers: vec![VerifiedCopy {
                 server: "devbox".to_owned().try_into().unwrap(),

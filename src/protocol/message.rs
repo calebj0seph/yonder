@@ -67,10 +67,10 @@ pub enum Request {
     /// with [`Reply::IndexEqual`], or with a [`Reply::IndexPart`] for each part and then
     /// [`Reply::IndexEnd`].
     ///
-    /// The index says what Yonder wrote, and something else can have changed the files since. With a
-    /// `check`, [`Reply::Compares`] comes first, and then a [`Reply::Drifted`] for each part of the paths
-    /// where that happened. Both sides are equal only when the server answers [`Reply::IndexEqual`] and no
-    /// [`Reply::Drifted`] before it.
+    /// The index says what Yonder wrote, and something else can have changed the files since. When the server
+    /// reads files for the `check`, [`Reply::Compares`] comes first, and then a [`Reply::Drifted`] or
+    /// [`Reply::OtherModes`] for each part of the paths where that happened. Both sides are equal only when the
+    /// server answers [`Reply::IndexEqual`] and neither of them before it.
     CompareIndex {
         key: SyncKey,
         /// The digest of the client's index.
@@ -135,7 +135,9 @@ impl Request {
     pub fn gives_up_file(&self) -> bool {
         match self {
             Self::Apply { .. } | Self::StartFile { .. } => true,
-            Self::CompareIndex { check, .. } => *check != FileCheck::None,
+            Self::CompareIndex { check, .. } => {
+                !matches!(check, FileCheck::None | FileCheck::Modes)
+            }
             Self::AddToRecipe { .. }
             | Self::FileData { .. }
             | Self::EndFile { .. }
@@ -213,10 +215,14 @@ pub enum Transfer {
 pub enum FileCheck {
     /// It does not look at the files.
     None,
+    /// It only shows modes. The parts of the index then have the executable bit that a file has where the index
+    /// itself does not specify one, so they are for people and not for the next change.
+    Modes,
     /// It reads the files that something can have changed, as far as their size, modification time
     /// and inode show.
     Changed,
-    /// It reads every file.
+    /// It reads every file, shows modes as with [`Modes`](Self::Modes), and tells the files with another
+    /// executable bit apart from those with other content.
     All,
 }
 
@@ -266,12 +272,16 @@ pub enum Reply {
     /// The server has not deleted the directory of the sync, because a program of `yonder exec` still runs in
     /// it. The client can repeat the request.
     ProgramRuns,
-    /// The directory whose files the server compares with its index, unless the check is [`FileCheck::None`].
-    /// More replies to the same request follow.
+    /// The directory whose files the server compares with its index, when the check makes it read files. More
+    /// replies to the same request follow.
     Compares(DirectoryId),
     /// Paths where the server has something else than its index says, and at least one. More replies to
     /// the same request follow.
     Drifted(Vec<WirePath>),
+    /// Paths where only the executable bit of a file is not as the server's index says, and at least one. The
+    /// server sends them only for [`FileCheck::All`], and otherwise has them in [`Drifted`](Self::Drifted). More
+    /// replies to the same request follow.
+    OtherModes(Vec<WirePath>),
     IndexEqual,
     /// Some entries of the server's index, and at least one. More replies to the same request follow.
     IndexPart(Vec<(WirePath, Entry)>),

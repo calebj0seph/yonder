@@ -134,7 +134,9 @@ impl<T> DerefMut for Counted<T> {
 /// Returns how much memory a reply takes up apart from its own fixed size.
 pub fn size_of_reply(reply: &Reply) -> usize {
     match reply {
-        Reply::Drifted(paths) => size_of_part(paths) + size_of_paths(paths),
+        Reply::Drifted(paths) | Reply::OtherModes(paths) => {
+            size_of_part(paths) + size_of_paths(paths)
+        }
         Reply::IndexPart(entries) => {
             size_of_part(entries) + size_of_paths(entries.iter().map(|(path, _)| path))
         }
@@ -147,7 +149,7 @@ pub fn size_of_reply(reply: &Reply) -> usize {
                 FailureReason::Blocked(reason)
                 | FailureReason::DiskFull(reason)
                 | FailureReason::Failed(reason) => allocated(reason.0.len()),
-                FailureReason::NoRoom => 0,
+                FailureReason::NoRoom | FailureReason::NeedsNewFile => 0,
             });
             // A flush keeps these in a hash map, which can have room for more than twice as many.
             4 * size_of_list(failed)

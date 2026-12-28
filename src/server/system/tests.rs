@@ -89,6 +89,27 @@ mod on_a_server {
         let (handle, directory) = place();
         let permissions = fs::Permissions::from_mode(0o6755);
         fs::set_permissions(directory.path().join("one"), permissions).unwrap();
-        assert_eq!(status(&handle, "one").unwrap().unwrap().mode, 0o755);
+        assert_eq!(status(&handle, "one").unwrap().unwrap().mode, Some(0o755));
+    }
+}
+
+#[test]
+fn a_file_becomes_executable_for_those_who_may_read_it() {
+    use Executable::{No, NotSpecified, Yes};
+
+    for (before, executable, after) in [
+        (0o644, Yes, 0o755),
+        (0o600, Yes, 0o700),
+        (0o664, Yes, 0o775),
+        (0o755, No, 0o644),
+        (0o710, No, 0o600),
+        (0o755, NotSpecified, 0o755),
+        (0o644, NotSpecified, 0o644),
+        // Someone has decided who may run it.
+        (0o744, Yes, 0o744),
+        (0o654, No, 0o654),
+    ] {
+        let mode = with_executable(before, executable);
+        assert_eq!(mode, after, "{before:o} {executable:?} gives {mode:o}");
     }
 }

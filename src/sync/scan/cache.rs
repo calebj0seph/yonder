@@ -13,7 +13,11 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::sync::{index::Entry, path::WirePath, source::Stat};
+use crate::sync::{
+    index::{Entry, Executable},
+    path::WirePath,
+    source::Stat,
+};
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +30,17 @@ const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("known_files");
 pub struct Known {
     pub stat: Stat,
     pub entry: Entry,
+}
+
+impl Known {
+    /// Returns the same with another executable bit. A change of only the bit changes neither the size nor
+    /// the time.
+    pub fn with_executable(mut self, now: Executable) -> Self {
+        if let Entry::File { executable, .. } = &mut self.entry {
+            *executable = now;
+        }
+        self
+    }
 }
 
 pub struct Cache {

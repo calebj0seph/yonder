@@ -20,8 +20,9 @@ use crate::{
     ipc::sync::LocalFiles,
     protocol::message::SyncKey,
     sync::{
+        git,
         ignore::{self, IGNORE_FILE, IgnoreFile, IgnoreFileError},
-        index::{Digest, Entry},
+        index::{Digest, Entry, Index},
         name::SyncName,
         path::WirePath,
         scan::{Reads, Root, Scan, ScanError, Threads, forget_in_cache},
@@ -35,6 +36,7 @@ pub struct Scanned {
     pub digest: Digest,
     /// The number of [`Changes`](super::watch::changes::Changes) that the scan certainly found.
     pub change_count: u64,
+    pub git: git::Findings,
 }
 
 /// The last scan of a sync, as long as a command still uses it.
@@ -137,11 +139,20 @@ impl Syncs {
                 turns.changes.report_missing_root();
                 return Ok(None);
             }
-            let scan = scan?;
+            let mut scan = scan?;
+            let git = if cfg!(windows) {
+                git::read(
+                    directory.display_path().as_ref(),
+                    Arc::make_mut(&mut scan.index),
+                )
+            } else {
+                git::Findings::default()
+            };
             let scanned = Arc::new(Scanned {
                 digest: Digest::of(&scan.index),
                 scan,
                 change_count: changes.count,
+                git,
             });
             turns.changes.finish_scan(&changes, &scanned.scan);
             *last = Some(LastScan {
@@ -241,6 +252,28 @@ impl<E: Into<ScanError>> From<E> for NotScanned {
 }
 
 impl Scanned {
+    /// Returns the scan as it is for a server with this index. Where a problem hides an executable bit, that is
+    /// the one that the server has.
+    pub fn for_server(self: &Arc<Self>, server: &Index) -> Arc<Self> {
+        if !self.git.has_unknown() {
+            return Arc::clone(self);
+        }
+        let mut scan = self.scan.clone();
+        let index = Arc::make_mut(&mut scan.index);
+        self.git.keep_unknown(index, server);
+        let digest = Digest::of(index);
+        if digest == self.digest {
+            // Nobody needs another index with the same content.
+            return Arc::clone(self);
+        }
+        Arc::new(Self {
+            digest,
+            scan,
+            change_count: self.change_count,
+            git: self.git.clone(),
+        })
+    }
+
     pub fn local_files(&self) -> LocalFiles {
         let entries = self.scan.index.values();
         LocalFiles {
@@ -248,6 +281,7 @@ impl Scanned {
             size: self.scan.size,
             has_ignore_file: self.scan.patterns.is_some(),
             left_out: self.scan.left_out.clone(),
+            executable_problem: self.git.problem.clone(),
         }
     }
 }

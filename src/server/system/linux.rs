@@ -1,21 +1,25 @@
 //! The operations as the server uses them.
 
-use std::{fs::File, io, os::fd::AsFd};
+use std::{fs::File, io, os::fd::AsFd, sync::LazyLock};
 
 use cap_std::fs::Dir;
 use rustix::{
     fs::{
-        AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags, fchmod, fstatvfs, makedev,
-        openat, readlinkat, renameat_with, statx, symlinkat,
+        Access, AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags, accessat, fchmod,
+        fstatvfs, makedev, openat, readlinkat, renameat_with, statx, symlinkat,
     },
     io::Errno,
     path::Arg,
+    process::geteuid,
 };
 
 use super::{Kind, Status};
 use crate::protocol::message::DirectoryId;
 
 pub use crate::sync::source::open_directory;
+
+/// The user who runs the server, who can change the modes of all files as `root`.
+static USER: LazyLock<u32> = LazyLock::new(|| geteuid().as_raw());
 
 /// Returns `None` when nothing has the name.
 pub fn status(directory: &Dir, name: &str) -> io::Result<Option<Status>> {
@@ -44,7 +48,7 @@ pub fn directory_id(directory: &Dir) -> io::Result<DirectoryId> {
 /// Returns the ID of the mount that holds a file. An empty name stands for the open file itself.
 ///
 /// The device number would not do, because a bind mount can come from the same file system.
-pub fn mount_id(directory: impl AsFd, name: impl Arg) -> io::Result<u64> {
+pub fn mount_id(directory: impl AsFd, name: impl Arg + Copy) -> io::Result<u64> {
     Ok(read_status(directory, name)?.mount)
 }
 
@@ -54,10 +58,10 @@ pub fn mount_of(directory: &Dir) -> io::Result<u64> {
 }
 
 /// Reads the status of a name in a directory, or of the open file itself when the name is empty.
-fn read_status(directory: impl AsFd, name: impl Arg) -> io::Result<Status> {
+fn read_status(directory: impl AsFd, name: impl Arg + Copy) -> io::Result<Status> {
     let flags = AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
     let wanted = StatxFlags::BASIC_STATS | StatxFlags::MNT_ID;
-    let status = match statx(directory, name, flags, wanted) {
+    let status = match statx(&directory, name, flags, wanted) {
         Ok(status) if status.stx_mask & StatxFlags::MNT_ID.bits() != 0 => status,
         // Without the sandbox, the kernel can be too old.
         Ok(_) | Err(Errno::NOSYS) => {
@@ -70,17 +74,27 @@ fn read_status(directory: impl AsFd, name: impl Arg) -> io::Result<Status> {
     };
     let mode = u32::from(status.stx_mode);
     let seconds = i128::from(status.stx_mtime.tv_sec);
+    let kind = match FileType::from_raw_mode(mode) {
+        FileType::RegularFile => Kind::File,
+        FileType::Directory => Kind::Directory,
+        FileType::Symlink => Kind::Symlink,
+        _ => Kind::Special,
+    };
+    let is_own = status.stx_uid == *USER || *USER == 0;
     Ok(Status {
-        kind: match FileType::from_raw_mode(mode) {
-            FileType::RegularFile => Kind::File,
-            FileType::Directory => Kind::Directory,
-            FileType::Symlink => Kind::Symlink,
-            _ => Kind::Special,
-        },
+        kind,
         size: status.stx_size,
         modified: seconds * 1_000_000_000 + i128::from(status.stx_mtime.tv_nsec),
         inode: status.stx_ino,
-        mode: mode & 0o777,
+        has_own_mode: status.stx_nlink == 1 && is_own && (mode & 0o400 != 0 || *USER == 0),
+        mode: Some(mode & 0o777),
+        is_executable: Some(if kind == Kind::File && !is_own {
+            // The permissions for others and for groups decide, which only the kernel knows for certain.
+            let flags = AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW;
+            accessat(&directory, name, Access::EXEC_OK, flags).is_ok()
+        } else {
+            mode & 0o100 != 0
+        }),
         mount: status.stx_mnt_id,
     })
 }

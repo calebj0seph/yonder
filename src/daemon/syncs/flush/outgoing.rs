@@ -27,7 +27,7 @@ use crate::{
     },
     sync::{
         ignore::IgnoreFile,
-        index::{ContentId, Entry},
+        index::{ContentId, Entry, Executable},
         path::WirePath,
         scan::MAX_SMALL_FILE,
         source::{self, Opened, Opener, Stat, is_gone},
@@ -178,6 +178,10 @@ impl Sender {
             let is_there = match put.entry {
                 Entry::Directory => self.send_directory(&put)?,
                 Entry::Symlink(_) => self.send_link(&put)?,
+                Entry::File { .. } if put.has_content => {
+                    self.put(put.path.clone(), put.entry, None)?;
+                    true
+                }
                 Entry::File { .. } => self.send_file(&put)?,
             };
             if !is_there {
@@ -208,16 +212,23 @@ impl Sender {
         Ok(())
     }
 
-    fn put(&mut self, path: WirePath, entry: Entry, content: &[u8]) -> Result<(), Interrupted> {
-        if !self.batch.has_room(&path, content.len()) {
+    /// Adds a new entry. A file that the server has already comes without its content.
+    fn put(
+        &mut self,
+        path: WirePath,
+        entry: Entry,
+        content: Option<&[u8]>,
+    ) -> Result<(), Interrupted> {
+        let bytes = content.unwrap_or_default();
+        if !self.batch.has_room(&path, bytes.len()) {
             self.send_batch()?;
         }
         self.batch.paths_length += path.as_str().len();
-        self.batch.contents.extend_from_slice(content);
+        self.batch.contents.extend_from_slice(bytes);
         self.batch.puts.push(Put {
             path,
             entry,
-            length: content.len() as u32,
+            length: content.map(|content| content.len() as u32),
         });
         Ok(())
     }
@@ -227,7 +238,7 @@ impl Sender {
         // The scan lists directories by their path, so it can have followed a link that took the place of
         // one, and have found names outside of the synced directory.
         match self.opener.is_directory(&put.path) {
-            Ok(true) => self.put(put.path.clone(), put.entry, &[])?,
+            Ok(true) => self.put(put.path.clone(), put.entry, Some(&[]))?,
             Ok(false) => self.report_unread(put, Unread::Changing),
             Err(error) if is_gone(&error) => return Ok(false),
             Err(error) => self.report_unread(put, Unread::Unreadable(error.to_string())),
@@ -253,7 +264,7 @@ impl Sender {
             }
         };
         let entry = Entry::Symlink(ContentId::of(&target));
-        self.put(put.path.clone(), entry, &target)?;
+        self.put(put.path.clone(), entry, Some(&target))?;
         self.report_newer(put, entry);
         Ok(true)
     }
@@ -277,7 +288,7 @@ impl Sender {
                         read => read,
                     }
                 }
-                Ok(Opened::File(file, stat)) => self.send_small_file(&put.path, file, stat),
+                Ok(Opened::File(file, stat)) => self.send_small_file(put, file, stat),
                 Err(error) => Err(Failure::Read(error)),
             };
             match read {
@@ -306,7 +317,7 @@ impl Sender {
     /// Returns the entry that was sent, or `None` when the file changed or moved meanwhile.
     fn send_small_file(
         &mut self,
-        path: &WirePath,
+        put: &PlannedPut,
         mut file: fs::File,
         before: Stat,
     ) -> Result<Option<Entry>, Failure> {
@@ -314,24 +325,24 @@ impl Sender {
         file.by_ref().take(before.size).read_to_end(&mut content)?;
         #[cfg(test)]
         test_moments::reach(self.root.path(), Moment::FileRead);
-        let now = Stat::of(&file.metadata()?)?;
+        let metadata = file.metadata()?;
         let is_same_again = || {
             file.rewind()?;
             let mut again = Vec::with_capacity(content.len());
             file.by_ref().take(before.size).read_to_end(&mut again)?;
             Ok(again == content)
         };
-        let is_steady = before.is_steady(now, is_same_again)?;
+        let is_steady = before.is_steady(Stat::of(&metadata)?, is_same_again)?;
         if content.len() as u64 != before.size || !is_steady {
             return Ok(None);
         }
-        if !source::leads_to(self.root.handle(), path, &file)? {
+        if !source::leads_to(self.root.handle(), &put.path, &file)? {
             return Ok(None);
         }
         // The connection can be slow, and Windows renames no directory in which something is open.
         drop(file);
-        let entry = Entry::file(ContentId::of(&content));
-        self.put(path.clone(), entry, &content)?;
+        let entry = put.newer_entry(ContentId::of(&content), &metadata);
+        self.put(put.path.clone(), entry, Some(&content))?;
         Ok(Some(entry))
     }
 
@@ -388,8 +399,9 @@ impl Sender {
         if !is_complete || !put.has_hash(&hasher) {
             return Ok(None);
         }
-        self.end_file(number, put.entry)?;
-        Ok(Some(put.entry))
+        let entry = put.entry_with(&file.metadata()?);
+        self.end_file(number, entry)?;
+        Ok(Some(entry))
     }
 
     /// Reads the first `size` bytes of a file in parts. Returns whether `use_part` took all of them. A shorter
@@ -524,7 +536,29 @@ impl Sender {
 impl PlannedPut {
     /// Whether what was read is the content that the scan saw.
     fn has_hash(&self, hasher: &blake3::Hasher) -> bool {
-        self.entry == Entry::file(ContentId(hasher.finalize().into()))
+        let content = ContentId(hasher.finalize().into());
+        self.entry.has_content_of(&Entry::file(content))
+    }
+
+    /// Returns the entry of the scan with the executable bit as it is now.
+    fn entry_with(&self, metadata: &fs::Metadata) -> Entry {
+        match self.entry {
+            Entry::File { content, .. } => self.newer_entry(content, metadata),
+            other => other,
+        }
+    }
+
+    /// Returns the entry of a file as we have just read it. Where the file system has no executable bit, the
+    /// one of the scan counts.
+    fn newer_entry(&self, content: ContentId, metadata: &fs::Metadata) -> Entry {
+        let executable = match source::executable(metadata) {
+            Executable::NotSpecified => self.entry.executable(),
+            known => known,
+        };
+        Entry::File {
+            content,
+            executable,
+        }
     }
 }
 

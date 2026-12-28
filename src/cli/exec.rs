@@ -58,6 +58,12 @@ Changes while the program runs:
   before the program starts. Yonder never touches files that only the program makes. If it changes a file
   that is synced, such as a test snapshot, a later flush puts the one from this machine back.
 
+Executable files:
+  If git's index cannot be read on this machine, Yonder does not know which files are executable, and each
+  file on the server has the executable bit that Yonder copied last. The program starts all the same, after
+  a warning on standard error. With --json, that is a line like the one of an error, with \"warning\" in
+  place of \"error\".
+
 When the command returns:
   It returns when the program has ended and nobody has its output or errors open any more, as `ssh` does.
   What the program left running then goes on. To start something in the background, redirect its output:
@@ -162,7 +168,7 @@ pub async fn exec(arguments: ExecArguments, is_json: bool) -> ExitCode {
         }
     };
     let is_in_line = Cell::new(false);
-    let status = run(request, &is_in_line).await;
+    let status = run(request, is_json, &is_in_line).await;
     let status = status.unwrap_or_else(|error| {
         if is_in_line.get() {
             let _ = writeln!(io::stderr());
@@ -195,6 +201,19 @@ impl TryFrom<ExecArguments> for ExecRequest {
     }
 }
 
+/// Prints what does not keep the program from running, before it starts.
+fn print_warning(warning: &CliError, is_json: bool) {
+    if is_json {
+        let document = json!({ "schema": SCHEMA, "warning": warning.json() });
+        let _ = writeln!(io::stderr(), "{document}");
+        return;
+    }
+    let _ = writeln!(io::stderr(), "warning: {}", warning.message);
+    if let Some(hint) = &warning.hint {
+        let _ = writeln!(io::stderr(), "hint: {hint}");
+    }
+}
+
 /// Prints an error as JSON on one line of standard error.
 pub fn print_json_line(error: &CliError) {
     let document = json!({ "schema": SCHEMA, "error": error.json() });
@@ -203,7 +222,7 @@ pub fn print_json_line(error: &CliError) {
 }
 
 /// Runs the program, and sets `is_in_line` to whether its errors have ended without a line break so far.
-async fn run(request: ExecRequest, is_in_line: &Cell<bool>) -> Result<u8, CliError> {
+async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Result<u8, CliError> {
     let has_input = request.has_input;
     let Frames {
         mut incoming,
@@ -221,6 +240,10 @@ async fn run(request: ExecRequest, is_in_line: &Cell<bool>) -> Result<u8, CliErr
         let print = async {
             while let Some(answer) = next::<_, Answer>(&mut incoming).await {
                 let message = match answer {
+                    Answer::Warning(warning) => {
+                        print_warning(&warning, is_json);
+                        continue;
+                    }
                     Answer::Starting => {
                         is_starting.set(true);
                         continue;

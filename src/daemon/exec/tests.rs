@@ -968,6 +968,25 @@ mod watched_sync {
         let _running = daemon.exec_started().await;
     }
 
+    /// The server has every file.
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn starts_the_program_after_a_warning_when_git_cannot_be_read() {
+        let mut daemon = Daemon::watched().await;
+        crate::test_git::run(&daemon.network.path(""), &["init"]);
+        fs::write(daemon.network.path(".git/index"), "broken").unwrap();
+        let (mut command, _run) = daemon.exec();
+        let warning = match next(&mut command.incoming).await {
+            Some(Answer::Warning(warning)) => warning,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(warning.code, "executable-bits-unclear");
+        assert_eq!(next(&mut command.incoming).await, Some(Answer::Starting));
+        let mut helper = daemon.helpers.recv().await.unwrap();
+        let message = helper.incoming.recv().await.unwrap().message;
+        assert!(matches!(message, ToHelper::Start(_)), "{message:?}");
+    }
+
     /// Each of them waits for the changes that are on their way, but not for the program, nor for a time
     /// limit.
     #[tokio::test(start_paused = true)]

@@ -141,7 +141,7 @@ impl Unseen {
 /// connection. If it is wrong all the same, the next comparison shows that.
 pub struct KnownIndex {
     primary: Weak<Primary>,
-    index: ServerIndex,
+    pub index: ServerIndex,
 }
 
 impl KnownIndex {

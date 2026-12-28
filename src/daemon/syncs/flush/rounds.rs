@@ -54,6 +54,7 @@ use crate::{
         message::{DirectoryId, FileCheck, Reply, Request, SyncKey},
     },
     sync::{
+        git,
         ignore::{IgnoreFile, IgnoreFileError},
         index::{Digest, Entry, Index},
         name::SyncName,
@@ -123,6 +124,8 @@ pub struct Progress {
     pub forgotten: BTreeSet<WirePath>,
     /// What the last scan left out.
     pub left_out: Vec<LeftOut>,
+    /// Why the last scan did not know which files are executable, or not for certain.
+    pub executable_problem: Option<git::Problem>,
     /// What keeps the server from being up to date. Those on the server come first, and no more than
     /// [`MAX_FAILED`] of them.
     pub failed: Vec<FailedPath>,
@@ -130,6 +133,9 @@ pub struct Progress {
     pub more_failed: usize,
     /// Those in `sent_again` that the server has not restored, because they failed.
     pub failed_again: BTreeSet<WirePath>,
+    /// The files that the server can only replace to set their executable bit. The rest of the flush sends their
+    /// content, although nobody has changed them on the server.
+    needs_new_file: HashSet<WirePath>,
     /// The number of messages that changed something on the server. The parts of a large file do not
     /// count, because a lost connection makes them useless.
     pub change_count: usize,
@@ -168,7 +174,9 @@ impl SentContent {
         match request {
             Request::Apply { changes, .. } => {
                 let puts = changes.puts.iter();
-                let files = puts.filter(|put| put.entry != Entry::Directory);
+                // Without a length, only the executable bit goes to the server.
+                let files =
+                    puts.filter(|put| put.entry != Entry::Directory && put.length.is_some());
                 content.paths = files.map(|put| put.path.as_str().to_owned()).collect();
                 // The compression of nothing also has a size.
                 if !content.paths.is_empty() {
@@ -204,7 +212,7 @@ impl SentContent {
 struct Round {
     /// The server's index after the round.
     index: ServerIndex,
-    /// The paths where the server's files are not what its index says.
+    /// The paths where the server's files are not what its index says, or can be something else.
     drifted: Counted<BTreeSet<WirePath>>,
     failed: Vec<FailedPath>,
     /// As in [`Progress`].
@@ -234,7 +242,7 @@ pub async fn run(
         let scanned = source.scan().await?;
         progress.left_out.clone_from(&scanned.scan.left_out);
         progress.scanned_changes = scanned.change_count;
-        failures.leave_out(std::mem::take(&mut postponed), &scanned.scan.index);
+        progress.executable_problem.clone_from(&scanned.git.problem);
         let index = match server {
             Some(index) => index,
             None => {
@@ -249,6 +257,10 @@ pub async fn run(
                 compared.index.unwrap_or_else(own)
             }
         };
+        // Everything from here on is about this server.
+        let theirs = index.clone();
+        let scanned = blocking(move || scanned.for_server(&theirs)).await;
+        failures.leave_out(std::mem::take(&mut postponed), &scanned.scan.index);
         if source.check() == FileCheck::None {
             // The server does not say that someone has deleted or replaced one of our directories. Without
             // it, nothing in it can be changed. The user can have undone the change since the last round.
@@ -264,9 +276,17 @@ pub async fn run(
             .iter()
             .filter(|path| scanned.scan.index.contains_key(path));
         progress.sent_again.extend(known.cloned());
-        let done = source
+        let before = scanned.git.has_unknown().then(|| index.clone());
+        let mut done = source
             .run_round(primary, &scanned, index, drifted, &mut failures, progress)
             .await?;
+        if let Some(before) = before {
+            // `for_server` makes another copy for each flush, although nothing may have changed. The index from
+            // before can be shared, and it counts for the budget if it came from the server.
+            let after = done.index.clone();
+            let index = blocking(move || if *before == *after { before } else { after });
+            done.index = index.await;
+        }
         progress.last = Some(done.index.clone());
         progress.sent_again = sent_before;
         progress.failed = done.failed;
@@ -274,9 +294,15 @@ pub async fn run(
         let sent_again = progress.sent_again.iter();
         let failed_again = sent_again.filter(|path| failures.covers(path));
         progress.failed_again = failed_again.cloned().collect();
-        if done.is_final {
+        let mut needs_new_file = Vec::new();
+        if !source.caller.is_automatic() {
+            // An automatic flush would undo edits on the server that nobody has asked it to look for.
+            needs_new_file = failures.needing_new_file();
+        }
+        if done.is_final && needs_new_file.is_empty() {
             break;
         }
+        progress.needs_new_file.extend(needs_new_file);
         if done.is_outdated {
             outdated_count += 1;
             if outdated_count == MAX_ROUNDS {
@@ -392,6 +418,9 @@ impl Source<'_> {
         let (scan, server) = (Arc::clone(scanned), index.clone());
         let mut plan =
             blocking(move || Plan::new(&scan.scan, &server, &drifted, &Now::new(&root))).await;
+        for put in &mut plan.puts {
+            put.has_content &= !progress.needs_new_file.contains(&put.path);
+        }
         for removal in &plan.removals {
             // An earlier round can have ended before it sent another decision.
             match removal {
@@ -894,6 +923,8 @@ impl Failures {
     /// memory nobody would count.
     fn to_postpone(&self) -> Vec<FailedPathOnServer> {
         let mut all: Vec<_> = self.paths.iter().collect();
+        // An automatic flush has nothing else to send for these, and no later one can do more.
+        all.retain(|(_, failed)| failed.reason != FailureReason::NeedsNewFile);
         all.sort_unstable_by_key(|(_, failed)| failed.number);
         let all = all.into_iter().map(|(path, failed)| {
             let mut reason = failed.reason.clone();
@@ -927,8 +958,9 @@ impl Failures {
             let path: WirePath = path.to_owned().try_into().expect("it was a `WirePath`");
             before.is_empty() || before.get(&path) == scan.index.get(&path)
         };
-        self.paths
-            .retain(|path, failed| failed.is_lasting && is_same(path));
+        self.paths.retain(|path, failed| {
+            failed.is_lasting && failed.reason != FailureReason::NeedsNewFile && is_same(path)
+        });
         if !self.paths.is_empty() {
             let planned = plan.puts.iter().flat_map(|put| put.path.with_parents());
             let planned: HashSet<_> = planned.collect();
@@ -978,9 +1010,10 @@ impl Failures {
                 continue;
             }
             let is_lasting = match one.reason {
-                FailureReason::Blocked(_) | FailureReason::NoRoom | FailureReason::DiskFull(_) => {
-                    true
-                }
+                FailureReason::Blocked(_)
+                | FailureReason::NeedsNewFile
+                | FailureReason::NoRoom
+                | FailureReason::DiskFull(_) => true,
                 FailureReason::Failed(_) => false,
             };
             self.insert(one, is_lasting);
@@ -1004,10 +1037,21 @@ impl Failures {
         self.paths.insert(path.into_string(), failed);
     }
 
-    /// Returns the first [`MAX_FAILED`], in the order in which they came.
+    fn needing_new_file(&self) -> Vec<WirePath> {
+        let paths = self.paths.iter();
+        let paths = paths.filter(|(_, failed)| failed.reason == FailureReason::NeedsNewFile);
+        paths
+            .map(|(path, _)| path.clone().try_into().expect("it was a `WirePath`"))
+            .collect()
+    }
+
+    /// Returns the first [`MAX_FAILED`], in the order in which they came. Those that wait for a command come
+    /// last, because an automatic flush tries the others again.
     fn first(&self) -> Vec<FailedPathOnServer> {
         let mut all: Vec<_> = self.paths.iter().collect();
-        all.sort_unstable_by_key(|(_, failed)| failed.number);
+        all.sort_unstable_by_key(|(_, failed)| {
+            (failed.reason == FailureReason::NeedsNewFile, failed.number)
+        });
         all.into_iter()
             .take(MAX_FAILED)
             .map(|(path, failed)| FailedPathOnServer {

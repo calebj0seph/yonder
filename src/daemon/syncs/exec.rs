@@ -29,6 +29,8 @@ use crate::{
 
 /// What a program needs before it can start.
 pub struct Prepared {
+    /// What the user has to know, although the program can run.
+    pub warning: Option<CliError>,
     helper: HelperConnection,
     directory: FlushedDirectory,
     /// The connection of the flush.
@@ -69,13 +71,16 @@ impl Syncs {
 
         let flush = self.start_flush(key, server);
         let flush = async {
-            let (_, _, flushed) = flush.await;
+            let (copy, _, flushed) = flush.await;
             let Flushed { directory, primary } = flushed?;
             let directory = directory.ok_or_else(|| machine_unknown(server))?;
-            Ok((directory, primary))
+            // The server has every file, so this is only about executable bits.
+            Ok((copy.error, directory, primary))
         };
-        let ((directory, primary), helper) = tokio::try_join!(flush, self.servers.helper(server))?;
+        let ((warning, directory, primary), helper) =
+            tokio::try_join!(flush, self.servers.helper(server))?;
         Ok(Prepared {
+            warning,
             helper,
             directory,
             primary,
@@ -90,6 +95,7 @@ impl Syncs {
         prepared: Prepared,
     ) -> Result<Starting, CliError> {
         let Prepared {
+            warning: _,
             helper,
             directory,
             primary,

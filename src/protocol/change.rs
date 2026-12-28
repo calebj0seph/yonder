@@ -56,8 +56,9 @@ impl Removal {
 pub struct Put {
     pub path: WirePath,
     pub entry: Entry,
-    /// The length of the file's content or of the link's target, in bytes. A directory has none.
-    pub length: u32,
+    /// The length of the file's content or of the link's target, in bytes. A directory has 0. `None` for a
+    /// file whose content the server has at the path already, so that only its executable bit changes.
+    pub length: Option<u32>,
 }
 
 /// A path at which the server did not do what a request asks. It has not created or replaced anything
@@ -82,6 +83,9 @@ pub enum FailureReason {
     /// The recipes of other large files take up the room for that of this one. It is free again when those
     /// files have arrived.
     NoRoom,
+    /// Only a new file can get the executable bit, because the one that is there belongs to another user, has
+    /// another name or cannot be read. A flush that a user starts sends the content after this.
+    NeedsNewFile,
     /// The change did not work for another reason.
     Failed(Failure),
 }
@@ -93,7 +97,7 @@ impl FailureReason {
             Self::Blocked(text) | Self::DiskFull(text) | Self::Failed(text) => {
                 *text = String::new().into();
             }
-            Self::NoRoom => {}
+            Self::NoRoom | Self::NeedsNewFile => {}
         }
     }
 }

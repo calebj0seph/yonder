@@ -18,6 +18,9 @@ use tempfile::TempDir;
 use yonder::transport::remote::SshCommand;
 
 #[cfg(windows)]
+#[path = "../src/test_git.rs"]
+mod test_git;
+#[cfg(windows)]
 #[path = "ssh/windows.rs"]
 mod windows;
 

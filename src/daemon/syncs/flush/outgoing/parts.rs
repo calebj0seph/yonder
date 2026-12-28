@@ -100,8 +100,9 @@ impl Sender {
         if !has_all {
             return Ok(None);
         }
-        self.end_file(number, put.entry)?;
-        Ok(Some(put.entry))
+        let entry = put.entry_with(&file.metadata()?);
+        self.end_file(number, entry)?;
+        Ok(Some(entry))
     }
 
     fn send_recipe(&mut self, chunks: &[Chunk], step: Step) -> Result<(), Interrupted> {

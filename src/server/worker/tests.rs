@@ -587,6 +587,123 @@ async fn an_index_that_someone_moves_or_replaces_is_lost_at_once() {
     assert!(matches!(answer, Reply::IndexLost(_)), "{answer:?}");
 }
 
+/// The next change needs the index as it is, without the modes.
+#[cfg(unix)]
+#[tokio::test]
+async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them() {
+    use crate::sync::{
+        index::Executable::{self, No, NotSpecified, Yes},
+        path::WirePath,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let (root, directory) = root().await;
+    let key = key();
+    root.records.create(&root.client, &key).unwrap().unwrap();
+    let content = ContentId::of(b"content");
+    let index = |modes: [Executable; 4]| -> Vec<(WirePath, Entry)> {
+        let names = ["a", "b", "c", "gone"].into_iter();
+        let entry = |(name, executable): (&str, _)| {
+            let entry = Entry::File {
+                content,
+                executable,
+            };
+            (name.to_owned().try_into().unwrap(), entry)
+        };
+        names.zip(modes).map(entry).collect()
+    };
+    let known = index([NotSpecified, NotSpecified, Yes, NotSpecified]);
+    let records = known
+        .iter()
+        .map(|(path, entry)| (path.clone(), Some(Record::unread(*entry))));
+    let sync = root.records.open_sync(&key).unwrap();
+    sync.index.set_all(&records.collect::<Vec<_>>()).unwrap();
+    drop(sync);
+    for (name, mode) in [("a", 0o755), ("b", 0o644), ("c", 0o644)] {
+        let file = directory.path().join("my-project").join(name);
+        std::fs::write(&file, "content").unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    let mut worker = Worker::new(root);
+    let shown = index([Yes, No, Yes, NotSpecified]);
+    for (check, expected) in [
+        (FileCheck::None, &known),
+        (FileCheck::Changed, &known),
+        (FileCheck::Modes, &shown),
+        (FileCheck::All, &shown),
+    ] {
+        let compare = Request::CompareIndex {
+            key: key.clone(),
+            digest: Digest::of(&Index::new()),
+            check,
+        };
+        let entries = std::cell::RefCell::new(Vec::new());
+        let answer = worker.answer(compare, &|reply| {
+            if let Reply::IndexPart(part) = reply {
+                entries.borrow_mut().extend(part);
+            }
+            true
+        });
+        assert_eq!(answer, Reply::IndexEnd);
+        assert_eq!(entries.into_inner(), *expected, "{check:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_check_of_all_files_tells_other_modes_from_other_content() {
+    use crate::sync::index::Executable;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (root, directory) = root().await;
+    let key = key();
+    root.records.create(&root.client, &key).unwrap().unwrap();
+    let [content, mode, both] = ["content", "mode", "both"].map(|name| {
+        let text = if name == "mode" { "old" } else { "new" };
+        let bits = if name == "content" { 0o755 } else { 0o644 };
+        let file = directory.path().join("my-project").join(name);
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(bits)).unwrap();
+        WirePath::try_from(name.to_owned()).unwrap()
+    });
+    let entry = Entry::File {
+        content: ContentId::of(b"old"),
+        executable: Executable::Yes,
+    };
+    let records = [&content, &mode, &both].map(|path| (path.clone(), Some(Record::unread(entry))));
+    let sync = root.records.open_sync(&key).unwrap();
+    sync.index.set_all(&records).unwrap();
+    drop(sync);
+
+    let mut worker = Worker::new(root);
+    let all = vec![both.clone(), content.clone(), mode.clone()];
+    for (check, expected) in [
+        (FileCheck::Changed, vec![Reply::Drifted(all)]),
+        (
+            FileCheck::All,
+            vec![
+                Reply::Drifted(vec![both, content]),
+                Reply::OtherModes(vec![mode]),
+            ],
+        ),
+    ] {
+        let compare = Request::CompareIndex {
+            key: key.clone(),
+            digest: Digest::of(&Index::new()),
+            check,
+        };
+        let replies = std::cell::RefCell::new(Vec::new());
+        worker.answer(compare, &|reply| {
+            if matches!(reply, Reply::Drifted(_) | Reply::OtherModes(_)) {
+                replies.borrow_mut().push(reply);
+            }
+            true
+        });
+        assert_eq!(replies.into_inner(), expected, "{check:?}");
+    }
+}
+
 /// Reading the large file takes many times as long as the other request.
 #[tokio::test]
 async fn a_slow_sync_does_not_hold_up_another() {

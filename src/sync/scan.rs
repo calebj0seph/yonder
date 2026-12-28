@@ -67,6 +67,7 @@ pub enum Threads {
 }
 
 /// The files and directories in a synced directory at one moment.
+#[derive(Clone)]
 pub struct Scan {
     /// Shared, because it is also what a server has after a flush.
     pub index: Arc<Index>,
@@ -523,7 +524,9 @@ impl Walk<'_> {
         };
         let known = Stat::of(&metadata).and_then(|stat| {
             let known = match self.reads {
-                Reads::Changed => cache.get(&path, stat, kind.is_symlink()),
+                Reads::Changed => cache
+                    .get(&path, stat, kind.is_symlink())
+                    .map(|known| known.with_executable(source::executable(&metadata))),
                 Reads::All => None,
             };
             match known {
@@ -572,15 +575,18 @@ impl Walk<'_> {
         let content = file.hash_start(stat.size)?;
         #[cfg(test)]
         test_moments::reach(self.directory.path, Moment::FileRead);
-        let now = Stat::of(&file.file.metadata()?)?;
+        let metadata = file.file.metadata()?;
         let is_same_again = || {
             file.file.rewind()?;
             Ok(file.hash_start(stat.size)? == content)
         };
-        let is_steady = stat.is_steady(now, is_same_again)?;
+        let is_steady = stat.is_steady(Stat::of(&metadata)?, is_same_again)?;
         Ok(content.filter(|_| is_steady).map(|content| Known {
             stat,
-            entry: Entry::file(content),
+            entry: Entry::File {
+                content,
+                executable: source::executable(&metadata),
+            },
         }))
     }
 }

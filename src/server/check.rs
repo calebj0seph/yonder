@@ -11,9 +11,12 @@ use super::{
     index::{IndexError, PART_SIZE, Record, Seen, ServerIndex},
     system::Kind,
 };
-use crate::sync::{
-    index::{Digest, Digester, Entry},
-    path::WirePath,
+use crate::{
+    protocol::message::Reply,
+    sync::{
+        index::{Digest, Digester, Entry, Executable},
+        path::WirePath,
+    },
 };
 
 #[cfg(test)]
@@ -33,8 +36,19 @@ pub struct Learned {
     pub disproved: Vec<Correction>,
 }
 
+/// What is at a path, compared with the record of it.
+enum Found {
+    /// With how it looks now, except for a directory, which has nothing that could show a change.
+    Same(Option<Seen>),
+    /// A file that differs only in its executable bit. This takes reading it, so only a check that reads all
+    /// files finds it.
+    OtherMode,
+    Other,
+}
+
 /// Compares every path in the index with what is there, and passes on the paths with something else in
-/// parts that fit into a frame. It stops when `send` returns false.
+/// parts that fit into a frame, as [`Reply::Drifted`] or [`Reply::OtherModes`]. It stops when `send` returns
+/// false.
 ///
 /// It reads a file only when its size, time or inode has changed, or always with `reads_all`. Returns
 /// the digest of the index. `learned` is right even when the check fails.
@@ -43,43 +57,67 @@ pub fn check(
     index: &ServerIndex,
     reads_all: bool,
     learned: &mut Learned,
-    mut send: impl FnMut(Vec<WirePath>) -> bool,
+    mut send: impl FnMut(Reply) -> bool,
 ) -> Result<Digest, IndexError> {
     let settled = settled_time();
     let mut digester = Digester::default();
     let mut drifted = Vec::new();
+    let mut other_modes = Vec::new();
     let mut size = 0;
+    let mut send = |drifted: &mut Vec<_>, other_modes: &mut Vec<_>| {
+        (drifted.is_empty() || send(Reply::Drifted(std::mem::take(drifted))))
+            && (other_modes.is_empty() || send(Reply::OtherModes(std::mem::take(other_modes))))
+    };
     let mut position = directory.position();
     index.for_each(|path, record| {
         digester.add(&path, &record.entry);
-        match look(&mut position, &path, &record, reads_all)? {
-            Some(found) => {
-                let seen = found.filter(|seen| seen.modified < settled);
+        let found = look(&mut position, &path, &record, reads_all)?;
+        match found {
+            Found::Same(seen) => {
+                let seen = seen.filter(|seen| seen.modified < settled);
                 if seen != record.seen {
                     learned
                         .confirmed
                         .push((path, Some(Record { seen, ..record })));
                 }
             }
-            None => {
+            Found::OtherMode | Found::Other => {
                 if record.seen.is_some() {
                     let unread = Record::unread(record.entry);
                     learned.disproved.push((path.clone(), Some(unread)));
                 }
                 size += path.as_str().len() + size_of::<WirePath>();
-                drifted.push(path);
+                match found {
+                    Found::OtherMode => other_modes.push(path),
+                    _ => drifted.push(path),
+                }
                 if size >= PART_SIZE {
                     size = 0;
-                    return Ok(send(std::mem::take(&mut drifted)));
+                    return Ok(send(&mut drifted, &mut other_modes));
                 }
             }
         }
         Ok(true)
     })?;
-    if !drifted.is_empty() {
-        send(drifted);
-    }
+    send(&mut drifted, &mut other_modes);
     Ok(digester.finish())
+}
+
+/// Fills in the executable bit that a file has where the index does not specify one.
+pub fn show_modes(position: &mut Position<'_>, entries: &mut [(WirePath, Entry)]) {
+    for (path, entry) in entries {
+        if let Entry::File { executable, .. } = entry
+            && *executable == Executable::NotSpecified
+            && let Ok(place) = position.find(path)
+            && let Some(found) = place.found.filter(|found| found.kind == Kind::File)
+        {
+            *executable = match found.is_executable {
+                Some(true) => Executable::Yes,
+                Some(false) => Executable::No,
+                None => Executable::NotSpecified,
+            };
+        }
+    }
 }
 
 /// Returns the time before which a file must have changed last, so that another change gives it another
@@ -91,14 +129,13 @@ fn settled_time() -> i128 {
     since_1970.map_or(0, |time| time.as_nanos().cast_signed())
 }
 
-/// Returns `None` when something else than the record says is at the path, and otherwise how it looks
-/// now. A directory has nothing that could show a change.
+/// Compares what is at a path with the record of it.
 fn look(
     position: &mut Position<'_>,
     path: &WirePath,
     record: &Record,
     reads_all: bool,
-) -> io::Result<Option<Option<Seen>>> {
+) -> io::Result<Found> {
     let error = |error: io::Error| {
         let message = format!("could not check `{}`: {error}", path.as_str());
         io::Error::new(error.kind(), message)
@@ -110,7 +147,7 @@ fn look(
                 return Err(error(source));
             }
             // When the client sends the path again, it learns what is wrong.
-            _ => return Ok(None),
+            _ => return Ok(Found::Other),
         },
     };
     let expected = match record.entry {
@@ -119,25 +156,34 @@ fn look(
         Entry::Directory => Kind::Directory,
     };
     let Some(found) = place.found.filter(|found| found.kind == expected) else {
-        return Ok(None);
+        return Ok(Found::Other);
     };
     if expected == Kind::Directory {
-        return Ok(Some(None));
+        return Ok(Found::Same(None));
     }
     if place.is_mount_point {
-        return Ok(None);
+        return Ok(Found::Other);
+    }
+    let has_other_mode =
+        expected == Kind::File && !found.is_executable_as(record.entry.executable());
+    if !reads_all && has_other_mode {
+        return Ok(Found::Other);
     }
     if !reads_all && record.seen == Some((&found).into()) {
-        return Ok(Some(record.seen));
+        return Ok(Found::Same(record.seen));
     }
     match place.read(path.name(), expected) {
-        Ok(Some((entry, before))) if entry.has_content_of(&record.entry) => {
-            Ok(Some(Some((&before).into())))
-        }
-        Ok(_) => Ok(None),
+        Ok(Some((entry, before))) if entry.has_content_of(&record.entry) => Ok(if has_other_mode {
+            Found::OtherMode
+        } else {
+            Found::Same(Some((&before).into()))
+        }),
+        Ok(_) => Ok(Found::Other),
         Err(source) => match source.kind() {
             // Reading a link that is a file now gives an invalid input.
-            ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput => Ok(None),
+            ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput => {
+                Ok(Found::Other)
+            }
             _ => Err(error(source)),
         },
     }

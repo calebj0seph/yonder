@@ -25,6 +25,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "git_index"
+path = "fuzz_targets/git_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "path_parser"
 path = "fuzz_targets/path_parser.rs"
 test = false

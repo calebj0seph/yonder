@@ -117,7 +117,7 @@ pub enum VerificationResult {
     /// At least one file certainly differs.
     Different,
     /// Yonder cannot tell, because it has not copied something, because both sides changed something, or
-    /// because a file cannot be read.
+    /// because a file or the executable bits cannot be read.
     Unclear,
     Failed,
 }

@@ -27,6 +27,7 @@ use crate::{
         change::{self, FailureReason},
         message::{Failure, FileCheck, MAX_OPEN_SYNCS, Reply, Request, SyncKey},
     },
+    sync::source::tests::plain_file,
     sync::{
         id::Id,
         index::{ContentId, Digest},
@@ -359,6 +360,422 @@ mod changes {
 
 /// The bytes that cross the line for a new version of a file with 4 MiB that does not compress. The largest
 /// chunk has 256 KiB.
+mod executable_bits {
+    use super::*;
+
+    #[track_caller]
+    fn expect_changed(copy: &FlushedCopy, changed: &[&str], restored: &[&str]) {
+        let changes = expect_success(copy);
+        assert_eq!(changes.changed.paths, changed);
+        assert_eq!(changes.restored.paths, restored);
+    }
+
+    /// Flushes as the watcher does, and then as a command. Someone has edited `a` and `b` on the server since the
+    /// last flush, and here only the bit of `a` and the content of `c` have changed.
+    async fn expect_edits_until_a_command(network: &Network, syncs: &Arc<Syncs>, new: &str) {
+        let theirs = |path: &str| network.path("devbox/my-project").join(path);
+        for path in ["a", "b"] {
+            fs::write(theirs(path), "edited").unwrap();
+        }
+        fs::write(network.path("my-project/c"), new).unwrap();
+        let key = key(syncs, "my-project").await.unwrap();
+        let server = server("devbox");
+        let (copy, ..) = syncs
+            .flush_copy(&key, &server, Caller::Watcher, &CancellationToken::new())
+            .await;
+        // Whether git tracks a file is no difference for the user.
+        let changed = if cfg!(windows) {
+            &["c"][..]
+        } else {
+            &["a", "c"]
+        };
+        expect_changed(&copy, changed, &[]);
+        let read = |path: &str| fs::read_to_string(theirs(path)).unwrap();
+        assert_eq!(["a", "b", "c"].map(read), ["edited", "edited", new]);
+        expect_changed(&flush(syncs).await, &[], &["a", "b"]);
+        assert_eq!(["a", "b"].map(read), ["old"; 2]);
+    }
+
+    #[cfg(has_server)]
+    mod of_a_file_system {
+        use std::{
+            os::unix::fs::{MetadataExt, PermissionsExt},
+            path::Path,
+        };
+
+        use super::*;
+        use crate::ipc::flush::VerificationResult;
+
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().mode() & 0o777
+        }
+
+        fn set_mode(path: &Path, mode: u32) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        #[tokio::test]
+        async fn follow_a_change_of_only_the_bit() {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            let (ours, theirs) = ("my-project/file", "devbox/my-project/file");
+            let (ours, theirs) = (network.path(ours), network.path(theirs));
+            expect_success(&flush(&syncs).await);
+            let before = fs::metadata(&theirs).unwrap().ino();
+            for (bit, expected) in [(0o755, 0o100), (0o644, 0)] {
+                set_mode(&ours, bit);
+                expect_changed(&flush(&syncs).await, &["file"], &[]);
+                assert_eq!(mode(&theirs) & 0o100, expected);
+            }
+            assert_eq!(fs::metadata(&theirs).unwrap().ino(), before);
+        }
+
+        #[tokio::test]
+        async fn do_not_undo_an_edit_on_the_server() {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            for path in ["a", "b", "c"] {
+                fs::write(network.path("my-project").join(path), "old").unwrap();
+            }
+            expect_success(&flush(&syncs).await);
+            for (bit, new) in [(0o755, "one"), (0o644, "two")] {
+                set_mode(&network.path("my-project/a"), bit);
+                expect_edits_until_a_command(&network, &syncs, new).await;
+            }
+        }
+
+        /// The server cannot change only the bit of these files, so the client has to send them.
+        #[tokio::test]
+        async fn follow_a_change_when_the_server_needs_a_new_file() {
+            type Change = fn(&Path, &Path);
+            let changes: [Change; 2] = [
+                |theirs, outside| fs::hard_link(theirs, outside).unwrap(),
+                |theirs, outside| {
+                    fs::copy(theirs, outside).unwrap();
+                    set_mode(theirs, 0o000);
+                },
+            ];
+            for change in changes {
+                let (network, syncs) = with_sync(&["devbox"]).await;
+                let theirs = network.path("devbox/my-project/file");
+                let outside = network.path("outside");
+                expect_success(&flush(&syncs).await);
+                change(&theirs, &outside);
+                set_mode(&network.path("my-project/file"), 0o755);
+                expect_success(&flush(&syncs).await);
+                assert_eq!(mode(&theirs) & 0o100, 0o100);
+                assert_eq!(mode(&outside), 0o644);
+            }
+        }
+
+        /// The server names only the first thousand paths that failed.
+        #[tokio::test]
+        async fn follow_a_change_when_the_server_needs_many_new_files() {
+            const COUNT: usize = 2 * MAX_FAILED + 100;
+
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            let ours = |number: usize| network.path(&format!("my-project/{number}"));
+            for number in 0..COUNT {
+                fs::write(ours(number), "").unwrap();
+            }
+            expect_success(&flush(&syncs).await);
+            fs::create_dir(network.path("outside")).unwrap();
+            for number in 0..COUNT {
+                let theirs = network.path(&format!("devbox/my-project/{number}"));
+                fs::hard_link(theirs, network.path(&format!("outside/{number}"))).unwrap();
+                set_mode(&ours(number), 0o755);
+            }
+            expect_success(&flush(&syncs).await);
+        }
+
+        /// The advice to run the same command again would not help.
+        #[tokio::test]
+        async fn that_need_a_new_file_fail_with_the_reason_that_there_can_be_none() {
+            if rustix::process::geteuid().is_root() {
+                // `root` can write everywhere.
+                return;
+            }
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            expect_success(&flush(&syncs).await);
+            let directory = network.path("devbox/my-project");
+            fs::hard_link(directory.join("file"), network.path("elsewhere")).unwrap();
+            set_mode(&network.path("my-project/file"), 0o755);
+            set_mode(&directory, 0o555);
+            let copy = flush(&syncs).await;
+            set_mode(&directory, 0o755);
+            expect_failure(&copy, "path-failed", 6, "who can write there");
+            expect_success(&flush(&syncs).await);
+        }
+
+        /// Nobody has changed the file on the server.
+        #[tokio::test]
+        async fn that_need_a_new_file_name_nothing_as_restored_after_a_lost_connection() {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            expect_success(&flush(&syncs).await);
+            let theirs = network.path("devbox/my-project/file");
+            let mut login_count = network.login_count("devbox");
+            let mut lost_count = 0;
+            for (number, budget) in (200..2600).step_by(60).enumerate() {
+                fs::hard_link(&theirs, network.path(&format!("link-{number}"))).unwrap();
+                let bit = if number % 2 == 0 { 0o755 } else { 0o644 };
+                set_mode(&network.path("my-project/file"), bit);
+                network.cut("devbox").await;
+                network.cut_after("devbox", &[budget]);
+                let mut copy = flush(&syncs).await;
+                if copy.error.is_some() {
+                    // The connection broke before the data root was open.
+                    let devbox = server("devbox");
+                    syncs.servers.forget_failure(&devbox).await.unwrap();
+                    copy = flush(&syncs).await;
+                }
+                let restored = &expect_success(&copy).restored.paths;
+                assert_eq!(*restored, [""; 0], "after {budget} bytes");
+                assert_eq!(mode(&theirs) & 0o100, bit & 0o100);
+                lost_count += usize::from(network.login_count("devbox") > login_count + 1);
+                login_count = network.login_count("devbox");
+            }
+            assert!(lost_count > 0);
+        }
+
+        #[tokio::test]
+        async fn are_restored_after_someone_changed_them_on_the_server() {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            let sync = name("my-project");
+            let theirs = network.path("devbox/my-project/file");
+            expect_success(&flush(&syncs).await);
+            set_mode(&theirs, 0o755);
+            let verified = syncs.verify(&sync, BTreeSet::new());
+            let verified = verified.await.unwrap().servers.remove(0);
+            assert_eq!(verified.result, VerificationResult::Different);
+            assert_eq!(verified.changed_on_server, ["file"]);
+            expect_changed(&flush(&syncs).await, &[], &["file"]);
+            assert_eq!(mode(&theirs), 0o644);
+            expect_changed(&flush(&syncs).await, &[], &[]);
+        }
+    }
+
+    #[cfg(windows)]
+    mod of_git {
+        use super::*;
+        use crate::{
+            ipc::{flush::VerificationResult, sync::DifferentPaths},
+            sync::{index::Executable, scan::Reads},
+            test_git,
+        };
+
+        fn git(network: &Network, arguments: &[&str]) {
+            test_git::run(&network.path("my-project"), arguments);
+        }
+
+        /// Creates a sync whose directory is a working tree, in which git tracks these files. Those called
+        /// `script` are executable.
+        async fn with_repository(files: &[&str]) -> (Network, Arc<Syncs>) {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            fs::write(network.path("my-project/.yonderignore"), ".git\n").unwrap();
+            git(&network, &["init", "--quiet"]);
+            add(&network, "", files);
+            (network, syncs)
+        }
+
+        fn add(network: &Network, repository: &str, files: &[&str]) {
+            let root = network.path("my-project").join(repository);
+            for file in files {
+                let path = root.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, *file).unwrap();
+                let bit = if file.ends_with("script") { "+x" } else { "-x" };
+                test_git::run(&root, &["add", &format!("--chmod={bit}"), file]);
+            }
+        }
+
+        /// Adds submodules without their files.
+        fn add_submodules(network: &Network, paths: &[&str]) {
+            for path in paths {
+                let entry = format!("160000,{},{path}", "1".repeat(40));
+                git(network, &["update-index", "--add", "--cacheinfo", &entry]);
+                fs::create_dir(network.path("my-project").join(path)).unwrap();
+            }
+        }
+
+        /// Returns the bit that a scan finds.
+        async fn bit(syncs: &Syncs, path: &str) -> Executable {
+            let key = key(syncs, "my-project").await.unwrap();
+            let sync = syncs.sync(&key).await.unwrap();
+            let scanned = syncs.scan(&name("my-project"), &sync, Reads::Changed).await;
+            let scanned = scanned.unwrap().unwrap();
+            scanned.scan.index[&WirePath::try_from(path.to_owned()).unwrap()].executable()
+        }
+
+        #[tokio::test]
+        async fn follow_a_change_of_only_the_index() {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            fs::write(network.path("my-project/.yonderignore"), ".git\n").unwrap();
+            git(&network, &["init", "--quiet"]);
+            git(&network, &["add", "file"]);
+            expect_success(&flush(&syncs).await);
+            git(&network, &["update-index", "--chmod=+x", "file"]);
+            let report = syncs.status(name("my-project")).await.unwrap();
+            let differences = report.syncs[0].servers[0].differences.as_ref().unwrap();
+            assert_eq!(differences.change, ["file"]);
+            expect_changed(&flush(&syncs).await, &["file"], &[]);
+            expect_changed(&flush(&syncs).await, &[], &[]);
+        }
+
+        #[tokio::test]
+        async fn do_not_undo_an_edit_on_the_server_when_git_starts_or_stops_to_track_the_file() {
+            let (network, syncs) = with_repository(&[]).await;
+            for path in ["a", "b", "c"] {
+                fs::write(network.path("my-project").join(path), "old").unwrap();
+            }
+            expect_success(&flush(&syncs).await);
+            let remove = ["rm", "--quiet", "--cached", "a"];
+            for (change, new) in [(&["add", "a"][..], "one"), (&remove, "two")] {
+                git(&network, change);
+                expect_edits_until_a_command(&network, &syncs, new).await;
+            }
+        }
+
+        /// Neither a byte nor a mode changes on the server.
+        #[tokio::test]
+        async fn are_no_difference_when_git_starts_or_stops_to_track_a_file() {
+            let (network, syncs) = with_repository(&[]).await;
+            let sync = name("my-project");
+            expect_success(&flush(&syncs).await);
+            for (change, expected) in [
+                (&["add", "file"][..], Executable::No),
+                (
+                    &["rm", "--quiet", "--cached", "file"],
+                    Executable::NotSpecified,
+                ),
+            ] {
+                git(&network, change);
+                let status = syncs.status(sync.clone()).await.unwrap();
+                let differences = status.syncs[0].servers[0].differences.as_ref();
+                assert_eq!(*differences.unwrap(), DifferentPaths::default());
+                let verified = syncs.verify(&sync, BTreeSet::new()).await.unwrap();
+                assert_eq!(verified.servers[0].result, VerificationResult::Equal);
+                // The server still learns about it.
+                let change_count = network.change_count("devbox");
+                expect_changed(&flush(&syncs).await, &[], &[]);
+                assert_eq!(network.change_count("devbox"), change_count + 1);
+                assert_eq!(bit(&syncs, "file").await, expected);
+            }
+        }
+
+        #[tokio::test]
+        async fn that_cannot_be_read_do_not_hold_up_the_files() {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            let sync = name("my-project");
+            fs::write(network.path("my-project/.yonderignore"), ".git\n").unwrap();
+            git(&network, &["init", "--quiet"]);
+            git(&network, &["add", "file"]);
+            expect_success(&flush(&syncs).await);
+            git(&network, &["update-index", "--split-index"]);
+            fs::write(network.path("my-project/file"), "new").unwrap();
+            let copy = flush(&syncs).await;
+            let hint = "git update-index --no-split-index";
+            expect_failure(&copy, "executable-bits-unclear", 6, hint);
+            assert_eq!(copy.changes.unwrap().changed.paths, ["file"]);
+            let theirs = network.path("devbox/my-project/file");
+            assert_eq!(fs::read_to_string(theirs).unwrap(), "new");
+
+            let report = syncs.status(sync.clone()).await.unwrap();
+            let files = report.syncs[0].local_files.as_ref().unwrap();
+            assert!(files.executable_problem.is_some());
+            let verified = syncs.verify(&sync, BTreeSet::new()).await.unwrap();
+            assert!(verified.local_files.executable_problem.is_some());
+            assert_eq!(verified.servers[0].result, VerificationResult::Unclear);
+
+            git(&network, &["update-index", "--no-split-index"]);
+            expect_success(&flush(&syncs).await);
+        }
+
+        /// The daemon has never been able to read the bits, but the server's list has them.
+        #[tokio::test]
+        async fn that_cannot_be_read_stay_as_the_server_has_them() {
+            let (network, syncs) = with_repository(&["script", "edited"]).await;
+            let sync = name("my-project");
+            expect_success(&flush(&syncs).await);
+            drop(syncs);
+            git(&network, &["update-index", "--split-index"]);
+
+            let syncs = network.syncs();
+            let differences = async || {
+                let mut report = syncs.status(sync.clone()).await.unwrap().syncs.remove(0);
+                report.servers.remove(0).differences.unwrap()
+            };
+            assert_eq!(differences().await, DifferentPaths::default());
+            let verified = syncs.verify(&sync, BTreeSet::new()).await.unwrap();
+            assert_eq!(verified.servers[0].result, VerificationResult::Unclear);
+            let change_count = network.change_count("devbox");
+            let copy = flush(&syncs).await;
+            expect_failure(&copy, "executable-bits-unclear", 6, "--no-split-index");
+            assert_eq!(copy.changes, Some(CopyChanges::default()));
+            assert_eq!(network.change_count("devbox"), change_count);
+
+            fs::write(network.path("my-project/edited"), "new").unwrap();
+            assert_eq!(differences().await.change, ["edited"]);
+            assert_eq!(
+                flush(&syncs).await.changes.unwrap().changed.paths,
+                ["edited"]
+            );
+            git(&network, &["update-index", "--no-split-index"]);
+            expect_changed(&flush(&syncs).await, &[], &[]);
+        }
+
+        #[tokio::test]
+        async fn of_a_submodule_that_a_pattern_leaves_out_do_not_matter() {
+            let (network, syncs) = with_repository(&["script"]).await;
+            add_submodules(&network, &["library"]);
+            test_git::run(&network.path("my-project/library"), &["init", "--quiet"]);
+            add(&network, "library", &["file"]);
+            fs::write(network.path("my-project/library/.git/index"), "damaged").unwrap();
+            // With the second pattern, the directory itself stays.
+            for pattern in ["library", "library/*"] {
+                let patterns = format!(".git\n{pattern}\n");
+                fs::write(network.path("my-project/.yonderignore"), patterns).unwrap();
+                expect_success(&flush(&syncs).await);
+            }
+        }
+
+        #[tokio::test]
+        async fn are_found_behind_many_submodules_without_files() {
+            let (network, syncs) = with_repository(&[]).await;
+            let empty = (0..20).map(|number| format!("library-{number}"));
+            let empty: Vec<_> = empty.collect();
+            let submodules = empty.iter().map(String::as_str).chain(["used"]);
+            add_submodules(&network, &submodules.collect::<Vec<_>>());
+            test_git::run(&network.path("my-project/used"), &["init", "--quiet"]);
+            add(&network, "used", &["script"]);
+            assert_eq!(bit(&syncs, "used/script").await, Executable::Yes);
+        }
+
+        /// The index then has only the directory, and not what git tracks in it.
+        #[tokio::test]
+        async fn that_a_sparse_index_does_not_have_are_a_problem() {
+            let (network, syncs) = with_repository(&["kept/file", "left/script"]).await;
+            git(&network, &["commit", "--quiet", "--message=first"]);
+            let sparse = ["sparse-checkout", "set", "--sparse-index", "kept"];
+            git(&network, &sparse);
+            expect_success(&flush(&syncs).await);
+            fs::create_dir(network.path("my-project/left")).unwrap();
+            fs::write(network.path("my-project/left/script"), "left/script").unwrap();
+            let copy = flush(&syncs).await;
+            let hint = "Add `left` to the sparse checkout";
+            expect_failure(&copy, "executable-bits-unclear", 6, hint);
+            git(&network, &["sparse-checkout", "add", "left"]);
+            expect_success(&flush(&syncs).await);
+            assert_eq!(bit(&syncs, "left/script").await, Executable::Yes);
+        }
+
+        /// Git cannot use such a directory either, so nobody can do anything about it.
+        #[tokio::test]
+        async fn that_git_does_not_have_are_no_failure() {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            fs::write(network.path("my-project/.git"), "gitdir: C:/no/such\n").unwrap();
+            expect_success(&flush(&syncs).await);
+        }
+    }
+}
+
 mod changed_large_file {
     use super::*;
     use crate::sync::chunks::{MAX_LENGTH, split, tests::noise};
@@ -1640,7 +2057,7 @@ mod strange_server {
                 Request::CompareIndex { .. } => {
                     COUNTS.with_borrow_mut(|counts| counts[1] += 1);
                     let old = Entry::file(ContentId::of(b"old"));
-                    let content = Entry::file(ContentId::of(b"content"));
+                    let content = plain_file(b"content");
                     let index = vec![(path("file"), content), (path("large"), old)];
                     let mut answer = vec![Reply::IndexPart(index), Reply::IndexEnd];
                     if COUNTS.with_borrow(|counts| counts[1] == 2) {
@@ -1831,7 +2248,7 @@ mod memory_of_an_index {
                     }
                     Request::CompareIndex { .. } => {
                         let path = "old".to_owned().try_into().unwrap();
-                        let entry = (path, Entry::file(ContentId::of(b"old")));
+                        let entry = (path, plain_file(b"old"));
                         vec![Reply::IndexPart(vec![entry; 10_000]), Reply::IndexEnd]
                     }
                     _ => vec![Reply::Changed {
@@ -1865,7 +2282,7 @@ mod restored_paths_after_an_answer_without_room {
         match request {
             Request::CompareIndex { .. } if HAS_LARGE_FILE.get() => {
                 let path = "large".to_owned().try_into().unwrap();
-                let old = Entry::file(ContentId::of(b"old"));
+                let old = plain_file(b"old");
                 return vec![Reply::IndexPart(vec![(path, old)]), Reply::IndexEnd];
             }
             Request::CompareIndex { .. } => return vec![Reply::IndexEnd],

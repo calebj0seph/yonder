@@ -16,6 +16,8 @@ pub mod sync;
 #[cfg(test)]
 mod test_directory;
 #[cfg(test)]
+mod test_git;
+#[cfg(test)]
 mod test_moments;
 pub mod transport;
 #[cfg(windows)]

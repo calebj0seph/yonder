@@ -52,13 +52,14 @@ impl Syncs {
         let compared = self
             .ask(&servers, Caller::Viewer, async |primary| {
                 let compared = primary
-                    .compare_index(key.clone(), scanned.digest, FileCheck::None)
+                    .compare_index(key.clone(), scanned.digest, FileCheck::Modes)
                     .await?;
                 let Some(index) = compared.index else {
                     return Ok(DifferentPaths::default());
                 };
                 let scanned = Arc::clone(&scanned);
-                Ok(blocking(move || different_paths(&scanned.scan, &index)).await)
+                let compare = move || different_paths(&scanned.for_server(&index).scan, &index);
+                Ok(blocking(compare).await)
             })
             .await;
         for (server, answer) in compared {
@@ -88,7 +89,9 @@ impl Syncs {
 }
 
 pub(super) fn different_paths(scan: &Scan, server: &Index) -> DifferentPaths {
-    let differences = compare(&scan.index, server, |path, entry| scan.absence(path, entry));
+    let mut differences = compare(&scan.index, server, |path, entry| scan.absence(path, entry));
+    let looks_different = |path: &WirePath| !scan.index[path].looks_like(&server[path]);
+    differences.change.retain(looks_different);
     let mut keep = differences.forget;
     keep.extend(differences.keep);
     // Yonder cannot delete a directory in which something stays.

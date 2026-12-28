@@ -140,7 +140,7 @@ fn changes(removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Changes {
         Put {
             path: path(name),
             entry,
-            length: content.len() as u32,
+            length: Some(content.len() as u32),
         }
     });
     Changes {
@@ -545,9 +545,9 @@ mod failures {
         let mut place = Place::with(&[("b", File("old"))]);
         let file = ("b", File("new"));
         let mut too_short = changes(&[], &[file]);
-        too_short.puts[0].length += 1;
+        too_short.puts[0].length = Some(4);
         let mut too_long = changes(&[], &[file]);
-        too_long.puts[0].length -= 1;
+        too_long.puts[0].length = Some(2);
         for changes in [
             changes(&[], &[file, ("a", File("new"))]),
             changes(&[], &[file, file]),
@@ -806,5 +806,379 @@ mod on_a_server {
         let before = fs::metadata(place.path("file")).unwrap().ino();
         place.put(&[("file", File("content"))]);
         assert_eq!(fs::metadata(place.path("file")).unwrap().ino(), before);
+    }
+}
+
+#[cfg(has_server)]
+mod executable_bits {
+    use std::{
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        time::{Duration, SystemTime},
+    };
+
+    use super::*;
+    use Executable::{No, NotSpecified, Yes};
+
+    impl Place {
+        /// Sends a file as executable or not, and returns the paths that failed and those that were
+        /// overwritten. Without a content, only the bit is new.
+        fn send(
+            &mut self,
+            content: &str,
+            executable: Executable,
+            has_content: bool,
+        ) -> (Vec<FailedPath>, Vec<WirePath>) {
+            let entry = Entry::File {
+                content: ContentId::of(content.as_bytes()),
+                executable,
+            };
+            let mut changes = changes(&[], &[("file", File(content))]);
+            changes.puts[0].entry = entry;
+            if !has_content {
+                changes.puts[0].length = None;
+                changes.contents = Compressed::new(&[]);
+            }
+            let mut overwritten = Vec::new();
+            let directory = self.directory();
+            let applied = self.sync.apply(&directory, &changes, &mut overwritten);
+            let applied = applied.unwrap();
+            self.sync.index.set_all(&applied.corrections).unwrap();
+            (applied.failed, overwritten)
+        }
+
+        #[track_caller]
+        fn expect_sent(&mut self, content: &str, executable: Executable, has_content: bool) {
+            let sent = self.send(content, executable, has_content);
+            assert_eq!(sent, (Vec::new(), Vec::new()));
+        }
+
+        fn mode(&self) -> u32 {
+            fs::metadata(self.path("file")).unwrap().mode() & 0o7777
+        }
+
+        fn set_mode(&self, mode: u32) {
+            fs::set_permissions(self.path("file"), fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn has_drifted(&self) -> bool {
+            let mut has_drifted = false;
+            let directory = self.directory();
+            let mut learned = Learned::default();
+            check(&directory, &self.sync.index, false, &mut learned, |_| {
+                has_drifted = true;
+                true
+            })
+            .unwrap();
+            self.sync.index.set_all(&learned.confirmed).unwrap();
+            self.sync.index.set_all(&learned.disproved).unwrap();
+            has_drifted
+        }
+    }
+
+    #[test]
+    fn are_set_on_a_new_file() {
+        for (executable, bits) in [(Yes, 0o111), (No, 0), (NotSpecified, 0)] {
+            let mut place = Place::new();
+            place.expect_sent("one", executable, true);
+            // Everyone who may read it, which depends on the umask of the tests.
+            assert_eq!(place.mode() & 0o111, (place.mode() >> 2) & bits);
+            assert!(!place.has_drifted());
+        }
+    }
+
+    #[test]
+    fn are_set_on_a_large_file() {
+        let mut place = Place::new();
+        let directory = place.directory();
+        let room = Arc::clone(&place.recipe_room);
+        let started = place
+            .sync
+            .start_file(&directory, path("file"), 3, Transfer::Whole, &room);
+        started.unwrap();
+        let content = Compressed::new(b"new");
+        place.sync.add_to_file(&directory, &content).unwrap();
+        let entry = Entry::File {
+            content: ContentId::of(b"new"),
+            executable: Yes,
+        };
+        let ended = place.sync.end_file(&directory, entry, &mut Vec::new());
+        assert_eq!(ended.unwrap().failed, []);
+        assert_eq!(place.mode() & 0o100, 0o100);
+    }
+
+    #[test]
+    fn change_without_the_content() {
+        let mut place = Place::new();
+        place.expect_sent("one", No, true);
+        place.set_mode(0o640);
+        let before = fs::metadata(place.path("file")).unwrap();
+        place.expect_sent("one", Yes, false);
+        assert_eq!(place.mode(), 0o750);
+        place.expect_sent("one", No, false);
+        assert_eq!(place.mode(), 0o640);
+        let after = fs::metadata(place.path("file")).unwrap();
+        assert_eq!(
+            (after.ino(), after.modified().unwrap()),
+            (before.ino(), before.modified().unwrap())
+        );
+    }
+
+    #[test]
+    fn stay_when_the_client_cannot_tell() {
+        let mut place = Place::new();
+        place.expect_sent("one", Yes, true);
+        place.expect_sent("one", NotSpecified, false);
+        assert_eq!(place.mode() & 0o100, 0o100);
+        place.set_mode(0o600);
+        assert!(!place.has_drifted());
+        place.expect_sent("two", NotSpecified, true);
+        assert_eq!(place.mode(), 0o600);
+    }
+
+    #[test]
+    fn never_come_with_those_that_run_a_program_as_another_user() {
+        let mut place = Place::new();
+        place.expect_sent("one", No, true);
+        for (content, has_content) in [("one", false), ("two", true)] {
+            place.set_mode(0o6644);
+            place.expect_sent(content, Yes, has_content);
+            assert_eq!(place.mode(), 0o755);
+            place.expect_sent(content, No, false);
+        }
+    }
+
+    /// The mode belongs to the file, so changing it would also change a file that is not in the sync.
+    #[test]
+    fn do_not_reach_another_name_of_the_file() {
+        for is_ours in [true, false] {
+            let mut place = Place::new();
+            if is_ours {
+                place.expect_sent("one", No, true);
+            } else {
+                place.write("file", "one");
+                place.set_mode(0o644);
+            }
+            let outside = place.root.path().join("outside");
+            fs::hard_link(place.path("file"), &outside).unwrap();
+            // The client sends the content of a file that is new to Yonder.
+            let (failed, _) = place.send("one", Yes, !is_ours);
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].reason, FailureReason::NeedsNewFile);
+            let inode = |path: PathBuf| fs::metadata(path).unwrap().ino();
+            assert_eq!(inode(place.path("file")), inode(outside.clone()));
+            assert!(!place.has_drifted());
+            assert_eq!(place.sync.staging.directory.entries().unwrap().count(), 0);
+
+            // The file is ours in any case, so now a new one can take its place.
+            place.expect_sent("one", Yes, true);
+            assert_eq!(place.mode(), 0o755);
+            assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o644);
+        }
+    }
+
+    /// A flush without a command sends the content of such a file too, and must not replace anything for a bit.
+    #[test]
+    fn keep_a_file_that_comes_back_after_it_was_forgotten() {
+        for mode in [0o644, 0] {
+            let mut place = Place::new();
+            place.expect_sent("one", No, true);
+            // The record has the size and the time only of a file that has not changed for a while.
+            let file = fs::File::open(place.path("file")).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            assert!(!place.has_drifted());
+            let outside = place.root.path().join("outside");
+            fs::hard_link(place.path("file"), &outside).unwrap();
+            place.set_mode(mode);
+            assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+
+            let (failed, _) = place.send("one", Yes, true);
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].reason, FailureReason::NeedsNewFile);
+            let inode = |path: PathBuf| fs::metadata(path).unwrap().ino();
+            assert_eq!(inode(place.path("file")), inode(outside));
+        }
+    }
+
+    #[test]
+    fn stay_open_in_a_directory_that_cannot_be_entered() {
+        if rustix::process::geteuid().is_root() {
+            // `root` can enter every directory.
+            return;
+        }
+        let mut place = Place::with(&[("a", Directory), ("a/b", File("one"))]);
+        let directory = place.path("a");
+        let set_mode = |mode| fs::set_permissions(&directory, fs::Permissions::from_mode(mode));
+        set_mode(0o600).unwrap();
+        let mut changes = changes(&[], &[("a/b", File("one"))]);
+        changes.puts[0].entry = Entry::File {
+            content: ContentId::of(b"one"),
+            executable: Yes,
+        };
+        changes.puts[0].length = None;
+        changes.contents = Compressed::new(&[]);
+        let applied = place
+            .sync
+            .apply(&place.directory(), &changes, &mut Vec::new());
+        set_mode(0o700).unwrap();
+        let failed = applied.unwrap().failed;
+        assert_eq!(failed.len(), 1);
+        assert!(matches!(failed[0].reason, FailureReason::Failed(_)));
+        let record = place.sync.index.get(&path("a/b")).unwrap().unwrap();
+        assert_eq!(record.entry.executable(), NotSpecified);
+    }
+
+    /// Yonder makes files without the bit, so someone else has set it.
+    #[test]
+    fn that_someone_set_are_named_when_the_client_learns_that_the_file_has_none() {
+        let mut place = Place::new();
+        place.expect_sent("one", NotSpecified, true);
+        place.expect_sent("one", No, false);
+        place.expect_sent("one", NotSpecified, false);
+        place.set_mode(0o755);
+        let sent = place.send("one", No, false);
+        assert_eq!(sent, (Vec::new(), vec![path("file")]));
+    }
+
+    #[test]
+    fn that_someone_set_are_named_when_a_new_file_takes_their_place() {
+        for content in ["one", "two"] {
+            let mut place = Place::new();
+            place.expect_sent("one", NotSpecified, true);
+            place.set_mode(0o755);
+            fs::hard_link(place.path("file"), place.path("other")).unwrap();
+            let sent = place.send(content, No, true);
+            assert_eq!(sent, (Vec::new(), vec![path("file")]), "{content}");
+            assert_eq!(place.mode() & 0o111, 0);
+        }
+    }
+
+    /// The size and the time say that the file is the same.
+    #[test]
+    fn name_an_edit_when_only_a_new_file_can_have_them() {
+        let mut place = Place::new();
+        place.expect_sent("one", No, true);
+        let set_time = |place: &Place| {
+            let file = fs::File::options().write(true).open(place.path("file"));
+            let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+            file.unwrap().set_modified(old).unwrap();
+        };
+        set_time(&place);
+        assert!(!place.has_drifted());
+        fs::hard_link(place.path("file"), place.path("other")).unwrap();
+        place.write("file", "two");
+        set_time(&place);
+        let sent = place.send("one", Yes, true);
+        assert_eq!(sent, (Vec::new(), vec![path("file")]));
+        assert_eq!(place.read("file"), "one");
+    }
+
+    /// The mode that someone set is the one that the client wants now, so nothing was undone.
+    #[test]
+    fn that_stay_are_not_named_as_restored() {
+        for content in ["one", "two"] {
+            let mut place = Place::new();
+            place.expect_sent("one", No, true);
+            place.set_mode(0o755);
+            place.expect_sent(content, Yes, true);
+            assert_eq!(place.mode(), 0o755);
+        }
+    }
+
+    /// The file is the same, so a build must not take it for a new one.
+    #[test]
+    fn are_restored_without_a_new_file() {
+        let mut place = Place::new();
+        place.expect_sent("one", No, true);
+        let before = fs::metadata(place.path("file")).unwrap().ino();
+        place.set_mode(0o755);
+        assert!(place.has_drifted());
+        let sent = place.send("one", No, true);
+        assert_eq!(sent, (Vec::new(), vec![path("file")]));
+        assert_eq!(place.mode(), 0o644);
+        assert_eq!(fs::metadata(place.path("file")).unwrap().ino(), before);
+        assert_eq!(place.sync.staging.directory.entries().unwrap().count(), 0);
+        assert!(!place.has_drifted());
+    }
+
+    #[test]
+    fn are_set_on_a_file_that_someone_else_put_there() {
+        let mut place = Place::new();
+        place.write("file", "one");
+        place.set_mode(0o644);
+        place.expect_sent("one", Yes, true);
+        assert_eq!(place.mode(), 0o755);
+    }
+
+    /// The next check finds what someone did there, and the client then restores the file.
+    #[test]
+    fn change_nothing_else_that_someone_did() {
+        type Change = fn(&Place);
+        let changes: [Change; 4] = [
+            |place| place.write("file", "someone's"),
+            |place| fs::remove_file(place.path("file")).unwrap(),
+            |place| {
+                fs::remove_file(place.path("file")).unwrap();
+                fs::create_dir(place.path("file")).unwrap();
+            },
+            |place| {
+                fs::remove_file(place.path("file")).unwrap();
+                std::os::unix::fs::symlink("elsewhere", place.path("file")).unwrap();
+            },
+        ];
+        for change in changes {
+            for executable in [Yes, NotSpecified] {
+                let mut place = Place::new();
+                place.expect_sent("one", No, true);
+                assert!(!place.has_drifted());
+                change(&place);
+                let found = |place: &Place| {
+                    let found = fs::symlink_metadata(place.path("file")).ok()?;
+                    Some((found.ino(), found.len(), found.modified().unwrap()))
+                };
+                let before = found(&place);
+                place.expect_sent("one", executable, false);
+                assert_eq!(found(&place), before);
+                assert!(place.has_drifted());
+                let sent = place.send("one", executable, true);
+                assert_eq!(sent, (Vec::new(), vec![path("file")]));
+                assert_eq!(place.read("file"), "one");
+            }
+        }
+    }
+
+    #[test]
+    fn need_the_content_when_nobody_may_read_the_file() {
+        if rustix::process::geteuid().is_root() {
+            // `root` can read everything.
+            return;
+        }
+        let mut place = Place::new();
+        place.expect_sent("one", No, true);
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let file = fs::File::options().write(true).open(place.path("file"));
+        file.unwrap().set_modified(old).unwrap();
+        assert!(!place.has_drifted());
+        place.set_mode(0o000);
+        let (failed, _) = place.send("one", Yes, false);
+        assert_eq!(failed[0].reason, FailureReason::NeedsNewFile);
+        assert_eq!(place.send("one", Yes, true).0, []);
+        assert_eq!(place.mode() & 0o100, 0o100);
+    }
+
+    #[test]
+    fn that_someone_changed_are_named_when_the_file_is_deleted() {
+        for (mode, named) in [(0o755, vec![path("file")]), (0o600, Vec::new())] {
+            let mut place = Place::new();
+            place.expect_sent("one", No, true);
+            place.set_mode(mode);
+            let mut overwritten = Vec::new();
+            let directory = place.directory();
+            let removal = changes(&[remove("file")], &[]);
+            place
+                .sync
+                .apply(&directory, &removal, &mut overwritten)
+                .unwrap();
+            assert_eq!(overwritten, named);
+        }
     }
 }

@@ -5,6 +5,8 @@
 
 use std::io;
 
+use crate::sync::index::Executable;
+
 #[cfg(has_server)]
 mod linux;
 #[cfg(not(has_server))]
@@ -25,10 +27,31 @@ pub struct Status {
     /// The modification time in nanoseconds since 1970.
     pub modified: i128,
     pub inode: u64,
-    /// The permissions, without the bits that run a program as another user.
-    pub mode: u32,
+    /// Whether the user can change the mode through the open file, and changes it only for this name. A file can
+    /// have other names outside of the sync.
+    pub has_own_mode: bool,
+    /// The permissions, without the bits that run a program as another user. `None` on a system that has
+    /// none.
+    pub mode: Option<u32>,
+    /// Whether the user can run a file. For a file of the user, only `0o100` decides. `None` on a system without
+    /// permissions.
+    pub is_executable: Option<bool>,
     /// The ID of the mount that holds the file. Two mounts of one file system have different IDs.
     pub mount: u64,
+}
+
+impl Status {
+    /// Whether a file is executable or not as the client wants it.
+    pub fn is_executable_as(&self, wanted: Executable) -> bool {
+        self.is_executable.is_none_or(|is| fits(is, wanted))
+    }
+
+    /// Returns the permissions that a file needs to be as the client wants it, or `None` when it is.
+    pub fn changed_mode(&self, wanted: Executable) -> Option<u32> {
+        let mode = self.mode.filter(|_| !self.is_executable_as(wanted))?;
+        // Yonder has to read the file later, to see whether something changed it.
+        Some(with_executable(mode | 0o400, wanted))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +61,26 @@ pub enum Kind {
     Symlink,
     /// A socket, a named pipe or a device.
     Special,
+}
+
+fn fits(is_executable: bool, wanted: Executable) -> bool {
+    match wanted {
+        Executable::Yes => is_executable,
+        Executable::No => !is_executable,
+        Executable::NotSpecified => true,
+    }
+}
+
+/// Returns the permissions that make a file executable for everyone who may read it, or for nobody.
+/// Permissions that already say what the client wants stay as they are, for which only `0o100` decides, as in git.
+pub fn with_executable(mode: u32, wanted: Executable) -> u32 {
+    if fits(mode & 0o100 != 0, wanted) {
+        mode
+    } else if wanted == Executable::Yes {
+        mode | (mode & 0o444) >> 2
+    } else {
+        mode & !0o111
+    }
 }
 
 /// Whether an error says that there is no space left, or none that the user may still use.

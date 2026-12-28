@@ -98,7 +98,11 @@ pub async fn run<S: AsyncRead + AsyncWrite>(
         let (key, mut end) = syncs.add_exec(&request).await.map_err(Some)?;
         let start = async {
             let prepared = syncs.prepare_exec(&key, &request.server).await;
-            let prepared = prepared.map_err(Some)?;
+            let mut prepared = prepared.map_err(Some)?;
+            // If this fails, the next one does too.
+            if let Some(warning) = prepared.warning.take() {
+                let _ = command.outgoing.send(frame(Answer::Warning(warning))).await;
+            }
             // The command has to know this before the request leaves.
             let sent = command.outgoing.send(frame(Answer::Starting)).await;
             sent.map_err(|_| None)?;

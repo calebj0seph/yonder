@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     daemon::registry::Direction,
     ipc::sync::{LocalFiles, ServerReport, State, Watching},
+    sync::git::Problem,
     sync::{
         id::Id,
         scan::{LeftOut, Reason},
@@ -25,6 +26,7 @@ fn report(differences: Option<DifferentPaths>) -> SyncReport {
             size: 1_250_000,
             has_ignore_file: true,
             left_out: vec![left_out],
+            executable_problem: None,
         }),
         servers: vec![ServerReport {
             server: "devbox".to_owned().try_into().unwrap(),
@@ -96,4 +98,17 @@ fn says_to_start_a_stopped_sync_before_a_flush() {
     let text = status_text(&report);
     let start = text.find("`yonder sync start my-project`").unwrap();
     assert!(start < text.find("`yonder flush my-project`").unwrap());
+}
+
+#[test]
+fn says_why_it_does_not_know_which_files_are_executable() {
+    let mut report = report(None);
+    assert!(!status_text(&report).contains("executable"));
+    let files = report.local_files.as_mut().unwrap();
+    files.executable_problem = Some(Problem {
+        message: "it is damaged".to_owned(),
+        hint: Some("Repair it.".to_owned()),
+        hides_bits: true,
+    });
+    assert!(status_text(&report).ends_with("The reason is:\n  it is damaged\n  Repair it."));
 }

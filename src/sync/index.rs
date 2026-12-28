@@ -34,6 +34,21 @@ impl Entry {
         }
     }
 
+    /// Returns whether a file can be run as a program. Nothing else has a bit that says so.
+    pub fn executable(&self) -> Executable {
+        match self {
+            Self::File { executable, .. } => *executable,
+            Self::Symlink(_) | Self::Directory => Executable::NotSpecified,
+        }
+    }
+
+    /// Whether a user would see no difference. An executable bit that one side does not specify is none.
+    pub fn looks_like(&self, other: &Self) -> bool {
+        let bits = [self.executable(), other.executable()];
+        self.has_content_of(other)
+            && (bits[0] == bits[1] || bits.contains(&Executable::NotSpecified))
+    }
+
     /// Whether both are the same kind of thing with the same content.
     pub fn has_content_of(&self, other: &Self) -> bool {
         match (self, other) {
@@ -46,11 +61,15 @@ impl Entry {
 }
 
 /// Whether a file can be run as a program, as far as the client knows.
+///
+/// The server's index has what the client said last, and two entries are equal only when this is too. A
+/// client that has no opinion any more therefore tells the server, which then accepts every mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Executable {
     Yes,
     No,
-    /// The client's file system does not say. A server then keeps the mode of the file that it has.
+    /// The client cannot tell. A server then keeps the mode of the file that it has, and a new file cannot be
+    /// run.
     NotSpecified,
 }
 

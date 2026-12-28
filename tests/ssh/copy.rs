@@ -259,6 +259,88 @@ fn finds_a_change_that_does_not_show_only_in_a_verification() {
     copy.expect_equal(&[]);
 }
 
+/// Yonder may put another file in its place, but not change its mode.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn replaces_a_file_that_belongs_to_another_user() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let copy = Copy::new("not-ours");
+    let place = format!("{}/my-project", copy.root);
+    // The other user can run both on the server, and we can run only the first one there.
+    for name in ["script", "closed"] {
+        copy.write(name, b"#!/bin/sh\necho it runs\n");
+    }
+    let closed = copy.path("closed");
+    fs::set_permissions(closed, fs::Permissions::from_mode(0o755)).unwrap();
+    copy.expect_success();
+    copy.client
+        .on_server(&format!("mv /srv/of-another-user/* {place}"));
+    let (_, document) = copy.client.json(&["verify", "my-project"]);
+    let both = serde_json::json!(["closed", "script"]);
+    let changed = &document["servers"][0]["changed_on_server"];
+    assert_eq!(*changed, both, "{document:#}");
+    let changes = copy.expect_success()["changes"].clone();
+    assert_eq!(changes["restored"]["paths"], both, "{changes:#}");
+    let run = format!("{place}/closed && [ ! -x {place}/script ]");
+    assert_eq!(copy.client.on_server(&run), "it runs\n");
+    copy.client.succeed(&["verify", "my-project"]);
+}
+
+/// Only Linux has the bit in its file system. On Windows it comes from git.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn makes_a_script_executable_on_the_server() {
+    let copy = Copy::new("executable");
+    let script = format!("{}/my-project/script", copy.root);
+    #[cfg(unix)]
+    let set_executable = |is_executable| {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = if is_executable { 0o755 } else { 0o644 };
+        fs::set_permissions(copy.path("script"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    #[cfg(windows)]
+    let git = |arguments: &[&str]| test_git::run(&copy.path(""), arguments);
+    #[cfg(windows)]
+    let set_executable = |is_executable| {
+        let bit = if is_executable { "+x" } else { "-x" };
+        git(&["update-index", "--add", &format!("--chmod={bit}"), "script"]);
+    };
+    copy.write("script", b"#!/bin/sh\necho it runs\n");
+    #[cfg(windows)]
+    {
+        copy.write(".yonderignore", b".git\n");
+        git(&["init", "--quiet"]);
+    }
+    set_executable(true);
+    copy.expect_success();
+    assert_eq!(copy.client.on_server(&script), "it runs\n");
+
+    set_executable(false);
+    let paths = serde_json::json!(["script"]);
+    let changes = copy.expect_success()["changes"].clone();
+    assert_eq!(changes["changed"]["paths"], paths, "{changes:#}");
+    copy.client.on_server(&format!("[ ! -x {script} ]"));
+
+    copy.client.on_server(&format!("chmod +x {script}"));
+    let changes = copy.expect_success()["changes"].clone();
+    assert_eq!(changes["restored"]["paths"], paths, "{changes:#}");
+    copy.client.on_server(&format!("[ ! -x {script} ]"));
+
+    // Without git, nobody undoes the change on the server.
+    #[cfg(windows)]
+    {
+        git(&["rm", "--quiet", "--cached", "script"]);
+        copy.expect_success();
+        copy.client.on_server(&format!("chmod +x {script}"));
+        let changes = copy.expect_success()["changes"].clone();
+        assert_eq!(changes["restored"]["count"], 0, "{changes:#}");
+        assert_eq!(copy.client.on_server(&script), "it runs\n");
+    }
+}
+
 mod failure {
     use super::*;
 

@@ -21,12 +21,12 @@ use crate::{
     error::CliError,
     ipc::{
         flush::{Verification, VerificationResult, VerifiedCopy},
-        sync::DifferentPaths,
+        sync::{DifferentPaths, LocalFiles},
     },
     protocol::message::FileCheck,
     sync::{
         compare::Absence,
-        index::Index,
+        index::{Executable, Index},
         name::SyncName,
         path::WirePath,
         scan::{Reads, Scan},
@@ -69,19 +69,35 @@ impl Syncs {
             let scanned = scanned.ok_or_else(|| local_root_missing(name, &sync))?;
             let compare = async |primary: Arc<Primary>| {
                 let compared = primary.compare_index(key.clone(), scanned.digest, FileCheck::All);
-                let Compared { drifted, index, .. } = compared.await?;
+                let Compared {
+                    drifted,
+                    other_modes,
+                    index,
+                    ..
+                } = compared.await?;
                 let scanned = Arc::clone(&scanned);
                 let judge = move || {
+                    let scanned = match &index {
+                        Some(index) => scanned.for_server(index),
+                        None => scanned,
+                    };
                     let scan = &scanned.scan;
                     let index = index.as_ref().map_or(&*scan.index, |index| index);
-                    Judgement::new(scan, index, &drifted)
+                    Judgement::new(scan, index, &drifted, &other_modes)
                 };
                 Ok(blocking(judge).await)
             };
-            let (judgement, error) = match self.ask_one(server, Caller::Viewer, &compare).await {
+            let (mut judgement, error) = match self.ask_one(server, Caller::Viewer, &compare).await
+            {
                 Ok(judgement) => (judgement, None),
                 Err(error) => (Judgement::default(), Some(error)),
             };
+            let problem = scanned.git.problem.as_ref();
+            if judgement.result == Some(VerificationResult::Equal)
+                && problem.is_some_and(|problem| problem.hides_bits)
+            {
+                judgement.result = Some(VerificationResult::Unclear);
+            }
             let copy = VerifiedCopy {
                 server: server.clone(),
                 result: judgement.result.unwrap_or(VerificationResult::Failed),
@@ -96,12 +112,17 @@ impl Syncs {
         let verified = verified.into_iter().collect::<Result<Vec<_>, _>>()?;
         let (servers, local_files): (_, Vec<_>) = verified.into_iter().unzip();
         // The scans can differ. The one that could read the least explains the most.
+        let mut problems = local_files.iter().map(|one| &one.executable_problem);
+        let problem = problems.find_map(Clone::clone);
         let local_files = local_files.into_iter().max_by_key(|one| one.left_out.len());
         Ok(Verification {
             name: name.clone(),
             directory: sync.directory.display_path(),
             is_stopped: sync.state == SyncState::Stopped,
-            local_files: local_files.expect("a sync has a server"),
+            local_files: LocalFiles {
+                executable_problem: problem,
+                ..local_files.expect("a sync has a server")
+            },
             servers,
         })
     }
@@ -118,19 +139,35 @@ struct Judgement {
 }
 
 impl Judgement {
-    /// `index` is the server's. `drifted` has the paths where the server has something else than that.
-    fn new(scan: &Scan, index: &Index, drifted: &BTreeSet<WirePath>) -> Self {
+    /// `index` is the server's. `drifted` has the paths where the server has something else than that, and
+    /// `other_modes` those where only the executable bit is another one.
+    fn new(
+        scan: &Scan,
+        index: &Index,
+        drifted: &BTreeSet<WirePath>,
+        other_modes: &BTreeSet<WirePath>,
+    ) -> Self {
+        let is_specified = |path: &&WirePath| {
+            let ours = scan.index.get(*path);
+            ours.is_none_or(|entry| entry.executable() != Executable::NotSpecified)
+        };
+        let other_modes = other_modes.iter().filter(is_specified);
+        let drifted: BTreeSet<_> = drifted.iter().chain(other_modes).collect();
         // Without an entry in the scan, the client can still have what the index says.
-        let (known, unknown): (Vec<_>, Vec<_>) = drifted.iter().partition(|path| {
+        let (known, unknown): (Vec<_>, Vec<_>) = drifted.into_iter().partition(|path| {
             scan.index.contains_key(path)
                 || index
                     .get(path)
                     .is_none_or(|entry| scan.absence(path, entry) == Absence::Gone)
         });
         // Neither side is as in the index there, and nobody has compared them with each other.
-        let (on_both, mut on_server): (Vec<_>, Vec<_>) = known
-            .into_iter()
-            .partition(|path| scan.index.get(path) != index.get(path));
+        let (on_both, mut on_server): (Vec<_>, Vec<_>) =
+            known
+                .into_iter()
+                .partition(|path| match (scan.index.get(path), index.get(path)) {
+                    (Some(ours), Some(theirs)) => !ours.looks_like(theirs),
+                    (ours, theirs) => ours.is_some() || theirs.is_some(),
+                });
         let on_both_paths: HashSet<_> = on_both.iter().map(|path| path.as_str()).collect();
         let mut differences = different_paths(scan, index);
         for paths in [&mut differences.change, &mut differences.remove] {

@@ -19,7 +19,11 @@ use crate::{
     config::ServerName,
     daemon::{
         servers::{Caller, LOGIN_REFUSED, NOT_USED},
-        syncs::{Syncs, flush::INTERRUPTED, scan::IGNORE_FILE_GONE},
+        syncs::{
+            Syncs,
+            flush::{INTERRUPTED, failure::EXECUTABLE_BIT_NOT_SET},
+            scan::IGNORE_FILE_GONE,
+        },
     },
     error::CliError,
     ipc::{flush::CopyChanges, sync::Watching},
@@ -124,6 +128,8 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) 
             Some(error) if error.exit_code == UNAVAILABLE || error.code == NOT_CONFIGURED => {
                 Ending::Unreachable
             }
+            // The server has everything else.
+            Some(error) if error.code == EXECUTABLE_BIT_NOT_SET => Ending::UpToDate,
             Some(_) => Ending::Failed,
         };
         let has_changed = |changes: &CopyChanges| {
@@ -162,7 +168,7 @@ fn spread(interval: Duration, name: &SyncName, server: &ServerName) -> Duration 
 /// Adds to the hint of an error what happens next.
 fn with_retry(error: CliError, name: &SyncName, server: &ServerName) -> CliError {
     // Their hints say what has to happen first.
-    if [LOGIN_REFUSED, IGNORE_FILE_GONE].contains(&&*error.code) {
+    if [LOGIN_REFUSED, IGNORE_FILE_GONE, EXECUTABLE_BIT_NOT_SET].contains(&&*error.code) {
         return error;
     }
     let retry = format!(

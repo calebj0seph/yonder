@@ -8,7 +8,7 @@ use crate::{
     config::ServerName,
     daemon::registry::Direction,
     error::CliError,
-    sync::{id::Id, name::SyncName, scan::LeftOut},
+    sync::{git, id::Id, name::SyncName, scan::LeftOut},
 };
 
 /// A request about syncs. The daemon answers with a `Result`, whose value depends on the request
@@ -183,6 +183,9 @@ pub struct LocalFiles {
     pub has_ignore_file: bool,
     /// What Yonder does not sync, apart from what `.yonderignore` leaves out.
     pub left_out: Vec<LeftOut>,
+    /// Why Yonder does not know whether some files are executable. It keeps the executable bits that
+    /// it copied last.
+    pub executable_problem: Option<git::Problem>,
 }
 
 /// A sync on one server.

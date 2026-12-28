@@ -1,6 +1,6 @@
 //! Lists of paths in the text output.
 
-use crate::{sync::scan::LeftOut, transport::escape_controls};
+use crate::{ipc::sync::LocalFiles, sync::scan::LeftOut, transport::escape_controls};
 
 /// The number of paths of each kind that the text names.
 const MAX_PATHS: usize = 10;
@@ -39,6 +39,20 @@ pub fn left_out_text(left_out: &[LeftOut]) -> String {
         format!("{path}: {}", escape_controls(&one.message))
     });
     format!("\n\nLeft out on this machine:\n  {}", lines.join("\n  "))
+}
+
+/// Returns the reason that Yonder could not find out which files are executable, or nothing when it could.
+pub fn executable_problem_text(files: &LocalFiles) -> String {
+    let Some(problem) = &files.executable_problem else {
+        return String::new();
+    };
+    let hint = problem.hint.iter().map(|hint| format!("\n  {hint}"));
+    format!(
+        "\n\nYonder does not know whether some files are executable, and keeps the executable bits \
+         that it copied last. The reason is:\n  {}{}",
+        problem.message,
+        hint.collect::<String>()
+    )
 }
 
 /// Returns the lines of the first items, and one that counts the others.

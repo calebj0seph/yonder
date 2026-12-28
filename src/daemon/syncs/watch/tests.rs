@@ -22,6 +22,7 @@ mod a_full_disk;
 mod a_missing_ignore_file;
 mod connection;
 mod convergence;
+mod executable_bits;
 mod large_files;
 mod the_regular_check;
 

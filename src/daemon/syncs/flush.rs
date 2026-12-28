@@ -37,15 +37,16 @@ use crate::{
     },
     sync::{
         compare::{Absence, compare},
-        index::{Entry, Index},
+        index::{Entry, Executable, Index},
         name::SyncName,
         path::WirePath,
     },
     transport::escape_controls,
 };
+use failure::EXECUTABLE_BIT_NOT_SET;
 use rounds::{Progress, SentContent, Source};
 
-mod failure;
+pub mod failure;
 mod outgoing;
 mod plan;
 pub mod postponed;
@@ -411,12 +412,17 @@ impl Syncs {
             postponed.update(to_postpone, has_tried_all);
         }
         let flushed = result.and_then(|primary| {
-            if let Some(error) =
-                failure::error(name, server, &progress.failed, progress.more_failed)
+            let error = failure::error(name, server, &progress.failed, progress.more_failed);
+            // Another automatic flush could not do more until something changes.
+            if error
+                .as_ref()
+                .is_none_or(|error| error.code == EXECUTABLE_BIT_NOT_SET)
             {
+                server_copy.has_copied(progress.scanned_changes, &primary);
+            }
+            if let Some(error) = error {
                 return Err(error);
             }
-            server_copy.has_copied(progress.scanned_changes, &primary);
             let boot_id = primary.boot_id.clone();
             let directory = boot_id.zip(progress.directory);
             Ok(Flushed {
@@ -428,6 +434,12 @@ impl Syncs {
         if error.is_none() && caller == Caller::Command {
             server_copy.automatic.lock().unwrap().forget_failure();
         }
+        // The server has every file then. Another automatic flush could not do more until something changes, so
+        // only a command says it.
+        let error = error.or_else(|| {
+            let problem = progress.executable_problem.as_ref();
+            failure::executable_bits(name, server, problem.filter(|_| !caller.is_automatic()))
+        });
         match &error {
             // A build can cause many of these, and each one would take space in the log.
             None if caller.is_automatic() && progress.change_count == 0 => {
@@ -513,12 +525,17 @@ fn changes_between(
     forgotten: &BTreeSet<WirePath>,
     restored: PathList,
 ) -> CopyChanges {
-    let differences = compare(last, first, |path, _| {
+    let mut differences = compare(last, first, |path, _| {
         if forgotten.contains(path) {
             Absence::LeftOut
         } else {
             Absence::Gone
         }
+    });
+    // The server has made a file without the bit when nobody knew it. If someone has set it meanwhile, the path
+    // is in `restored`.
+    differences.change.retain(|path| {
+        !first[path].looks_like(&last[path]) || last[path].executable() == Executable::Yes
     });
     CopyChanges {
         copied: texts(differences.create, last).into(),

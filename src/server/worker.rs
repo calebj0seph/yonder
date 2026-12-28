@@ -21,7 +21,7 @@ use tokio::{
 use super::{
     OpenRoot, ServeError,
     apply::{Applied, Correction},
-    check::{Learned, check},
+    check::{Learned, check, show_modes},
     directory::{Steps, SyncDirectory},
     index::IndexError,
     open_sync::OpenSync,
@@ -451,7 +451,7 @@ impl Worker {
         let steps = Arc::clone(&self.steps);
         let index = &self.open(key)?.index;
         let reads_all = match file_check {
-            FileCheck::None => None,
+            FileCheck::None | FileCheck::Modes => None,
             FileCheck::Changed => Some(false),
             FileCheck::All => Some(true),
         };
@@ -461,7 +461,6 @@ impl Worker {
             Some(reads_all) => {
                 let directory = root.records.directory(key, &steps)?;
                 send(Reply::Compares(directory_id(&directory.directory)?));
-                let send = |part| send(Reply::Drifted(part));
                 check(&directory, index, reads_all, &mut learned, send)
             }
         };
@@ -473,7 +472,18 @@ impl Worker {
         let reply = if ours == *digest {
             Reply::IndexEqual
         } else {
-            index.send_parts(|part| send(Reply::IndexPart(part)))?;
+            let directory = match file_check {
+                // Without the directory, no file has a mode.
+                FileCheck::Modes | FileCheck::All => root.records.directory(key, &steps).ok(),
+                FileCheck::None | FileCheck::Changed => None,
+            };
+            let mut position = directory.as_ref().map(SyncDirectory::position);
+            index.send_parts(|mut part| {
+                if let Some(position) = &mut position {
+                    show_modes(position, &mut part);
+                }
+                send(Reply::IndexPart(part))
+            })?;
             Reply::IndexEnd
         };
         // These records only save time in the next check, so the answer is right without them, for

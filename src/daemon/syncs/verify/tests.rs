@@ -7,6 +7,7 @@ use crate::{
         syncs::tests::{create, name, network},
     },
     ipc::sync::FlushedSyncs,
+    sync::index::{ContentId, Entry, Executable},
 };
 
 /// A network with the sync `my-project` on `devbox`, which has been flushed. Its directory has the files
@@ -46,6 +47,40 @@ async fn names_the_side_on_which_a_file_changed() {
     assert_eq!(copy.differences.unwrap().change, ["a"]);
     assert_eq!(copy.changed_on_server, ["b"]);
     assert_eq!(copy.changed_on_both, [""; 0]);
+}
+
+/// Git has stopped to track the file, so nobody here knows which bit is right.
+#[test]
+fn ignores_a_changed_bit_only_where_the_client_does_not_specify_it() {
+    let path = WirePath::try_from("script".to_owned()).unwrap();
+    let index = |executable| {
+        let content = ContentId([0; 32]);
+        let entry = Entry::File {
+            content,
+            executable,
+        };
+        Index::from([(path.clone(), entry)])
+    };
+    let server = index(Executable::Yes);
+    let drifted = BTreeSet::from([path.clone()]);
+    let judge = |ours, drifted: &_, other_modes: &_| {
+        let scan = Scan {
+            index: index(ours).into(),
+            size: 0,
+            large: Arc::default(),
+            left_out: Vec::new(),
+            patterns: None,
+            ignore_file: None,
+        };
+        let judgement = Judgement::new(&scan, &server, drifted, other_modes);
+        (judgement.result.unwrap(), judgement.changed_on_server)
+    };
+    let none = BTreeSet::new();
+    let different = (VerificationResult::Different, vec!["script".to_owned()]);
+    let equal = (VerificationResult::Equal, Vec::new());
+    assert_eq!(judge(Executable::NotSpecified, &none, &drifted), equal);
+    assert_eq!(judge(Executable::Yes, &none, &drifted), different);
+    assert_eq!(judge(Executable::NotSpecified, &drifted, &none), different);
 }
 
 /// Both files are equal in the end. Yonder compares each side only with its own list, so it must not say

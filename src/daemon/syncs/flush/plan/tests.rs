@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::*;
 use crate::sync::{
     ignore::Patterns,
-    index::ContentId,
+    index::{ContentId, Executable},
     scan::{LeftOut, Reason},
 };
 
@@ -110,6 +110,22 @@ fn sends_a_drifted_file_again_if_the_client_has_it() {
     let plan = Plan::new(&client, &server, &drifted, &Now::default());
     assert_eq!(put(&plan), [("a", true)]);
     assert_eq!(removed(&plan), ["gone"]);
+}
+
+#[test]
+fn sends_no_content_for_a_new_executable_bit() {
+    let mut executable = index(&[("a", ""), ("b", ""), ("c", "new"), ("d", "")]);
+    for entry in executable.values_mut() {
+        if let Entry::File { executable, .. } = entry {
+            *executable = Executable::Yes;
+        }
+    }
+    let server = index(&[("a", ""), ("b", ""), ("c", "old")]);
+    // The server's file `b` can have any content.
+    let drifted = BTreeSet::from([path("b")]);
+    let plan = Plan::new(&scan(executable), &server, &drifted, &Now::default());
+    let has_content: Vec<_> = plan.puts.iter().map(|put| put.has_content).collect();
+    assert_eq!(has_content, [true, false, false, false]);
 }
 
 /// The scan can have missed it while another file took its place.

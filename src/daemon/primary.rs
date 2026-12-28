@@ -72,6 +72,8 @@ pub struct Compared {
     pub directory: Option<DirectoryId>,
     /// The paths where the server has something else than its index says.
     pub drifted: Counted<BTreeSet<WirePath>>,
+    /// The paths where only the executable bit is not as the server's index says, after a [`FileCheck::All`].
+    pub other_modes: Counted<BTreeSet<WirePath>>,
     /// The server's index, or `None` when it is equal.
     pub index: Option<ServerIndex>,
 }
@@ -313,9 +315,11 @@ impl Comparison {
                 None => None,
             };
             let drifted = budget.sort(answer.drifted)?;
+            let other_modes = budget.sort(answer.other_modes)?;
             Some(Compared {
                 directory: answer.directory,
                 drifted,
+                other_modes,
                 index,
             })
         });

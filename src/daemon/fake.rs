@@ -510,8 +510,9 @@ fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
             let contents = changes.contents.decompress().unwrap();
             let mut start = 0;
             changes.puts.iter().find_map(|put| {
-                let content = &contents[start..start + put.length as usize];
-                start += put.length as usize;
+                let length = put.length.unwrap_or_default() as usize;
+                let content = &contents[start..start + length];
+                start += length;
                 let path = put.path.as_str();
                 (is_in(content) || is_in(path.as_bytes())).then(|| path.to_owned())
             })

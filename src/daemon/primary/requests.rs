@@ -44,6 +44,8 @@ pub struct Answer {
     pub directory: Option<DirectoryId>,
     /// The paths of each [`Reply::Drifted`].
     pub drifted: Parts<WirePath>,
+    /// The paths of each [`Reply::OtherModes`].
+    pub other_modes: Parts<WirePath>,
     /// The entries of each [`Reply::IndexPart`].
     pub index: Parts<(WirePath, Entry)>,
     /// The chunks of the [`Reply::Missing`].
@@ -240,9 +242,11 @@ impl Requests {
         let no_room = || self.no_room();
         let is_expected = match message {
             Reply::Working => true,
-            Reply::Compares(_) | Reply::Drifted(_) | Reply::IndexPart(_) | Reply::Missing(_) => {
-                answered.add(message, &self.budget, no_room)
-            }
+            Reply::Compares(_)
+            | Reply::Drifted(_)
+            | Reply::OtherModes(_)
+            | Reply::IndexPart(_)
+            | Reply::Missing(_) => answered.add(message, &self.budget, no_room),
             last => {
                 answered.finish(last, &self.budget, no_room);
                 open.waiting.remove(&request_id);
@@ -414,7 +418,9 @@ impl Waiting {
                 let answer = self.asker.as_ref().map(|(_, answer)| answer);
                 answer.is_none_or(|answer| answer.directory.is_none())
             }
-            (Reply::Drifted(paths), Expected::DriftedOrIndex) => !paths.is_empty(),
+            (Reply::Drifted(paths) | Reply::OtherModes(paths), Expected::DriftedOrIndex) => {
+                !paths.is_empty()
+            }
             (Reply::IndexPart(entries), Expected::Index | Expected::DriftedOrIndex) => {
                 !entries.is_empty()
             }
@@ -435,6 +441,7 @@ impl Waiting {
         match part {
             Reply::Compares(directory) => answer.directory = Some(directory),
             Reply::Drifted(paths) => answer.drifted.push((paths, memory)),
+            Reply::OtherModes(paths) => answer.other_modes.push((paths, memory)),
             Reply::IndexPart(entries) => answer.index.push((entries, memory)),
             Reply::Missing(chunks) => answer.missing = Counted::new(chunks, memory),
             _ => unreachable!("the others are the last reply"),

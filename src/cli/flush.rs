@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::{
     Output, parse,
-    paths::{files_first, left_out_text, path_lines, shorten},
+    paths::{executable_problem_text, files_first, left_out_text, path_lines, shorten},
     sync::{ask, connect},
     table::table,
 };
@@ -76,6 +76,10 @@ Error codes:
   server-file-changing   Something on the server changes a file as soon as it is restored (6)
   server-disk-full       The server's disk is full (6)
   server-busy            Too many large files are on their way to the server at once (6)
+  executable-bits-unclear
+                         The server has every file, but git's index cannot be read here, so Yonder does
+                         not know some executable bits, and the server keeps those that it has (6).
+                         Copying without a command goes on, and only `yonder sync status` shows this then
   sync-stopped           `yonder sync stop` stopped the sync (6)
   sync-not-created       The server does not have the sync or its directory (6)
   local-root-missing     The directory on this machine is gone, or another one took its place (6)
@@ -112,7 +116,9 @@ Error codes:
   files-unclear     Yonder cannot tell, because it has not copied something yet or because something
                     changed on both sides (6)
   file-unreadable   A file on this machine could not be compared (6)
-  ignore-file-gone  `.yonderignore` is gone, and a flush would copy what it left out (6)";
+  ignore-file-gone  `.yonderignore` is gone, and a flush would copy what it left out (6)
+  executable-bits-unclear
+                    Git's index cannot be read here, so some executable bits can differ (6)";
 
 #[derive(Debug, Args)]
 #[command(after_help = FLUSH_HELP)]
@@ -265,6 +271,18 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
         )
     } else {
         let servers = with(VerificationResult::Unclear)?;
+        let problem = verification.local_files.executable_problem.as_ref();
+        if let Some(problem) = problem.filter(|problem| problem.hides_bits) {
+            return Some(CliError {
+                code: "executable-bits-unclear".into(),
+                message: format!(
+                    "Yonder cannot tell which files of `{name}` are executable now, because {}",
+                    problem.message
+                ),
+                hint: problem.hint.clone(),
+                exit_code: 6,
+            });
+        }
         (
             "files-unclear",
             format!(
@@ -434,7 +452,7 @@ fn verify_text(verification: &Verification) -> String {
             text += &format!("\n\nOn {}:\n{}", copy.server, lines.join("\n"));
         }
     }
-    text + &left_out_text(&files.left_out)
+    text + &left_out_text(&files.left_out) + &executable_problem_text(files)
 }
 
 /// Parses a time such as `90`, `90s`, `5m` or `1h`. Without a unit, it is in seconds.

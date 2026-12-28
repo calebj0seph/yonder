@@ -451,3 +451,63 @@ async fn that_move_the_directory_away_end_the_flush() {
         }
     }
 }
+
+/// The files whose bit has changed come after the large file, or before it.
+#[cfg(has_server)]
+mod with_only_a_new_executable_bit {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn make_executable(network: &Network, path: &str) {
+        let file = network.path("my-project").join(path);
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The next round does not know which bits the server has already.
+    #[tokio::test]
+    async fn undo_no_edit_on_the_server_after_a_new_scan() {
+        let (network, syncs) = with_large_change(&["z"]).await;
+        make_executable(&network, "z");
+        fs::write(network.path("devbox/my-project/z"), "theirs").unwrap();
+        during_large_change(&network, |root| {
+            fs::write(root.join(".yonderignore"), "other\n").unwrap();
+        });
+        expect_success(&flush_as(&syncs, Caller::Watcher).await);
+        assert_eq!(on_server(&network, "z").as_deref(), Some("theirs"));
+        let copy = flush_as(&syncs, Caller::Command).await;
+        assert_eq!(expect_success(&copy).restored.paths, ["z"]);
+    }
+
+    /// The server cannot change the mode of the file, which has another name.
+    #[tokio::test]
+    async fn undo_no_edit_that_someone_makes_during_the_flush() {
+        for (caller, content) in [(Caller::Watcher, "theirs"), (Caller::Command, "old")] {
+            let (network, syncs) = with_large_change(&["0"]).await;
+            let theirs = network.path("devbox/my-project/0");
+            fs::hard_link(&theirs, network.path("elsewhere")).unwrap();
+            make_executable(&network, "0");
+            // The server has answered about the bit by then.
+            let is_meant = |request: &Request| matches!(request, Request::EndFile { .. });
+            network.before("devbox", is_meant, move || {
+                fs::write(theirs, "theirs").unwrap();
+            });
+            let copy = flush_as(&syncs, caller).await;
+            assert_eq!(on_server(&network, "0").as_deref(), Some(content));
+            if caller == Caller::Command {
+                assert_eq!(expect_success(&copy).restored.paths, ["0"]);
+            } else {
+                expect_failure(
+                    &copy,
+                    "executable-bit-not-set",
+                    6,
+                    "`yonder flush my-project",
+                );
+                // Nothing says that the server has the bit.
+                let status = syncs.status(name("my-project")).await.unwrap();
+                let differences = status.syncs[0].servers[0].differences.as_ref();
+                assert_eq!(differences.unwrap().change, ["0"]);
+            }
+        }
+    }
+}

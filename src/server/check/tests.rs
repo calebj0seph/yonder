@@ -19,7 +19,10 @@ fn drifted(place: &Place, reads_all: bool) -> Vec<String> {
     let mut learned = Learned::default();
     let index = &place.sync.index;
     let digest = check(&place.directory(), index, reads_all, &mut learned, |part| {
-        drifted.extend(part);
+        let (Reply::Drifted(paths) | Reply::OtherModes(paths)) = part else {
+            panic!("{part:?}");
+        };
+        drifted.extend(paths);
         true
     });
     assert_eq!(digest.unwrap(), index.digest().unwrap());
@@ -109,7 +112,7 @@ mod drift {
         let mut learned = Learned::default();
         let directory = place.directory();
         check(&directory, &place.sync.index, false, &mut learned, |part| {
-            assert!(part.len() < 600);
+            assert!(matches!(part, Reply::Drifted(paths) if paths.len() < 600));
             count += 1;
             false
         })

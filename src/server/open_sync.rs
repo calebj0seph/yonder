@@ -87,7 +87,15 @@ impl OpenSync {
         let mut refused = Vec::new();
         let mut rest = contents;
         for put in &changes.puts {
-            let Some(content) = rest.split_off(..put.length as usize) else {
+            let Some(length) = put.length else {
+                new.push(New {
+                    path: put.path.clone(),
+                    entry: put.entry,
+                    staged: None,
+                });
+                continue;
+            };
+            let Some(content) = rest.split_off(..length as usize) else {
                 return Err(io::Error::other("the contents are too short").into());
             };
             let staged = match put.entry {

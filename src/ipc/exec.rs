@@ -28,6 +28,8 @@ pub struct ExecRequest {
 /// What the daemon sends after an [`ExecRequest`].
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
+    /// Something that the user has to know, although the program can run.
+    Warning(CliError),
     /// The daemon now asks the server to start the program. If no other answer comes, the program can have
     /// run.
     Starting,

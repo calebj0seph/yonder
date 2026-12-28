@@ -7,14 +7,14 @@ use crate::{
         syncs::tests::{create, expect_error, key, name, network, replace_directory, states},
     },
     server::index::tests::{many_files, write},
-    sync::index::{ContentId, Entry},
+    sync::{index::Entry, source::tests::plain_file},
 };
 
 /// An index in which each file has its content.
 fn index(files: &[(&str, &str)]) -> Index {
     let files = files.iter().map(|&(path, content)| {
-        let content = ContentId(blake3::hash(content.as_bytes()).into());
-        (path.to_owned().try_into().unwrap(), Entry::file(content))
+        let path = path.to_owned().try_into().unwrap();
+        (path, plain_file(content.as_bytes()))
     });
     files.collect()
 }

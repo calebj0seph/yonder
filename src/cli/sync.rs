@@ -84,6 +84,10 @@ With --json, `watching` has the `state` on, starting, off or failed, and in the 
 and a hint.
 
 Error codes in these places, apart from those of `yonder flush` and `yonder server check`:
+  executable-bit-not-set
+                      Only a new file on the server can get the executable bit, because the one that is there
+                      belongs to another user, has another name or cannot be read. An automatic flush does
+                      not replace it, and `yonder flush` does
   watch-unsupported   The directory is on a network drive or belongs to another system
   watch-limit         This system does not let you watch more directories
   watch-failed        This system could not watch the directory

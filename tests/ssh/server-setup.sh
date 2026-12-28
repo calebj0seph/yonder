@@ -84,6 +84,13 @@ exec yonder "$@"
 SCRIPT
 chmod +x /usr/local/bin/yonder-*
 mkdir --mode 0777 /srv/of-another-user
+# `tester` may move these files, but not change their modes. It may not run the second one.
+for file in script closed; do
+  printf '#!/bin/sh\necho it runs\n' > "/srv/of-another-user/$file"
+done
+chmod 0755 /srv/of-another-user/script
+chmod 0744 /srv/of-another-user/closed
+chown stranger /srv/of-another-user/*
 install --directory --mode 0300 --owner tester /srv/unreadable
 
 # `stranger` leads `tester` to a directory that only `tester` can use.

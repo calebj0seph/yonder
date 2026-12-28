@@ -20,6 +20,16 @@ fn the_digest_depends_on_every_part_of_an_entry() {
         &[first, ("b", Entry::Symlink(two))],
         &[first, ("b", Entry::Directory)],
         &[first, ("b", Entry::file(three))],
+        &[
+            first,
+            (
+                "b",
+                Entry::File {
+                    content: two,
+                    executable: Executable::No,
+                },
+            ),
+        ],
     ] {
         assert_ne!(digest(changed), original, "{changed:?}");
     }

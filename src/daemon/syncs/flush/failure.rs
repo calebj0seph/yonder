@@ -12,6 +12,7 @@ use crate::{
         message::Failure,
     },
     sync::{
+        git,
         name::SyncName,
         path::WirePath,
         scan::{LeftOut, Reason},
@@ -21,6 +22,12 @@ use crate::{
 
 /// The number of paths that failed that we keep.
 pub const MAX_FAILED: usize = 1000;
+
+/// The code of the error for a server that has every file, but maybe not every executable bit.
+pub const EXECUTABLE_BITS_UNCLEAR: &str = "executable-bits-unclear";
+
+/// The code of the error for a file that only a command replaces, because an automatic flush could undo an edit.
+pub const EXECUTABLE_BIT_NOT_SET: &str = "executable-bit-not-set";
 
 const UNREADABLE: &str = "file-unreadable";
 const CHANGING: &str = "file-changing";
@@ -52,6 +59,13 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
             "Wait until the other flushes to this server have ended, and try again. Yonder then sends the \
              file."
                 .to_owned(),
+        ),
+        FailureReason::NeedsNewFile => (
+            EXECUTABLE_BIT_NOT_SET,
+            "its executable bit needs a new file on the server, because the one that is there belongs to \
+             another user, has another name or cannot be read",
+            None,
+            format!("Run `yonder flush {name} --server {server}`, which replaces the file."),
         ),
         FailureReason::Failed(reason) => (
             "path-failed",
@@ -126,15 +140,37 @@ fn new(path: &str, code: &'static str, message: String, hint: &str) -> FailedPat
     }
 }
 
-/// Makes one error of the paths that failed, with the code and the hint of the first. `more_failed` is the
-/// number of those that `failed` does not have.
+/// Says that the server has all files, and that some can have an old executable bit. Returns `None` when git
+/// does not have the bits either, because no command can then find them out.
+pub fn executable_bits(
+    name: &SyncName,
+    server: &ServerName,
+    problem: Option<&git::Problem>,
+) -> Option<CliError> {
+    let problem = problem.filter(|problem| problem.hides_bits)?;
+    Some(CliError {
+        code: EXECUTABLE_BITS_UNCLEAR.into(),
+        message: format!(
+            "{server} has the content of every file of `{name}`, but Yonder cannot tell which files are \
+             executable now, because {}",
+            problem.message
+        ),
+        hint: problem.hint.clone(),
+        exit_code: 6,
+    })
+}
+
+/// Makes one error of the paths that failed, with the code and the hint of the first. That is one that another
+/// flush can help, if there is any. `more_failed` is the number of those that `failed` does not have.
 pub fn error(
     name: &SyncName,
     server: &ServerName,
     failed: &[FailedPath],
     more_failed: usize,
 ) -> Option<CliError> {
-    let first = failed.first()?;
+    let mut others = failed.iter();
+    let first = others.find(|one| one.code != EXECUTABLE_BIT_NOT_SET);
+    let first = first.or(failed.first())?;
     let more = match failed.len() - 1 + more_failed {
         0 => String::new(),
         1 => ", and 1 more path failed".to_owned(),

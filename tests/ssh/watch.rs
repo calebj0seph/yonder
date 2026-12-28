@@ -73,3 +73,20 @@ fn goes_on_after_a_restart_of_the_daemon_when_a_command_has_reached_the_server()
     client.succeed(&["sync", "list"]);
     expect_on_server(&client, "restarted", "file", "second");
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn copies_a_new_executable_bit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let client = Client::with_data_root("watched-bits");
+    let file = client.directory.path().join("my-project/file");
+    fs::write(&file, "content").unwrap();
+    client.succeed(&["sync", "create", "my-project", "--server", "devbox"]);
+    expect_on_server(&client, "watched-bits", "file", "content");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    client.on_server(&format!(
+        "timeout 60 sh -c 'while [ ! -x ~/watched-bits-{OS}/my-project/file ]; do sleep 0.1; done'"
+    ));
+}

@@ -10,6 +10,7 @@ use crate::daemon::{local::LocalDirectory, registry::Registry};
 use crate::sync::{
     id::Id,
     ignore::{self, IgnoreFileError},
+    source::tests::plain_file,
 };
 use crate::test_directory::{TestDirectory, link_directory};
 
@@ -89,8 +90,9 @@ impl Place {
             });
             PlannedPut {
                 path: path(one),
-                entry: seen.map_or(entry, |_| Entry::file(ContentId::of(&content))),
+                entry: seen.map_or(entry, |_| plain_file(&content)),
                 replaces_file: are_known,
+                has_content: false,
                 seen,
             }
         });
@@ -162,11 +164,63 @@ fn a_file_that_changed_after_the_scan_is_sent_as_it_is_now() {
     let place = Place::new();
     place.write("file", b"now");
     let (sent, messages) = place.send(&["file"], || {});
-    let now = Entry::file(ContentId::of(b"now"));
+    let now = plain_file(b"now");
     assert_eq!(sent.unwrap().newer, [(path("file"), now)]);
     let [changes] = changes(messages).try_into().unwrap();
     assert_eq!(changes.puts[0].entry, now);
     assert_eq!(changes.contents.decompress().unwrap(), b"now");
+}
+
+/// Windows has no bit in its file system, so the one of the scan counts.
+#[test]
+fn a_file_is_sent_with_its_executable_bit() {
+    let place = Place::new();
+    for size in [10, MAX_SMALL_FILE + 1, MIN_COMPARED_FILE] {
+        place.write("a", &vec![0; size as usize]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(place.root().join("a"), permissions).unwrap();
+        }
+        let scanned = Entry::File {
+            content: ContentId([0; 32]),
+            executable: if cfg!(unix) {
+                Executable::No
+            } else {
+                Executable::Yes
+            },
+        };
+        let (sender, mut plan, queues) = place.sender(scanned, &["a"], true, 1000);
+        if let Entry::File { executable, .. } = &mut plan.puts[0].entry {
+            *executable = scanned.executable();
+        }
+        // The server needs no chunk of the file that is compared.
+        queues.missing.try_send(ChunkSet::default().into()).unwrap();
+        let (sent, messages) = send_all(sender, plan, queues);
+        assert_eq!(sent.unwrap().unread, []);
+        let entry = match messages.last().unwrap().request.clone() {
+            Request::Apply { changes, .. } => changes.puts[0].entry,
+            Request::EndFile { entry, .. } => entry,
+            request => panic!("{request:?}"),
+        };
+        assert_eq!(entry.executable(), Executable::Yes);
+    }
+}
+
+#[test]
+fn a_file_whose_content_the_server_has_is_not_read() {
+    let place = Place::new();
+    let (sender, mut plan, queues) = place.sender(CHANGED, &["a"], true, 1000);
+    plan.puts[0].has_content = true;
+    let (sent, messages) = send_all(sender, plan, queues);
+    let sent = sent.unwrap();
+    assert!(sent.newer.is_empty() && sent.gone.is_empty() && sent.unread.is_empty());
+    let [changes] = changes(messages).try_into().unwrap();
+    assert_eq!(
+        (changes.puts[0].entry, changes.puts[0].length),
+        (CHANGED, None)
+    );
 }
 
 #[test]
@@ -385,7 +439,7 @@ mod large_file {
                     received.extend(content.decompress().unwrap());
                 }
                 Request::EndFile { entry, .. } => {
-                    assert_eq!(entry, Entry::file(ContentId::of(&content)));
+                    assert_eq!(entry, plain_file(&content));
                 }
                 request => panic!("{request:?}"),
             }

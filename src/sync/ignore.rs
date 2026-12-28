@@ -28,6 +28,7 @@ const MAX_SIZE: u64 = 1024 * 1024;
 /// The patterns, with the syntax and the meaning of a `.gitignore` file at the root.
 ///
 /// Upper and lower case differ on every system, so that a pattern means the same for each client.
+#[derive(Clone)]
 pub struct Patterns(Gitignore);
 
 /// There are none.

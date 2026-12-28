@@ -59,7 +59,9 @@ fn new_status(kind: Kind, size: u64, modified: SystemTime) -> Status {
         size,
         modified: since_1970.map_or(0, |time| time.as_nanos().cast_signed()),
         inode: 0,
-        mode: 0,
+        has_own_mode: true,
+        mode: None,
+        is_executable: None,
         mount: 0,
     }
 }

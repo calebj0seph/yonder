@@ -1,7 +1,20 @@
 use std::{fs, path::PathBuf};
 
 use super::*;
+use crate::sync::index::{ContentId, Entry};
 use crate::test_directory::{TestDirectory, link_directory, open};
+
+/// Returns the entry that a scan gives a file that nobody has made executable.
+pub fn plain_file(content: &[u8]) -> Entry {
+    Entry::File {
+        content: ContentId::of(content),
+        executable: if cfg!(unix) {
+            Executable::No
+        } else {
+            Executable::NotSpecified
+        },
+    }
+}
 
 fn path(path: &str) -> WirePath {
     path.to_owned().try_into().unwrap()

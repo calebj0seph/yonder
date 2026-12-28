@@ -37,13 +37,14 @@ use crate::{
     },
     protocol::message::{FileCheck, SyncKey},
     sync::{
-        index::{ContentId, Digest, Entry, Index},
+        index::{ContentId, Digest, Entry, Executable, Index},
         path::WirePath,
         scan::Reads,
     },
     test_directory::TestDirectory,
 };
 
+mod bits;
 mod disturbance;
 use disturbance::{Disturbance, Disturbed, disturbance, is_removed, open};
 
@@ -96,6 +97,11 @@ enum Edit {
     /// sync links.
     #[cfg_attr(not(has_server), allow(dead_code))]
     Link(PathBuf, &'static str),
+    /// Sets the executable bit of the file with this number, counted from the start again after the last one. On
+    /// Linux, it is in the file system. On Windows, only the client has it, in git's index.
+    SetExecutable(usize, bool),
+    /// Lets git on a Windows client forget the file with this number.
+    Untrack(usize),
     /// Makes a socket, also in the place of a file. It does nothing on Windows, which has none.
     Socket(PathBuf),
 }
@@ -188,6 +194,9 @@ fn edit() -> impl Strategy<Value = Edit> {
         2 => path().prop_map(Edit::ChangeCase),
         1 => (path(), select(vec!["a", "../b", "/tmp"])).prop_map(|(path, to)| Edit::Link(path, to)),
         1 => path().prop_map(Edit::Socket),
+        5 => (any::<usize>(), any::<bool>())
+            .prop_map(|(number, is_executable)| Edit::SetExecutable(number, is_executable)),
+        2 => any::<usize>().prop_map(Edit::Untrack),
     ]
 }
 
@@ -272,6 +281,10 @@ impl Edit {
                 }
                 return;
             }
+            Self::SetExecutable(number, is_executable) => {
+                return bits::set(root, *number, Some(*is_executable));
+            }
+            Self::Untrack(number) => return bits::set(root, *number, None),
         };
         // An edit through a link would leave the directory.
         if paths.iter().any(|path| has_link_above(root, path)) {
@@ -346,7 +359,9 @@ impl Edit {
             }
             #[cfg(not(has_server))]
             Self::Link(..) | Self::Socket(_) => Ok(()),
-            Self::PatchLarge => unreachable!("it has returned"),
+            Self::PatchLarge | Self::SetExecutable(..) | Self::Untrack(_) => {
+                unreachable!("it has returned")
+            }
         };
     }
 }
@@ -363,7 +378,7 @@ impl Edit {
             | Self::Delete(path)
             | Self::Link(path, _)
             | Self::Socket(path) => Some(path),
-            Self::PatchLarge => None,
+            Self::PatchLarge | Self::SetExecutable(..) | Self::Untrack(_) => None,
         }
     }
 
@@ -377,6 +392,11 @@ impl Edit {
                 let large = large_files(root).into_iter();
                 let paths = large.map(|place| place.strip_prefix(root).unwrap().to_owned());
                 paths.collect()
+            }
+            // A watcher does not see a change of git's index, which has the bits on Windows.
+            Self::SetExecutable(number, _) if cfg!(unix) => {
+                let file = bits::find(root, *number);
+                file.map(|file| file.as_str().into()).into_iter().collect()
             }
             edit => edit.path().map(Path::to_owned).into_iter().collect(),
         }
@@ -631,6 +651,7 @@ struct World {
 impl World {
     async fn new() -> Self {
         let network = network(&["devbox"]);
+        bits::prepare(&network.path("my-project"));
         let syncs = network.syncs();
         create(&network, &syncs, "my-project", &["devbox"])
             .await
@@ -722,6 +743,7 @@ impl World {
         let exact_ours_before = self.index().await;
         let ours_before = folded(exact_ours_before.clone());
         let before = folded(read_tree(&self.copy()));
+        let bits_before = bits::on_server(&self.copy());
         if !cuts.is_empty() {
             // The next flush needs a new connection, which breaks.
             self.network.cut("devbox").await;
@@ -801,6 +823,10 @@ impl World {
         let exact_ours = self.index().await;
         if results.iter().any(|result| result.up_to_date) && states.len() == 1 {
             assert_eq!(nodes(&exact_ours), states[0]);
+            if locked.is_empty() && disturbed.is_empty() {
+                let ours = [&exact_ours_before, &exact_ours];
+                self.check_bits(ours, &bits_before, (&results, cuts.is_empty()));
+            }
         }
         let is_quiet = matches!(
             flush,
@@ -1028,6 +1054,44 @@ impl World {
                 has_parent,
                 "{path:?} has a record, and its directory has none"
             );
+        }
+    }
+
+    /// Checks the executable bits after a flush that made both sides equal. `is_named` says whether the
+    /// results name everything that the flush undid.
+    fn check_bits(
+        &self,
+        [ours_before, ours]: [&Index; 2],
+        before: &BTreeMap<WirePath, bool>,
+        (results, is_named): (&[FlushedCopy], bool),
+    ) {
+        let client = bits::on_client(&self.directory());
+        for (path, entry) in ours {
+            if let Entry::File { executable, .. } = entry {
+                assert_eq!(*executable, client[path], "{path:?}");
+            }
+        }
+        let changes = results.iter().filter_map(|result| result.changes.as_ref());
+        let restored: BTreeSet<_> = changes.flat_map(|one| &one.restored.paths).collect();
+        for (path, is_executable) in bits::on_server(&self.copy()) {
+            // The file system of a server that has bits is also that of the client, which then knows them all.
+            let Some(entry) = ours.get(&path) else {
+                continue;
+            };
+            let wanted = entry.executable() == Executable::Yes;
+            assert_eq!(is_executable, wanted, "{path:?}");
+            // Yonder deletes a file that is in the place of one of its directories.
+            let old = ours_before.get(&path);
+            let kept = before.get(&path).filter(|_| old != Some(&Entry::Directory));
+            let was_changed_there = kept.is_some_and(|kept| {
+                old.is_some_and(|old| *kept != (old.executable() == Executable::Yes))
+            });
+            if is_named && was_changed_there && kept != Some(&wanted) {
+                assert!(
+                    restored.contains(&path.as_str().to_owned()),
+                    "nobody said that the bit of {path:?} was restored"
+                );
+            }
         }
     }
 

@@ -35,6 +35,8 @@ pub struct PlannedPut {
     pub entry: Entry,
     /// Whether the server has a file or a link there. A directory is removed before the put.
     pub replaces_file: bool,
+    /// Whether the server has the content of the file already, so that only the executable bit differs.
+    pub has_content: bool,
     /// How the scan saw a file that is sent on its own.
     pub seen: Option<Stat>,
 }
@@ -128,6 +130,10 @@ impl Plan {
             replaces_file: server
                 .get(path)
                 .is_some_and(|entry| *entry != Entry::Directory),
+            has_content: !drifted.contains(path)
+                && server
+                    .get(path)
+                    .is_some_and(|entry| entry.has_content_of(&scan.index[path])),
             seen: scan.large.get(path).copied(),
         });
         Self {

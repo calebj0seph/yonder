@@ -2,6 +2,7 @@
 
 pub mod chunks;
 pub mod compare;
+pub mod git;
 pub mod id;
 pub mod ignore;
 pub mod index;
