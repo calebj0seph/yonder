@@ -38,7 +38,7 @@ impl Steps {
 }
 
 pub struct SyncDirectory {
-    directory: Dir,
+    pub directory: Dir,
     pub steps: Arc<Steps>,
     /// The mount that holds the data root.
     mount: u64,

@@ -29,9 +29,11 @@ pub enum DaemonCommand {
     Start,
     /// Stop the daemon. The next command that needs it starts it again
     ///
-    /// Until then, Yonder watches no directory and copies no changes.
+    /// Until then, Yonder watches no directory and copies no changes. This ends every flush, and every program that `yonder exec` runs on a server.
     Stop,
     /// Stop the daemon if it is running, and start this build of it
+    ///
+    /// This ends every flush, and every program that `yonder exec` runs on a server.
     Restart,
     /// Run the daemon in the foreground until a command stops it
     ///

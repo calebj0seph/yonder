@@ -1,12 +1,13 @@
-use std::cell::Cell;
+use std::{cell::Cell, future::pending};
 
 use serde::de::IgnoredAny;
 use tokio::sync::oneshot;
 
 use super::{fake::Network, *};
 use crate::{
-    daemon::fake::Condition,
+    daemon::{fake::Condition, servers::DialHelper},
     ipc::{
+        exec::ExecRequest,
         flush::FlushReport,
         sync::{FlushedSyncs, Reports, Stopped, SyncRequest},
     },
@@ -144,6 +145,14 @@ async fn ends_a_verification_when_its_command_has_gone() {
 async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
     thread_local!(static HAS_STARTED: Cell<bool> = const { Cell::new(false) });
 
+    let exec = || {
+        Request::Exec(ExecRequest {
+            sync: my_project(),
+            server: "devbox".to_owned().try_into().unwrap(),
+            command: vec![b"true".to_vec()],
+            has_input: false,
+        })
+    };
     let stop = || SyncRequest::Stop { name: my_project() };
     let start = || SyncRequest::Start {
         name: my_project(),
@@ -154,46 +163,49 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
         skips_unreachable: false,
         is_confirmed: true,
     };
-    for next in [stop(), start(), delete()] {
-        HAS_STARTED.set(false);
-        let network = with_strange_server(|request| match request {
-            protocol::Request::CompareIndex { .. } => {
-                HAS_STARTED.set(true);
-                let file = ("file".to_owned().try_into().unwrap(), Entry::Directory);
-                vec![Reply::IndexPart(vec![file]), Reply::Working]
+    for request in [flush_request(), exec()] {
+        for next in [stop(), start(), delete()] {
+            HAS_STARTED.set(false);
+            let network = with_strange_server(|request| match request {
+                protocol::Request::CompareIndex { .. } => {
+                    HAS_STARTED.set(true);
+                    let file = ("file".to_owned().try_into().unwrap(), Entry::Directory);
+                    vec![Reply::IndexPart(vec![file]), Reply::Working]
+                }
+                protocol::Request::DeleteSync(_) => vec![Reply::SyncDeleted {
+                    had_directory: true,
+                }],
+                _ => Vec::new(),
+            })
+            .await;
+            let helper: DialHelper = Box::new(|_| Box::pin(pending()));
+            let (_parent, directory) = serving(network.syncs_with_helper(helper)).await;
+            let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
+            let (mut command, _) = endpoint.connect().await.unwrap();
+            command.send(&request).await.unwrap();
+            while !HAS_STARTED.get() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            protocol::Request::DeleteSync(_) => vec![Reply::SyncDeleted {
-                had_directory: true,
-            }],
-            _ => Vec::new(),
-        })
-        .await;
-        let (_parent, directory) = serving(network.syncs()).await;
-        let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
-        let (mut command, _) = endpoint.connect().await.unwrap();
-        command.send(&flush_request()).await.unwrap();
-        while !HAS_STARTED.get() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        drop(command);
+            drop(command);
 
-        let daemon = connect(&directory).await.unwrap().unwrap();
-        let mut daemon = daemon.require_our_build().unwrap();
-        let case = format!("{next:?}");
-        let answer = tokio::spawn(async move { daemon.ask::<IgnoredAny>(next).await });
-        // `stop` also waits for the last answer of the server, for at most a minute.
-        tokio::time::pause();
-        for _ in 0..120 {
-            tokio::time::advance(Duration::from_secs(1)).await;
-            // Otherwise the clock overtakes the messages, and the connections break.
-            for _ in 0..100 {
-                tokio::task::yield_now().await;
+            let daemon = connect(&directory).await.unwrap().unwrap();
+            let mut daemon = daemon.require_our_build().unwrap();
+            let case = format!("{next:?} after {request:?}");
+            let answer = tokio::spawn(async move { daemon.ask::<IgnoredAny>(next).await });
+            // `stop` also waits for the last answer of the server, for at most a minute.
+            tokio::time::pause();
+            for _ in 0..120 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                // Otherwise the clock overtakes the messages, and the connections break.
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
             }
+            tokio::time::resume();
+            // The work on the disk needs real time.
+            let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
+            answer.expect(&case).unwrap().unwrap();
         }
-        tokio::time::resume();
-        // The work on the disk needs real time.
-        let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
-        answer.expect(&case).unwrap().unwrap();
     }
 }
 

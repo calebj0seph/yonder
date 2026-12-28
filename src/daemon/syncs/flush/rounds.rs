@@ -47,7 +47,7 @@ use crate::{
     ipc::flush::FailedPath,
     protocol::{
         change::{FailedPath as FailedPathOnServer, FailureReason, Removal},
-        message::{FileCheck, Reply, Request, SyncKey},
+        message::{DirectoryId, FileCheck, Reply, Request, SyncKey},
     },
     sync::{
         ignore::{IgnoreFile, IgnoreFileError},
@@ -137,6 +137,8 @@ pub struct Progress {
     pub postponed: PostponedFiles,
     /// The files that the next automatic flushes leave out, with those that this one has left out.
     pub to_postpone: PostponedFiles,
+    /// The directory whose files the server has compared at the end of the last round.
+    pub directory: Option<DirectoryId>,
 }
 
 /// The files that went to the server, also those that the server then refused.
@@ -457,6 +459,7 @@ impl Source<'_> {
             compared = comparison.finish() => compared?,
             () = self.gives_way() => return Err(interruption()),
         };
+        progress.directory = compared.directory;
         let (name, server) = (self.name.clone(), self.server.clone());
         let describe =
             move |failed: &FailedPathOnServer| failure::on_server(failed, &name, &server);
@@ -664,7 +667,7 @@ impl Round {
         unread: Vec<FailedPath>,
         describe: impl Fn(&FailedPathOnServer) -> FailedPath,
     ) -> Self {
-        let Compared { drifted, index } = compared;
+        let Compared { drifted, index, .. } = compared;
         if index.is_none() && drifted.is_empty() {
             // The server has everything, whatever failed on the way.
             failures.paths.clear();

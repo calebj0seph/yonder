@@ -32,6 +32,11 @@ pub enum ConnectError {
     ChangedHostKey(SshOutput),
     #[error("the server could not find the `yonder` command{0}")]
     BinaryMissing(SshOutput),
+    #[error(
+        "this login cannot run programs, because a command on the server fixes what it does, and that \
+         command only syncs files"
+    )]
+    NoHelper,
     #[error("the server sent something else before yonder's hello: {0}")]
     OutputCorrupt(#[source] HelloError),
     #[error(transparent)]
@@ -66,6 +71,7 @@ impl ConnectError {
         match self {
             Self::LoginFailed(_) => "server-auth-failed",
             Self::BinaryMissing(_) => "server-binary-missing",
+            Self::NoHelper => "exec-unavailable",
             Self::OutputCorrupt(_) => "server-output-corrupt",
             Self::VersionMismatch(_) | Self::UnknownMessage(_) => "server-version-mismatch",
             Self::Refused(Refusal::SandboxUnavailable(_)) => "server-sandbox-unavailable",
@@ -106,6 +112,11 @@ impl ConnectError {
                 "Install Yonder on the server. If it is installed outside the PATH that SSH \
                  commands get, name its path with `--remote-command \"~/path/to/yonder\"` when you \
                  add the server, or with `remote_command` in the configuration file."
+                    .to_owned()
+            }
+            Self::NoHelper => {
+                "`yonder exec` needs a login with a shell. Use a server whose destination is such a login, \
+                 or ask the administrator of this one."
                     .to_owned()
             }
             Self::OutputCorrupt(_) => {
@@ -158,6 +169,7 @@ impl ConnectError {
             | Self::UnknownHostKey(_)
             | Self::ChangedHostKey(_)
             | Self::BinaryMissing(_)
+            | Self::NoHelper
             | Self::OutputCorrupt(_)
             | Self::VersionMismatch(_)
             | Self::UnknownMessage(_)

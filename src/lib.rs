@@ -4,6 +4,8 @@ pub mod cli;
 pub mod config;
 pub mod daemon;
 mod error;
+#[cfg(has_server)]
+pub mod helper;
 mod ipc;
 pub mod protocol;
 mod replace;

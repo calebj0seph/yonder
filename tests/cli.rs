@@ -120,6 +120,49 @@ mod errors {
         }
     }
 
+    /// Standard output of `yonder exec` belongs to the program.
+    #[test]
+    fn prints_wrong_arguments_of_exec_on_standard_error() {
+        for exec in [
+            ["--json", "exec", "my-project"],
+            ["exec", "--json", "my-project"],
+        ] {
+            let output = run(&configured(DEVBOX), &exec);
+            assert_eq!(output.stdout, b"");
+            assert_eq!(output.status.code(), Some(2));
+            let errors = String::from_utf8(output.stderr).unwrap();
+            let last: Value = serde_json::from_str(errors.lines().last().unwrap()).unwrap();
+            assert_eq!(last["error"]["code"], "usage");
+        }
+    }
+
+    /// They have not left this machine, as with any other mistake in the arguments.
+    #[test]
+    fn refuses_arguments_of_a_program_that_nobody_can_send() {
+        #[cfg(unix)]
+        let arguments = vec!["a".repeat(70_000); 2];
+        #[cfg(windows)]
+        let arguments: [std::ffi::OsString; 1] =
+            [std::os::windows::ffi::OsStringExt::from_wide(&[0xd800])];
+        let exec = ["exec", "my-project", "--server", "devbox", "--", "echo"];
+        let output = command(&configured(DEVBOX), &exec).args(arguments).output();
+        let output = output.unwrap();
+        assert_eq!(output.stdout, b"");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+
+    /// The option belongs to the program after `--`.
+    #[test]
+    fn prints_no_json_when_only_the_program_has_the_option() {
+        let exec = ["exec", "my-project", "--", "cargo", "--json"];
+        let output = run(&configured(DEVBOX), &exec);
+        assert_eq!(output.stdout, b"");
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert!(errors.contains("--server"), "{errors}");
+        assert!(!errors.contains(r#""schema""#), "{errors}");
+        assert_eq!(output.status.code(), Some(2));
+    }
+
     #[test]
     fn reports_a_configuration_file_that_is_not_valid() {
         expect("servers = 1", &["server", "list"], "config-invalid", 2);

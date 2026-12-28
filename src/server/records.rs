@@ -10,6 +10,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use cap_std::{
@@ -22,6 +23,7 @@ use super::{
     directory::{Steps, SyncDirectory},
     index::{self, IndexError, ServerIndex},
     open_sync::{LargeFile, OpenSync},
+    program_lock::{self, ProgramLock},
     staging::{self, Staging},
     system::{flush_directory, is_disk_full},
     tree,
@@ -37,6 +39,20 @@ mod tests;
 /// The file in `.yonder` that names the client to which the data root belongs.
 const CLIENT_FILE: &str = "client";
 
+/// The longest wait for the programs in a directory to end. The helper of `yonder exec` takes a little more
+/// than 5 seconds for a program that ignores `SIGTERM`.
+const PROGRAM_TIME_LIMIT: Duration = Duration::from_secs(10);
+
+/// The result of [`Records::delete`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Deletion {
+    Done {
+        had_directory: bool,
+    },
+    /// A program of `yonder exec` still runs in the directory, so everything in it is still there.
+    ProgramRuns,
+}
+
 /// The content of `.yonder/syncs/<name>.json`.
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -44,7 +60,8 @@ struct Record {
     state: RecordState,
 }
 
-/// The records and directories in a data root. The caller holds the lock on the data root.
+/// The records and directories in a data root. The caller holds the lock on the data root, except for
+/// [`open_for_program`](Self::open_for_program).
 pub struct Records {
     path: PathBuf,
     root: Dir,
@@ -192,14 +209,23 @@ impl Records {
         Ok(Ok(()))
     }
 
-    /// Deletes a sync, or finishes an attempt that was interrupted. Returns whether this deleted its
-    /// directory.
-    pub fn delete(&self, key: &SyncKey) -> io::Result<bool> {
+    /// Deletes a sync, or finishes an attempt that was interrupted. This first waits for the programs in its
+    /// directory, which could otherwise write into another sync that gets the name.
+    pub fn delete(&self, key: &SyncKey) -> io::Result<Deletion> {
         match self.read(&key.name)? {
             Some(record) if record.id == key.id => {}
-            _ => return Ok(false),
+            _ => {
+                return Ok(Deletion::Done {
+                    had_directory: false,
+                });
+            }
         }
+        // No program starts from here on.
         let recorded = self.write(key, RecordState::Deleting);
+        let lock = ProgramLock::take(&self.private, &key.id, PROGRAM_TIME_LIMIT)?;
+        let Some(_lock) = lock else {
+            return Ok(Deletion::ProgramRuns);
+        };
         staging::remove(&self.private, &key.id)?;
         match recorded {
             // A user can delete a sync to get space, so this must work without any. A sync that has
@@ -212,8 +238,9 @@ impl Records {
         // else's.
         flush_directory(&self.root)?;
         index::remove(&self.private, &key.id)?;
+        program_lock::remove(&self.private, &key.id)?;
         self.remove(&key.name)?;
-        Ok(had_directory)
+        Ok(Deletion::Done { had_directory })
     }
 
     /// Opens the index and the staging directory of a sync.
@@ -240,6 +267,36 @@ impl Records {
     /// Opens the directory of a sync that the server has.
     pub fn directory(&self, key: &SyncKey, steps: &Arc<Steps>) -> io::Result<SyncDirectory> {
         SyncDirectory::open(&self.root, &key.name, Arc::clone(steps))
+    }
+
+    /// Opens the directory of a sync for a program, if both the data root and the sync belong to the client.
+    /// The server does not delete the directory while the returned lock exists.
+    ///
+    /// This works without the lock on the data root, because [`write`] replaces each file in one step.
+    #[cfg(has_server)]
+    pub fn open_for_program(
+        &self,
+        client: &Id,
+        key: &SyncKey,
+    ) -> io::Result<(SyncDirectory, ProgramLock)> {
+        if self.client()?.as_ref() != Some(client) {
+            return Err(io::Error::other("the data root belongs to another client"));
+        }
+        let require_sync = || match self.read(&key.name)? {
+            Some(record) if record.id == key.id && record.state == RecordState::Created => Ok(()),
+            _ => Err(io::Error::other("the server does not have the sync")),
+        };
+        // The lock would leave a file behind for a sync that is not there.
+        require_sync()?;
+        let lock = self.share_program_lock(&key.id)?;
+        // A deletion can have started or finished before we had the lock.
+        require_sync()?;
+        Ok((self.directory(key, &Arc::default())?, lock))
+    }
+
+    #[cfg(has_server)]
+    pub fn share_program_lock(&self, id: &Id) -> io::Result<ProgramLock> {
+        ProgramLock::share(&self.private, id)
     }
 
     /// Makes the data root belong to the client, unless it does already.

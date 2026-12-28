@@ -6,6 +6,7 @@ use std::{fs::File, io, time::SystemTime};
 use cap_std::fs::{Dir, OpenOptions};
 
 use super::{Kind, Status};
+use crate::protocol::message::DirectoryId;
 
 pub use crate::sync::source::open_directory;
 
@@ -37,6 +38,14 @@ pub fn status_of_open(file: &File) -> io::Result<Status> {
         Kind::Special
     };
     Ok(new_status(kind, metadata.len(), metadata.modified()?))
+}
+
+pub fn directory_id(_directory: &Dir) -> io::Result<DirectoryId> {
+    Ok(DirectoryId {
+        device: 0,
+        inode: 0,
+        created_at: None,
+    })
 }
 
 pub fn mount_of(_directory: &Dir) -> io::Result<u64> {

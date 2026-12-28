@@ -39,13 +39,21 @@ async fn echo(pipes: Pipes, length: usize) -> Duration {
 
 #[tokio::test]
 #[ignore = "needs tests/ssh/run.sh"]
-async fn uploads_intact_data_quickly_over_overlapped_pipes() {
+async fn uploads_intact_data_much_faster_over_overlapped_pipes() {
     const MIB: usize = 1024 * 1024;
-    let elapsed = echo(Pipes::Overlapped, 256 * MIB).await;
-    let speed = 256.0 / elapsed.as_secs_f64();
-    println!("{speed:.0} MiB/s");
-    // Ordinary pipes give about 14 MiB/s.
-    assert!(speed > 40.0, "{speed:.0} MiB/s");
+    let speed = async |pipes, mib: u32| {
+        let elapsed = echo(pipes, mib as usize * MIB).await;
+        f64::from(mib) / elapsed.as_secs_f64()
+    };
+    // Other work on this machine slows both down.
+    let ordinary = speed(Pipes::Ordinary, 16).await;
+    let overlapped = speed(Pipes::Overlapped, 256).await;
+    let speeds = format!(
+        "{overlapped:.0} MiB/s over overlapped pipes, {ordinary:.1} MiB/s over ordinary ones"
+    );
+    println!("{speeds}");
+    // We have measured 12 to 20 times the speed.
+    assert!(overlapped > 4.0 * ordinary, "{speeds}");
 }
 
 #[test]

@@ -27,7 +27,7 @@ use tokio_util::io::{InspectReader, InspectWriter};
 
 use super::{
     registry::Registry,
-    servers::Dial,
+    servers::{Dial, DialHelper},
     syncs::Syncs,
     watcher::{Change, ChangeKind, Notice, OnNotice, StartWatcher, Watch, WatchError},
 };
@@ -38,7 +38,7 @@ use crate::{
         hello::{ClientDetails, Role, ServerDetails, SessionId, greet_client, greet_server},
         message::{Reply, Request},
     },
-    server::{self, ServeError, staging::ROOM},
+    server::{self, ServeError, staging::ROOM, tests::server_details},
     test_directory::TestDirectory,
     transport::{
         CONNECT_TIME_LIMIT, Connection,
@@ -81,12 +81,17 @@ struct Watched {
     error: Option<WatchError>,
 }
 
+/// Longer than any test.
+const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
 /// Says for which request to do something, and what.
 type Before = (fn(&Request) -> bool, Box<dyn FnOnce() + Send>);
 
 struct Host {
     condition: Condition,
     root: PathBuf,
+    /// `None` when the server hides it.
+    boot_id: Option<String>,
     login_count: usize,
     served: Option<JoinHandle<Result<(), ServeError>>>,
     freeze: Arc<Notify>,
@@ -129,6 +134,8 @@ impl Network {
             let host = Host {
                 condition: Condition::Up,
                 root,
+                // Each server is a machine of its own.
+                boot_id: Some((*name).to_owned()),
                 login_count: 0,
                 served: None,
                 freeze: Arc::default(),
@@ -182,23 +189,32 @@ impl Network {
     /// As [`syncs`](Self::syncs), with the regular check, which would otherwise hide a change that nobody
     /// noticed.
     pub fn syncs_with_check(&self, interval: Duration) -> Arc<Syncs> {
-        self.start_syncs(self.watchers.start(), interval)
+        self.start_syncs(self.watchers.start(), interval, no_helper())
+    }
+
+    /// As [`syncs`](Self::syncs), with servers that have the helper of `yonder exec`.
+    pub fn syncs_with_helper(&self, dial_helper: DialHelper) -> Arc<Syncs> {
+        self.start_syncs(self.watchers.start(), NEVER, dial_helper)
     }
 
     /// As [`syncs`](Self::syncs), with another watcher.
     pub fn syncs_with(&self, start_watcher: StartWatcher) -> Arc<Syncs> {
-        const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
-
-        self.start_syncs(start_watcher, NEVER)
+        self.start_syncs(start_watcher, NEVER, no_helper())
     }
 
-    fn start_syncs(&self, start_watcher: StartWatcher, check_interval: Duration) -> Arc<Syncs> {
+    fn start_syncs(
+        &self,
+        start_watcher: StartWatcher,
+        check_interval: Duration,
+        dial_helper: DialHelper,
+    ) -> Arc<Syncs> {
         let registry = Registry::open(self.path("client/syncs.json")).unwrap();
         Arc::new(Syncs::new(
             registry,
             self.config_path(),
             self.path("client/indexes"),
             self.dial(),
+            dial_helper,
             start_watcher,
             check_interval,
         ))
@@ -206,6 +222,11 @@ impl Network {
 
     pub fn set(&self, name: &str, condition: Condition) {
         self.hosts.lock().unwrap().get_mut(name).unwrap().condition = condition;
+    }
+
+    /// Makes the later connections reach another machine, or one that hides its boot ID.
+    pub fn set_boot_id(&self, name: &str, boot_id: Option<&str>) {
+        self.hosts.lock().unwrap().get_mut(name).unwrap().boot_id = boot_id.map(str::to_owned);
     }
 
     /// Breaks each of the next connections after it has carried this number of bytes to the server.
@@ -333,11 +354,7 @@ impl Network {
                             return Err(ConnectError::LoginFailed(Default::default()));
                         }
                     }
-                    let details = ServerDetails {
-                        root: host.root.to_str().unwrap().to_owned(),
-                        home: None,
-                        is_sandboxed: true,
-                    };
+                    let details = server_details(&host.root, host.boot_id.as_deref());
                     let (reader, writer) = split(server);
                     let left = host.cuts.pop_front().unwrap_or(u64::MAX);
                     let count = |transferred: &Arc<AtomicU64>| {
@@ -509,6 +526,11 @@ fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Returns the function that connects to the helper on servers without one.
+pub fn no_helper() -> DialHelper {
+    Box::new(|_| Box::pin(async { Err(ConnectError::NoHelper) }))
 }
 
 async fn serve_strangely(

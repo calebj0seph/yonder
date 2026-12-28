@@ -21,6 +21,7 @@ fn server_details() -> ServerDetails {
         root: "/srv/yonder".to_owned(),
         home: Some("/home/user".to_owned()),
         is_sandboxed: true,
+        boot_id: None,
     }
 }
 
@@ -124,7 +125,7 @@ mod exchange {
 
     #[tokio::test]
     async fn rejects_details_meant_for_the_other_side() {
-        let from_client = encode(&CLIENT).unwrap();
+        let from_client = encode(MAGIC, &CLIENT).unwrap();
         let error = greet_server_that_sends(&from_client).await.unwrap_err();
         assert!(matches!(error, HelloError::Encoding(_)));
     }
@@ -137,7 +138,7 @@ mod versions {
     fn keeps_the_encoding_that_every_version_reads() {
         let details = [&[1][..], &[7; 16]].concat();
         let expected = hello(OURS, env!("CARGO_PKG_VERSION"), &details);
-        assert_eq!(encode(&CLIENT).unwrap(), expected);
+        assert_eq!(encode(MAGIC, &CLIENT).unwrap(), expected);
     }
 
     #[tokio::test]
@@ -196,10 +197,13 @@ mod other_output {
         fn never_panics(content in prop::collection::vec(any::<u8>(), 0..64)) {
             let length = u16::try_from(content.len()).unwrap().to_be_bytes();
             for bytes in [
-                [&MAGIC[..], &content].concat(),
-                [&MAGIC[..], &length, &content].concat(),
+                [MAGIC, &content].concat(),
+                [MAGIC, &length, &content].concat(),
             ] {
-                let mut decoder = HelloDecoder::<ClientDetails>(PhantomData);
+                let mut decoder = HelloDecoder::<ClientDetails> {
+        magic: MAGIC,
+        details: PhantomData,
+    };
                 let _ = decoder.decode(&mut BytesMut::from(&bytes[..]));
             }
         }

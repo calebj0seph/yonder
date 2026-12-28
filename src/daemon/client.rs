@@ -9,7 +9,12 @@ use serde::de::DeserializeOwned;
 use super::{DaemonError, directory::StateDirectory, launch};
 use crate::{
     error::CliError,
-    ipc::{ClientStream, Connection, Endpoint, Request, Status, sync::SyncRequest},
+    ipc::{
+        ClientStream, Connection, Endpoint, Request, Status,
+        exec::{Answer, ExecRequest, Frames},
+        sync::SyncRequest,
+    },
+    protocol::exec::ToProgram,
 };
 
 #[cfg(test)]
@@ -138,6 +143,16 @@ impl Daemon {
         };
         // Without it, the next flush only repeats what this one says.
         let _ = timeout(TIME_LIMIT, confirmed).await;
+    }
+
+    /// Asks for a program to run on a server, and returns the connection that then belongs to it.
+    pub async fn exec(
+        mut self,
+        request: ExecRequest,
+    ) -> Result<Frames<ClientStream, Answer, ToProgram>, DaemonError> {
+        let sent = self.0.send(&Request::Exec(request)).await;
+        sent.map_err(|_| DaemonError::Stopped)?;
+        Ok(self.0.into_frames())
     }
 
     /// Returns the answer to a request about syncs. The wait has no time limit, because deleting many

@@ -4,12 +4,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use tokio::{
-    sync::watch,
+    sync::{Semaphore, watch},
     time::{Instant, sleep_until, timeout_at},
 };
 use tracing::{info, warn};
@@ -23,6 +23,7 @@ use crate::{
     transport::{
         self, Connection,
         error::ConnectError,
+        helper::{self, HelperConnection},
         remote::{DataRoot, SshCommand},
     },
 };
@@ -34,10 +35,25 @@ mod tests;
 /// an address from which failures come quickly.
 const RETRY_DELAY: Duration = Duration::from_secs(15);
 
+/// The number of logins to one server that can be in progress for programs. With the one for the syncs,
+/// they stay below the number at which an SSH server starts to refuse some, which is 10 by default.
+pub const MAX_HELPER_LOGINS: usize = 4;
+
 type Connecting = Pin<Box<dyn Future<Output = Result<Connection, ConnectError>> + Send>>;
 
 /// Opens a connection. Tests join it to a server in the same process.
 pub type Dial = Box<dyn Fn(SshCommand, DataRoot) -> Connecting + Send + Sync>;
+
+type ConnectingToHelper =
+    Pin<Box<dyn Future<Output = Result<HelperConnection, ConnectError>> + Send>>;
+
+/// Opens a connection to the helper of `yonder exec`. Tests take the helper's side themselves.
+pub type DialHelper = Box<dyn Fn(SshCommand) -> ConnectingToHelper + Send + Sync>;
+
+/// Returns the function that connects to a helper with the system's `ssh`.
+pub fn dial_helper_with_ssh() -> DialHelper {
+    Box::new(|ssh| Box::pin(async move { helper::connect(&ssh).await }))
+}
 
 /// Returns the function that connects with the system's `ssh`.
 pub fn dial_with_ssh() -> Dial {
@@ -58,29 +74,44 @@ pub struct Servers {
     /// goes back to what the file said before.
     config: PathBuf,
     dial: Dial,
+    dial_helper: DialHelper,
     servers: Mutex<BTreeMap<ServerName, Arc<Server>>>,
 }
 
 /// What we know of one server.
-#[derive(Default)]
 struct Server {
     /// Held during a login, so that commands that need the same server share it.
     login: tokio::sync::Mutex<()>,
+    /// One for each login to the helper that can be in progress.
+    helper_logins: Semaphore,
     state: Mutex<State>,
     /// Wakes the automatic flushes that wait for the server, when a command has reached or tried it.
     reached: watch::Sender<()>,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self {
+            login: Default::default(),
+            helper_logins: Semaphore::new(MAX_HELPER_LOGINS),
+            state: Default::default(),
+            reached: Default::default(),
+        }
+    }
 }
 
 /// The state is complete between any two steps of a login, because whoever waits for one can go away.
 #[derive(Default)]
 struct State {
     /// How to reach the server. A change in the configuration file changes this command, which makes the
-    /// rest obsolete.
+    /// rest obsolete. The command for the helper differs only in a fixed part.
     ssh: Option<SshCommand>,
     /// Whether a command that may copy files has tried to reach the server. A login can ask for a touch of
     /// a key, so no automatic flush may start the first one.
     is_used: bool,
     outcome: Outcome,
+    /// The last login to the helper that failed. The connection in `outcome` can stay open meanwhile.
+    helper_failure: Option<Failure>,
     /// The syncs for which an earlier connection ended before the server answered to every change. The
     /// server can still make these changes until another connection opens the data root.
     unfinished: BTreeSet<SyncName>,
@@ -117,22 +148,75 @@ enum Outcome {
     #[default]
     NotTried,
     Connected(Arc<Primary>),
+    Failed(Failure),
+}
+
+/// Why there is no connection for the syncs, or none to the helper.
+#[derive(Clone)]
+enum Failure {
     /// Only a command from the user allows another login, because an SSH server can block an
     /// address after a few that it refused.
     LoginRefused(CliError),
-    Failed {
+    Other {
         error: CliError,
         at: Instant,
         caller: Caller,
     },
 }
 
+impl Failure {
+    /// Describes a connection that could not be opened.
+    fn new(
+        name: &ServerName,
+        server: &config::Server,
+        error: &ConnectError,
+        caller: Caller,
+    ) -> Self {
+        let mut reported = CliError::connect(error, &server.destination);
+        if !matches!(error, ConnectError::LoginFailed(_)) {
+            return Self::other(name, reported, caller);
+        }
+        let hint = reported.hint.unwrap_or_default();
+        reported.hint = Some(format!(
+            "{hint} Then run `yonder server check {name}`. Until that succeeds, Yonder does not try to log \
+             in by itself."
+        ));
+        Self::LoginRefused(reported)
+    }
+
+    fn other(name: &ServerName, mut error: CliError, caller: Caller) -> Self {
+        error.hint = Some(format!(
+            "{} After a failure, Yonder tries again only after {} seconds, or after `yonder server check \
+             {name}` succeeds.",
+            error.hint.unwrap_or_default(),
+            RETRY_DELAY.as_secs(),
+        ));
+        let at = Instant::now();
+        Self::Other { error, at, caller }
+    }
+
+    /// Returns the error while it still forbids another attempt.
+    fn forbids_retry(&self) -> Option<&CliError> {
+        match self {
+            Self::LoginRefused(error) => Some(error),
+            Self::Other { error, at, .. } => (at.elapsed() < RETRY_DELAY).then_some(error),
+        }
+    }
+
+    fn error(&self) -> &CliError {
+        match self {
+            Self::LoginRefused(error) | Self::Other { error, .. } => error,
+        }
+    }
+}
+
 impl Servers {
-    pub fn new(client: Id, config: PathBuf, dial: Dial) -> Self {
+    pub fn new(client: Id, config: PathBuf, dial: Dial, dial_helper: DialHelper) -> Self {
         Self {
             client,
             config,
             dial,
+            dial_helper,
             servers: Mutex::default(),
         }
     }
@@ -177,11 +261,14 @@ impl Servers {
                     return Ok(primary);
                 }
                 _ if caller == Caller::Checker => return Err(not_used(name)),
-                Outcome::LoginRefused(error) => return Err(error.clone()),
-                Outcome::Failed { error, at, .. } if at.elapsed() < RETRY_DELAY => {
+                Outcome::Failed(failure) if let Some(error) = failure.forbids_retry() => {
                     return Err(error.clone());
                 }
-                Outcome::NotTried | Outcome::Connected(_) | Outcome::Failed { .. } => {}
+                Outcome::NotTried | Outcome::Connected(_) | Outcome::Failed(_) => {}
+            }
+            // A login that the server refused to the helper would fail here as well.
+            if let Some(Failure::LoginRefused(error)) = &state.helper_failure {
+                return Err(error.clone());
             }
             state.disconnect();
             is_first
@@ -194,7 +281,8 @@ impl Servers {
                 info!("connected to {name}");
                 Ok(Arc::clone(primary))
             }
-            Outcome::LoginRefused(error) | Outcome::Failed { error, .. } => {
+            Outcome::Failed(failure) => {
+                let error = failure.error();
                 warn!("could not connect to {name}: {}", error.message);
                 Err(error.clone())
             }
@@ -224,37 +312,75 @@ impl Servers {
         name: &ServerName,
         caller: Caller,
     ) -> Outcome {
-        let failed = |mut error: CliError| {
-            error.hint = Some(format!(
-                "{} After a failure, Yonder tries again only after {} seconds, or after `yonder \
-                 server check {name}` succeeds.",
-                error.hint.unwrap_or_default(),
-                RETRY_DELAY.as_secs(),
-            ));
-            let at = Instant::now();
-            Outcome::Failed { error, at, caller }
-        };
         match (self.dial)(ssh, server.root.clone()).await {
             Ok(connection) => {
                 let primary = Primary::new(name.to_string(), connection);
                 match primary.open_root(self.client.clone()).await {
                     Ok(()) => Outcome::Connected(Arc::new(primary)),
-                    Err(error) => failed(error),
+                    Err(error) => Outcome::Failed(Failure::other(name, error, caller)),
                 }
             }
-            Err(error) => {
-                let mut reported = CliError::connect(&error, &server.destination);
-                if matches!(error, ConnectError::LoginFailed(_)) {
-                    let hint = reported.hint.unwrap_or_default();
-                    reported.hint = Some(format!(
-                        "{hint} Then run `yonder server check {name}`. Until that succeeds, Yonder \
-                         does not try to log in by itself."
-                    ));
-                    Outcome::LoginRefused(reported)
-                } else {
-                    failed(reported)
-                }
+            Err(error) => Outcome::Failed(Failure::new(name, server, &error, caller)),
+        }
+    }
+
+    /// Connects to the helper on a server. The rules after a failure are those of
+    /// [`primary`](Self::primary), whose own connection can stay open all the time.
+    pub async fn helper(&self, name: &ServerName) -> Result<HelperConnection, CliError> {
+        let server = self.server(name);
+        let _place = server
+            .helper_logins
+            .acquire()
+            .await
+            .expect("nothing closes it");
+        let config = self.config()?;
+        let configured = config.server(name)?;
+        let ssh = config.serve_command(configured);
+        {
+            let mut state = server.state.lock().unwrap();
+            if state.ssh.as_ref() != Some(&ssh) {
+                state.reset(Some(ssh.clone()));
+                state.is_used = true;
             }
+            let failure = state.helper_failure.as_ref();
+            if let Some(error) = failure.and_then(Failure::forbids_retry) {
+                return Err(error.clone());
+            }
+            // The server can have refused another login while this one waited for its place.
+            if let Outcome::Failed(Failure::LoginRefused(error)) = &state.outcome {
+                return Err(error.clone());
+            }
+        }
+        let connected = (self.dial_helper)(config.helper_command(configured)).await;
+        connected.map_err(|error| {
+            let failure = Failure::new(name, configured, &error, Caller::Command);
+            let error = failure.error().clone();
+            warn!(
+                "could not connect to the helper on {name}: {}",
+                error.message
+            );
+            let mut state = server.state.lock().unwrap();
+            if state.ssh.as_ref() != Some(&ssh) {
+                return error;
+            }
+            // Another login at the same time can have been refused, which counts for longer.
+            if let Some(Failure::LoginRefused(refused)) = &state.helper_failure {
+                return refused.clone();
+            }
+            state.helper_failure = Some(failure);
+            error
+        })
+    }
+
+    /// Makes the next command open a new connection if this is still the current one, because the server's name
+    /// can lead to another machine now. Flushes that run keep the old one until they end.
+    pub fn disconnect(&self, name: &ServerName, old: &Weak<Primary>) {
+        let server = self.server(name);
+        let mut state = server.state.lock().unwrap();
+        if let Outcome::Connected(primary) = &state.outcome
+            && std::ptr::eq(old.as_ptr(), Arc::as_ptr(primary))
+        {
+            state.disconnect();
         }
     }
 
@@ -263,7 +389,7 @@ impl Servers {
     pub fn current(&self, name: &ServerName) -> Option<Arc<Primary>> {
         match &self.server(name).state.lock().unwrap().outcome {
             Outcome::Connected(primary) => Some(Arc::clone(primary)),
-            Outcome::NotTried | Outcome::LoginRefused(_) | Outcome::Failed { .. } => None,
+            Outcome::NotTried | Outcome::Failed(_) => None,
         }
     }
 
@@ -273,11 +399,11 @@ impl Servers {
         let server = self.server(name);
         let login = server.login.lock().await;
         let failed_at = match &server.state.lock().unwrap().outcome {
-            Outcome::Failed {
+            Outcome::Failed(Failure::Other {
                 at,
                 caller: Caller::Watcher,
                 ..
-            } => *at,
+            }) => *at,
             _ => return,
         };
         drop(login);
@@ -341,6 +467,7 @@ impl Servers {
             } else if !matches!(state.outcome, Outcome::Connected(_)) {
                 state.outcome = Outcome::NotTried;
             }
+            state.helper_failure = None;
             state.is_used = true;
         }
         server.reached.send_replace(());
@@ -371,6 +498,7 @@ impl State {
         self.disconnect();
         self.ssh = ssh;
         self.is_used = false;
+        self.helper_failure = None;
     }
 
     /// Closes the connection, which would keep the data root locked.

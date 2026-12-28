@@ -68,8 +68,9 @@ pub enum Request {
     /// [`Reply::IndexEnd`].
     ///
     /// The index says what Yonder wrote, and something else can have changed the files since. With a
-    /// `check`, a [`Reply::Drifted`] for each part of the paths where that happened comes first. Both
-    /// sides are equal only when the server answers [`Reply::IndexEqual`] and nothing before it.
+    /// `check`, [`Reply::Compares`] comes first, and then a [`Reply::Drifted`] for each part of the paths
+    /// where that happened. Both sides are equal only when the server answers [`Reply::IndexEqual`] and no
+    /// [`Reply::Drifted`] before it.
     CompareIndex {
         key: SyncKey,
         /// The digest of the client's index.
@@ -227,6 +228,16 @@ pub struct SyncKey {
     pub id: Id,
 }
 
+/// Tells a directory from every other one on the same machine, until that restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryId {
+    pub device: u64,
+    pub inode: u64,
+    /// When the directory was created, in seconds since 1970 and nanoseconds, because a new directory can get
+    /// the inode of a deleted one. `None` on a file system that does not say.
+    pub created_at: Option<(i64, u32)>,
+}
+
 /// What a server answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
@@ -252,6 +263,12 @@ pub enum Reply {
         /// Whether this request deleted a directory. An earlier one can have done it already.
         had_directory: bool,
     },
+    /// The server has not deleted the directory of the sync, because a program of `yonder exec` still runs in
+    /// it. The client can repeat the request.
+    ProgramRuns,
+    /// The directory whose files the server compares with its index, unless the check is [`FileCheck::None`].
+    /// More replies to the same request follow.
+    Compares(DirectoryId),
     /// Paths where the server has something else than its index says, and at least one. More replies to
     /// the same request follow.
     Drifted(Vec<WirePath>),

@@ -18,7 +18,7 @@ FROM $BASE
 RUN if command -v apt-get; then \
       apt-get update -qq && apt-get install -yqq openssh-server; \
     else \
-      dnf install -yq openssh-server openssh-clients /usr/bin/script; \
+      dnf install -yq openssh-server openssh-clients procps-ng /usr/bin/script; \
     fi >/dev/null
 COPY tests/ssh /yonder/tests/ssh
 # Cargo builds the path of `yonder` into the tests.

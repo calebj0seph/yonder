@@ -5,14 +5,15 @@ use std::{fs::File, io, os::fd::AsFd};
 use cap_std::fs::Dir;
 use rustix::{
     fs::{
-        AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags, fchmod, fstatvfs, openat,
-        readlinkat, renameat_with, statx, symlinkat,
+        AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags, fchmod, fstatvfs, makedev,
+        openat, readlinkat, renameat_with, statx, symlinkat,
     },
     io::Errno,
     path::Arg,
 };
 
 use super::{Kind, Status};
+use crate::protocol::message::DirectoryId;
 
 pub use crate::sync::source::open_directory;
 
@@ -26,6 +27,18 @@ pub fn status(directory: &Dir, name: &str) -> io::Result<Option<Status>> {
 
 pub fn status_of_open(file: &File) -> io::Result<Status> {
     read_status(file, "")
+}
+
+pub fn directory_id(directory: &Dir) -> io::Result<DirectoryId> {
+    let wanted = StatxFlags::BASIC_STATS | StatxFlags::BTIME;
+    let status = statx(directory, "", AtFlags::EMPTY_PATH, wanted)?;
+    let has_time = status.stx_mask & StatxFlags::BTIME.bits() != 0;
+    let created_at = (status.stx_btime.tv_sec, status.stx_btime.tv_nsec);
+    Ok(DirectoryId {
+        device: makedev(status.stx_dev_major, status.stx_dev_minor),
+        inode: status.stx_ino,
+        created_at: has_time.then_some(created_at),
+    })
 }
 
 /// Returns the ID of the mount that holds a file. An empty name stands for the open file itself.

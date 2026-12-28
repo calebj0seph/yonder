@@ -22,6 +22,18 @@ mod arguments {
         assert_eq!(local.join(" "), expected);
         assert_eq!(remote, r"yonder serve --stdio --root ~/my\ projects");
     }
+
+    #[test]
+    fn starts_the_helper_with_nothing_but_the_data_root() {
+        let ssh = SshCommand::exec_helper(
+            &SshProgram::default(),
+            &Destination::try_from("user@devbox".to_owned()).unwrap(),
+            &RemoteCommand::default(),
+            &root("~/$(id); x").unwrap(),
+        );
+        let remote = ssh.arguments.last().unwrap();
+        assert_eq!(remote, r"yonder exec-helper --root ~/\$\(id\)\;\ x");
+    }
 }
 
 mod quoting {
@@ -85,6 +97,7 @@ mod comparison {
             root: server_root.to_owned(),
             home: home.map(str::to_owned),
             is_sandboxed: true,
+            boot_id: None,
         })
     }
 

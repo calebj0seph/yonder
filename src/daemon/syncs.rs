@@ -16,9 +16,10 @@ use tokio::{
 };
 
 use super::{
+    exec::Commands,
     primary::{Primary, RESPONSE_LIMIT, ROOT_REPLACED, not_responding},
     registry::{self, Registry, Sync, SyncState, sync_mut},
-    servers::{Caller, Dial, Servers},
+    servers::{Caller, Dial, DialHelper, Servers},
     watcher::StartWatcher,
 };
 use crate::{
@@ -37,6 +38,7 @@ use turns::{LoneTurn, Turns};
 mod claims;
 mod create;
 mod delete;
+pub mod exec;
 mod flush;
 mod report;
 mod scan;
@@ -54,7 +56,7 @@ pub struct Syncs {
     /// The directory with a [cache](crate::sync::scan) for each sync.
     caches: PathBuf,
     registry: Arc<tokio::sync::Mutex<Registry>>,
-    servers: Servers,
+    pub(super) servers: Servers,
     turns: Turns,
     start_watcher: Arc<StartWatcher>,
     watches: Mutex<BTreeMap<Id, watch::Tasks>>,
@@ -62,6 +64,8 @@ pub struct Syncs {
     check_interval: Duration,
     /// Lets one automatic flush at a time scan a directory.
     automatic_scans: Semaphore,
+    /// The programs that run on servers in the directories of the syncs.
+    commands: Commands,
 }
 
 /// What the daemon sends to a command.
@@ -90,6 +94,7 @@ impl Syncs {
         config: PathBuf,
         caches: PathBuf,
         dial: Dial,
+        dial_helper: DialHelper,
         start_watcher: StartWatcher,
         check_interval: Duration,
     ) -> Self {
@@ -100,13 +105,14 @@ impl Syncs {
                 .filter_map(|path| path.parent().map(PathBuf::from))
                 .collect(),
             caches,
-            servers: Servers::new(registry.client().clone(), config, dial),
+            servers: Servers::new(registry.client().clone(), config, dial, dial_helper),
             check_interval,
             registry: Arc::new(tokio::sync::Mutex::new(registry)),
             turns: Turns::default(),
             start_watcher: Arc::new(start_watcher),
             watches: Mutex::default(),
             automatic_scans: Semaphore::new(1),
+            commands: Commands::default(),
         }
     }
 
@@ -165,6 +171,7 @@ impl Syncs {
         let sync = self.sync(&key).await?;
         refuse_while_deleting(name, &sync)?;
         self.set_state(&key, SyncState::Stopped).await?;
+        self.commands.stop(&key.id);
         self.update_watch(&key).await;
         let unfinished_servers = self.unfinished_servers(name, &sync, deadline).await;
         Ok(Stopped { unfinished_servers })
@@ -276,6 +283,13 @@ impl Syncs {
     /// Waits until no other command works on the sync.
     async fn turn(&self, sync: &Id) -> LoneTurn {
         self.turns.of(sync).alone().await
+    }
+
+    /// Keeps every other command away from a sync until the result is dropped.
+    #[cfg(test)]
+    pub(super) async fn lone_turn(&self, name: &SyncName) -> impl Sized + use<> {
+        let key = self.find(name).await.unwrap();
+        self.turn(&key.id).await
     }
 
     fn config(&self) -> Result<Config, CliError> {

@@ -150,6 +150,35 @@ impl SshCommand {
         )
     }
 
+    /// Builds the command that starts `yonder exec-helper` on a server.
+    ///
+    /// The command has nothing about the program to run, because the server's shell reads it. `ssh` checks
+    /// the connection as well as we do, because it would otherwise outlive a daemon that crashed while the
+    /// network was gone.
+    pub fn exec_helper(
+        program: &SshProgram,
+        destination: &Destination,
+        remote_command: &RemoteCommand,
+        root: &DataRoot,
+    ) -> Self {
+        let remote = format!(
+            "{} exec-helper --root {}",
+            quote(remote_command.as_str()),
+            quote(root.as_str())
+        );
+        Self::new(
+            program,
+            &[
+                "BatchMode=yes",
+                "Compression=no",
+                "ServerAliveInterval=5",
+                "ServerAliveCountMax=3",
+            ],
+            destination,
+            remote,
+        )
+    }
+
     /// Builds the command with which a person approves a server's host key. `ssh` asks on the
     /// terminal, and then stops without trying a key or asking for a password.
     pub fn approve_host_key(program: &SshProgram, destination: &Destination) -> Self {

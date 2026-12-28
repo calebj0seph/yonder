@@ -406,7 +406,12 @@ async fn one_connection_can_use_hundreds_of_syncs() {
             message,
         };
         link.outgoing.send(frame).await.unwrap();
-        link.incoming.recv().await.unwrap().message
+        loop {
+            match link.incoming.recv().await.unwrap().message {
+                Reply::Compares(_) => {}
+                last => return last,
+            }
+        }
     };
     let client = Id::random();
     let opened = request(Request::OpenRoot { client }).await;

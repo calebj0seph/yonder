@@ -1,7 +1,14 @@
 //! The server's end of a connection, which `yonder serve` runs.
 
+#[cfg(has_server)]
+use std::{
+    fs::{self, File},
+    path::PathBuf,
+};
 use std::{io, path::Path, sync::Arc};
 
+#[cfg(has_server)]
+use cap_std::fs::Dir;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::Semaphore,
@@ -9,6 +16,12 @@ use tokio::{
 };
 use tokio_io_timeout::TimeoutReader;
 
+#[cfg(has_server)]
+use crate::{
+    protocol::{exec::FlushedDirectory, message::SyncKey},
+    sandbox,
+    transport::remote::DataRoot,
+};
 use crate::{
     protocol::{
         frame::Frame,
@@ -22,9 +35,9 @@ use crate::{
         link::{Link, LinkError, link},
     },
 };
-#[cfg(has_server)]
-use crate::{sandbox, transport::remote::DataRoot};
 use lock::{LockError, RootLock};
+#[cfg(has_server)]
+pub use program_lock::ProgramLock;
 use records::Records;
 use system::is_disk_full;
 use worker::Workers;
@@ -36,13 +49,14 @@ mod directory;
 pub(crate) mod index;
 mod lock;
 mod open_sync;
+mod program_lock;
 mod records;
 #[cfg(has_server)]
 mod root;
 pub(crate) mod staging;
 mod system;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tree;
 mod worker;
 
@@ -91,6 +105,19 @@ struct OpenRoot {
 /// Call it before the process reads anything from the client or starts a thread.
 #[cfg(has_server)]
 pub fn prepare(root: &DataRoot, is_sandboxed: bool) -> Result<ServerDetails, Refusal> {
+    let (details, handle) = prepare_root(root)?;
+    if is_sandboxed {
+        sandbox::confine(&handle)
+            .map_err(|error| Refusal::SandboxUnavailable(error.to_string()))?;
+    }
+    Ok(ServerDetails {
+        is_sandboxed,
+        ..details
+    })
+}
+
+#[cfg(has_server)]
+fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
     let native_home = etcetera::home_dir().ok();
     let home = native_home
         .as_deref()
@@ -102,15 +129,68 @@ pub fn prepare(root: &DataRoot, is_sandboxed: bool) -> Result<ServerDetails, Ref
     })?;
     let handle = root::prepare(Path::new(&path), native_home.as_deref())
         .map_err(|error| Refusal::RootUnusable(error.to_string()))?;
-    if is_sandboxed {
-        sandbox::confine(&handle)
-            .map_err(|error| Refusal::SandboxUnavailable(error.to_string()))?;
-    }
-    Ok(ServerDetails {
+    let details = ServerDetails {
         root: path,
         home,
-        is_sandboxed,
-    })
+        is_sandboxed: false,
+        // The sandbox hides it, so nobody can read it later.
+        boot_id: fs::read_to_string(BOOT_ID)
+            .ok()
+            .map(|id| id.trim_end().to_owned())
+            // A container can cover the file with an empty one.
+            .filter(|id| !id.is_empty()),
+    };
+    Ok((details, handle))
+}
+
+#[cfg(has_server)]
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
+/// The directory of a sync in which a program can run.
+#[cfg(has_server)]
+pub struct ProgramDirectory {
+    pub directory: Dir,
+    pub path: PathBuf,
+    /// Keeps the server from deleting the directory.
+    pub lock: ProgramLock,
+}
+
+/// Opens the directory of a client's sync, or returns `None` if that is another one than the client has flushed.
+/// `yonder exec-helper` uses this while another process serves the client.
+#[cfg(has_server)]
+pub fn open_for_program(
+    root: &DataRoot,
+    flushed: &FlushedDirectory,
+    client: &Id,
+    key: &SyncKey,
+) -> io::Result<Option<ProgramDirectory>> {
+    let (details, _) = prepare_root(root).map_err(io::Error::other)?;
+    let boot_id = details.boot_id.ok_or_else(|| {
+        io::Error::other(format!(
+            "Yonder cannot tell this machine from another one, because it cannot read `{BOOT_ID}`"
+        ))
+    })?;
+    // Another machine may not have the sync at all.
+    if boot_id != flushed.boot_id {
+        return Ok(None);
+    }
+    let root = Path::new(&details.root);
+    let (sync, lock) = Records::open(root)?.open_for_program(client, key)?;
+    if system::directory_id(&sync.directory)? != flushed.id {
+        return Ok(None);
+    }
+    Ok(Some(ProgramDirectory {
+        directory: sync.directory,
+        path: root.join(&key.name),
+        lock,
+    }))
+}
+
+/// Shares the lock that another process got from [`open_for_program`].
+#[cfg(has_server)]
+pub fn share_program_lock(root: &DataRoot, id: &Id) -> io::Result<ProgramLock> {
+    let (details, _) = prepare_root(root).map_err(io::Error::other)?;
+    Records::open(Path::new(&details.root))?.share_program_lock(id)
 }
 
 /// Serves a client until it closes the connection or falls silent.

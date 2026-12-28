@@ -141,6 +141,16 @@ impl Config {
             &server.root,
         )
     }
+
+    /// Returns the command that starts `yonder exec-helper` on a server.
+    pub fn helper_command(&self, server: &Server) -> SshCommand {
+        SshCommand::exec_helper(
+            &self.ssh_program(server),
+            &server.destination,
+            &server.remote_command,
+            &server.root,
+        )
+    }
 }
 
 /// Adds a server to the configuration file, which is created when it does not exist.

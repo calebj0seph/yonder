@@ -13,8 +13,8 @@ use crate::{
     protocol::{
         frame::Frame,
         message::{
-            CreationRefusal, Failure, FileCheck, MAX_OPEN_SYNCS, Reply, Request, ServerSync,
-            SyncKey,
+            CreationRefusal, DirectoryId, Failure, FileCheck, MAX_OPEN_SYNCS, Reply, Request,
+            ServerSync, SyncKey,
         },
     },
     sync::{
@@ -46,6 +46,7 @@ pub struct FlushPlace<'a> {
 pub struct Primary {
     /// The absolute path of the data root on the server.
     pub root: String,
+    pub boot_id: Option<String>,
     /// The number of the last large file that was started.
     pub last_file: Arc<AtomicU64>,
     /// One for each sync that the server can have open.
@@ -58,6 +59,8 @@ pub struct Primary {
 
 /// What a server says when it compares its index of a sync with the client's.
 pub struct Compared {
+    /// The directory whose files the server has compared, or `None` when it has not looked at them.
+    pub directory: Option<DirectoryId>,
     /// The paths where the server has something else than its index says.
     pub drifted: BTreeSet<WirePath>,
     /// The server's index, or `None` when it is equal.
@@ -92,6 +95,7 @@ impl Primary {
         });
         Self {
             root: server.root,
+            boot_id: server.boot_id,
             last_file: Arc::default(),
             flush_places: Semaphore::new(MAX_OPEN_SYNCS),
             automatic_places: Semaphore::new(MAX_AUTOMATIC_FLUSHES),
@@ -198,6 +202,16 @@ impl Primary {
         let pending = self.send(Request::DeleteSync(key)).await?;
         match pending.answer_without_limit().await?.0 {
             Reply::SyncDeleted { had_directory } => Ok(had_directory),
+            Reply::ProgramRuns => Err(CliError::new(
+                "program-running",
+                6,
+                "a program that `yonder exec` started still runs in the sync's directory. Nothing in the \
+                 directory has been deleted"
+                    .to_owned(),
+                "The server is already ending the program. Run the same command again in a few seconds. If \
+                 this error stays, end the program on the server."
+                    .to_owned(),
+            )),
             reply => Err(unexpected(&reply)),
         }
     }
@@ -269,6 +283,7 @@ impl Comparison {
         };
         // A large index takes long to sort, which must not stop the pings.
         let compared = tokio::task::spawn_blocking(move || Compared {
+            directory: answer.directory,
             drifted: answer.drifted.into_iter().collect(),
             index: index.map(|entries| entries.into_iter().collect()),
         });

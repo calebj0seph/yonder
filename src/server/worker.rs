@@ -25,7 +25,8 @@ use super::{
     directory::{Steps, SyncDirectory},
     index::IndexError,
     open_sync::OpenSync,
-    system::is_disk_full,
+    records::Deletion,
+    system::{directory_id, is_disk_full},
 };
 use crate::{
     protocol::{
@@ -430,10 +431,13 @@ impl Worker {
     fn delete(&mut self, key: &SyncKey) -> Result<Reply, IndexError> {
         // An open file would take up space until we close it.
         self.close();
-        let had_directory = self.root.records.delete(key)?;
+        let deletion = self.root.records.delete(key)?;
         self.corrections.clear();
         self.overwritten.clear();
-        Ok(Reply::SyncDeleted { had_directory })
+        Ok(match deletion {
+            Deletion::Done { had_directory } => Reply::SyncDeleted { had_directory },
+            Deletion::ProgramRuns => Reply::ProgramRuns,
+        })
     }
 
     fn compare(
@@ -456,6 +460,7 @@ impl Worker {
             None => index.digest(),
             Some(reads_all) => {
                 let directory = root.records.directory(key, &steps)?;
+                send(Reply::Compares(directory_id(&directory.directory)?));
                 let send = |part| send(Reply::Drifted(part));
                 check(&directory, index, reads_all, &mut learned, send)
             }

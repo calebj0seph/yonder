@@ -1,0 +1,135 @@
+use std::{
+    io::{BufRead, BufReader},
+    process::{Child, Command, Stdio},
+};
+
+use rustix::process::kill_process;
+
+use super::*;
+
+/// The leader of a new session, which stands for the helper.
+struct Leader(Child);
+
+impl Leader {
+    /// Runs a script that prints the IDs of processes on one line, and returns them.
+    fn start(script: &str) -> (Self, Vec<Pid>) {
+        let mut leader = Command::new("setsid")
+            .args(["sh", "-c", &format!("{script}\nexec sleep 1000")])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut output = BufReader::new(leader.stdout.take().unwrap());
+        output.read_line(&mut line).unwrap();
+        let ids = line.split_whitespace().map(|id| id.parse().unwrap());
+        let ids = ids.map(|id| Pid::from_raw(id).unwrap()).collect();
+        (Self(leader), ids)
+    }
+
+    fn id(&self) -> Pid {
+        Pid::from_child(&self.0)
+    }
+}
+
+impl Drop for Leader {
+    fn drop(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+/// Whether a thread of a process has not ended. A process that has ended can stay in the list of processes,
+/// because its parent, such as the first process of a container, may never wait for it.
+fn is_running(id: Pid) -> bool {
+    let threads = std::fs::read_dir(format!("/proc/{id}/task"));
+    threads.into_iter().flatten().flatten().any(|thread| {
+        let status = std::fs::read_to_string(thread.path().join("stat"));
+        status.is_ok_and(|status| !status.contains(") Z ") && !status.contains(") X "))
+    })
+}
+
+#[tokio::test]
+async fn ends_processes_in_other_groups() {
+    // `timeout` leads a group of its own.
+    let (mut leader, ids) = Leader::start("timeout 1000 sleep 1000 & echo $!");
+    end(leader.id()).await;
+    assert!(!is_running(ids[0]));
+    assert!(leader.0.try_wait().unwrap().is_none(), "the leader ended");
+}
+
+/// Linux shows such a process like one that has ended.
+#[tokio::test]
+async fn ends_a_process_whose_main_thread_has_ended() {
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("program");
+    let source = program.with_extension("c");
+    let code = "#include <pthread.h>
+        #include <stdio.h>
+        #include <unistd.h>
+        static pthread_t main_thread;
+        static void *run(void *argument) {
+            pthread_join(main_thread, NULL);
+            printf(\"%d\\n\", getpid());
+            fflush(stdout);
+            for (;;) pause();
+        }
+        int main(void) {
+            pthread_t thread;
+            main_thread = pthread_self();
+            pthread_create(&thread, NULL, run, NULL);
+            pthread_exit(NULL);
+        }";
+    std::fs::write(&source, code).unwrap();
+    // Rust needs this compiler too.
+    let mut compiler = Command::new("cc");
+    compiler.args(["-pthread", "-o"]).args([&program, &source]);
+    assert!(compiler.status().unwrap().success());
+
+    let (leader, ids) = Leader::start(&format!("{} &", program.display()));
+    assert!(is_running(ids[0]));
+    end(leader.id()).await;
+    assert!(!is_running(ids[0]));
+}
+
+/// The paused clock skips the wait for the process.
+#[tokio::test(start_paused = true)]
+async fn kills_a_process_that_ignores_sigterm() {
+    let script = r#"sh -c 'trap "" TERM; echo $$; while :; do sleep 1000; done' &"#;
+    let (leader, ids) = Leader::start(script);
+    let started = Instant::now();
+    end(leader.id()).await;
+    assert!(!is_running(ids[0]));
+    assert!(started.elapsed() >= GRACE_PERIOD);
+}
+
+#[tokio::test]
+async fn ends_a_process_that_starts_during_the_end() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("id");
+    let script = format!(
+        r#"sh -c 'trap "sleep 1000 & echo \$! >{}; exit" TERM; echo $$; while :; do sleep 0.01; done' &"#,
+        file.display()
+    );
+    let (leader, _) = Leader::start(&script);
+    end(leader.id()).await;
+    let id = std::fs::read_to_string(file).unwrap();
+    assert!(!is_running(
+        Pid::from_raw(id.trim().parse().unwrap()).unwrap()
+    ));
+}
+
+#[tokio::test]
+async fn leaves_a_process_that_started_its_own_session() {
+    let (leader, ids) = Leader::start("setsid sh -c 'echo $$; exec sleep 1000' &");
+    end(leader.id()).await;
+    assert!(is_running(ids[0]));
+    kill_process(ids[0], Signal::KILL).unwrap();
+}
+
+/// Nobody waits for the process, so it keeps its ID.
+#[tokio::test]
+async fn does_not_wait_for_a_process_that_has_ended() {
+    let (leader, _) = Leader::start("true & echo $!");
+    let ended = tokio::time::timeout(Duration::from_secs(4), end(leader.id()));
+    ended.await.expect("it waits for a process without an end");
+}

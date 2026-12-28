@@ -15,7 +15,7 @@ use crate::{
     error::CliError,
     protocol::{
         frame::Frame,
-        message::{Reply, Request},
+        message::{DirectoryId, Reply, Request},
         recipe::ChunkSet,
     },
     sync::{index::Entry, name::SyncName, path::WirePath},
@@ -42,6 +42,8 @@ const MAX_ANSWER_SIZE: usize = 128 * 1024 * 1024;
 /// All replies to a request.
 #[derive(Debug, Default)]
 pub struct Answer {
+    /// The one of [`Reply::Compares`].
+    pub directory: Option<DirectoryId>,
     /// The paths of every [`Reply::Drifted`].
     pub drifted: Vec<WirePath>,
     /// The entries of every [`Reply::IndexPart`].
@@ -329,9 +331,10 @@ impl Open {
 impl Waiting {
     /// Adds a reply, and returns whether it was the last one.
     fn add(&mut self, reply: Reply) -> bool {
-        // An empty part would let a server send parts without end.
-        let is_empty = match &reply {
+        // An empty or repeated part would let a server send parts without end.
+        let is_useless = match &reply {
             Reply::Working => return false,
+            Reply::Compares(_) => self.answer.directory.is_some(),
             Reply::Drifted(paths) => {
                 let lengths = paths.iter().map(|path| path.as_str().len());
                 self.size += lengths.sum::<usize>() + size_of_val(&**paths);
@@ -354,8 +357,8 @@ impl Waiting {
                 return true;
             }
         };
-        let error = if is_empty {
-            let message = "the server sent an empty part of an answer";
+        let error = if is_useless {
+            let message = "the server sent an empty or repeated part of an answer";
             CliError::unexpected(super::SERVER_FAILED, message.to_owned())
         } else if self.size > MAX_ANSWER_SIZE {
             let message = format!(
@@ -368,6 +371,7 @@ impl Waiting {
             // Without an asker, a part only takes up memory.
             if self.asker.is_some() {
                 match reply {
+                    Reply::Compares(directory) => self.answer.directory = Some(directory),
                     Reply::Drifted(paths) => self.answer.drifted.extend(paths),
                     Reply::IndexPart(entries) => self.answer.index.extend(entries),
                     Reply::Missing(chunks) => self.answer.missing = chunks,

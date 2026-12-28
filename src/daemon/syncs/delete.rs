@@ -93,11 +93,14 @@ impl Syncs {
         })
     }
 
+    /// Deletes a sync on servers. Each server waits until the programs in its directory have ended, so this
+    /// tells them to.
     async fn delete_on(
         &self,
         servers: impl IntoIterator<Item = &ServerName>,
         key: &SyncKey,
     ) -> Result<Vec<RemoteDirectory>, CliError> {
+        self.commands.end(&key.id);
         let answers = self
             .ask(servers, Caller::Command, async |primary| {
                 delete_through(&primary, key).await

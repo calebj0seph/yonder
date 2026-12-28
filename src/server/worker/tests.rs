@@ -615,9 +615,16 @@ async fn a_slow_sync_does_not_hold_up_another() {
         let request = frame(id as u64, compare);
         workers.send(&name, request).unwrap();
     }
-    let first = received.recv().await.unwrap();
+    let mut receive = async || {
+        let mut reply = received.recv().await.unwrap();
+        while let Reply::Compares(_) = reply.message {
+            reply = received.recv().await.unwrap();
+        }
+        reply
+    };
+    let first = receive().await;
     assert_eq!((first.request_id, first.message), (1, Reply::IndexEqual));
-    let second = received.recv().await.unwrap();
+    let second = receive().await;
     assert!(matches!(second.message, Reply::Drifted(_)));
 }
 
@@ -654,8 +661,8 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
             check,
         };
         let has_drifted = std::cell::Cell::new(false);
-        let answer = worker.answer(compare, &|_| {
-            has_drifted.set(true);
+        let answer = worker.answer(compare, &|part| {
+            has_drifted.set(has_drifted.get() || matches!(part, Reply::Drifted(_)));
             true
         });
         assert_eq!(answer, Reply::IndexEqual);

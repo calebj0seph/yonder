@@ -69,7 +69,7 @@ impl Syncs {
             let scanned = scanned.ok_or_else(|| local_root_missing(name, &sync))?;
             let compare = async |primary: Arc<Primary>| {
                 let compared = primary.compare_index(key.clone(), scanned.digest, FileCheck::All);
-                let Compared { drifted, index } = compared.await?;
+                let Compared { drifted, index, .. } = compared.await?;
                 let scanned = Arc::clone(&scanned);
                 Ok(blocking(move || Judgement::new(&scanned.scan, index, drifted)).await)
             };

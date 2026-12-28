@@ -6,8 +6,10 @@ ln -s /target/debug/yonder /usr/local/bin/yonder
 
 # `stranger` never gets an authorised key. The password `*` matches nothing, and unlike the
 # default it does not lock the account. `limited` may try one key, which is not authorised.
-# The SSH server forces a command for the group of `grouped`, and for the key of `keyed`.
-for user in tester noisy stranger limited grouped keyed; do
+# The SSH server forces a command for the group of `grouped`, and for the key of `keyed`. The two others like
+# `keyed` have a data root for each system that runs the tests, because it belongs to one client. The home
+# directory of `twin` stands for another machine.
+for user in tester twin noisy stranger limited grouped keyed keyed-linux keyed-windows; do
   useradd --create-home --shell /bin/bash --password '*' "$user"
 done
 groupadd yonder-only
@@ -28,7 +30,7 @@ SCRIPT
 # has the ID 7 and a kind that does not exist.
 cat > /usr/local/bin/yonder-other-build <<'SCRIPT'
 #!/bin/sh
-printf '\000yonder\n\000\014\001\0050.1.0\000\001/\000\001'
+printf '\000yonder\n\000\015\001\0050.1.0\000\001/\000\001\000'
 printf '\000\000\000\002\007\011'
 cat > /dev/null
 SCRIPT
@@ -49,6 +51,36 @@ SCRIPT
 cat > /usr/local/bin/yonder-without-sandbox <<'SCRIPT'
 #!/bin/sh
 exec yonder "$@" --no-sandbox
+SCRIPT
+# Hides everything that the helper says after its banner, which has 22 bytes.
+cat > /usr/local/bin/yonder-mute-helper <<'SCRIPT'
+#!/bin/sh
+[ "$1" = exec-helper ] || exec yonder "$@"
+yonder "$@" | { dd bs=1 count=22 2>/dev/null; cat > /dev/null; }
+SCRIPT
+# Writes a file in the data root, and never sends the banner of the helper.
+cat > /usr/local/bin/yonder-silent-helper <<'SCRIPT'
+#!/bin/sh
+[ "$1" = exec-helper ] || exec yonder "$@"
+touch "$3/login"
+cat > /dev/null
+SCRIPT
+# Starts the helper only when the data root has the file `go`.
+cat > /usr/local/bin/yonder-late-helper <<'SCRIPT'
+#!/bin/sh
+[ "$1" = exec-helper ] || exec yonder "$@"
+touch "$3/login-$$"
+until [ -e "$3/go" ]; do sleep 0.05; done
+exec yonder "$@"
+SCRIPT
+# The data root is a symlink. Leads it to a copy between the flush and the start of the helper.
+cat > /usr/local/bin/yonder-moving-root <<'SCRIPT'
+#!/bin/sh
+[ "$1" = exec-helper ] || exec yonder "$@"
+until grep -qs new "$3/my-project/file"; do sleep 0.05; done
+sleep 1
+ln -sfn "$3-copy" "$3"
+exec yonder "$@"
 SCRIPT
 chmod +x /usr/local/bin/yonder-*
 mkdir --mode 0777 /srv/of-another-user

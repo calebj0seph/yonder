@@ -21,11 +21,13 @@ fn data_root() -> TestDirectory {
     TestDirectory::new()
 }
 
-fn server_details(root: &Path) -> ServerDetails {
+/// Returns what a server says about a data root on a machine that started with this ID, or that hides it.
+pub fn server_details(root: &Path, boot_id: Option<&str>) -> ServerDetails {
     ServerDetails {
         root: root.to_str().unwrap().to_owned(),
         home: None,
         is_sandboxed: true,
+        boot_id: boot_id.map(str::to_owned),
     }
 }
 
@@ -47,7 +49,7 @@ impl Client {
         let (stream, server) = duplex(1024);
         let (reader, writer) = split(server);
         let served = tokio::spawn({
-            let details = server_details(root.path());
+            let details = server_details(root.path(), Some("boot"));
             async move { serve(reader, writer, Ok(details)).await }
         });
 
@@ -124,9 +126,14 @@ mod connection {
     async fn stops_waiting_for_a_client_that_sends_nothing() {
         let (mut client, server) = duplex(1024);
         let (reader, writer) = split(server);
-        let error = serve(reader, writer, Ok(server_details(Path::new("/srv/yonder"))))
-            .await
-            .unwrap_err();
+        let root = data_root();
+        let error = serve(
+            reader,
+            writer,
+            Ok(server_details(root.path(), Some("boot"))),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, ServeError::NoHello));
         // The client got the server's hello all the same.
         assert_eq!(client.read_u8().await.unwrap(), 0);

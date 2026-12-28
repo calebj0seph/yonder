@@ -15,13 +15,14 @@ use crate::protocol::{
     message::{Reply, Request},
 };
 use error::{ConnectError, Ending, diagnose};
-use link::{Link, LinkError, link};
+use link::{LimitedReader, Link, LinkError, link};
 use output::OutputReader;
-use process::{Pipes, SshProcess};
+use process::{Pipes, Reader, SshProcess};
 use remote::{DataRoot, SshCommand};
 
 pub mod destination;
 pub mod error;
+pub mod helper;
 pub mod link;
 mod output;
 pub use output::escape_controls;
@@ -85,37 +86,14 @@ async fn attempt(
     details: &ClientDetails,
 ) -> Result<Connection, ConnectError> {
     let SshProcess {
-        mut child,
+        child,
         stdin: mut writer,
         stdout,
         stderr,
-    } = SshProcess::start(ssh, pipes)
-        .await
-        .map_err(|source| ConnectError::Start {
-            program: ssh.program.clone(),
-            source,
-        })?;
-
+    } = start(ssh, pipes).await?;
     let deadline = Instant::now() + CONNECT_TIME_LIMIT;
-    let reader = Box::pin(TimeoutReader::new(stdout));
-    let greeting = match timeout_at(deadline, greet_server(reader, &mut writer, details)).await {
-        Ok(Ok(greeting)) => greeting,
-        Ok(Err(error @ HelloError::VersionMismatch { .. })) => {
-            return Err(ConnectError::VersionMismatch(error));
-        }
-        Ok(Err(error @ (HelloError::NotHello { .. } | HelloError::Encoding(_)))) => {
-            return Err(ConnectError::OutputCorrupt(error));
-        }
-        Ok(Err(HelloError::Refused(refusal))) => return Err(ConnectError::Refused(refusal)),
-        Ok(Err(HelloError::Closed | HelloError::Io(_))) => {
-            return Err(diagnose_closed(child, stderr).await);
-        }
-        Err(_) => {
-            // The output ends only when `ssh` does. Killing fails only if `ssh` has already exited.
-            let _ = child.kill().await;
-            return Err(diagnose(Ending::TimedOut, stderr.finish().await));
-        }
-    };
+    let greeting = greet_server(limited(stdout), &mut writer, details);
+    let (greeting, mut child, stderr) = greeted(child, stderr, deadline, greeting).await?;
 
     let (mut link, carry) = link(greeting.frames, writer);
     let carried = tokio::spawn(carry);
@@ -141,6 +119,46 @@ async fn attempt(
         Err(_) => {
             let _ = child.kill().await;
             Err(ConnectError::NoReply(stderr.finish().await))
+        }
+    }
+}
+
+async fn start(ssh: &SshCommand, pipes: Pipes) -> Result<SshProcess, ConnectError> {
+    let started = SshProcess::start(ssh, pipes).await;
+    started.map_err(|source| ConnectError::Start {
+        program: ssh.program.clone(),
+        source,
+    })
+}
+
+fn limited(reader: Reader) -> LimitedReader<Reader> {
+    Box::pin(TimeoutReader::new(reader))
+}
+
+/// Waits for the greeting of what `ssh` runs on the server, or finds the reason that there is none.
+async fn greeted<G>(
+    mut child: Child,
+    stderr: OutputReader,
+    deadline: Instant,
+    greeting: impl Future<Output = Result<G, HelloError>>,
+) -> Result<(G, Child, OutputReader), ConnectError> {
+    match timeout_at(deadline, greeting).await {
+        Ok(Ok(greeting)) => Ok((greeting, child, stderr)),
+        Ok(Err(error @ HelloError::VersionMismatch { .. })) => {
+            Err(ConnectError::VersionMismatch(error))
+        }
+        Ok(Err(error)) if error.is_from_server() => Err(ConnectError::NoHelper),
+        Ok(Err(error @ (HelloError::NotHello { .. } | HelloError::Encoding(_)))) => {
+            Err(ConnectError::OutputCorrupt(error))
+        }
+        Ok(Err(HelloError::Refused(refusal))) => Err(ConnectError::Refused(refusal)),
+        Ok(Err(HelloError::Closed | HelloError::Io(_))) => {
+            Err(diagnose_closed(child, stderr).await)
+        }
+        Err(_) => {
+            // The output ends only when `ssh` does. Killing fails only if `ssh` has already exited.
+            let _ = child.kill().await;
+            Err(diagnose(Ending::TimedOut, stderr.finish().await))
         }
     }
 }

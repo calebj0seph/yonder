@@ -11,11 +11,13 @@ use tokio::runtime;
 
 use crate::{error::CliError, transport::remote::DataRoot};
 use daemon::{DAEMON_HELP, DaemonCommand};
+use exec::{ExecArguments, HelperArguments};
 use flush::{FlushArguments, VerifyArguments};
 use server::ServerCommand;
 use sync::{PathArguments, SyncCommand};
 
 mod daemon;
+mod exec;
 mod flush;
 mod paths;
 mod server;
@@ -32,6 +34,7 @@ Examples:
   yonder sync create ./my-project --server devbox
   yonder sync list --json
   yonder flush my-project
+  yonder exec my-project --server devbox -- make test
   yonder path my-project
 
 Exit codes:
@@ -44,9 +47,12 @@ Exit codes:
   6  The sync needs attention, for example because a file is in the way or cannot be read
   7  The daemon cannot be used, or is from another build
 
+`yonder exec` ends with the exit code of the program that it ran, or with 255 for any of these.
+
 Errors go to standard error. With --json, standard output also gets
 {\"schema\": 1, \"error\": {\"code\": ..., \"message\": ..., \"hint\": ...}}, next to what the
-command found out before it failed.
+command found out before it failed. `yonder exec` writes that to standard error, because its
+standard output belongs to the program.
 The code is stable, so scripts can match it.";
 
 const CONFIGURATION_HELP: &str = "\
@@ -125,6 +131,12 @@ enum Command {
     /// A flush trusts the size and the time of a file, and reads it only when one of them has changed.
     /// This command reads everything, so it also finds a change that shows in neither.
     Verify(VerifyArguments),
+    /// Copy every change to a server, and run a program there in the sync's directory
+    ///
+    /// The program starts only after a flush of the sync to that server has succeeded. The flush
+    /// does not notice a changed file that has the same size and time as before, which only `yonder verify`
+    /// finds. The command passes on the program's output while it runs, and ends with its exit code.
+    Exec(ExecArguments),
     /// Print a sync's directory on a server
     Path(PathArguments),
     /// Manage the background process that keeps running between commands
@@ -132,6 +144,8 @@ enum Command {
     Daemon(DaemonCommand),
     #[command(hide = true, after_long_help = RESTRICTED_LOGIN_HELP)]
     Serve(ServeArguments),
+    #[command(hide = true)]
+    ExecHelper(HelperArguments),
 }
 
 /// Answer one client on standard input and output
@@ -197,7 +211,12 @@ pub fn run() -> ExitCode {
         Command::Verify(arguments) => block_on(flush::verify(arguments)),
         Command::Path(arguments) => block_on(sync::path(arguments)).map(succeeded),
         Command::Daemon(command) => block_on(daemon::execute(command)).map(succeeded),
+        Command::Exec(arguments) => return block_on(exec::exec(arguments, cli.json)),
         Command::Serve(arguments) => match serve(&arguments) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(error) => Err(error),
+        },
+        Command::ExecHelper(arguments) => match exec::exec_helper(&arguments) {
             Ok(()) => return ExitCode::SUCCESS,
             Err(error) => Err(error),
         },
@@ -254,25 +273,43 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 }
 
 fn report(error: &CliError, is_json: bool) -> ExitCode {
-    // When standard error or standard output is closed, only the exit code can report anything.
-    let _ = writeln!(io::stderr(), "error: {}", error.message);
-    if let Some(hint) = &error.hint {
-        let _ = writeln!(io::stderr(), "\nhint: {hint}");
-    }
+    print_error(error);
     if is_json {
         let _ = print_json(json!({ "error": error.json() }));
     }
     ExitCode::from(error.exit_code)
 }
 
+fn print_error(error: &CliError) {
+    // When standard error is closed, only the exit code can report anything.
+    let _ = writeln!(io::stderr(), "error: {}", error.message);
+    if let Some(hint) = &error.hint {
+        let _ = writeln!(io::stderr(), "\nhint: {hint}");
+    }
+}
+
 /// Prints the help, the version or a mistake in the arguments.
 fn report_usage(error: &clap::Error) -> ExitCode {
-    let _ = error.print();
-    // The arguments could not be parsed, so look for the option itself.
-    if error.use_stderr() && std::env::args_os().any(|argument| argument == "--json") {
+    // The arguments could not be parsed, so look for the option itself. What follows `--` is for a program
+    // on a server.
+    let arguments = std::env::args_os().skip(1);
+    let ours: Vec<_> = arguments.take_while(|argument| argument != "--").collect();
+    let is_json = error.use_stderr() && ours.iter().any(|argument| argument == "--json");
+    // No other option can come before the command.
+    let command = ours.iter().find(|argument| *argument != "--json");
+    let is_exec = command.is_some_and(|command| command == "exec");
+    if !(is_json && is_exec) {
+        let _ = error.print();
+    }
+    if is_json {
         let text = error.to_string();
         let message = text.trim_start_matches("error: ").trim_end().to_owned();
-        let _ = print_json(json!({ "error": CliError::usage(message).json() }));
+        let error = CliError::usage(message);
+        if is_exec {
+            exec::print_json_line(&error);
+        } else {
+            let _ = print_json(json!({ "error": error.json() }));
+        }
     }
     error
         .exit_code()

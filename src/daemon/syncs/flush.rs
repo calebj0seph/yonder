@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -22,7 +22,7 @@ use crate::{
     config::ServerName,
     daemon::{
         local::OpenDirectory,
-        primary::{CONNECTION_LOST, ROOT_REPLACED, SERVER_FAILED},
+        primary::{CONNECTION_LOST, Primary, ROOT_REPLACED, SERVER_FAILED},
         registry::{Sync, SyncState, sync_mut},
         servers::{Caller, NOT_USED},
     },
@@ -31,7 +31,10 @@ use crate::{
         flush::{CopyChanges, FlushReport, FlushedCopy, FlushedSync, PathList},
         sync::FlushedSyncs,
     },
-    protocol::message::{RecordState, ServerSync, SyncKey},
+    protocol::{
+        exec::FlushedDirectory,
+        message::{RecordState, ServerSync, SyncKey},
+    },
     sync::{
         compare::{Absence, compare},
         index::{Entry, Index},
@@ -60,8 +63,17 @@ pub const INTERRUPTION_LIMIT: Duration = Duration::from_secs(60);
 /// How often a flush connects again when nothing changes on the server in between.
 const MAX_RECONNECTIONS: usize = 2;
 
-/// What a flush did, what it sent, and the data root that has every file now.
-type CopyResult = (FlushedCopy, SentContent);
+/// What a flush did, what it sent, and where every file is now.
+type CopyResult = (FlushedCopy, SentContent, Result<Flushed, CliError>);
+
+/// Where a sync has every file now.
+pub struct Flushed {
+    /// `None` after an automatic flush, which does not look at the files there, and on a server that hides its
+    /// boot ID.
+    pub directory: Option<FlushedDirectory>,
+    /// The connection over which the flush has ended.
+    pub primary: Weak<Primary>,
+}
 
 impl Syncs {
     /// Flushes syncs to several servers at the same time. A server that is not up to date afterwards has
@@ -280,6 +292,7 @@ impl Syncs {
 
     /// Flushes one sync to one server after the flushes before. An automatic flush does not look at the
     /// files on the server, and ends early when a command needs the sync. The second value has what was sent.
+    /// The third one is where every file is now.
     ///
     /// `abandoned` is cancelled when the command that waited for the flush or the watch that caused it has gone.
     pub(super) async fn flush_copy(
@@ -294,6 +307,7 @@ impl Syncs {
         let server_copy = turns.copy(server);
         let _flushing = server_copy.start_flush();
         let _claim = (caller == Caller::Command).then(|| server_copy.commands.claim());
+        let end = self.commands.add(&key.id);
         let _turn = turns.shared().await;
         let mut known = server_copy.known.lock().await;
 
@@ -307,7 +321,8 @@ impl Syncs {
             // Another command can have changed it while this one waited.
             let sync = self.sync(key).await?;
             refuse_while_deleting(name, &sync)?;
-            if sync.state == SyncState::Stopped {
+            // The user can have started the sync again already, and edited files in between.
+            if sync.state == SyncState::Stopped || end.is_stopped() {
                 return Err(stopped(name));
             }
             let (root, _) = self.open_root(name, &sync).await?;
@@ -395,16 +410,21 @@ impl Syncs {
             let mut postponed = server_copy.postponed.lock().unwrap();
             postponed.update(to_postpone, has_tried_all);
         }
-        let error = match result {
-            Err(error) => Some(error),
-            Ok(primary) => {
-                let error = failure::error(name, server, &progress.failed, progress.more_failed);
-                if error.is_none() {
-                    server_copy.has_copied(progress.scanned_changes, &primary);
-                }
-                error
+        let flushed = result.and_then(|primary| {
+            if let Some(error) =
+                failure::error(name, server, &progress.failed, progress.more_failed)
+            {
+                return Err(error);
             }
-        };
+            server_copy.has_copied(progress.scanned_changes, &primary);
+            let boot_id = primary.boot_id.clone();
+            let directory = boot_id.zip(progress.directory);
+            Ok(Flushed {
+                directory: directory.map(|(boot_id, id)| FlushedDirectory { boot_id, id }),
+                primary: Arc::downgrade(&primary),
+            })
+        });
+        let error = flushed.as_ref().err().cloned();
         if error.is_none() && caller == Caller::Command {
             server_copy.automatic.lock().unwrap().forget_failure();
         }
@@ -428,7 +448,7 @@ impl Syncs {
         let sent = std::mem::take(&mut progress.sent);
         let server_copy = Arc::clone(&server_copy);
         let copy = blocking(move || finish(copy, progress, &server_copy)).await;
-        (copy, sent)
+        (copy, sent, flushed)
     }
 
     /// Finds out whether a server failed because it does not have the sync any more.
@@ -534,7 +554,7 @@ pub(super) fn interruption() -> CliError {
     CliError::unexpected(INTERRUPTED, message)
 }
 
-fn stopped(name: &SyncName) -> CliError {
+pub(super) fn stopped(name: &SyncName) -> CliError {
     CliError::new(
         "sync-stopped",
         6,

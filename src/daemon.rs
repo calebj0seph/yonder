@@ -22,6 +22,7 @@ use syncs::Syncs;
 mod client;
 pub use client::{AnyDaemon, Daemon, connect, start, stop};
 pub mod directory;
+mod exec;
 #[cfg(test)]
 mod fake;
 mod launch;
@@ -89,6 +90,7 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
         config::default_path()?,
         directory.caches(),
         servers::dial_with_ssh(),
+        servers::dial_helper_with_ssh(),
         watcher::watch_with_notify(),
         syncs::watch::CHECK_INTERVAL,
     ));
@@ -173,6 +175,10 @@ async fn answer(
             Request::Sync(request) => {
                 let answer = syncs.answer(request).await;
                 connection.send_line(answer.text).await?;
+            }
+            Request::Exec(request) => {
+                exec::run(request, connection.into_frames(), syncs).await;
+                break;
             }
             Request::Received => {
                 if let Some(flushed) = flushed.take() {

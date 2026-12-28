@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Framed, LinesCodec};
 
+pub mod exec;
 pub mod flush;
 #[cfg(unix)]
 #[path = "ipc/unix.rs"]
@@ -79,6 +80,8 @@ pub enum Request {
     /// Ends the daemon. The connection closes when the next daemon can start.
     Stop,
     Sync(sync::SyncRequest),
+    /// Runs a program on a server. The connection then carries [frames](exec::Frames) and no more lines.
+    Exec(exec::ExecRequest),
     /// Says that the command has the answer to its last request. The daemon answers with nothing (`null`),
     /// so that the command knows that this has arrived.
     Received,

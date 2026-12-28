@@ -104,7 +104,7 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) 
             watch_ended.cancel();
             pending().await
         };
-        let (mut flushed, sent) = select! {
+        let (mut flushed, sent, _) = select! {
             flushed = syncs.flush_copy(&key, &server, caller, &watch_ended) => flushed,
             () = watch_ends => unreachable!("only the flush ends"),
         };

@@ -427,6 +427,8 @@ mod daemon {
 
 #[path = "ssh/copy.rs"]
 mod copy;
+#[path = "ssh/exec.rs"]
+mod exec;
 #[path = "ssh/sync.rs"]
 mod syncs;
 #[path = "ssh/watch.rs"]

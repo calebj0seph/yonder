@@ -11,6 +11,9 @@
 //! Everything up to the end of [`Versions`] must stay the same in every protocol version, so
 //! that two sides with different versions can still name both. The details may change with
 //! [`PROTOCOL_VERSION`], because they are decoded only when the protocol versions are equal.
+//!
+//! The banner of `yonder exec-helper` has the same layout, other fixed bytes and no details. The client
+//! sends no hello to the helper.
 
 use std::{io, marker::PhantomData};
 
@@ -33,7 +36,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Marks the start of a hello. Text never starts with a NUL byte, and the newline exposes a
 /// connection that rewrites line endings.
-const MAGIC: [u8; 8] = *b"\0yonder\n";
+const MAGIC: &[u8] = b"\0yonder\n";
+
+/// Marks the start of the helper's banner. The client can therefore tell the helper from a server that a
+/// forced command starts in its place.
+const HELPER_MAGIC: &[u8] = b"\0yonder-exec\n";
 
 const MAX_SAMPLE_LENGTH: usize = 256;
 
@@ -90,6 +97,9 @@ pub struct ServerDetails {
     /// is missing when the user has none, or when the path is not valid Unicode.
     pub home: Option<String>,
     pub is_sandboxed: bool,
+    /// The random ID that the machine's kernel got when it started. It is missing when the server hides it, as
+    /// a service with its own `/proc` can.
+    pub boot_id: Option<String>,
 }
 
 /// The reason that a server does not serve a client, which it sends in place of its details.
@@ -136,6 +146,13 @@ pub enum HelloError {
     Encoding(#[from] postcard::Error),
 }
 
+impl HelloError {
+    /// Whether a server answered where the client expected the helper's banner.
+    pub fn is_from_server(&self) -> bool {
+        matches!(self, Self::NotHello { sample } if sample.starts_with(MAGIC))
+    }
+}
+
 /// Exchanges hellos with a server, as the client.
 ///
 /// The wait for the server's hello has no time limit, so the caller sets one.
@@ -176,7 +193,23 @@ pub async fn refuse_client<W>(writer: &mut W, refusal: &Refusal) -> Result<(), H
 where
     W: AsyncWrite + Unpin,
 {
-    send(writer, &Err::<ServerDetails, _>(refusal)).await
+    send(writer, MAGIC, &Err::<ServerDetails, _>(refusal)).await
+}
+
+/// Sends the banner of the helper.
+pub async fn send_banner<W>(writer: &mut W) -> Result<(), HelloError>
+where
+    W: AsyncWrite + Unpin,
+{
+    send(writer, HELPER_MAGIC, &()).await
+}
+
+/// Receives the banner of the helper. The wait has no time limit, so the caller sets one.
+pub async fn receive_banner<R, M>(reader: R) -> Result<Greeting<(), R, M>, HelloError>
+where
+    R: AsyncRead + Unpin,
+{
+    receive(reader, HELPER_MAGIC).await
 }
 
 async fn exchange<R, W, M, Ours, Theirs>(
@@ -191,9 +224,23 @@ where
     Theirs: DeserializeOwned,
 {
     // Our hello goes out before we judge theirs, so that both sides can report a mismatch.
-    send(writer, our_details).await?;
+    send(writer, MAGIC, our_details).await?;
+    receive(reader, MAGIC).await
+}
 
-    let mut hellos = FramedRead::new(reader, HelloDecoder(PhantomData));
+async fn receive<R, M, Theirs>(
+    reader: R,
+    magic: &'static [u8],
+) -> Result<Greeting<Theirs, R, M>, HelloError>
+where
+    R: AsyncRead + Unpin,
+    Theirs: DeserializeOwned,
+{
+    let decoder = HelloDecoder {
+        magic,
+        details: PhantomData,
+    };
+    let mut hellos = FramedRead::new(reader, decoder);
     let (software_version, details) = hellos.next().await.ok_or(HelloError::Closed)??;
     Ok(Greeting {
         software_version,
@@ -202,23 +249,26 @@ where
     })
 }
 
-async fn send<W>(writer: &mut W, details: &impl Serialize) -> Result<(), HelloError>
+async fn send<W>(writer: &mut W, magic: &[u8], details: &impl Serialize) -> Result<(), HelloError>
 where
     W: AsyncWrite + Unpin,
 {
-    writer.write_all(&encode(details)?).await?;
+    writer.write_all(&encode(magic, details)?).await?;
     writer.flush().await?;
     Ok(())
 }
 
-fn encode(details: &impl Serialize) -> Result<Vec<u8>, postcard::Error> {
+fn encode(magic: &[u8], details: &impl Serialize) -> Result<Vec<u8>, postcard::Error> {
     let body = postcard::to_stdvec(&(Versions::ours(), details))?;
     let length = u16::try_from(body.len()).map_err(|_| postcard::Error::SerializeBufferFull)?;
-    Ok([&MAGIC[..], &length.to_be_bytes(), &body].concat())
+    Ok([magic, &length.to_be_bytes(), &body].concat())
 }
 
 /// Decodes the other side's software version and its details of type `D`.
-struct HelloDecoder<D>(PhantomData<fn() -> D>);
+struct HelloDecoder<D> {
+    magic: &'static [u8],
+    details: PhantomData<fn() -> D>,
+}
 
 impl<D: DeserializeOwned> Decoder for HelloDecoder<D> {
     type Item = (String, D);
@@ -226,8 +276,8 @@ impl<D: DeserializeOwned> Decoder for HelloDecoder<D> {
 
     fn decode(&mut self, buffer: &mut BytesMut) -> Result<Option<(String, D)>, HelloError> {
         // Comparing a partial magic reports short text at once, even when nothing follows it.
-        let (magic, rest) = buffer.split_at(buffer.len().min(MAGIC.len()));
-        if !MAGIC.starts_with(magic) {
+        let (magic, rest) = buffer.split_at(buffer.len().min(self.magic.len()));
+        if !self.magic.starts_with(magic) {
             let sample = buffer[..buffer.len().min(MAX_SAMPLE_LENGTH)].to_vec();
             return Err(HelloError::NotHello { sample });
         }
@@ -245,7 +295,7 @@ impl<D: DeserializeOwned> Decoder for HelloDecoder<D> {
             return Err(HelloError::VersionMismatch { ours, theirs });
         }
         let details = decode_exact(details)?;
-        buffer.advance(MAGIC.len() + size_of::<u16>() + length);
+        buffer.advance(self.magic.len() + size_of::<u16>() + length);
         Ok(Some((theirs.software, details)))
     }
 }

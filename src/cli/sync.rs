@@ -156,14 +156,16 @@ Examples:
   yonder sync delete old-project --orphan devbox --yes
 
 Error codes:
-  confirmation-required  Nothing was deleted, because `--yes` was missing (exit code 2)";
+  confirmation-required  Nothing was deleted, because `--yes` was missing (exit code 2)
+  program-running        A program of `yonder exec` did not end within 10 seconds (6)";
 
 const PATH_EXAMPLES: &str = "\
 Examples:
   yonder path my-project
   yonder path my-project --server devbox
 
-To run a command there, keep the path first. If `yonder path` fails, nothing runs:
+`yonder exec` runs a command there. To do it with `ssh`, keep the path first. If `yonder path` fails,
+nothing runs:
   dir=$(yonder path my-project --server devbox) && ssh devbox \"cd '$dir' && make\"
 
 Error codes:
@@ -220,6 +222,8 @@ pub enum SyncCommand {
     ///
     /// On Windows, the directories above one that is watched cannot be renamed. This command also lets go
     /// of them, and so does `yonder daemon stop` until the next command starts the daemon.
+    ///
+    /// A program that `yonder exec` runs in the directory of the sync goes on.
     #[command(after_help = STOP_EXAMPLES)]
     Stop(NameArgument),
     /// Start a sync that was stopped, or change whether it is watched
@@ -235,7 +239,8 @@ pub enum SyncCommand {
     /// Delete a sync with its directory on every server
     ///
     /// The directory on the server is deleted with everything in it, including files that Yonder did
-    /// not put there, such as build output. The directory on this machine is never touched.
+    /// not put there, such as build output. The directory on this machine is never touched. Before
+    /// that, the server ends the programs that `yonder exec` runs there, which can take 10 seconds.
     ///
     /// Without --yes the command deletes nothing. It fails, and says what it would delete. With --yes
     /// it first checks that every server answers, and deletes nothing if one does not, unless you add
