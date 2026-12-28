@@ -1,4 +1,4 @@
-//! Replacing a file in one step.
+//! Replacing the content of a file.
 
 use std::{
     fs::{self, File},
@@ -7,8 +7,23 @@ use std::{
 };
 
 /// Replaces the content of a file in one step, so that an interruption leaves either the old or
-/// the new content. A new file keeps the old one's permissions, and a symlink keeps its place.
+/// the new content. A symlink keeps its place. On Windows, the new file has the access rules that its
+/// directory gives to every file.
 pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
+    replace_with(path, content, |new, old| fs::rename(new, old))
+}
+
+/// As [`replace`], but the new file has the access rules of the old one on Windows too. There, an
+/// interruption can leave no file at the path.
+pub fn replace_and_keep_access(path: &Path, content: &[u8]) -> io::Result<()> {
+    replace_with(path, content, move_over)
+}
+
+fn replace_with(
+    path: &Path,
+    content: &[u8],
+    move_over: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let target = match fs::canonicalize(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
             path.to_owned()
@@ -32,7 +47,8 @@ pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Moves a file to the place of another file, which may be open in another program.
+/// Moves a file to the place of another file, which may be open in another program, and keeps the access
+/// rules of the other one.
 fn move_over(new: &Path, old: &Path) -> io::Result<()> {
     // Unlike `rename`, `ReplaceFile` keeps the old file's access rules. It fails when there is no
     // old file, and it can fail after it has removed the old file. Only then is `rename` safe.

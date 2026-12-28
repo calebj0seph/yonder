@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Table};
 
 use crate::{
-    replace::replace,
+    replace::replace_and_keep_access,
     transport::{
         destination::Destination,
         program::SshProgram,
@@ -204,7 +204,8 @@ fn edit(
                 source: source.into(),
             })?;
     change(&config, &mut document)?;
-    replace(path, document.to_string().as_bytes()).map_err(|source| io_error(path, source))
+    replace_and_keep_access(path, document.to_string().as_bytes())
+        .map_err(|source| io_error(path, source))
 }
 
 /// Reads the configuration file. A file that does not exist is empty.

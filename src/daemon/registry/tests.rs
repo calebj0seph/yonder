@@ -1,3 +1,8 @@
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+};
+
 use super::*;
 use crate::test_directory::TestDirectory;
 
@@ -43,4 +48,30 @@ fn stays_the_same_when_the_disk_fails() {
     std::fs::remove_dir_all(directory.path()).unwrap();
     assert!(add_sync(&mut registry).is_err());
     assert!(registry.syncs().is_empty());
+}
+
+/// A daemon that dies at a moment without the file would come back as another client.
+#[test]
+fn is_never_missing_during_a_change() {
+    let (_directory, mut registry) = registry();
+    add_sync(&mut registry).unwrap();
+    let path = registry.path.clone();
+    let is_done = AtomicBool::new(false);
+    let missing_count = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut missing_count = 0;
+            while !is_done.load(Ordering::Relaxed) {
+                let found = fs::metadata(&path);
+                let is_missing = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
+                missing_count += usize::from(found.is_err_and(is_missing));
+            }
+            missing_count
+        });
+        for _ in 0..200 {
+            add_sync(&mut registry).unwrap();
+        }
+        is_done.store(true, Ordering::Relaxed);
+        watcher.join().unwrap()
+    });
+    assert_eq!(missing_count, 0);
 }
