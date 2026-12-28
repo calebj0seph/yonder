@@ -49,6 +49,18 @@ impl Client {
         self.succeed(&["sync", "list"])["syncs"][0]["servers"][0]["state"].clone()
     }
 
+    /// Waits until the daemon has finished a deletion by itself, which it tries again after 15 seconds and
+    /// then after 30.
+    #[track_caller]
+    pub fn expect_deletion(&self) {
+        let started = std::time::Instant::now();
+        let list = || self.succeed(&["sync", "list"])["syncs"].clone();
+        while list() != serde_json::json!([]) {
+            assert!(started.elapsed() < Duration::from_secs(60), "{:#}", list());
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     /// Runs every `yonder` command that a hint names. Each has to work in the state in which the hint
     /// appears, or to ask only for a confirmation.
     #[track_caller]
@@ -266,7 +278,7 @@ fn say_what_to_delete_by_hand_when_it_belongs_to_another_user() {
         assert!(message.contains("by hand"), "{message}");
         fs::remove_dir_all(&foreign).unwrap();
         fs::remove_dir_all(Path::new(&foreign).parent().unwrap()).unwrap();
-        client.succeed(&delete);
+        client.expect_deletion();
     }
 }
 
@@ -303,7 +315,7 @@ mod mounts {
         assert!(message.contains(&named), "{message}");
         assert!(message.contains("Unmount it"), "{message}");
         assert!(is_unchanged, "something was deleted: {message}");
-        client.succeed(&delete);
+        client.expect_deletion();
     }
 
     #[track_caller]

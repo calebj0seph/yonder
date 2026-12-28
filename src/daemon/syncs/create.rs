@@ -3,14 +3,13 @@
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use super::{
-    Answer, Syncs, being_deleted, blocking, combine, join, local_root_missing, scan::reserved,
-    turns::LoneTurn,
+    Answer, Syncs, blocking, combine, join, local_root_missing, scan::reserved, turns::LoneTurn,
 };
 use crate::{
     config::ServerName,
     daemon::{
         local::LocalDirectory,
-        registry::{Direction, Sync, SyncState},
+        registry::{Direction, OwedDeletion, Sync, SyncState},
         servers::Caller,
     },
     error::CliError,
@@ -30,6 +29,8 @@ impl Syncs {
     ///
     /// The files are not copied yet when this returns. A sync that stays after a failure is watched too,
     /// because some servers can have it.
+    ///
+    /// A sync whose directory was deleted a moment ago does not keep the name or the path.
     pub(super) async fn create(
         self: &Arc<Self>,
         name: SyncName,
@@ -37,7 +38,8 @@ impl Syncs {
         servers: BTreeSet<ServerName>,
         is_watched: bool,
     ) -> Result<Creation, CliError> {
-        let config = self.config()?;
+        self.make_way(&name, &directory).await?;
+        let config = self.config().await?;
         for server in &servers {
             config.server(server)?;
         }
@@ -54,6 +56,8 @@ impl Syncs {
         created?;
         self.watching(&key.id).await;
         let report = self.report(&key.name, &sync).await?;
+        // The user can have deleted the directory meanwhile.
+        self.sync(&key).await?;
         Ok(Creation {
             sync: report,
             is_new,
@@ -69,7 +73,22 @@ impl Syncs {
         let name = &key.name;
         if let Some(error) = failure(self.check(&sync.servers).await) {
             if is_new {
-                self.forget(key).await?;
+                self.forget(key, None).await?;
+            }
+            return Err(error);
+        }
+        if let Some(mut error) = failure(self.delete_older(name, &sync.servers).await) {
+            error.message = format!(
+                "{}\nAn older sync called `{name}` has to be deleted there first",
+                error.message
+            );
+            error.hint = Some(
+                "Yonder goes on with that by itself. Run the same command again when `yonder sync list` does \
+                 not show the older sync any more."
+                    .to_owned(),
+            );
+            if is_new {
+                self.forget(key, None).await?;
             }
             return Err(error);
         }
@@ -112,7 +131,7 @@ impl Syncs {
             .collect();
         if let Some(mut error) = failure(created) {
             if !is_kept {
-                self.forget(key).await?;
+                self.forget(key, None).await?;
             } else if !is_somewhere.is_empty() {
                 error.message = format!(
                     "{}\nThe sync exists on {}. Run the same command again to finish it",
@@ -158,9 +177,6 @@ impl Syncs {
                 return Err(reserved(&directory, own));
             }
             if let Some(existing) = registry.syncs().get(&name) {
-                if existing.state == SyncState::Deleting {
-                    return Err(being_deleted(&name));
-                }
                 if existing.directory.is_same(&directory) && existing.servers == servers {
                     let wants_no_watch = state == SyncState::StartedWithoutWatching;
                     if wants_no_watch && existing.state == SyncState::Started {
@@ -218,8 +234,8 @@ impl Syncs {
             };
             let key = sync.key(&name);
             registry
-                .change(|syncs| {
-                    syncs.insert(name, sync);
+                .change(|content| {
+                    content.syncs.insert(name, sync);
                 })
                 .map_err(|error| super::registry_unavailable(&error))?;
             // Nobody can look the sync up before this has the turn, because the registry is still locked.
@@ -229,15 +245,27 @@ impl Syncs {
         .await
     }
 
-    /// Removes a sync from the registry, with its watch and what this machine keeps for it.
-    pub(super) async fn forget(self: &Arc<Self>, key: &SyncKey) -> Result<(), CliError> {
-        let cache = self.cache(&self.sync(key).await?);
+    /// Removes a sync from the registry, with its watch and what this machine keeps for it. The registry gets
+    /// what servers still owe in the same step. The programs of the sync end, for which a server waits before
+    /// it deletes the directory.
+    pub(super) async fn forget(
+        self: &Arc<Self>,
+        key: &SyncKey,
+        owed: Option<OwedDeletion>,
+    ) -> Result<(), CliError> {
+        let sync = self.registered(key).await?;
+        let cache = self.cache(&sync);
         let removed = key.name.clone();
-        self.change(move |syncs| {
-            syncs.remove(&removed);
+        self.change(move |content| {
+            content.syncs.remove(&removed);
+            // `yonder sync delete` can have skipped every server.
+            let owed = owed.filter(|owed| !owed.servers.is_empty());
+            content.owed_deletions.extend(owed);
         })
         .await?;
+        self.commands.end(&sync.id);
         self.update_watch(key).await;
+        self.deleted_directories.lock().unwrap().remove(&key.name);
         // A sync that was never scanned has no cache. A cache that stays only takes some space.
         let _ = blocking(move || std::fs::remove_file(cache)).await;
         Ok(())
@@ -288,6 +316,5 @@ fn refused(
                  it with `yonder sync delete {name} --orphan {server}`. {next_step}"
             ),
         ),
-        CreationRefusal::BeingDeleted => being_deleted(name),
     }
 }

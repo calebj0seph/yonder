@@ -17,8 +17,8 @@ use crate::{
     daemon::{self, Daemon, directory::StateDirectory},
     error::CliError,
     ipc::sync::{
-        Creation, Deletion, Reports, Started, State, Stopped, SyncReport, SyncRequest,
-        UnavailableServer, Watching,
+        Creation, Deletion, Reports, ServerReport, Started, State, Stopped, SyncReport,
+        SyncRequest, UnavailableServer, Watching,
     },
     sync::name::SyncName,
     transport::escape_controls,
@@ -42,7 +42,6 @@ Error codes:
   directory-reserved       Yonder keeps files of its own in the directory or around it (2)
   sync-exists              Another sync on this machine has the name, or this one is watched and the
                            command has --no-watch (2)
-  sync-being-deleted       The deletion of a sync with this name was interrupted (2)
   server-directory-exists  The server has a directory with this name that is not a sync (2)
   server-name-taken        The server has another sync with this name (2)
   server-not-found         The configuration has no server with that name (3)";
@@ -59,9 +58,14 @@ States of a sync on a server:
                       the list says why
   not-created         The server does not have the sync or its directory. Run `yonder sync create` again
   stopped             `yonder sync stop` stopped the sync
-  deleting            A deletion was interrupted. Run `yonder sync delete` again
+  deleting            The sync is deleted here. Yonder deletes it on the server by itself as soon as it
+                      can. If something stands in the way, the warning below the list says what, and
+                      otherwise nobody has to do anything
   local-root-missing  The directory on this machine is gone, or another one took its place
   orphan              The server has the sync, and this machine does not know it
+  in-use              The server has the copy of a sync that knows it under another name, for example
+                      because you renamed the server in the configuration. It is no orphan. Give the server
+                      its old name back
   index-lost          The server has lost its list of the files that Yonder copied. `yonder sync
                       status` and `yonder flush` find this out, and this list does not
 
@@ -81,7 +85,7 @@ that failed. The warning below the list then says why. The flushes of `yonder fl
 
 With --json, `watching` has the `state` on, starting, off or failed, and in the last case an `error`.
 `automatic_flushes` has the `error` of the last one, or null when it worked. Both have a code, a message
-and a hint.
+and a hint. In the state deleting, `deletion_error` says in the same way why the last attempt failed.
 
 Error codes in these places, apart from those of `yonder flush` and `yonder server check`:
   executable-bit-not-set
@@ -161,7 +165,9 @@ Examples:
 
 Error codes:
   confirmation-required  Nothing was deleted, because `--yes` was missing (exit code 2)
-  program-running        A program of `yonder exec` did not end within 10 seconds (6)";
+  program-running        A program of `yonder exec` did not end within 10 seconds (6)
+  server-changed         The configuration of a server changed meanwhile, so the sync stays there (4)
+  sync-in-use            The copy that --orphan names belongs to a sync of this machine (2)";
 
 const PATH_EXAMPLES: &str = "\
 Examples:
@@ -186,6 +192,14 @@ pub enum SyncCommand {
     /// Yonder then watches the directory. It copies the files in the background, and every later change
     /// about a second after it. The command does not wait for that. `yonder flush` does, and says whether
     /// everything has arrived.
+    ///
+    /// When you delete the directory while Yonder watches it, Yonder deletes the sync on every server
+    /// without asking, as `yonder sync delete` does. That includes files that Yonder did not put there. A
+    /// server that is away follows when it is back, and after a restart of the daemon only when a command
+    /// has tried to reach it. Moving the directory to another drive counts too, because that deletes the
+    /// original. Nothing is deleted when the directory was renamed, moved on the same drive or put in the
+    /// recycle bin, or while the sync is stopped or the daemon does not run. With --no-watch, Yonder never
+    /// deletes anything by itself.
     ///
     /// This goes on until `yonder sync stop`, as long as the daemon runs. After a restart of this machine,
     /// the next command that needs the daemon starts it again. A server gets changes again when a command
@@ -224,8 +238,9 @@ pub enum SyncCommand {
     /// can then still change there. With --json, `unfinished_servers` has
     /// these servers.
     ///
-    /// On Windows, the directories above one that is watched cannot be renamed. This command also lets go
-    /// of them, and so does `yonder daemon stop` until the next command starts the daemon.
+    /// On Windows, the directories above one that is watched cannot be renamed. On Linux, the file system
+    /// with a watched directory cannot be unmounted. This command also lets go of them, and so does `yonder
+    /// daemon stop` until the next command starts the daemon.
     ///
     /// A program that `yonder exec` runs in the directory of the sync goes on.
     #[command(after_help = STOP_EXAMPLES)]
@@ -248,10 +263,11 @@ pub enum SyncCommand {
     ///
     /// Without --yes the command deletes nothing. It fails, and says what it would delete. With --yes
     /// it first checks that every server answers, and deletes nothing if one does not, unless you add
-    /// --skip-unreachable. If a server fails after that, or the command is interrupted, run it again.
+    /// --skip-unreachable. If a server fails after that, Yonder tries again by itself until the sync is
+    /// deleted there. `yonder sync list` shows that.
     ///
-    /// Yonder never deletes what is mounted in the directory. It names the mount point, and you can
-    /// unmount it and run the command again.
+    /// Yonder never deletes what is mounted in the directory. It names the mount point, and goes on by
+    /// itself within a few minutes after you unmount it.
     #[command(after_help = DELETE_EXAMPLES)]
     Delete(DeleteArguments),
 }
@@ -522,7 +538,8 @@ fn list_text(reports: &Reports) -> String {
         ];
         table(header, &rows)
     };
-    with_warnings(text, reports)
+    let owed = reports.syncs.iter().map(|sync| owed_text(sync, reports));
+    with_warnings(text + &owed.collect::<String>(), reports)
 }
 
 fn sync_text(sync: &SyncReport) -> String {
@@ -544,6 +561,39 @@ fn sync_text(sync: &SyncReport) -> String {
         escape_controls(directory),
         table(["SERVER", "STATE", "PATH"], &rows),
     )
+}
+
+/// Returns what follows the list about a sync that Yonder still deletes on servers. A warning says more about
+/// each server that needs the user.
+fn owed_text(sync: &SyncReport, reports: &Reports) -> String {
+    let owing = sync.servers.iter().filter(|on| on.state == State::Deleting);
+    let (waiting, others): (Vec<_>, Vec<_>) =
+        owing.partition(|on| watching::waits_for_login(on, reports));
+    let others: Vec<_> = others
+        .into_iter()
+        .filter(|on| watching::deletion_error(on, reports).is_none())
+        .collect();
+    let join = |servers: &[&ServerReport]| {
+        let names: Vec<_> = servers.iter().map(|on| on.server.as_str()).collect();
+        names.join(", ")
+    };
+    let mut text = String::new();
+    if !others.is_empty() {
+        text += &format!(
+            "\n\n{} is deleted here. Yonder deletes it on {} by itself as soon as it can, so you do not have \
+             to do anything.",
+            sync.name,
+            join(&others)
+        );
+    }
+    if !waiting.is_empty() {
+        text += &format!(
+            "\n\n{} is deleted here. Yonder cannot delete it on {} before the login works.",
+            sync.name,
+            join(&waiting)
+        );
+    }
+    text
 }
 
 /// Adds a warning for each server that did not answer, and for everything that keeps changes from being
@@ -603,6 +653,9 @@ fn sync_json(sync: &SyncReport) -> Value {
         let flushes = on.automatic_flushes.as_ref();
         if let Some(error) = flushes.and_then(|flushes| flushes.error.as_ref()) {
             document["servers"][index]["automatic_flushes"]["error"] = error.json();
+        }
+        if let Some(error) = &on.deletion_error {
+            document["servers"][index]["deletion_error"] = error.json();
         }
     }
     document

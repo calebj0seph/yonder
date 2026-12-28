@@ -1,22 +1,11 @@
 use super::*;
-use crate::{
-    daemon::{
-        fake::{Network, no_helper},
-        servers::{Caller, Servers},
-    },
-    sync::id::Id,
-};
+use crate::daemon::{fake::Network, servers::Caller};
 
 /// Without a limit, the daemon would keep the index of every sync that it ever flushed.
 #[tokio::test]
 async fn only_the_copies_that_were_flushed_last_keep_their_index() {
     let network = Network::new(&["devbox"]);
-    let servers = Servers::new(
-        Id::random(),
-        network.config_path(),
-        network.dial(),
-        no_helper(),
-    );
+    let servers = network.servers();
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
     let primary = servers
         .primary(&server, Caller::Command)
@@ -48,12 +37,7 @@ async fn only_the_copies_that_were_flushed_last_keep_their_index() {
 #[tokio::test]
 async fn a_copy_that_is_in_use_does_not_raise_the_limit() {
     let network = Network::new(&["devbox"]);
-    let servers = Servers::new(
-        Id::random(),
-        network.config_path(),
-        network.dial(),
-        no_helper(),
-    );
+    let servers = network.servers();
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
     let primary = servers.primary(&server, Caller::Command).await;
     let primary = primary.ok().unwrap();
@@ -82,12 +66,7 @@ async fn a_copy_that_is_in_use_does_not_raise_the_limit() {
 #[tokio::test]
 async fn every_copy_of_a_watched_sync_keeps_its_index() {
     let network = Network::new(&["devbox"]);
-    let servers = Servers::new(
-        Id::random(),
-        network.config_path(),
-        network.dial(),
-        no_helper(),
-    );
+    let servers = network.servers();
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
     let primary = servers.primary(&server, Caller::Command).await;
     let primary = primary.ok().unwrap();
@@ -110,7 +89,7 @@ async fn every_copy_of_a_watched_sync_keeps_its_index() {
 async fn nothing_is_left_of_a_copy_after_the_deletion_of_its_sync() {
     let network = Network::new(&["devbox"]);
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
-    let primary = network.syncs().primary(&server, Caller::Command).await;
+    let primary = network.servers().primary(&server, Caller::Command).await;
     let primary = primary.ok().unwrap();
     let turns = Turns::default();
     let sync = Id::random();
@@ -128,12 +107,7 @@ async fn nothing_is_left_of_a_copy_after_the_deletion_of_its_sync() {
 #[tokio::test]
 async fn an_index_is_known_only_from_the_same_connection() {
     let network = Network::new(&["buildbox", "devbox"]);
-    let servers = Servers::new(
-        Id::random(),
-        network.config_path(),
-        network.dial(),
-        no_helper(),
-    );
+    let servers = network.servers();
     let mut primaries = Vec::new();
     for server in ["buildbox", "devbox"] {
         let server = server.to_owned().try_into().unwrap();

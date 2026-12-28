@@ -281,6 +281,15 @@ mod before_the_start {
         assert!(daemon.helpers.try_recv().is_err());
     }
 
+    /// The advice for an unknown server is to add it again, which would be wrong.
+    #[tokio::test]
+    async fn says_that_the_configuration_file_is_missing() {
+        let daemon = Daemon::new().await;
+        fs::remove_file(daemon.network.config_path()).unwrap();
+        let (mut command, _run) = daemon.exec();
+        assert_eq!(error(&mut command).await.code, "config-missing");
+    }
+
     /// An SSH server can block this machine after a few logins that it refused.
     #[tokio::test]
     async fn does_not_log_in_again_when_the_server_refuses_the_login() {
@@ -295,7 +304,7 @@ mod before_the_start {
     }
 
     /// Returns a daemon whose logins to the helper take until the test allows them, and what tells of one.
-    async fn with_slow_login() -> (Daemon, mpsc::UnboundedReceiver<()>, Arc<Notify>) {
+    pub(super) async fn with_slow_login() -> (Daemon, mpsc::UnboundedReceiver<()>, Arc<Notify>) {
         let (connected, helpers) = mpsc::unbounded_channel();
         let (dialled, dials) = mpsc::unbounded_channel();
         let login = Arc::new(Notify::new());
@@ -446,7 +455,7 @@ mod before_the_start {
         }
         daemon.ask(delete()).await;
         daemon.create().await;
-        assert_eq!(error(&mut command).await.code, "sync-being-deleted");
+        assert_eq!(error(&mut command).await.code, "sync-not-found");
     }
 
     /// The connection stays open when the name of the server leads to another machine.
@@ -908,6 +917,60 @@ mod watched_sync {
         assert_eq!(daemon.on_server("file").as_deref(), Some("second"));
     }
 
+    /// The user could not know that yet, and could still want other servers or patterns for the new sync.
+    #[tokio::test(start_paused = true)]
+    async fn is_not_copied_for_a_program_of_an_older_one() {
+        let daemon = Daemon::watched().await;
+        daemon.lose_connection(Condition::Up).await;
+        daemon.network.set_delay("devbox", Duration::from_secs(8));
+        let (mut command, _run) = daemon.exec();
+        // `exec` waits for the login, so the others are before the flush.
+        sleep(Duration::from_secs(1)).await;
+        let directory = daemon.network.path("my-project");
+        fs::remove_dir_all(&directory).unwrap();
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("new"), "content").unwrap();
+        daemon.create().await;
+        daemon.network.set_delay("devbox", Duration::ZERO);
+        assert_eq!(error(&mut command).await.code, "sync-not-found");
+        assert!(daemon.network.path("devbox/my-project").exists());
+        assert_eq!(daemon.on_server("new"), None);
+    }
+
+    /// The program would write into a directory that the server deletes a moment later.
+    #[tokio::test(start_paused = true)]
+    async fn starts_nothing_after_its_directory_was_deleted_during_the_login() {
+        let (daemon, mut dials, login) = super::before_the_start::with_slow_login().await;
+        let mut daemon = daemon.watch().await;
+        let (mut command, _run) = daemon.exec();
+        dials.recv().await.unwrap();
+        // The flush has ended by then.
+        sleep(SOON).await;
+        fs::remove_dir_all(daemon.network.path("my-project")).unwrap();
+        login.notify_one();
+        assert_eq!(error(&mut command).await.code, "sync-not-found");
+        let mut helper = daemon.helpers.recv().await.unwrap();
+        assert!(helper.incoming.recv().await.is_none());
+    }
+
+    /// The server would otherwise wait for the program and then refuse the deletion.
+    #[tokio::test(start_paused = true)]
+    async fn ends_the_program_with_its_directory() {
+        let mut daemon = Daemon::watched().await;
+        let (mut command, _run, mut helper) = daemon.exec_started().await;
+        fs::remove_dir_all(daemon.network.path("my-project")).unwrap();
+        let (mut late, _late_run) = daemon.exec();
+        let late = error(&mut late).await;
+        assert_eq!(late.code, "sync-not-found");
+        assert!(late.message.contains("was deleted"), "{late:?}");
+
+        expect_end(&mut helper).await;
+        drop(helper);
+        assert_eq!(error(&mut command).await.code, "sync-deleted");
+        sleep(SOON).await;
+        assert!(!daemon.network.path("devbox/my-project").exists());
+    }
+
     /// The error of an attempt that the user did not see would be a surprise.
     #[tokio::test(start_paused = true)]
     async fn does_not_show_the_failure_of_an_automatic_login() {
@@ -1012,7 +1075,7 @@ mod watched_sync {
                 expect_end(&mut helper).await;
                 drop(helper);
                 assert_eq!(error(&mut command).await.code, "sync-deleted");
-                assert_eq!(error(&mut late).await.code, "sync-being-deleted");
+                assert_eq!(error(&mut late).await.code, "sync-not-found");
             } else {
                 send(&helper, FromProgram::Ended { status: 0 }).await;
                 let ended = FromProgram::Ended { status: 0 };

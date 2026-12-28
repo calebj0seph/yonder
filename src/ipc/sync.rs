@@ -148,8 +148,9 @@ pub struct SyncReport {
     pub id: Id,
     /// Missing for an orphan, because only the client that created a sync knows this.
     pub directory: Option<String>,
+    /// Missing for an orphan and for a sync that Yonder still deletes on a server.
     pub direction: Option<Direction>,
-    /// Missing for an orphan.
+    /// Missing as `direction` is.
     pub watching: Option<Watching>,
     /// Missing unless the request was [`SyncRequest::Status`] and the directory is in place.
     pub local_files: Option<LocalFiles>,
@@ -199,6 +200,9 @@ pub struct ServerReport {
     pub differences: Option<DifferentPaths>,
     /// Missing until there was one.
     pub automatic_flushes: Option<AutomaticFlushes>,
+    /// The reason that the last attempt failed to delete the sync there. Missing in every other state than
+    /// [`State::Deleting`].
+    pub deletion_error: Option<CliError>,
 }
 
 /// The flushes of a sync to one server that no command asked for, since the daemon started or the sync was
@@ -246,6 +250,7 @@ pub enum State {
     /// The server answers and does not have the sync or its directory.
     NotCreated,
     Stopped,
+    /// This client has deleted the sync, and tries again until the server has done the same.
     Deleting,
     /// The server has the sync, and has lost its list of the files that Yonder copied. Only
     /// [`SyncRequest::Status`] finds this out.
@@ -254,6 +259,8 @@ pub enum State {
     LocalRootMissing,
     /// A server has the sync, and this client does not know it.
     Orphan,
+    /// The server has the copy of the sync, which knows that server under another name or not at all.
+    InUse,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -336,10 +336,8 @@ pub enum CreationRefusal {
     /// There is something with that name in the data root that is not the directory of a sync as far
     /// as the records say.
     DirectoryExists,
-    /// Another sync has the name.
+    /// Another sync has the name, or the deletion of one was interrupted.
     NameTaken,
-    /// The deletion of this sync was interrupted.
-    BeingDeleted,
 }
 
 /// The server's explanation of a failure. A server can choose any text, and the reader can be a program

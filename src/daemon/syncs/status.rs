@@ -8,7 +8,7 @@ use super::{
     report::{report_with, with_errors},
 };
 use crate::{
-    daemon::{primary::INDEX_LOST, registry::SyncState, servers::Caller},
+    daemon::{primary::INDEX_LOST, servers::Caller},
     error::CliError,
     ipc::sync::{DifferentPaths, Reports, State, UnavailableServer},
     protocol::message::FileCheck,
@@ -29,16 +29,18 @@ impl Syncs {
         let key = self.find(&name).await?;
         let turns = self.turns.of(&key.id);
         let _turn = turns.shared().await;
-        self.config()?;
+        self.config().await?;
         let sync = self.sync(&key).await?;
-        let (answers, scan) = tokio::join!(self.holdings(&sync.servers, Caller::Viewer), async {
-            match sync.state {
-                SyncState::Deleting => Ok(None),
-                _ => self.scan(&name, &sync, Reads::Changed).await,
-            }
-        });
+        let (answers, scan) = tokio::join!(
+            self.holdings(&sync.servers, Caller::Viewer),
+            self.scan(&name, &sync, Reads::Changed)
+        );
         let scanned = scan?;
-        // Without a scan, the state is that of the deletion or of the missing directory.
+        if scanned.is_none() {
+            // The directory can have been deleted meanwhile.
+            self.sync(&key).await?;
+        }
+        // Without a scan, the state is that of the missing directory.
         let report = report_with(&name, &sync, &answers, scanned.is_some(), &turns);
         let mut reports = with_errors(vec![report], answers);
         let Some(scanned) = scanned else {
@@ -84,6 +86,8 @@ impl Syncs {
             }
         }
         report.local_files = Some(scanned.local_files());
+        // The user can have deleted the directory while the servers answered.
+        self.sync(&key).await?;
         Ok(reports)
     }
 }

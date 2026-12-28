@@ -24,7 +24,7 @@ use super::{
     claims::{Claim, Claims},
     flush::postponed::Postponed,
     scan::LastScan,
-    watch::{changes::Changes, history::History},
+    watch::{changes::Changes, history::History, root::WatchedRoot},
 };
 use crate::{
     config::ServerName,
@@ -63,6 +63,7 @@ pub struct SyncTurns {
     copies: Mutex<BTreeMap<ServerName, Arc<ServerCopy>>>,
     pub changes: Arc<Changes>,
     pub watching: watch::Sender<Watching>,
+    pub root: WatchedRoot,
 }
 
 /// Keeps every other command away from a sync.

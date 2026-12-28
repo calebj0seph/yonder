@@ -1,7 +1,7 @@
 use tokio::time::advance;
 
 use super::*;
-use crate::daemon::fake::{Condition, Network, no_helper};
+use crate::daemon::fake::{Condition, Network};
 
 const LONG: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -9,12 +9,7 @@ const LONG: Duration = Duration::from_secs(24 * 60 * 60);
 fn devbox(condition: Condition) -> (Network, Servers) {
     let network = Network::new(&["devbox"]);
     network.set("devbox", condition);
-    let servers = Servers::new(
-        Id::random(),
-        network.config_path(),
-        network.dial(),
-        no_helper(),
-    );
+    let servers = network.servers();
     (network, servers)
 }
 
@@ -68,15 +63,10 @@ async fn leave_the_data_root_after_the_user_removed_them() {
     let (network, servers) = devbox(Condition::Up);
     connect(&servers).await.ok().unwrap();
     network.configure(&[]);
-    servers.config().unwrap();
+    servers.config().await.unwrap();
     network.configure(&["devbox"]);
 
-    let other = Servers::new(
-        Id::random(),
-        network.config_path(),
-        network.dial(),
-        no_helper(),
-    );
+    let other = network.servers();
     let primary = other.primary(&name(), Caller::Command).await;
     assert!(primary.is_ok(), "the data root is still locked");
 }

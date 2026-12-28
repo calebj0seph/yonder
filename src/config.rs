@@ -101,6 +101,8 @@ pub enum ConfigError {
         path: PathBuf,
         source: toml_edit::de::Error,
     },
+    #[error("the configuration file `{}` is missing", .0.display())]
+    Missing(PathBuf),
     #[error("there is already a server called `{0}`")]
     ServerExists(ServerName),
     #[error("there is no server called `{0}`")]
@@ -117,7 +119,13 @@ pub fn default_path() -> Result<PathBuf, ConfigError> {
 impl Config {
     /// Reads the configuration file. A file that does not exist holds no servers.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        parse(path, &read(path)?)
+        Ok(Self::find(path)?.unwrap_or_default())
+    }
+
+    /// Reads the configuration file, or returns `None` when it does not exist.
+    pub fn find(path: &Path) -> Result<Option<Self>, ConfigError> {
+        let text = read(path)?;
+        text.map(|text| parse(path, &text)).transpose()
     }
 
     pub fn server(&self, name: &ServerName) -> Result<&Server, ConfigError> {
@@ -130,6 +138,16 @@ impl Config {
     pub fn ssh_program(&self, server: &Server) -> SshProgram {
         let configured = server.ssh.as_ref().or(self.ssh.as_ref());
         configured.cloned().unwrap_or_default()
+    }
+
+    /// Returns a server with everything that leads to it, so that two are equal only when both lead to the
+    /// same data root in the same way.
+    pub fn complete_server(&self, name: &ServerName) -> Option<Server> {
+        let server = self.servers.get(name)?;
+        Some(Server {
+            ssh: Some(self.ssh_program(server)),
+            ..server.clone()
+        })
     }
 
     /// Returns the command that starts `yonder serve` on a server.
@@ -205,7 +223,7 @@ fn edit(
     };
     let _lock = lock().map_err(|source| io_error(path, source))?;
 
-    let text = read(path)?;
+    let text = read(path)?.unwrap_or_default();
     let config = parse(path, &text)?;
     let mut document: DocumentMut =
         text.parse()
@@ -218,11 +236,10 @@ fn edit(
         .map_err(|source| io_error(path, source))
 }
 
-/// Reads the configuration file. A file that does not exist is empty.
-fn read(path: &Path) -> Result<String, ConfigError> {
+fn read(path: &Path) -> Result<Option<String>, ConfigError> {
     match fs::read_to_string(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        result => result.map_err(|source| io_error(path, source)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some).map_err(|source| io_error(path, source)),
     }
 }
 

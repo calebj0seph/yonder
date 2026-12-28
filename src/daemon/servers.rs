@@ -14,9 +14,13 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use super::primary::{Primary, requests::memory::Budget};
+use super::{
+    primary::{Primary, requests::memory::Budget},
+    registry::Registry,
+    syncs::{blocking, registry_unavailable},
+};
 use crate::{
-    config::{self, Config, ServerName},
+    config::{self, Config, ConfigError, ServerName},
     error::CliError,
     protocol::hello::{ClientDetails, Role, SessionId},
     sync::{id::Id, name::SyncName},
@@ -73,6 +77,7 @@ pub struct Servers {
     /// The configuration file. We read it for each use, so an edit applies to the next one, and no command
     /// goes back to what the file said before.
     config: PathBuf,
+    registry: Arc<tokio::sync::Mutex<Registry>>,
     dial: Dial,
     dial_helper: DialHelper,
     servers: Mutex<BTreeMap<ServerName, Arc<Server>>>,
@@ -214,14 +219,19 @@ impl Failure {
 }
 
 impl Servers {
-    pub fn new(client: Id, config: PathBuf, dial: Dial, dial_helper: DialHelper) -> Self {
+    pub fn new(registry: Registry, config: PathBuf, dial: Dial, dial_helper: DialHelper) -> Self {
         Self {
-            client,
+            client: registry.client().clone(),
             config,
+            registry: Arc::new(tokio::sync::Mutex::new(registry)),
             dial,
             dial_helper,
             servers: Mutex::default(),
         }
+    }
+
+    pub fn registry(&self) -> &Arc<tokio::sync::Mutex<Registry>> {
+        &self.registry
     }
 
     /// Returns a receiver that wakes when a command has reached a server, or was the first to try.
@@ -238,7 +248,7 @@ impl Servers {
     ) -> Result<Arc<Primary>, CliError> {
         let server = self.server(name);
         let _login = server.login.lock().await;
-        let config = self.config()?;
+        let config = self.existing_config().await?;
         let configured = config.server(name)?;
         let ssh = config.serve_command(configured);
         let is_first = {
@@ -340,7 +350,7 @@ impl Servers {
             .acquire()
             .await
             .expect("nothing closes it");
-        let config = self.config()?;
+        let config = self.existing_config().await?;
         let configured = config.server(name)?;
         let ssh = config.serve_command(configured);
         {
@@ -461,7 +471,7 @@ impl Servers {
     pub async fn forget_failure(&self, name: &ServerName) -> Result<(), CliError> {
         let server = self.server(name);
         let _login = server.login.lock().await;
-        let config = self.config()?;
+        let config = self.config().await?;
         // The user can have removed the server.
         let Ok(configured) = config.server(name) else {
             return Ok(());
@@ -482,15 +492,58 @@ impl Servers {
     }
 
     /// Reads the configuration. This closes the connections to servers that the user has removed from it,
-    /// because each one keeps a data root locked.
-    pub fn config(&self) -> Result<Config, CliError> {
-        let config = Config::load(&self.config)?;
+    /// because each one keeps a data root locked. A server also owes no deletion any more when its name does
+    /// not lead to it now, even if the name leads there again later. A change that is undone before the next
+    /// call has no effect.
+    pub async fn config(&self) -> Result<Config, CliError> {
+        // A program that saves the file can leave a moment without it, so this says nothing about the servers.
+        Ok(self.find_config().await?.unwrap_or_default())
+    }
+
+    /// As [`config`](Self::config), but fails without a configuration file, because nobody knows then how to
+    /// reach a server or which ones have to delete a sync.
+    pub async fn existing_config(&self) -> Result<Config, CliError> {
+        let config = self.find_config().await?;
+        config.ok_or_else(|| ConfigError::Missing(self.config.clone()).into())
+    }
+
+    async fn find_config(&self) -> Result<Option<Config>, CliError> {
+        let Some(config) = Config::find(&self.config)? else {
+            return Ok(None);
+        };
         for (name, server) in &*self.servers.lock().unwrap() {
             if !config.servers.contains_key(name) {
                 server.state.lock().unwrap().reset(None);
             }
         }
-        Ok(config)
+        self.end_deletions(&config).await?;
+        Ok(Some(config))
+    }
+
+    /// Strikes the owed deletions on servers to which the configuration does not lead.
+    async fn end_deletions(&self, config: &Config) -> Result<(), CliError> {
+        let is_led_to = |name: &ServerName, server: &config::Server| {
+            config.complete_server(name).as_ref() == Some(server)
+        };
+        let mut registry = Arc::clone(&self.registry).lock_owned().await;
+        let mut kept = registry.owed_deletions().to_vec();
+        for owed in &mut kept {
+            let name = &owed.key.name;
+            owed.servers.retain(|server, configured| {
+                let is_kept = is_led_to(server, configured);
+                if !is_kept {
+                    info!("{name} stays on {server}, which has left the configuration or changed there");
+                }
+                is_kept
+            });
+        }
+        kept.retain(|owed| !owed.servers.is_empty());
+        if kept == registry.owed_deletions() {
+            return Ok(());
+        }
+        let ended =
+            blocking(move || registry.change(|content| content.owed_deletions = kept)).await;
+        ended.map_err(|error| registry_unavailable(&error))
     }
 
     fn server(&self, name: &ServerName) -> Arc<Server> {

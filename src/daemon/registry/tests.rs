@@ -13,17 +13,24 @@ fn registry() -> (TestDirectory, Registry) {
 }
 
 fn add_sync(registry: &mut Registry) -> io::Result<()> {
-    let sync = Sync {
+    add_sync_called(registry, "my-project").map(drop)
+}
+
+fn add_sync_called(registry: &mut Registry, name: &str) -> io::Result<SyncKey> {
+    let key = SyncKey {
+        name: name.to_owned().try_into().unwrap(),
         id: Id::random(),
+    };
+    let sync = Sync {
+        id: key.id.clone(),
         directory: LocalDirectory::find(&std::env::temp_dir()).unwrap(),
         servers: BTreeSet::from(["devbox".to_owned().try_into().unwrap()]),
         direction: Direction::ClientToServer,
         state: SyncState::Started,
         has_seen_ignore_file: false,
     };
-    registry.change(|syncs| {
-        syncs.insert("my-project".to_owned().try_into().unwrap(), sync);
-    })
+    registry.change(|content| drop(content.syncs.insert(key.name.clone(), sync)))?;
+    Ok(key)
 }
 
 #[test]
@@ -49,6 +56,27 @@ fn stays_the_same_when_the_disk_fails() {
     std::fs::remove_dir_all(directory.path()).unwrap();
     assert!(add_sync(&mut registry).is_err());
     assert!(registry.syncs().is_empty());
+}
+
+/// Without the note, the next daemon would copy what the file left out.
+#[test]
+fn stores_with_a_deletion_that_another_sync_has_an_ignore_file() {
+    let (_directory, mut registry) = registry();
+    let [kept, deleted] =
+        ["kept", "deleted"].map(|name| add_sync_called(&mut registry, name).unwrap());
+    let away = registry.path.with_extension("away");
+    fs::rename(&registry.path, &away).unwrap();
+    fs::create_dir_all(registry.path.join("in the way")).unwrap();
+    registry.note_ignore_file(&kept).unwrap_err();
+    fs::remove_dir_all(&registry.path).unwrap();
+    fs::rename(&away, &registry.path).unwrap();
+
+    registry
+        .change(|content| drop(content.syncs.remove(&deleted.name)))
+        .unwrap();
+    let reopened = Registry::open(registry.path.clone()).unwrap();
+    assert!(reopened.has_seen_ignore_file(&kept));
+    assert_eq!(reopened.syncs().len(), 1);
 }
 
 /// A daemon that dies at a moment without the file would come back as another client.

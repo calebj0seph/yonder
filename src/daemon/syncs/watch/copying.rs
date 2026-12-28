@@ -25,14 +25,14 @@ use crate::{
             scan::IGNORE_FILE_GONE,
         },
     },
-    error::CliError,
+    error::{CONFIG_MISSING, CliError},
     ipc::{flush::CopyChanges, sync::Watching},
     protocol::message::SyncKey,
     sync::name::SyncName,
 };
 
 /// The exit code of every error of a server that cannot be reached.
-const UNAVAILABLE: u8 = 4;
+pub const UNAVAILABLE: u8 = 4;
 
 /// The code of the error for a server that the user has removed from the configuration.
 const NOT_CONFIGURED: &str = "server-not-found";
@@ -125,7 +125,10 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) 
                 last_check = Instant::now();
                 continue;
             }
-            Some(error) if error.exit_code == UNAVAILABLE || error.code == NOT_CONFIGURED => {
+            Some(error)
+                if error.exit_code == UNAVAILABLE
+                    || [NOT_CONFIGURED, CONFIG_MISSING].contains(&&*error.code) =>
+            {
                 Ending::Unreachable
             }
             // The server has everything else.

@@ -599,7 +599,7 @@ mod executable_bits {
         async fn bit(syncs: &Syncs, path: &str) -> Executable {
             let key = key(syncs, "my-project").await.unwrap();
             let sync = syncs.sync(&key).await.unwrap();
-            let scanned = syncs.scan(&name("my-project"), &sync, Reads::Changed).await;
+            let scanned = syncs.scan(&key.name, &sync, Reads::Changed).await;
             let scanned = scanned.unwrap().unwrap();
             scanned.scan.index[&WirePath::try_from(path.to_owned()).unwrap()].executable()
         }
@@ -1970,9 +1970,8 @@ mod strange_server {
         expect_failure(&copy, "server-failed", 1, "");
     }
 
-    /// A large file can have hundreds of thousands of parts.
-    #[tokio::test]
-    async fn that_names_a_large_file_with_each_part_adds_one_failure() {
+    /// Returns what stays in memory after a server has refused a large file twice with each part.
+    async fn postponed_by_refusals() -> Vec<(change::FailedPath, Entry)> {
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
         fs::write(network.path("my-project/file"), vec![7; 70_000]).unwrap();
@@ -1981,7 +1980,7 @@ mod strange_server {
             _ => {
                 let failed = change::FailedPath {
                     path: "file".to_owned().try_into().unwrap(),
-                    reason: FailureReason::Failed(Failure(String::new())),
+                    reason: FailureReason::Failed(Failure("the text of the server".to_owned())),
                 };
                 vec![Reply::Changed {
                     failed: vec![failed; 2],
@@ -1996,7 +1995,20 @@ mod strange_server {
             .turns
             .of(&key(&syncs, "my-project").await.unwrap().id)
             .copy(&server("devbox"));
-        assert_eq!(copy.postponed.lock().unwrap().files().refused.len(), 1);
+        copy.postponed.lock().unwrap().files().refused
+    }
+
+    /// A large file can have hundreds of thousands of parts.
+    #[tokio::test]
+    async fn that_names_a_large_file_with_each_part_adds_one_failure() {
+        assert_eq!(postponed_by_refusals().await.len(), 1);
+    }
+
+    /// The text can be long, and nothing counts its memory after the flush.
+    #[tokio::test]
+    async fn leaves_no_text_behind_with_a_large_file_that_it_refused() {
+        let reason = &postponed_by_refusals().await[0].0.reason;
+        assert_eq!(*reason, FailureReason::Failed(Failure(String::new())));
     }
 
     /// The client reads only what its own scan found.
@@ -2501,8 +2513,8 @@ async fn a_flush_leaves_another_sync_alone_that_got_the_name_while_it_waited() {
         id: Id::random(),
         ..syncs.sync(&key).await.unwrap()
     };
-    let changed = syncs.change(move |syncs| {
-        syncs.insert(key.name, other);
+    let changed = syncs.change(move |content| {
+        content.syncs.insert(key.name, other);
     });
     changed.await.unwrap();
     drop(turn);

@@ -3,8 +3,9 @@
 use crate::{
     cli::paths::shorten,
     config::ServerName,
+    daemon::LOGIN_REFUSED,
     error::CliError,
-    ipc::sync::{AutomaticFlushes, Creation, Reports, State, SyncReport, Watching},
+    ipc::sync::{AutomaticFlushes, Creation, Reports, ServerReport, State, SyncReport, Watching},
     sync::name::SyncName,
     transport::escape_controls,
 };
@@ -45,8 +46,27 @@ fn age_text(seconds: u64) -> String {
     }
 }
 
-/// Returns a warning for each sync that is not watched although it should be, and for each last automatic
-/// flush that failed. The reports warn about a server that cannot be reached already.
+/// Returns what stands in the way of a deletion, unless the reports warn about the server already.
+pub fn deletion_error<'a>(on: &'a ServerReport, reports: &Reports) -> Option<&'a CliError> {
+    let mut unavailable = reports.unavailable_servers.iter();
+    let is_told = unavailable.any(|unavailable| unavailable.server == on.server);
+    let error = on.deletion_error.as_ref();
+    error.filter(|error| !(error.exit_code == 4 && is_told))
+}
+
+/// Whether Yonder goes on with a deletion only after the user has made the login work.
+pub fn waits_for_login(on: &ServerReport, reports: &Reports) -> bool {
+    let unavailable = reports.unavailable_servers.iter();
+    let of_server = unavailable.filter(|unavailable| unavailable.server == on.server);
+    let mut errors = of_server
+        .map(|unavailable| &unavailable.error)
+        .chain(&on.deletion_error);
+    errors.any(|error| error.code == LOGIN_REFUSED)
+}
+
+/// Returns a warning for each sync that is not watched although it should be, for each last automatic flush
+/// that failed, and for each deletion that something stands in the way of. The reports warn about a server
+/// that cannot be reached already.
 pub fn warnings(reports: &Reports) -> Vec<(String, CliError)> {
     let unavailable: Vec<_> = reports
         .unavailable_servers
@@ -67,6 +87,10 @@ pub fn warnings(reports: &Reports) -> Vec<(String, CliError)> {
                     "the last automatic flush of {} to {} failed",
                     sync.name, on.server
                 );
+                warnings.push((what, error.clone()));
+            }
+            if let Some(error) = deletion_error(on, reports) {
+                let what = format!("{} is not deleted on {} yet", sync.name, on.server);
                 warnings.push((what, error.clone()));
             }
         }

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::local::LocalDirectory;
 use crate::{
-    config::ServerName,
+    config::{Server, ServerName},
     protocol::message::SyncKey,
     replace::replace,
     sync::{id::Id, name::SyncName},
@@ -42,11 +42,12 @@ impl Sightings {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Content {
+pub struct Content {
     /// Identifies this client to the servers. It must outlive the daemon, because each data root
     /// belongs to one client.
     client: Id,
-    syncs: Syncs,
+    pub syncs: Syncs,
+    pub owed_deletions: Vec<OwedDeletion>,
 }
 
 pub type Syncs = BTreeMap<SyncName, Sync>;
@@ -61,6 +62,32 @@ pub struct Sync {
     /// Whether somebody has found a `.yonderignore` in the directory. If the file then goes away, nothing is
     /// copied until it is back or `yonder flush --without-ignore-file` clears this.
     pub has_seen_ignore_file: bool,
+}
+
+/// A sync that this client has deleted, and that some servers still have.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedDeletion {
+    pub key: SyncKey,
+    pub directory: LocalDirectory,
+    /// The servers that have not confirmed the deletion, as they were configured when the client deleted the
+    /// sync. A name can lead to another machine later, which owes nothing.
+    pub servers: BTreeMap<ServerName, Server>,
+}
+
+/// The copies on servers that are no orphans.
+#[derive(Default)]
+pub struct KnownCopies {
+    /// The IDs of the syncs. A server can have got another name, or have two, so the copy of such a sync is
+    /// known on every server.
+    pub synced: BTreeSet<Id>,
+    /// The copies that servers still have to delete.
+    pub owed: BTreeSet<(Id, ServerName)>,
+}
+
+impl KnownCopies {
+    pub fn has(&self, id: &Id, server: &ServerName) -> bool {
+        self.synced.contains(id) || self.owed.contains(&(id.clone(), server.clone()))
+    }
 }
 
 /// The side whose changes a sync carries to the other side.
@@ -79,8 +106,6 @@ pub enum SyncState {
     /// Only `yonder flush` copies changes.
     StartedWithoutWatching,
     Stopped,
-    /// Some servers may have deleted their directory already.
-    Deleting,
 }
 
 impl Sync {
@@ -92,10 +117,12 @@ impl Sync {
     }
 }
 
-/// Returns a sync to change, unless another one has its name now.
-pub fn sync_mut<'a>(syncs: &'a mut Syncs, key: &SyncKey) -> Option<&'a mut Sync> {
-    let sync = syncs.get_mut(&key.name);
-    sync.filter(|sync| sync.id == key.id)
+impl Content {
+    /// Returns a sync to change, unless another one has its name now.
+    pub fn sync_mut(&mut self, key: &SyncKey) -> Option<&mut Sync> {
+        let sync = self.syncs.get_mut(&key.name);
+        sync.filter(|sync| sync.id == key.id)
+    }
 }
 
 impl SyncState {
@@ -111,7 +138,7 @@ impl SyncState {
     pub fn is_started(self) -> bool {
         match self {
             Self::Started | Self::StartedWithoutWatching => true,
-            Self::Stopped | Self::Deleting => false,
+            Self::Stopped => false,
         }
     }
 }
@@ -124,6 +151,7 @@ impl Registry {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Content {
                 client: Id::random(),
                 syncs: Syncs::new(),
+                owed_deletions: Vec::new(),
             },
             bytes => serde_json::from_slice(&bytes?)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
@@ -147,6 +175,21 @@ impl Registry {
     pub fn sync(&self, key: &SyncKey) -> Option<&Sync> {
         let sync = self.syncs().get(&key.name);
         sync.filter(|sync| sync.id == key.id)
+    }
+
+    pub fn owed_deletions(&self) -> &[OwedDeletion] {
+        &self.content.owed_deletions
+    }
+
+    pub fn known_copies(&self) -> KnownCopies {
+        let owed = self.owed_deletions().iter().flat_map(|owed| {
+            let servers = owed.servers.keys();
+            servers.map(|server| (owed.key.id.clone(), server.clone()))
+        });
+        KnownCopies {
+            synced: self.syncs().values().map(|sync| sync.id.clone()).collect(),
+            owed: owed.collect(),
+        }
     }
 
     pub fn sightings(&self) -> &Sightings {
@@ -178,16 +221,16 @@ impl Registry {
         self.change(|_| ())
     }
 
-    /// Changes the syncs, and returns when the change is on the disk. After an error the syncs are the
+    /// Changes the content, and returns when the change is on the disk. After an error the content is the
     /// same as before, and the next change replaces whatever reached the disk.
-    pub fn change(&mut self, change: impl FnOnce(&mut Syncs)) -> io::Result<()> {
+    pub fn change(&mut self, change: impl FnOnce(&mut Content)) -> io::Result<()> {
         let mut content = self.content.clone();
         // A watcher can add another one meanwhile.
         let stored = self.sightings.0.lock().unwrap().clone();
         for sync in content.syncs.values_mut() {
             sync.has_seen_ignore_file |= stored.contains(&sync.id);
         }
-        change(&mut content.syncs);
+        change(&mut content);
         replace(&self.path, &serde_json::to_vec_pretty(&content)?)?;
         self.content = content;
         self.sightings

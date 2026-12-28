@@ -88,7 +88,7 @@ impl Walk {
         }
         Err(io::Error::other(format!(
             "`{}` is a mount point. Yonder never deletes what is mounted there. Unmount it on the \
-             server, and run the same command again",
+             server",
             path.display()
         )))
     }
@@ -119,13 +119,11 @@ fn explain(path: &Path, error: &io::Error) -> io::Error {
     let advice = match error.kind() {
         io::ErrorKind::PermissionDenied => {
             ". The user who runs Yonder on the server cannot delete it. Check that nothing is \
-             mounted in it, delete it in the data root by hand, for example with `sudo rm -r`, and \
-             run the same command again"
+             mounted in it, and delete it in the data root by hand, for example with `sudo rm -r`"
         }
         // The kernel cannot tell us about mounts.
         io::ErrorKind::Unsupported => {
-            ". Check that nothing is mounted in the directory, delete it on the server by hand, and \
-             run the same command again"
+            ". Check that nothing is mounted in the directory, and delete it on the server by hand"
         }
         _ => "",
     };

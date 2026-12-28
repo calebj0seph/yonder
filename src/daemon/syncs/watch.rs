@@ -21,7 +21,7 @@ use crate::{
     daemon::{
         local::LocalDirectory,
         registry::{Sync, SyncState},
-        watcher::{WatchError, Watcher},
+        watcher::{StartWatcher, WatchError, Watcher},
     },
     error::CliError,
     ipc::sync::Watching,
@@ -34,25 +34,31 @@ use changes::{Changes, Need};
 pub mod changes;
 mod copying;
 pub mod history;
+pub mod root;
 mod schedule;
 #[cfg(test)]
 mod tests;
 
-pub use schedule::{CHECK_INTERVAL, next_retry};
+pub use copying::UNAVAILABLE;
 #[cfg(test)]
-pub use schedule::{FIRST_RETRY, LAST_RETRY};
+pub use schedule::FIRST_RETRY;
+pub use schedule::{CHECK_INTERVAL, LAST_RETRY, next_retry};
 
 /// What the daemon does for a watched sync. Dropping this ends it.
 pub type Tasks = JoinSet<()>;
 
 impl Syncs {
-    /// Watches every sync that is started.
+    /// Watches every sync that is started, and goes on with the deletions that servers still owe.
     pub async fn watch_all(self: &Arc<Self>) {
-        let keys: Vec<_> = {
+        let (keys, owed): (Vec<_>, _) = {
             let registry = self.registry.lock().await;
             let syncs = registry.syncs().iter();
-            syncs.map(|(name, sync)| sync.key(name)).collect()
+            let keys = syncs.map(|(name, sync)| sync.key(name)).collect();
+            (keys, registry.owed_deletions().to_vec())
         };
+        for owed in owed {
+            self.start_deletion(self.prepare_deletion(&owed));
+        }
         for key in keys {
             let _turn = self.turn(&key.id).await;
             self.update_watch(&key).await;
@@ -76,11 +82,15 @@ impl Syncs {
             running.shutdown().await;
         }
         turns.changes.stop();
+        turns.root.close();
         let Some(sync) = sync else {
             turns.watching.send_replace(Watching::Off);
             turns.forget_automatic();
             if !exists {
                 self.turns.forget(&key.id);
+            } else if self.is_directory_deleted(&key.id).await {
+                // The directory went right before the watch ended, which nobody else will notice.
+                self.start_deletion_with_directory(key.clone());
             }
             return;
         };
@@ -114,10 +124,13 @@ async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName
     let mut last_repair = None;
     loop {
         let (needs, mut needed) = mpsc::unbounded_channel();
-        let Some(syncs) = syncs.upgrade() else { return };
-        let seen = syncs.seen(&name, &sync);
-        let started = start(&syncs, &turns, sync.directory.clone(), needs, seen.clone());
-        drop(syncs);
+        let Some((start_watcher, seen)) = syncs
+            .upgrade()
+            .map(|syncs| (Arc::clone(&syncs.start_watcher), syncs.seen(&name, &sync)))
+        else {
+            return;
+        };
+        let started = start(start_watcher, &turns, &sync.directory, needs, seen.clone());
         let error = match started.await {
             Ok(watcher) => {
                 if turns.watching.send_replace(Watching::On) != Watching::On {
@@ -141,11 +154,19 @@ async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName
             if !blocking(move || directory.is_in_place()).await {
                 error = WatchError::RootGone;
             }
-            warn!("not watching {name}: {error:?}");
+            let Some(syncs) = syncs.upgrade() else { return };
+            // The user can want to unmount the drive.
+            turns.root.close();
+            let is_deleted = syncs.is_directory_deleted(&sync.id).await;
             turns.changes.stop();
             turns.watching.send_replace(Watching::Failed {
                 error: not_watched(&name, &sync, &error),
             });
+            if is_deleted {
+                return syncs.start_deletion_with_directory(sync.key(&name));
+            }
+            drop(syncs);
+            warn!("not watching {name}: {error:?}");
             let wait = schedule::next_retry(retry);
             retry = Some(wait);
             sleep(wait).await;
@@ -153,19 +174,33 @@ async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName
     }
 }
 
+/// Keeps the directory open until the watch ends, unless it is open since the last start.
+///
+/// If the user deletes the directory between this and the start of the watcher, the sync is still deleted. If
+/// that happens before the first look at the open directory, nothing is, because the file system could be one
+/// that counts no links.
+async fn open_root(turns: &SyncTurns, directory: &LocalDirectory) -> Result<(), WatchError> {
+    if turns.root.is_closed() {
+        let directory = directory.clone();
+        let opened = blocking(move || directory.open()).await;
+        let opened = opened.map_err(|error| WatchError::Failed(error.to_string()))?;
+        // The thread above goes on when this task is aborted, and must not keep anything open then.
+        turns.root.keep(opened.ok_or(WatchError::RootGone)?);
+    }
+    Ok(())
+}
+
 /// Starts to watch a directory. What the watch needs later goes to `needs`.
-fn start(
-    syncs: &Syncs,
+async fn start(
+    start_watcher: Arc<StartWatcher>,
     turns: &Arc<SyncTurns>,
-    directory: LocalDirectory,
+    directory: &LocalDirectory,
     needs: mpsc::UnboundedSender<Need>,
     seen: Seen,
-) -> impl Future<Output = Result<Watcher, WatchError>> + use<> {
-    let (start_watcher, turns) = (Arc::clone(&syncs.start_watcher), Arc::clone(turns));
+) -> Result<Watcher, WatchError> {
+    open_root(turns, directory).await?;
+    let (turns, directory) = (Arc::clone(turns), directory.clone());
     blocking(move || {
-        if !directory.is_in_place() {
-            return Err(WatchError::RootGone);
-        }
         let sightings = seen.registry.blocking_lock().sightings().clone();
         let id = seen.key.id.clone();
         let note_ignore_file = Box::new(move || sightings.add(&id));
@@ -187,6 +222,7 @@ fn start(
         turns.changes.add();
         Ok(watcher)
     })
+    .await
 }
 
 /// Does what a watch needs until it has to start again. Returns the reason if it does not work any more.

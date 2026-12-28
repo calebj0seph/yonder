@@ -117,6 +117,27 @@ mod exchange {
         assert!(matches!(error, HelloError::Refused(received) if received == refusal));
     }
 
+    /// They appear in messages and in the log.
+    #[tokio::test]
+    async fn refuses_a_path_with_a_control_character() {
+        let bad = || "/srv/\u{1b}[2J\nyonder".to_owned();
+        for details in [
+            ServerDetails {
+                root: bad(),
+                ..server_details()
+            },
+            ServerDetails {
+                home: Some(bad()),
+                ..server_details()
+            },
+        ] {
+            let details = postcard::to_stdvec(&Ok::<_, Refusal>(details)).unwrap();
+            let hello = hello(OURS, "0.1.0", &details);
+            let error = greet_server_that_sends(&hello).await.unwrap_err();
+            assert!(matches!(error, HelloError::ControlCharacter));
+        }
+    }
+
     #[tokio::test]
     async fn reports_a_connection_that_closes_first() {
         let error = greet_server_that_sends(b"").await.unwrap_err();

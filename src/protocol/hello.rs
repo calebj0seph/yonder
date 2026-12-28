@@ -142,6 +142,9 @@ pub enum HelloError {
     /// The server runs the same protocol version, and cannot serve the client.
     #[error(transparent)]
     Refused(Refusal),
+    /// Every message and log line with such a path would let the server write to the user's terminal.
+    #[error("the path of the server's data root or home directory has a control character")]
+    ControlCharacter,
     #[error("could not encode or decode a hello: {0}")]
     Encoding(#[from] postcard::Error),
 }
@@ -166,9 +169,14 @@ where
     W: AsyncWrite + Unpin,
 {
     let greeting: Greeting<Result<_, _>, _, _> = exchange(reader, writer, details).await?;
+    let details: ServerDetails = greeting.details.map_err(HelloError::Refused)?;
+    let is_unusable = |path: &String| path.contains(char::is_control);
+    if is_unusable(&details.root) || details.home.as_ref().is_some_and(is_unusable) {
+        return Err(HelloError::ControlCharacter);
+    }
     Ok(Greeting {
         software_version: greeting.software_version,
-        details: greeting.details.map_err(HelloError::Refused)?,
+        details,
         frames: greeting.frames,
     })
 }

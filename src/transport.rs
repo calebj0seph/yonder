@@ -147,6 +147,7 @@ async fn greeted<G>(
         Ok(Err(error @ HelloError::VersionMismatch { .. })) => {
             Err(ConnectError::VersionMismatch(error))
         }
+        Ok(Err(error @ HelloError::ControlCharacter)) => Err(ConnectError::UnusablePath(error)),
         Ok(Err(error)) if error.is_from_server() => Err(ConnectError::NoHelper),
         Ok(Err(error @ (HelloError::NotHello { .. } | HelloError::Encoding(_)))) => {
             Err(ConnectError::OutputCorrupt(error))

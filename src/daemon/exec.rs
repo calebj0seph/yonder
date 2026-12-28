@@ -299,7 +299,7 @@ fn deleted(sync: &SyncName) -> CliError {
     CliError::new(
         "sync-deleted",
         6,
-        format!("`yonder sync delete` ended the command, because it deletes `{sync}`"),
+        format!("Yonder has ended the command, because it deletes `{sync}` on its servers"),
         "The program may have run, as a whole or in part.".to_owned(),
     )
 }

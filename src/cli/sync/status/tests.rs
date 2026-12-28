@@ -29,6 +29,7 @@ fn report(differences: Option<DifferentPaths>) -> SyncReport {
             executable_problem: None,
         }),
         servers: vec![ServerReport {
+            deletion_error: None,
             server: "devbox".to_owned().try_into().unwrap(),
             state: State::Connected,
             path: Some("/srv/yonder/my-project".to_owned()),

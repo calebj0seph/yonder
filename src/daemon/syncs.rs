@@ -11,14 +11,15 @@ use futures_util::future::join_all;
 use serde_json::json;
 use tokio::{
     sync::Semaphore,
-    task::spawn_blocking,
+    task::{JoinSet, spawn_blocking},
     time::{Instant, timeout},
 };
 
 use super::{
     exec::Commands,
+    local::LocalDirectory,
     primary::{Primary, RESPONSE_LIMIT, ROOT_REPLACED, not_responding},
-    registry::{self, Registry, Sync, SyncState, sync_mut},
+    registry::{self, Registry, Sync, SyncState},
     servers::{Caller, Dial, DialHelper, Servers},
     watcher::StartWatcher,
 };
@@ -33,6 +34,7 @@ use crate::{
     sync::{id::Id, name::SyncName},
 };
 use flush::INTERRUPTION_LIMIT;
+use owed::Attempts;
 use turns::{LoneTurn, Turns};
 
 mod claims;
@@ -40,6 +42,7 @@ mod create;
 mod delete;
 pub mod exec;
 mod flush;
+mod owed;
 mod report;
 mod scan;
 mod status;
@@ -60,6 +63,11 @@ pub struct Syncs {
     turns: Turns,
     start_watcher: Arc<StartWatcher>,
     watches: Mutex<BTreeMap<Id, watch::Tasks>>,
+    /// The deletions that no command waits for.
+    deletions: Mutex<JoinSet<()>>,
+    attempts: Attempts,
+    /// The directory of the last sync with each name, if that was deleted with it.
+    deleted_directories: Mutex<BTreeMap<SyncName, LocalDirectory>>,
     /// How long a watched sync goes without a comparison. See [`watch::CHECK_INTERVAL`].
     check_interval: Duration,
     /// Lets one automatic flush at a time scan a directory.
@@ -98,6 +106,7 @@ impl Syncs {
         start_watcher: StartWatcher,
         check_interval: Duration,
     ) -> Self {
+        let servers = Servers::new(registry, config.clone(), dial, dial_helper);
         Self {
             // Both files have a directory of their own.
             own_directories: [&config, &caches]
@@ -105,12 +114,15 @@ impl Syncs {
                 .filter_map(|path| path.parent().map(PathBuf::from))
                 .collect(),
             caches,
-            servers: Servers::new(registry.client().clone(), config, dial, dial_helper),
+            registry: Arc::clone(servers.registry()),
+            servers,
             check_interval,
-            registry: Arc::new(tokio::sync::Mutex::new(registry)),
             turns: Turns::default(),
             start_watcher: Arc::new(start_watcher),
             watches: Mutex::default(),
+            deletions: Mutex::default(),
+            attempts: Attempts::default(),
+            deleted_directories: Mutex::default(),
             automatic_scans: Semaphore::new(1),
             commands: Commands::default(),
         }
@@ -169,7 +181,6 @@ impl Syncs {
         let key = self.find(name).await?;
         let _turn = self.turn(&key.id).await;
         let sync = self.sync(&key).await?;
-        refuse_while_deleting(name, &sync)?;
         self.set_state(&key, SyncState::Stopped).await?;
         self.commands.stop(&key.id);
         self.update_watch(&key).await;
@@ -199,13 +210,12 @@ impl Syncs {
     ) -> Result<Started, CliError> {
         let deadline = Instant::now() + INTERRUPTION_LIMIT;
         let key = self.find(name).await?;
-        self.config()?;
+        self.config().await?;
         let turn = self.turn(&key.id).await;
         let sync = self.sync(&key).await?;
-        refuse_while_deleting(name, &sync)?;
         let directory = sync.directory.clone();
         if !blocking(move || directory.is_in_place()).await {
-            return Err(local_root_missing(name, &sync));
+            return Err(self.root_missing(name, &sync));
         }
         self.set_state(&key, SyncState::started(is_watched)).await?;
         self.update_watch(&key).await;
@@ -239,7 +249,6 @@ impl Syncs {
     async fn path(&self, name: &SyncName, server: Option<ServerName>) -> Result<String, CliError> {
         let key = self.find(name).await?;
         let sync = self.sync(&key).await?;
-        refuse_while_deleting(name, &sync)?;
         let server = match server {
             Some(server) => {
                 refuse_other_server(name, &sync, &server)?;
@@ -292,8 +301,8 @@ impl Syncs {
         self.turn(&key.id).await
     }
 
-    fn config(&self) -> Result<Config, CliError> {
-        self.servers.config()
+    async fn config(&self) -> Result<Config, CliError> {
+        self.servers.config().await
     }
 
     /// Finds out which sync a command means. The command calls this once, before it waits for anything, and uses
@@ -301,24 +310,48 @@ impl Syncs {
     async fn find(&self, name: &SyncName) -> Result<SyncKey, CliError> {
         let registry = self.registry.lock().await;
         let sync = registry.syncs().get(name);
-        let sync = sync.ok_or_else(|| not_found(name))?;
+        let sync = sync.ok_or_else(|| self.not_found(name, &registry))?;
         Ok(sync.key(name))
     }
 
-    /// Returns a sync for a command.
+    /// Returns a sync for a command. If its directory was deleted, the answer is the same before and after the
+    /// daemon has stored that.
     async fn sync(&self, key: &SyncKey) -> Result<Sync, CliError> {
+        // This comes first, because the end of the deletion removes the sync before it forgets the directory.
+        let is_deleted = self.is_directory_deleted(&key.id).await;
+        let sync = self.registered(key).await?;
+        if !is_deleted {
+            return Ok(sync);
+        }
+        // The watcher can have missed that.
+        self.turns.of(&key.id).changes.report_missing_root();
+        let mut error = deleted_with_directory(&key.name, &sync.directory);
+        self.add_last_errors(&mut error, sync.servers.iter().map(|server| (server, key)));
+        Err(error)
+    }
+
+    /// Returns a sync that is in the registry, whatever happened to its directory.
+    async fn registered(&self, key: &SyncKey) -> Result<Sync, CliError> {
         let registry = self.registry.lock().await;
         match registry.sync(key) {
             Some(sync) => Ok(sync.clone()),
             None if registry.syncs().contains_key(&key.name) => Err(replaced(&key.name)),
-            None => Err(not_found(&key.name)),
+            None => Err(self.not_found(&key.name, &registry)),
         }
+    }
+
+    /// Returns the error for a sync whose directory is not in its place.
+    fn root_missing(&self, name: &SyncName, sync: &Sync) -> CliError {
+        if self.turns.of(&sync.id).root.is_deleted() {
+            return deleted_with_directory(name, &sync.directory);
+        }
+        local_root_missing(name, sync)
     }
 
     async fn set_state(&self, key: &SyncKey, state: SyncState) -> Result<(), CliError> {
         let key = key.clone();
-        self.change(move |syncs| {
-            if let Some(sync) = sync_mut(syncs, &key) {
+        self.change(move |content| {
+            if let Some(sync) = content.sync_mut(&key) {
                 sync.state = state;
             }
         })
@@ -328,7 +361,7 @@ impl Syncs {
     /// Changes the registry on another thread, because a slow disk would stop the pings on this one.
     async fn change(
         &self,
-        change: impl FnOnce(&mut registry::Syncs) + Send + 'static,
+        change: impl FnOnce(&mut registry::Content) + Send + 'static,
     ) -> Result<(), CliError> {
         let mut registry = Arc::clone(&self.registry).lock_owned().await;
         let changed = blocking(move || registry.change(change)).await;
@@ -396,18 +429,9 @@ impl Syncs {
 }
 
 /// Runs work that can wait for a disk or a network drive.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let finished = spawn_blocking(work).await;
     finished.expect("the work does not panic")
-}
-
-fn not_found(name: &SyncName) -> CliError {
-    CliError::new(
-        "sync-not-found",
-        3,
-        format!("there is no sync called `{name}`"),
-        "Run `yonder sync list` to see the names.".to_owned(),
-    )
 }
 
 /// Returns the error for a command that began with a sync whose name another sync has now.
@@ -453,13 +477,6 @@ fn missing_server(server: &ServerName) -> CliError {
     }
 }
 
-fn refuse_while_deleting(name: &SyncName, sync: &Sync) -> Result<(), CliError> {
-    if sync.state == SyncState::Deleting {
-        return Err(being_deleted(name));
-    }
-    Ok(())
-}
-
 fn refuse_other_server(name: &SyncName, sync: &Sync, server: &ServerName) -> Result<(), CliError> {
     if sync.servers.contains(server) {
         return Ok(());
@@ -487,12 +504,16 @@ fn not_created(name: &SyncName, sync: &Sync, server: &ServerName) -> CliError {
     )
 }
 
-fn being_deleted(name: &SyncName) -> CliError {
+fn deleted_with_directory(name: &SyncName, directory: &LocalDirectory) -> CliError {
     CliError::new(
-        "sync-being-deleted",
-        2,
-        format!("the deletion of `{name}` was interrupted"),
-        format!("`yonder sync delete {name}` shows what is left to delete, and how to finish it."),
+        "sync-not-found",
+        3,
+        format!(
+            "there is no sync called `{name}` any more. Its directory `{directory}` was deleted, so Yonder \
+             deletes the sync on its servers too"
+        ),
+        "Nobody has to do anything. `yonder sync list` shows the servers that still have it."
+            .to_owned(),
     )
 }
 
@@ -512,7 +533,7 @@ fn local_root_missing(name: &SyncName, sync: &Sync) -> CliError {
     )
 }
 
-fn registry_unavailable(error: &std::io::Error) -> CliError {
+pub(super) fn registry_unavailable(error: &std::io::Error) -> CliError {
     let message = format!("could not write the list of syncs: {error}");
     CliError::unexpected("state-unavailable", message)
 }

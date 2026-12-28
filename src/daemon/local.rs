@@ -149,6 +149,14 @@ impl OpenDirectory {
     pub fn is_in_place(&self) -> bool {
         self.directory.is_in_place()
     }
+
+    /// Whether the directory was deleted. It was not when it only moved, also into the recycle bin, or when
+    /// the system does not say.
+    pub fn is_deleted(&self) -> bool {
+        let handle = self.handle.try_clone().map(Dir::into_std_file);
+        let link_count = handle.and_then(|handle| link_count_of(&handle));
+        link_count.is_ok_and(|count| count == 0)
+    }
 }
 
 /// Writes the path on one line for a message, whatever its names have in them.
@@ -196,6 +204,20 @@ fn place_of(directory: &File) -> io::Result<(u64, u64)> {
 fn place_of(directory: &File) -> io::Result<(u64, u64)> {
     let information = winapi_util::file::information(directory)?;
     Ok((information.volume_serial_number(), information.file_index()))
+}
+
+/// Returns the number of names that a directory has in its file system. Each system counts in its own way,
+/// and only a deleted directory has none.
+#[cfg(unix)]
+fn link_count_of(directory: &File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(directory.metadata()?.nlink())
+}
+
+#[cfg(windows)]
+fn link_count_of(directory: &File) -> io::Result<u64> {
+    Ok(winapi_util::file::information(directory)?.number_of_links())
 }
 
 #[cfg(unix)]

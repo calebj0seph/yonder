@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs::{self, File},
     future::poll_fn,
     pin::pin,
@@ -33,12 +34,44 @@ async fn stop_waits_for_a_daemon_that_is_starting() {
     endpoint.write(&directory.endpoint()).unwrap();
     let syncs = Network::new(&[]).syncs();
     let daemon = async {
-        let last_connection = serve(&mut listener, endpoint, syncs).await;
+        let stopping = serve(&mut listener, endpoint, syncs).await;
         drop(lock);
-        drop((last_connection, listener));
+        drop((stopping, listener));
     };
     let (stopped, ()) = tokio::join!(stop, daemon);
     assert!(stopped.unwrap());
+}
+
+/// The end of the connection says that another daemon can start.
+#[tokio::test]
+async fn stop_waits_for_a_daemon_that_another_command_stops() {
+    let (_parent, directory) = directory();
+    let lock = directory.lock().await.unwrap();
+    let endpoint = Endpoint::new(directory.path()).unwrap();
+    let mut listener = endpoint.listen().unwrap();
+    endpoint.write(&directory.endpoint()).unwrap();
+    let syncs = Network::new(&[]).syncs();
+    let is_free = Cell::new(false);
+    let daemon = async {
+        let stopping = serve(&mut listener, endpoint, syncs).await;
+        // The daemon still has something to store.
+        sleep(Duration::from_millis(300)).await;
+        is_free.set(true);
+        drop(lock);
+        drop((stopping, listener));
+    };
+    let commands = async {
+        let first = connect(&directory).await.unwrap().unwrap();
+        let second = connect(&directory).await.unwrap().unwrap();
+        let later = async {
+            sleep(Duration::from_millis(100)).await;
+            second.stop().await.unwrap();
+            assert!(is_free.get(), "the second command did not wait");
+        };
+        let (stopped, ()) = tokio::join!(first.stop(), later);
+        stopped.unwrap();
+    };
+    tokio::join!(daemon, commands);
 }
 
 /// The machine can stall between the daemon's greeting and the command's proof.
@@ -68,9 +101,9 @@ async fn stop_reaches_a_daemon_that_gave_up_on_its_first_connection() {
         assert!(matches!(proof, Ok(Some(_))), "{proof:?}");
         drop(connection);
 
-        let last_connection = serve(&mut listener, endpoint, syncs).await;
+        let stopping = serve(&mut listener, endpoint, syncs).await;
         drop(lock);
-        drop((last_connection, listener));
+        drop((stopping, listener));
     };
     let ended = async { tokio::join!(stop(&directory), daemon) };
     let ended = timeout(Duration::from_secs(10), ended).await;

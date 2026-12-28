@@ -18,6 +18,9 @@ Add the server again under this name, or change its name back in the configurati
 is gone for good, run `yonder sync delete <NAME> --skip-unreachable` for each sync that uses \
 it. That also deletes the sync on its other servers.";
 
+/// The code of the error for a configuration file that does not exist.
+pub const CONFIG_MISSING: &str = "config-missing";
+
 /// What to do about a full disk on a server.
 pub const DISK_FULL_HINT: &str = "Free some space on the server's disk, and try again. Yonder leaves 16 MiB of it free for its own lists of files.";
 
@@ -80,6 +83,13 @@ impl From<ConfigError> for CliError {
                 "config-invalid",
                 2,
                 "Correct the file by hand. Yonder has not changed it.".to_owned(),
+            ),
+            ConfigError::Missing(_) => (
+                CONFIG_MISSING,
+                2,
+                "Without it, Yonder knows no server. Put the file back, or create an empty one if you have no \
+                 servers any more. Then run the command again."
+                    .to_owned(),
             ),
             ConfigError::ServerExists(name) => (
                 "server-exists",

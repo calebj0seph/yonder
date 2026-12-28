@@ -429,6 +429,12 @@ impl Worker {
     }
 
     fn delete(&mut self, key: &SyncKey) -> Result<Reply, IndexError> {
+        if !self.root.records.has(key)? {
+            // The sync that is open here is another one, and can have a file on its way.
+            return Ok(Reply::SyncDeleted {
+                had_directory: false,
+            });
+        }
         // An open file would take up space until we close it.
         self.close();
         let deletion = self.root.records.delete(key)?;

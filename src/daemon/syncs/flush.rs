@@ -15,15 +15,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use super::{
-    Syncs, blocking, local_root_missing, not_created, refuse_other_server, refuse_while_deleting,
-    scan::scan_failed, turns::ServerCopy,
+    Syncs, blocking, not_created, refuse_other_server, scan::scan_failed, turns::ServerCopy,
 };
 use crate::{
     config::ServerName,
     daemon::{
         local::OpenDirectory,
         primary::{CONNECTION_LOST, Primary, ROOT_REPLACED, SERVER_FAILED},
-        registry::{Sync, SyncState, sync_mut},
+        registry::{Sync, SyncState},
         servers::{Caller, NOT_USED},
     },
     error::CliError,
@@ -228,7 +227,7 @@ impl Syncs {
     }
 
     async fn check_configured(&self, servers: &BTreeSet<ServerName>) -> Result<(), CliError> {
-        let config = self.config()?;
+        let config = self.config().await?;
         for server in servers {
             config.server(server)?;
         }
@@ -254,7 +253,7 @@ impl Syncs {
         let opened = opened
             .await
             .map_err(|error| scan_failed(name, sync, &error))?;
-        opened.ok_or_else(|| local_root_missing(name, sync))
+        opened.ok_or_else(|| self.root_missing(name, sync))
     }
 
     /// Notes that the user wants to have the files copied that a missing `.yonderignore` left out.
@@ -280,8 +279,8 @@ impl Syncs {
             ));
         }
         let accepted = key.clone();
-        let accept = self.change(move |syncs| {
-            if let Some(sync) = sync_mut(syncs, &accepted) {
+        let accept = self.change(move |content| {
+            if let Some(sync) = content.sync_mut(&accepted) {
                 sync.has_seen_ignore_file = false;
             }
         });
@@ -321,7 +320,6 @@ impl Syncs {
         let flush = async {
             // Another command can have changed it while this one waited.
             let sync = self.sync(key).await?;
-            refuse_while_deleting(name, &sync)?;
             // The user can have started the sync again already, and edited files in between.
             if sync.state == SyncState::Stopped || end.is_stopped() {
                 return Err(stopped(name));
@@ -373,7 +371,7 @@ impl Syncs {
                         // Otherwise the directory that is there now has something else.
                         if !blocking(move || root.is_in_place()).await {
                             turns.changes.report_missing_root();
-                            return Err(local_root_missing(name, &sync));
+                            return Err(self.root_missing(name, &sync));
                         }
                         return Ok(primary);
                     }

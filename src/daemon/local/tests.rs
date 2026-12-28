@@ -183,7 +183,54 @@ mod an_open_directory {
         let directory = open(&root);
         fs::remove_dir(&root).unwrap();
         assert!(!directory.is_in_place());
+        assert!(directory.is_deleted());
         fs::create_dir(&root).unwrap();
         assert!(!directory.is_in_place());
+        assert!(directory.is_deleted());
+    }
+
+    /// Returns an open directory with a file, and the paths of its parent and of the directory.
+    fn nested() -> (OpenDirectory, TestDirectory, [PathBuf; 2]) {
+        let place = TestDirectory::new();
+        let parent = place.path().join("parent");
+        let root = parent.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("file"), "").unwrap();
+        (open(&root), place, [parent, root])
+    }
+
+    #[test]
+    fn is_deleted_with_its_parent() {
+        let (directory, _place, [parent, _]) = nested();
+        assert!(!directory.is_deleted());
+        fs::remove_dir_all(parent).unwrap();
+        assert!(directory.is_deleted());
+    }
+
+    #[test]
+    fn is_not_deleted_when_only_its_content_is() {
+        let (directory, _place, [_, root]) = nested();
+        fs::remove_file(root.join("file")).unwrap();
+        assert!(!directory.is_deleted());
+    }
+
+    #[test]
+    fn is_not_deleted_until_what_was_renamed_is() {
+        let (directory, place, [_, root]) = nested();
+        let moved = place.path().join("moved");
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(!directory.is_deleted());
+        fs::remove_dir_all(moved).unwrap();
+        assert!(directory.is_deleted());
+    }
+
+    /// Windows does not allow this.
+    #[cfg(unix)]
+    #[test]
+    fn is_not_deleted_when_its_parent_is_renamed() {
+        let (directory, place, [parent, _]) = nested();
+        fs::rename(parent, place.path().join("moved")).unwrap();
+        assert!(!directory.is_deleted());
     }
 }

@@ -42,7 +42,6 @@ use crate::{
         syncs::{
             Syncs, blocking,
             claims::Claims,
-            local_root_missing,
             scan::{Scanned, scan_failed},
             turns::ServerCopy,
         },
@@ -374,7 +373,7 @@ impl Source<'_> {
                 () = self.gives_way_early() => return Err(interruption()),
             },
         };
-        scanned.ok_or_else(|| local_root_missing(self.name, self.sync))
+        scanned.ok_or_else(|| self.syncs.root_missing(self.name, self.sync))
     }
 
     /// Waits until the flush has to end for a command, or with its watch.
@@ -540,7 +539,7 @@ impl Source<'_> {
         let read = async {
             match blocking(move || sender.send(plan)).await {
                 Ok(sent) => Ok(sent),
-                Err(Interrupted::RootMissing) => Err(local_root_missing(self.name, self.sync)),
+                Err(Interrupted::RootMissing) => Err(self.syncs.root_missing(self.name, self.sync)),
                 // The other future has closed the queue, and returns the reason.
                 Err(Interrupted::Closed) => pending().await,
                 Err(Interrupted::Outdated) => unreachable!("this is no error for the sender"),

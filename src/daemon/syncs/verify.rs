@@ -7,10 +7,7 @@ use std::{
 
 use futures_util::future::join_all;
 
-use super::{
-    Syncs, blocking, flush::texts, local_root_missing, refuse_other_server, refuse_while_deleting,
-    status::different_paths,
-};
+use super::{Syncs, blocking, flush::texts, refuse_other_server, status::different_paths};
 use crate::{
     config::ServerName,
     daemon::{
@@ -49,9 +46,8 @@ impl Syncs {
         let key = self.find(name).await?;
         let turns = self.turns.of(&key.id);
         let _turn = turns.shared().await;
-        self.config()?;
+        self.config().await?;
         let sync = self.sync(&key).await?;
-        refuse_while_deleting(name, &sync)?;
         for server in &servers {
             refuse_other_server(name, &sync, server)?;
         }
@@ -66,7 +62,7 @@ impl Syncs {
             let copy = turns.copy(server);
             let _flushes = copy.known.lock().await;
             let scanned = self.scan(name, &sync, Reads::All).await?;
-            let scanned = scanned.ok_or_else(|| local_root_missing(name, &sync))?;
+            let scanned = scanned.ok_or_else(|| self.root_missing(name, &sync))?;
             let compare = async |primary: Arc<Primary>| {
                 let compared = primary.compare_index(key.clone(), scanned.digest, FileCheck::All);
                 let Compared {
@@ -110,6 +106,8 @@ impl Syncs {
         }))
         .await;
         let verified = verified.into_iter().collect::<Result<Vec<_>, _>>()?;
+        // The user can have deleted the directory while the servers answered.
+        self.sync(&key).await?;
         let (servers, local_files): (_, Vec<_>) = verified.into_iter().unzip();
         // The scans can differ. The one that could read the least explains the most.
         let mut problems = local_files.iter().map(|one| &one.executable_problem);

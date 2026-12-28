@@ -90,3 +90,58 @@ fn copies_a_new_executable_bit() {
         "timeout 60 sh -c 'while [ ! -x ~/watched-bits-{OS}/my-project/file ]; do sleep 0.1; done'"
     ));
 }
+
+/// The program on the client watches with the real system, and the server deletes in its sandbox.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn deletes_the_sync_with_its_directory() {
+    let client = Client::with_data_root("deleted-here");
+    let directory = client.directory.path().join("my-project");
+    fs::write(directory.join("file"), "first").unwrap();
+    let create = ["sync", "create", "my-project", "--server", "devbox"];
+    client.succeed(&create);
+    expect_on_server(&client, "deleted-here", "file", "first");
+    client.on_server(&format!("touch ~/deleted-here-{OS}/my-project/output"));
+
+    fs::remove_dir_all(&directory).unwrap();
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("file"), "second").unwrap();
+    let created = client.succeed(&create);
+    assert_eq!(created["created"], true, "{created:#}");
+    expect_on_server(&client, "deleted-here", "file", "second");
+    let left = client.on_server(&format!("ls ~/deleted-here-{OS}/my-project"));
+    assert_eq!(left, "file\n");
+
+    fs::remove_dir_all(&directory).unwrap();
+    let started = Instant::now();
+    while !client
+        .on_server(&format!("ls ~/deleted-here-{OS}"))
+        .is_empty()
+    {
+        assert!(started.elapsed() < LIMIT, "the server still has the sync");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (_, document) = client.json(&["sync", "stop", "my-project"]);
+    let message = document["error"]["message"].to_string();
+    assert!(message.contains("was deleted"), "{document:#}");
+}
+
+/// Without a report, only the end of the daemon can notice the deletion.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn deletes_the_sync_with_its_directory_although_the_daemon_stops_at_once() {
+    let client = Client::with_data_root("deleted-stop");
+    let directory = client.directory.path().join("my-project");
+    fs::write(directory.join("file"), "first").unwrap();
+    let create = ["sync", "create", "my-project", "--server", "devbox"];
+    client.succeed(&create);
+    expect_on_server(&client, "deleted-stop", "file", "first");
+
+    fs::remove_dir_all(&directory).unwrap();
+    fs::create_dir(&directory).unwrap();
+    client.succeed(&["daemon", "stop"]);
+    let created = client.succeed(&create);
+    assert_eq!(created["created"], true, "{created:#}");
+    let left = client.on_server(&format!("ls ~/deleted-stop-{OS}/my-project"));
+    assert_eq!(left, "");
+}

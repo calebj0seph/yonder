@@ -432,7 +432,7 @@ mod early_end {
     /// `flock` stands for a program that nothing can end.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
-    fn that_does_not_come_fails_a_deletion_that_can_be_repeated() {
+    fn that_does_not_come_holds_up_a_deletion_until_it_does() {
         let client = client("exec-stuck");
         client.exec(&["true"]);
         let root = format!("~/exec-stuck-{OS}");
@@ -449,7 +449,7 @@ mod early_end {
         assert_eq!(left, "file\n");
 
         client.on_server(&format!("pkill -P $(cat {root}/holder)"));
-        client.succeed(&delete);
+        client.expect_deletion();
         assert_eq!(client.on_server(&format!("ls {root}")), "holder\n");
         assert_eq!(client.on_server(&format!("ls {root}/.yonder/programs")), "");
     }

@@ -11,6 +11,7 @@ pub fn report(state: State, watching: Watching, error: Option<CliError>) -> Sync
         count: 12,
     };
     let server = ServerReport {
+        deletion_error: None,
         server: "devbox".to_owned().try_into().unwrap(),
         state,
         path: None,
@@ -90,6 +91,66 @@ hint: mend path-blocked";
             });
             assert_eq!(*error, expected);
         }
+    }
+
+    #[test]
+    fn says_that_nobody_has_to_do_anything_about_a_deletion() {
+        let mut sync = report(State::Deleting, Watching::Off, None);
+        sync.watching = None;
+        sync.servers[0].automatic_flushes = None;
+        let reports = Reports {
+            syncs: vec![sync],
+            unavailable_servers: Vec::new(),
+        };
+        let expected = "\
+NAME        SERVER  STATE     WATCHED  LAST AUTOMATIC FLUSH  DIRECTORY
+my-project  devbox  deleting  -        -                     /work/my-project
+
+my-project is deleted here. Yonder deletes it on devbox by itself as soon as it can, so you do not have to \
+do anything.";
+        assert_eq!(list_text(&reports), expected);
+    }
+
+    /// Yonder does not log in again before that.
+    #[test]
+    fn asks_for_a_login_that_a_deletion_waits_for() {
+        let refused = error("server-auth-failed", 4);
+        for deletion_error in [None, Some(refused.clone())] {
+            let mut sync = report(State::Deleting, Watching::Off, None);
+            sync.watching = None;
+            sync.servers[0].automatic_flushes = None;
+            sync.servers[0].deletion_error = deletion_error;
+            let reports = Reports {
+                syncs: vec![sync],
+                unavailable_servers: vec![UnavailableServer {
+                    server: "devbox".to_owned().try_into().unwrap(),
+                    error: refused.clone(),
+                }],
+            };
+            let text = list_text(&reports);
+            assert!(!text.contains("do not have to do"), "{text}");
+            assert!(text.contains("before the login works"), "{text}");
+            assert_eq!(text.matches("hint: mend server-auth-failed").count(), 1);
+        }
+    }
+
+    #[test]
+    fn says_what_stands_in_the_way_of_a_deletion() {
+        let mut sync = report(State::Deleting, Watching::Off, None);
+        sync.watching = None;
+        sync.servers[0].automatic_flushes = None;
+        sync.servers[0].deletion_error = Some(error("server-failed", 1));
+        let reports = Reports {
+            syncs: vec![sync],
+            unavailable_servers: Vec::new(),
+        };
+        let text = list_text(&reports);
+        let warning = "warning: my-project is not deleted on devbox yet: server-failed!";
+        assert!(text.contains(warning), "{text}");
+        assert!(!text.contains("do not have to do"), "{text}");
+        let document = reports_json(&reports);
+        let error = &document["syncs"][0]["servers"][0]["deletion_error"];
+        assert_eq!(error["code"], "server-failed");
     }
 
     /// Every sync of the server would otherwise repeat it.

@@ -7,7 +7,7 @@ use tokio::{sync::OwnedRwLockReadGuard, task::yield_now};
 use super::{
     Syncs,
     flush::{Flushed, stopped},
-    refuse_other_server, refuse_while_deleting,
+    refuse_other_server,
 };
 use crate::{
     config::ServerName,
@@ -51,7 +51,8 @@ impl Syncs {
     /// Finds the sync of a command, and adds the command to it. The result tells of a stop from here on.
     pub async fn add_exec(&self, request: &ExecRequest) -> Result<(SyncKey, End), CliError> {
         let key = self.find(&request.sync).await?;
-        self.config()?.server(&request.server)?;
+        let config = self.servers.existing_config().await?;
+        config.server(&request.server)?;
         self.started_sync(&key, &request.server).await?;
         let end = self.commands.add(&key.id);
         Ok((key, end))
@@ -132,7 +133,6 @@ impl Syncs {
     async fn started_sync(&self, key: &SyncKey, server: &ServerName) -> Result<(), CliError> {
         let sync = self.sync(key).await?;
         refuse_other_server(&key.name, &sync, server)?;
-        refuse_while_deleting(&key.name, &sync)?;
         if sync.state == SyncState::Stopped {
             return Err(stopped_before(&key.name));
         }

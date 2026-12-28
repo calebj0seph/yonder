@@ -1,24 +1,16 @@
 use super::*;
-use crate::{
-    daemon::{local::LocalDirectory, registry::Direction},
-    sync::id::Id,
-};
+use crate::sync::id::Id;
 
 fn name() -> SyncName {
     "my-project".to_owned().try_into().unwrap()
 }
 
-/// A registry with one sync.
-fn registry(id: &Id) -> registry::Syncs {
-    let sync = Sync {
-        id: id.clone(),
-        directory: LocalDirectory::find(&std::env::temp_dir()).unwrap(),
-        servers: BTreeSet::new(),
-        direction: Direction::ClientToServer,
-        state: SyncState::Started,
-        has_seen_ignore_file: false,
-    };
-    registry::Syncs::from([(name(), sync)])
+/// A client with one sync.
+fn knows(id: &Id) -> KnownCopies {
+    KnownCopies {
+        synced: BTreeSet::from([id.clone()]),
+        ..Default::default()
+    }
 }
 
 /// The answer of a server that has one sync.
@@ -42,20 +34,20 @@ mod orphan {
     #[test]
     fn is_not_a_sync_whose_creation_started_after_the_question() {
         let id = Id::random();
-        let (before, after) = (registry::Syncs::new(), registry(&id));
+        let (before, after) = (KnownCopies::default(), knows(&id));
         assert!(orphans(&answers(&id), [&before, &after]).is_empty());
     }
 
     #[test]
     fn is_not_a_sync_whose_deletion_ended_after_the_answer() {
         let id = Id::random();
-        let (before, after) = (registry(&id), registry::Syncs::new());
+        let (before, after) = (knows(&id), KnownCopies::default());
         assert!(orphans(&answers(&id), [&before, &after]).is_empty());
     }
 
     #[test]
     fn has_an_id_that_the_client_does_not_know() {
-        let ours = registry(&Id::random());
+        let ours = knows(&Id::random());
         let orphans = orphans(&answers(&Id::random()), [&ours, &ours]);
         assert_eq!(orphans.len(), 1);
     }

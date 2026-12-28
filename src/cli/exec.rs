@@ -72,7 +72,7 @@ When the command returns:
 How to end the program early:
   End this command, in any way. The server then sends SIGTERM to the program and everything that it
   started, also in the background, and SIGKILL 5 seconds later. The same happens when the daemon stops,
-  when `yonder sync delete` deletes the sync, and at most 20 seconds after the connection is lost. Only a
+  when Yonder deletes the sync, and at most 20 seconds after the connection is lost. Only a
   program that moved to a session of its own, for example with `setsid`, goes on.
   Ctrl+C sends SIGINT to the program, and the command waits for it. A second Ctrl+C ends the command.
   Another program should end this command instead of sending Ctrl+C, which Windows can turn off.
@@ -98,7 +98,8 @@ Examples:
 Error codes after which the program may have run. Look at what it changed before you run it again:
   exec-outcome-unknown   Something ended before the exit code of the program arrived, such as the
                          connection or the daemon
-  sync-deleted           `yonder sync delete` ended the command
+  sync-deleted           Yonder deletes the sync, because of `yonder sync delete` or because its directory
+                         was deleted
 
 Error codes after which nothing has run, as after any other code:
   program-not-started    The server could not start the program, for example because it is not in the PATH

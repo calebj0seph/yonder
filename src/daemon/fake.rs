@@ -18,7 +18,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, duplex, split},
-    sync::{Notify, mpsc},
+    sync::{Notify, mpsc, watch},
     task::JoinHandle,
     time::{Instant, sleep, sleep_until},
 };
@@ -27,7 +27,7 @@ use tokio_util::io::{InspectReader, InspectWriter};
 
 use super::{
     registry::Registry,
-    servers::{Dial, DialHelper},
+    servers::{Dial, DialHelper, Servers},
     syncs::Syncs,
     watcher::{Change, ChangeKind, Notice, OnNotice, StartWatcher, Watch, WatchError},
 };
@@ -104,6 +104,8 @@ struct Host {
     leak: Arc<Mutex<Option<String>>>,
     /// How long each request is on its way, also after the client has closed the connection.
     delay: Duration,
+    /// Whether requests to delete a sync wait on their way, while later ones overtake them.
+    holds_deletions: watch::Sender<bool>,
     /// The number of requests that could change files, over all connections.
     change_count: Arc<AtomicUsize>,
     /// The number of bytes in both directions, over all connections.
@@ -144,6 +146,7 @@ impl Network {
                 forbidden: None,
                 leak: Arc::default(),
                 delay: Duration::ZERO,
+                holds_deletions: watch::Sender::new(false),
                 change_count: Arc::default(),
                 transferred: Arc::default(),
             };
@@ -220,6 +223,12 @@ impl Network {
         ))
     }
 
+    /// Returns the servers of another client.
+    pub fn servers(&self) -> Servers {
+        let registry = Registry::open(self.path("client/other-syncs.json")).unwrap();
+        Servers::new(registry, self.config_path(), self.dial(), no_helper())
+    }
+
     pub fn set(&self, name: &str, condition: Condition) {
         self.hosts.lock().unwrap().get_mut(name).unwrap().condition = condition;
     }
@@ -276,6 +285,12 @@ impl Network {
     /// Forgets the action of [`before`](Self::before), if it has not happened.
     pub fn cancel_before(&self, name: &str) {
         self.hosts.lock().unwrap().get_mut(name).unwrap().before = None;
+    }
+
+    /// Holds up each request to delete a sync, until this is called with `false`.
+    pub fn hold_deletions(&self, name: &str, is_held: bool) {
+        let hosts = self.hosts.lock().unwrap();
+        hosts[name].holds_deletions.send_replace(is_held);
     }
 
     /// Delays every request from now on.
@@ -391,10 +406,19 @@ impl Network {
                 let (outgoing, mut requests) = mpsc::channel::<Frame<Request>>(1);
                 let sent = std::mem::replace(&mut link.outgoing, outgoing);
                 let count = Arc::clone(&hosts.lock().unwrap()[&name].change_count);
-                let (depart, mut on_the_way) = mpsc::unbounded_channel();
+                let (depart, mut on_the_way) = mpsc::unbounded_channel::<(_, Frame<Request>)>();
+                let held = hosts.lock().unwrap()[&name].holds_deletions.subscribe();
                 tokio::spawn(async move {
                     while let Some((at, request)) = on_the_way.recv().await {
                         sleep_until(at).await;
+                        if *held.borrow() && matches!(request.message, Request::DeleteSync(_)) {
+                            let (mut held, sent) = (held.clone(), sent.clone());
+                            tokio::spawn(async move {
+                                let _ = held.wait_for(|is_held| !is_held).await;
+                                let _ = sent.send(request).await;
+                            });
+                            continue;
+                        }
                         let _ = sent.send(request).await;
                     }
                 });
@@ -483,14 +507,20 @@ impl FakeWatchers {
         }
     }
 
-    /// Reports a change to who watches the directory with this name.
-    pub fn report_change_in(&self, directory: &str, path: &str, kind: ChangeKind) {
+    /// Reports something to who watches the directory with this name.
+    pub fn report_in(&self, directory: &str, notice: impl Fn() -> Notice) {
         for (root, on_notice) in self.0.lock().unwrap().running.values() {
             if root.ends_with(directory) {
-                let path = path.into();
-                on_notice(Notice::Change(Change { path, kind }));
+                on_notice(notice());
             }
         }
+    }
+
+    pub fn report_change_in(&self, directory: &str, path: &str, kind: ChangeKind) {
+        self.report_in(directory, || {
+            let path = path.into();
+            Notice::Change(Change { path, kind })
+        });
     }
 
     pub fn report_change(&self, path: impl AsRef<Path>, kind: ChangeKind) {

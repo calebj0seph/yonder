@@ -249,7 +249,7 @@ mod delete {
         let (root, key) = (Root::new(), key("my-project"));
         root.create(&key).unwrap();
         root.interrupt(&key, RecordState::Deleting);
-        assert_eq!(root.create(&key), Err(CreationRefusal::BeingDeleted));
+        assert_eq!(root.create(&key), Err(CreationRefusal::NameTaken));
         root.records.delete(&key).unwrap();
         assert!(!root.path("my-project").exists());
         assert_eq!(root.state(&key), None);

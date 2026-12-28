@@ -45,6 +45,8 @@ pub enum ConnectError {
     UnknownMessage(FrameError),
     #[error("yonder on the server refused to start: {}", escape_controls(&.0.to_string()))]
     Refused(Refusal),
+    #[error(transparent)]
+    UnusablePath(HelloError),
     #[error(
         "the server uses the data root `{}`, and this client expects `{}`",
         escape_controls(.actual), .configured.as_str()
@@ -75,7 +77,9 @@ impl ConnectError {
             Self::OutputCorrupt(_) => "server-output-corrupt",
             Self::VersionMismatch(_) | Self::UnknownMessage(_) => "server-version-mismatch",
             Self::Refused(Refusal::SandboxUnavailable(_)) => "server-sandbox-unavailable",
-            Self::Refused(Refusal::RootUnusable(_)) => "server-root-unusable",
+            Self::Refused(Refusal::RootUnusable(_)) | Self::UnusablePath(_) => {
+                "server-root-unusable"
+            }
             Self::RootMismatch { .. } => "server-root-mismatch",
             Self::Start { .. }
             | Self::UnknownHostKey(_)
@@ -139,6 +143,10 @@ impl ConnectError {
                  has a forced command, that command names the directory instead."
                     .to_owned()
             }
+            Self::UnusablePath(_) => {
+                "Rename the directory on the server, or use another data root or another user there."
+                    .to_owned()
+            }
             Self::RootMismatch { .. } => {
                 "A command on the server fixes the data root for this login. Name the same path with \
                  `--root` when you add the server, or with `root` in the configuration file."
@@ -174,6 +182,7 @@ impl ConnectError {
             | Self::VersionMismatch(_)
             | Self::UnknownMessage(_)
             | Self::Refused(_)
+            | Self::UnusablePath(_)
             | Self::RootMismatch { .. } => false,
         }
     }

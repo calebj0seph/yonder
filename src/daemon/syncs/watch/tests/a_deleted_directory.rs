@@ -1,0 +1,937 @@
+//! The servers delete a watched sync when the user deletes its directory, and in no other case.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use tokio::time::timeout;
+
+use super::*;
+use crate::{
+    daemon::{registry::Registry, syncs::tests::copy_directory},
+    ipc::sync::Reports,
+    protocol::message::{Failure, Reply},
+};
+
+const SYNC: &str = "my-project";
+
+/// Deletes the directory with everything in it, which the watcher does not report.
+fn delete_directory(world: &World) {
+    fs::remove_dir_all(world.network.path(SYNC)).unwrap();
+}
+
+/// Deletes the directory, and reports what Windows does. Linux reports only what was in the directory.
+fn delete_and_report(world: &World) {
+    delete_directory(world);
+    let watchers = &world.network.watchers;
+    watchers.report(|| Notice::Ended(WatchError::RootGone));
+}
+
+/// Creates the directory again, with another file.
+fn create_directory(world: &World) {
+    let directory = world.network.path(SYNC);
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("other"), "other").unwrap();
+}
+
+fn has_copy(world: &World, server: &str) -> bool {
+    world.network.path(server).join(SYNC).exists()
+}
+
+async fn take_away(world: &World, server: &str) {
+    world.network.set(server, Condition::Down);
+    world.network.cut(server).await;
+}
+
+/// Answers as a server on which a program still uses the directory.
+fn refuse_deletion(request: &Request) -> Vec<Reply> {
+    match request {
+        Request::DeleteSync(_) => {
+            vec![Reply::Failed(Failure("a program still runs".to_owned()))]
+        }
+        _ => vec![Reply::Syncs(Vec::new())],
+    }
+}
+
+fn states(report: &SyncReport) -> Vec<(&str, State)> {
+    let servers = report.servers.iter();
+    servers.map(|on| (on.server.as_str(), on.state)).collect()
+}
+
+/// Returns the states of all syncs in a list.
+fn all_states(reports: &Reports) -> Vec<(&str, State)> {
+    reports.syncs.iter().flat_map(states).collect()
+}
+
+mod deletes_the_sync {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn on_every_server_with_files_of_others() {
+        let world = World::watched(&["buildbox", "devbox"]).await;
+        fs::write(world.network.path("devbox/my-project/output"), "").unwrap();
+        delete_and_report(&world);
+        sleep(SOON).await;
+        for server in ["buildbox", "devbox"] {
+            assert!(!has_copy(&world, server));
+        }
+        let reports = world.syncs.list().await.unwrap();
+        assert!(reports.syncs.is_empty(), "{reports:?}");
+        assert_eq!(world.network.watchers.count(), 0);
+    }
+
+    /// Linux does not report the end of a directory that someone has open.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_report_about_its_last_file() {
+        let world = World::watched(&["devbox"]).await;
+        delete_directory(&world);
+        let watchers = &world.network.watchers;
+        watchers.report_change("file", ChangeKind::Removed);
+        sleep(SOON).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_list_when_nothing_was_reported() {
+        let world = World::watched(&["devbox"]).await;
+        delete_directory(&world);
+        world.report().await;
+        sleep(SOON).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    /// A daemon that ends at any moment would otherwise forget the servers.
+    #[tokio::test(start_paused = true)]
+    async fn after_storing_that() {
+        let world = World::watched(&["devbox"]).await;
+        let stored = world.network.path("client/syncs.json");
+        let is_meant = |request: &Request| matches!(request, Request::DeleteSync(_));
+        let (send, found) = std::sync::mpsc::channel();
+        world.network.before("devbox", is_meant, move || {
+            let registry = Registry::open(stored).unwrap();
+            send.send(registry.owed_deletions()[0].servers.clone())
+                .unwrap();
+        });
+        delete_and_report(&world);
+        sleep(SOON).await;
+        let found = found.try_recv().expect("nobody asked for a deletion");
+        assert!(found.contains_key(&server("devbox")), "{found:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_when_that_could_be_stored() {
+        let world = World::watched(&["devbox"]).await;
+        let [stored, moved] =
+            ["client/syncs.json", "client/moved"].map(|path| world.network.path(path));
+        fs::rename(&stored, &moved).unwrap();
+        fs::create_dir_all(stored.join("in the way")).unwrap();
+        delete_and_report(&world);
+        sleep(SOON).await;
+        assert!(has_copy(&world, "devbox"));
+        let error = format!("{:?}", world.report().await);
+        assert!(error.contains("state-unavailable"), "{error}");
+        let error = expect_error(world.syncs.status(name(SYNC)).await, "sync-not-found");
+        let hint = error.hint.unwrap();
+        assert!(hint.contains("could not write the list of syncs"), "{hint}");
+
+        fs::remove_dir_all(&stored).unwrap();
+        fs::rename(&moved, &stored).unwrap();
+        sleep(schedule::FIRST_RETRY).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    /// Without the file, nobody knows which servers have to delete it.
+    #[tokio::test(start_paused = true)]
+    async fn only_when_the_configuration_file_is_there() {
+        let world = World::watched(&["devbox"]).await;
+        let config = world.network.config_path();
+        let away = world.network.path("client/away");
+        fs::rename(&config, &away).unwrap();
+        delete_and_report(&world);
+        sleep(SOON).await;
+        assert!(has_copy(&world, "devbox"));
+        let error = format!("{:?}", world.report().await);
+        assert!(error.contains("config-missing"), "{error}");
+        let error = expect_error(world.syncs.store_deletions().await, "config-missing");
+        assert!(error.message.contains("config.toml"), "{error:?}");
+
+        fs::rename(&away, &config).unwrap();
+        sleep(schedule::LAST_RETRY).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    /// The watch notices the end of the directory only a moment later.
+    #[tokio::test(start_paused = true)]
+    async fn before_a_command_that_comes_at_once() {
+        for stops in [true, false] {
+            let world = World::watched(&["devbox"]).await;
+            delete_directory(&world);
+            let error = if stops {
+                world.syncs.stop(&name(SYNC)).await.err()
+            } else {
+                // Without a confirmation, the command would ask for one.
+                world.syncs.delete(name(SYNC), false, false).await.err()
+            };
+            let error = error.expect("the command succeeded");
+            assert_eq!(error.code, "sync-not-found");
+            assert!(error.message.contains("was deleted"), "{error:?}");
+            sleep(SOON).await;
+            assert!(!has_copy(&world, "devbox"));
+        }
+    }
+
+    /// The commands wait for a slow login meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn during_a_command_that_then_fails() {
+        for command in ["create", "start", "status", "verify"] {
+            let world = World::watched(&["devbox"]).await;
+            world.network.cut("devbox").await;
+            world.network.set_delay("devbox", Duration::from_secs(8));
+            let delete = async {
+                sleep(Duration::from_secs(1)).await;
+                delete_and_report(&world);
+            };
+            let run = async {
+                let (syncs, name) = (&world.syncs, name(SYNC));
+                match command {
+                    "create" => world.create(&["devbox"], true).await.err(),
+                    "start" => syncs.start(&name, true).await.err(),
+                    "status" => syncs.status(name).await.err(),
+                    _ => syncs.verify(&name, BTreeSet::new()).await.err(),
+                }
+            };
+            let (error, ()) = tokio::join!(run, delete);
+            let error = error.unwrap_or_else(|| panic!("`{command}` succeeded"));
+            assert_eq!(error.code, "sync-not-found");
+            assert!(error.message.contains("was deleted"), "{error:?}");
+            world.network.set_delay("devbox", Duration::ZERO);
+            sleep(schedule::LAST_RETRY).await;
+            assert!(!has_copy(&world, "devbox"));
+            assert_eq!(all_states(&world.syncs.list().await.unwrap()), []);
+        }
+    }
+
+    /// The directory went after the command had looked at it.
+    #[tokio::test(start_paused = true)]
+    async fn during_the_end_of_the_watch() {
+        for can_store in [true, false] {
+            let world = World::watched(&["devbox"]).await;
+            let key = key(&world.syncs, SYNC).await.unwrap();
+            let turn = world.syncs.turn(&key.id).await;
+            delete_directory(&world);
+            let stopped = world.syncs.set_state(&key, SyncState::Stopped).await;
+            stopped.unwrap();
+            let config = world.network.config_path();
+            let away = world.network.path("client/away");
+            if !can_store {
+                fs::rename(&config, &away).unwrap();
+            }
+            world.syncs.update_watch(&key).await;
+            drop(turn);
+            sleep(SOON).await;
+            if !can_store {
+                assert!(has_copy(&world, "devbox"));
+                fs::rename(&away, &config).unwrap();
+                sleep(schedule::FIRST_RETRY).await;
+            }
+            assert!(!has_copy(&world, "devbox"));
+        }
+    }
+
+    /// A script would write into a directory that the server deletes a moment later.
+    #[tokio::test(start_paused = true)]
+    async fn before_a_command_for_its_path() {
+        let world = World::watched(&["devbox"]).await;
+        delete_directory(&world);
+        let error = expect_error(world.syncs.path(&name(SYNC), None).await, "sync-not-found");
+        assert!(error.message.contains("was deleted"), "{error:?}");
+        sleep(SOON).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    /// Everyone else gets this error with a name that is wrong.
+    #[tokio::test(start_paused = true)]
+    async fn and_later_commands_say_so() {
+        let world = World::watched(&["devbox"]).await;
+        delete_and_report(&world);
+        sleep(SOON).await;
+        let error = expect_error(world.syncs.status(name(SYNC)).await, "sync-not-found");
+        assert!(error.message.contains("was deleted"), "{error:?}");
+        assert!(error.hint.unwrap().contains("Nobody has to do anything"));
+    }
+
+    /// Deleting many files takes longer than the pause before a flush.
+    #[tokio::test(start_paused = true)]
+    async fn without_many_flushes_or_an_error_before() {
+        let world = World::watched(&["devbox"]).await;
+        let root = world.network.path(SYNC);
+        let names: Vec<_> = (0..100).map(|number| number.to_string()).collect();
+        for name in &names {
+            world.edit(name, "content");
+        }
+        sleep(SOON).await;
+        let before = world.automatic().await.unwrap().flush_count;
+        for name in &names {
+            fs::remove_file(root.join(name)).unwrap();
+            let watchers = &world.network.watchers;
+            watchers.report_change(name, ChangeKind::Removed);
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(world.automatic().await.unwrap().error, None);
+        }
+        let flush_count = world.automatic().await.unwrap().flush_count - before;
+        assert!(flush_count <= 6, "{flush_count} flushes in 20 seconds");
+        delete_and_report(&world);
+        sleep(SOON).await;
+        assert!(!has_copy(&world, "devbox"));
+        assert_eq!(world.automatic().await, None);
+        assert_eq!(world.network.login_count("devbox"), 1);
+    }
+}
+
+/// The advice for a missing directory is to save files that Yonder deletes at that moment.
+#[tokio::test(start_paused = true)]
+async fn is_never_listed_as_missing() {
+    let world = World::watched(&["devbox"]).await;
+    delete_directory(&world);
+    let reports = world.syncs.list().await.unwrap();
+    assert_eq!(all_states(&reports), [("devbox", State::Deleting)]);
+    assert_eq!(reports.syncs[0].watching, None);
+    sleep(SOON).await;
+    assert!(!has_copy(&world, "devbox"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn is_the_reason_that_a_command_right_after_it_fails() {
+    for flushes in [true, false] {
+        let world = World::watched(&["devbox"]).await;
+        delete_directory(&world);
+        let error = if flushes {
+            let names = FlushedSyncs::Named(BTreeSet::from([name(SYNC)]));
+            world.syncs.flush(names, BTreeSet::new(), None).await.err()
+        } else {
+            world.syncs.status(name(SYNC)).await.err()
+        };
+        let error = error.expect("the command succeeded");
+        assert_eq!(error.code, "sync-not-found");
+        assert!(error.message.contains("was deleted"), "{error:?}");
+    }
+}
+
+mod keeps_the_sync {
+    use super::*;
+
+    #[track_caller]
+    fn expect_kept(world: &World) {
+        let copied = world.on("devbox", "file");
+        assert_eq!(copied.as_deref(), Some("content"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_the_directory_is_renamed() {
+        let world = World::watched(&["devbox"]).await;
+        let (root, moved) = (world.network.path(SYNC), world.network.path("moved"));
+        fs::rename(&root, &moved).unwrap();
+        let watchers = &world.network.watchers;
+        watchers.report(|| Notice::Ended(WatchError::RootGone));
+        sleep(HOUR).await;
+        expect_kept(&world);
+        assert_eq!(
+            states(&world.report().await),
+            [("devbox", State::LocalRootMissing)]
+        );
+
+        fs::rename(&moved, &root).unwrap();
+        sleep(schedule::LAST_RETRY).await;
+        assert_eq!(world.report().await.watching, Some(Watching::On));
+        delete_and_report(&world);
+        sleep(SOON).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    /// The flush sends that nothing is left.
+    #[tokio::test(start_paused = true)]
+    async fn when_the_directory_is_emptied() {
+        let world = World::watched(&["devbox"]).await;
+        fs::remove_file(world.network.path("my-project/file")).unwrap();
+        let watchers = &world.network.watchers;
+        watchers.report_change("file", ChangeKind::Removed);
+        sleep(HOUR).await;
+        assert!(has_copy(&world, "devbox"));
+        assert_eq!(
+            states(&world.report().await),
+            [("devbox", State::Connected)]
+        );
+    }
+
+    /// Creating a sync also looks for directories that were deleted.
+    #[tokio::test(start_paused = true)]
+    async fn when_nobody_watches_it() {
+        for is_stopped in [true, false] {
+            let world = World::watched(&["devbox"]).await;
+            if is_stopped {
+                world.stop().await;
+            } else {
+                let started = world.syncs.start(&name(SYNC), false).await;
+                started.unwrap();
+            }
+            delete_directory(&world);
+            world.report().await;
+            create_directory(&world);
+            let created = world.create(&["devbox"], true).await;
+            expect_error(created, "local-root-missing");
+            sleep(HOUR).await;
+            expect_kept(&world);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_the_watch_has_failed() {
+        let world = World::watched(&["devbox"]).await;
+        let failure = WatchError::Failed("reason".to_owned());
+        world.network.watchers.set_error(Some(failure.clone()));
+        let end = || Notice::Ended(failure.clone());
+        world.network.watchers.report(end);
+        sleep(SOON).await;
+        delete_directory(&world);
+        world.report().await;
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_the_daemon_did_not_run() {
+        let mut world = World::watched(&["devbox"]).await;
+        world.stop_watching().await;
+        delete_directory(&world);
+        world.restart().await;
+        world.report().await;
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+}
+
+mod is_done_later {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn on_a_server_that_is_away() {
+        let world = World::watched(&["buildbox", "devbox"]).await;
+        take_away(&world, "devbox").await;
+        delete_and_report(&world);
+        sleep(SOON).await;
+        assert!(!has_copy(&world, "buildbox"));
+        let report = world.report().await;
+        assert_eq!(states(&report), [("devbox", State::Deleting)]);
+        assert!(report.directory.unwrap().ends_with(SYNC));
+
+        sleep(HOUR).await;
+        world.network.set("devbox", Condition::Up);
+        sleep(schedule::LAST_RETRY).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    /// The waits between the attempts have grown until then.
+    #[tokio::test(start_paused = true)]
+    async fn as_soon_as_a_command_reaches_the_server() {
+        let world = World::watched(&["devbox"]).await;
+        take_away(&world, "devbox").await;
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        world.network.set("devbox", Condition::Up);
+        world.syncs.list().await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    /// A login can ask for a touch of a key.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_restart_only_when_a_command_has_reached_the_server() {
+        let mut world = World::watched(&["devbox"]).await;
+        take_away(&world, "devbox").await;
+        delete_and_report(&world);
+        sleep(SOON).await;
+        world.network.set("devbox", Condition::Up);
+        let login_count = world.network.login_count("devbox");
+        world.restart().await;
+        sleep(HOUR).await;
+        assert_eq!(world.network.login_count("devbox"), login_count);
+
+        // The list reaches the server, so the deletion could be over before the list is complete.
+        world.network.hold_deletions("devbox", true);
+        let reports = world.syncs.list().await.unwrap();
+        assert_eq!(all_states(&reports), [("devbox", State::Deleting)]);
+        assert!(has_copy(&world, "devbox"));
+        world.network.hold_deletions("devbox", false);
+        sleep(Duration::from_secs(1)).await;
+        assert!(!has_copy(&world, "devbox"));
+        assert!(world.syncs.list().await.unwrap().syncs.is_empty());
+    }
+
+    /// Commands reach such a server all the time, and each attempt can hold it up.
+    #[tokio::test(start_paused = true)]
+    async fn when_the_server_refuses_it_for_a_while() {
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+        let world = World::watched(&["devbox"]).await;
+        let refuses = Condition::Answers(|request| {
+            if let Request::DeleteSync(_) = request {
+                ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            }
+            refuse_deletion(request)
+        });
+        world.network.set("devbox", refuses);
+        world.network.cut("devbox").await;
+        delete_and_report(&world);
+        sleep(SOON).await;
+        for _ in 0..120 {
+            let report = world.report().await;
+            assert_eq!(states(&report), [("devbox", State::Deleting)]);
+            sleep(Duration::from_secs(1)).await;
+        }
+        // After about 0, 15, 45 and 105 seconds.
+        assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 4);
+
+        world.network.set("devbox", Condition::Up);
+        world.network.cut("devbox").await;
+        sleep(schedule::LAST_RETRY).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    /// The user has to learn what stands in the way.
+    #[tokio::test(start_paused = true)]
+    async fn with_the_reason_of_the_last_failure() {
+        let world = World::watched(&["devbox"]).await;
+        world
+            .network
+            .set("devbox", Condition::Answers(refuse_deletion));
+        world.network.cut("devbox").await;
+        delete_and_report(&world);
+        sleep(SOON).await;
+        let error = expect_error(world.syncs.status(name(SYNC)).await, "sync-not-found");
+        let error = format!("{error:?}");
+        assert!(error.contains("a program still runs"), "{error}");
+        assert!(!error.contains("Nobody has to do anything"), "{error}");
+        let report = format!("{:?}", world.report().await);
+        assert!(report.contains("a program still runs"), "{report}");
+    }
+}
+
+/// The server is done, but the next daemon would ask it again.
+#[tokio::test(start_paused = true)]
+async fn is_reported_until_its_end_is_stored() {
+    let world = World::watched(&["devbox"]).await;
+    let stored = world.network.path("client/syncs.json");
+    let is_meant = |request: &Request| matches!(request, Request::DeleteSync(_));
+    world.network.before("devbox", is_meant, move || {
+        fs::remove_file(&stored).unwrap();
+        fs::create_dir_all(stored.join("in the way")).unwrap();
+    });
+    delete_and_report(&world);
+    sleep(SOON).await;
+    assert!(!has_copy(&world, "devbox"));
+    let error = format!("{:?}", world.report().await);
+    assert!(error.contains("state-unavailable"), "{error}");
+}
+
+/// An editor and Yonder itself can replace the file in two steps.
+#[tokio::test(start_paused = true)]
+async fn outlasts_a_moment_without_a_configuration_file() {
+    let world = World::watched(&["devbox"]).await;
+    take_away(&world, "devbox").await;
+    delete_and_report(&world);
+    sleep(SOON).await;
+    let config = world.network.config_path();
+    let away = world.network.path("client/away");
+    fs::rename(&config, &away).unwrap();
+    world.syncs.list().await.unwrap();
+    fs::rename(&away, &config).unwrap();
+    world.network.set("devbox", Condition::Up);
+    sleep(HOUR).await;
+    assert!(!has_copy(&world, "devbox"));
+}
+
+/// Yonder does not log in again before the user has done something.
+#[tokio::test(start_paused = true)]
+async fn waits_for_the_user_after_a_refused_login() {
+    let world = World::watched(&["devbox"]).await;
+    world.network.set("devbox", Condition::RefusesLogins);
+    world.network.cut("devbox").await;
+    delete_and_report(&world);
+    sleep(SOON).await;
+    let error = expect_error(world.syncs.status(name(SYNC)).await, "sync-not-found");
+    let hint = error.hint.unwrap();
+    assert!(hint.contains("`yonder server check devbox`"), "{hint}");
+    assert!(!hint.contains("tries again by itself"), "{hint}");
+}
+
+/// The configuration then leads to nothing, or to a machine that the user did not mean.
+mod is_not_owed_any_more {
+    use super::*;
+
+    /// Returns a world in which `devbox` still has a copy whose directory was deleted.
+    async fn with_owed_deletion() -> World {
+        let network = network(&["buildbox", "devbox", "restored"]);
+        network.configure(&["buildbox", "devbox"]);
+        fs::write(network.path("my-project/file"), "content").unwrap();
+        let syncs = network.syncs();
+        let world = World { network, syncs };
+        world.create(&["buildbox", "devbox"], true).await.unwrap();
+        sleep(SOON).await;
+        take_away(&world, "devbox").await;
+        delete_and_report(&world);
+        sleep(SOON).await;
+        assert!(!has_copy(&world, "buildbox"));
+        world
+    }
+
+    async fn expect_orphan(world: &World, root: &str) {
+        sleep(HOUR).await;
+        assert!(has_copy(world, root));
+        assert_eq!(states(&world.report().await), [("devbox", State::Orphan)]);
+        sleep(HOUR).await;
+        assert!(has_copy(world, root));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_the_server_was_removed_for_a_moment() {
+        let world = with_owed_deletion().await;
+        let change = async || world.syncs.server_changed(&server("devbox")).await.unwrap();
+        world.network.configure(&["buildbox"]);
+        change().await;
+        sleep(Duration::from_secs(5)).await;
+        world.network.set("devbox", Condition::Up);
+        world.network.configure(&["buildbox", "devbox"]);
+        change().await;
+        expect_orphan(&world, "devbox").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_the_name_leads_there_in_another_way() {
+        for (from, to, root) in [
+            (
+                "destination = \"devbox\"",
+                "destination = \"restored\"",
+                "restored",
+            ),
+            ("/srv/yonder", "/srv/restored", "devbox"),
+            ("/srv/yonder\"", "/srv/yonder\"\nssh = \"other\"", "devbox"),
+            (
+                "/srv/yonder\"",
+                "/srv/yonder\"\nremote_command = \"other\"",
+                "devbox",
+            ),
+        ] {
+            let world = with_owed_deletion().await;
+            let restored = world.network.path("restored");
+            fs::remove_dir(&restored).unwrap();
+            copy_directory(&world.network.path("devbox"), &restored);
+            world.network.set("devbox", Condition::Up);
+            let config = fs::read_to_string(world.network.config_path()).unwrap();
+            fs::write(world.network.config_path(), config.replace(from, to)).unwrap();
+            world.syncs.server_changed(&server("devbox")).await.unwrap();
+            expect_orphan(&world, root).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_the_server_was_removed_during_the_login() {
+        for keeps_file in [true, false] {
+            let world = with_owed_deletion().await;
+            world.network.set_delay("devbox", Duration::from_secs(8));
+            world.network.set("devbox", Condition::Up);
+            let login_count = world.network.login_count("devbox");
+            while world.network.login_count("devbox") == login_count {
+                sleep(Duration::from_secs(1)).await;
+            }
+            // As `yonder server remove` does, and then as a user who deletes the file.
+            if keeps_file {
+                world.network.configure(&["buildbox"]);
+            } else {
+                fs::remove_file(world.network.config_path()).unwrap();
+            }
+            world.syncs.server_changed(&server("devbox")).await.unwrap();
+            sleep(HOUR).await;
+            assert!(has_copy(&world, "devbox"));
+        }
+    }
+}
+
+mod leaves_the_path_and_the_name_for_a_new_sync {
+    use super::*;
+
+    /// The command can come before any report.
+    #[tokio::test(start_paused = true)]
+    async fn at_once() {
+        let world = World::watched(&["devbox"]).await;
+        delete_directory(&world);
+        create_directory(&world);
+        let created = world.create(&["devbox"], true).await.unwrap();
+        assert!(created.is_new);
+        sleep(SOON).await;
+        assert_eq!(world.on("devbox", "file"), None);
+        assert_eq!(world.on("devbox", "other").as_deref(), Some("other"));
+    }
+
+    /// The next daemon cannot tell a deletion from a rename.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_restart_that_comes_before_any_report() {
+        let mut world = World::watched(&["devbox"]).await;
+        delete_directory(&world);
+        create_directory(&world);
+        let caches = || fs::read_dir(world.network.path("client/indexes")).unwrap();
+        assert_eq!(caches().count(), 1);
+        world.syncs.store_deletions().await.unwrap();
+        assert_eq!(caches().count(), 0);
+        world.stop_watching().await;
+        world.restart().await;
+        world.create(&["devbox"], true).await.unwrap();
+        sleep(SOON).await;
+        assert_eq!(world.on("devbox", "file"), None);
+        assert_eq!(world.on("devbox", "other").as_deref(), Some("other"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_another_name() {
+        let world = World::watched(&["devbox"]).await;
+        delete_directory(&world);
+        create_directory(&world);
+        let servers = BTreeSet::from([server("devbox")]);
+        let directory = world.network.path(SYNC);
+        let created = world.syncs.create(name("other"), directory, servers, true);
+        created.await.unwrap();
+        sleep(SOON).await;
+        assert!(!has_copy(&world, "devbox"));
+        assert!(world.network.path("devbox/other/other").exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_another_path() {
+        let world = World::watched(&["devbox"]).await;
+        delete_directory(&world);
+        let other = world.network.path("other");
+        fs::create_dir(&other).unwrap();
+        let servers = BTreeSet::from([server("devbox")]);
+        let created = world.syncs.create(name(SYNC), other, servers, true).await;
+        assert!(created.unwrap().is_new);
+        assert_eq!(world.on("devbox", "file"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn while_a_server_of_the_old_one_is_away() {
+        let world = World::watched(&["buildbox", "devbox"]).await;
+        take_away(&world, "devbox").await;
+        delete_directory(&world);
+        create_directory(&world);
+        world.create(&["buildbox"], true).await.unwrap();
+        world.network.set("devbox", Condition::Up);
+        sleep(HOUR).await;
+        assert!(!has_copy(&world, "devbox"));
+        assert_eq!(world.on("buildbox", "other").as_deref(), Some("other"));
+    }
+
+    /// The daemon itself tries that again only after a while.
+    #[tokio::test(start_paused = true)]
+    async fn as_soon_as_a_server_can_delete_the_old_one() {
+        let world = World::watched(&["devbox"]).await;
+        world
+            .network
+            .set("devbox", Condition::Answers(refuse_deletion));
+        world.network.cut("devbox").await;
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        create_directory(&world);
+        let error = expect_error(world.create(&["devbox"], true).await, "server-failed");
+        assert!(error.message.contains("older sync"), "{error:?}");
+
+        world.network.set("devbox", Condition::Up);
+        world.network.cut("devbox").await;
+        world.create(&["devbox"], true).await.unwrap();
+
+        // Another deletion could break off a file that is on its way.
+        let is_sent = Arc::new(AtomicBool::new(false));
+        let is_meant = |request: &Request| matches!(request, Request::DeleteSync(_));
+        world.network.before("devbox", is_meant, {
+            let is_sent = Arc::clone(&is_sent);
+            move || is_sent.store(true, Ordering::Relaxed)
+        });
+        sleep(HOUR).await;
+        assert!(!is_sent.load(Ordering::Relaxed));
+        assert_eq!(world.on("devbox", "file"), None);
+        assert_eq!(world.on("devbox", "other").as_deref(), Some("other"));
+    }
+
+    /// Deleting many files can take the server any time.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_deletion_that_runs_already() {
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+        let world = World::watched(&["devbox"]).await;
+        let is_busy = Condition::Answers(|request| match request {
+            Request::DeleteSync(_) => {
+                ASKED.fetch_add(1, Ordering::Relaxed);
+                Vec::new()
+            }
+            request => refuse_deletion(request),
+        });
+        world.network.set("devbox", is_busy);
+        world.network.cut("devbox").await;
+        delete_and_report(&world);
+        sleep(SOON).await;
+        create_directory(&world);
+        let finish = async {
+            sleep(Duration::from_secs(60)).await;
+            assert_eq!(ASKED.load(Ordering::Relaxed), 1);
+            world.network.set("devbox", Condition::Up);
+            world.network.cut("devbox").await;
+        };
+        let (created, ()) = tokio::join!(world.create(&["devbox"], true), finish);
+        created.unwrap();
+        sleep(SOON).await;
+        assert_eq!(world.on("devbox", "file"), None);
+        assert_eq!(world.on("devbox", "other").as_deref(), Some("other"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whatever_other_deleted_directories_wait_for() {
+        let world = World::watched(&["devbox", "stuck"]).await;
+        let other = world.network.path("other");
+        fs::create_dir(&other).unwrap();
+        world
+            .network
+            .set("stuck", Condition::Answers(|_| Vec::new()));
+        world.network.cut("stuck").await;
+        let verified = tokio::spawn({
+            let syncs = Arc::clone(&world.syncs);
+            async move { syncs.verify(&name(SYNC), BTreeSet::new()).await }
+        });
+        sleep(Duration::from_secs(1)).await;
+        delete_directory(&world);
+        let servers = BTreeSet::from([server("devbox")]);
+        let started = Instant::now();
+        let created = world.syncs.create(name("other"), other, servers, true);
+        created.await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!verified.is_finished());
+        verified.abort();
+    }
+}
+
+/// Tests with a real watcher, whose reports come in real time.
+mod seen_by_a_real_watcher {
+    use super::*;
+
+    /// Returns a world with a sync of the directory `parent/my-project`, whose files are copied.
+    async fn watched() -> World {
+        let network = Network::new(&["devbox"]);
+        let root = network.path("parent/my-project");
+        fs::create_dir_all(root.join("directory")).unwrap();
+        fs::write(root.join("directory/file"), "content").unwrap();
+        let syncs = network.syncs_with(watch_with_notify());
+        let world = World { network, syncs };
+        create(&world).await;
+        let copied = async {
+            while world.automatic().await.is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let copied = timeout(Duration::from_secs(20), copied).await;
+        copied.expect("nothing copied the files");
+        world
+    }
+
+    async fn create(world: &World) {
+        let servers = BTreeSet::from([server("devbox")]);
+        let root = world.network.path("parent/my-project");
+        let created = world.syncs.create(name(SYNC), root, servers, true).await;
+        assert!(created.unwrap().is_new);
+    }
+
+    async fn expect_deleted(world: &World) {
+        let deleted = async {
+            while has_copy(world, "devbox") {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let deleted = timeout(Duration::from_secs(20), deleted).await;
+        deleted.expect("the server still has the sync");
+    }
+
+    #[tokio::test]
+    async fn deletes_the_sync_with_a_directory_whose_path_is_free_at_once() {
+        let world = watched().await;
+        let root = world.network.path("parent/my-project");
+        fs::remove_dir_all(&root).unwrap();
+        fs::create_dir(&root).unwrap();
+        expect_deleted(&world).await;
+    }
+
+    #[tokio::test]
+    async fn deletes_the_sync_with_the_parent_of_its_directory() {
+        let world = watched().await;
+        fs::remove_dir_all(world.network.path("parent")).unwrap();
+        expect_deleted(&world).await;
+    }
+
+    #[tokio::test]
+    async fn keeps_the_sync_after_a_rename() {
+        let world = watched().await;
+        let root = world.network.path("parent/my-project");
+        fs::rename(root, world.network.path("moved")).unwrap();
+        // This notices the rename on Windows, which reports nothing.
+        world.report().await;
+        sleep(3 * schedule::PAUSE).await;
+        assert!(world.on("devbox", "directory/file").is_some());
+        assert_eq!(
+            states(&world.report().await),
+            [("devbox", State::LocalRootMissing)]
+        );
+    }
+
+    /// The report about the directory itself waits until the last program has left it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deletes_the_sync_while_a_program_is_in_the_directory() {
+        let world = watched().await;
+        let root = world.network.path("parent/my-project");
+        let mut program = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(&root)
+            .spawn()
+            .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        expect_deleted(&world).await;
+        program.kill().unwrap();
+        program.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn follows_the_worktrees_of_git() {
+        let world = watched().await;
+        let git = |arguments: &str| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=name", "-c", "user.email=name@example.com"])
+                .args(arguments.split(' '))
+                .current_dir(world.network.path("repository"))
+                // The settings of the user can ask for a signature.
+                .env("HOME", world.network.path("repository"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{arguments}: {output:?}");
+        };
+        world.syncs.delete(name(SYNC), false, true).await.unwrap();
+        fs::remove_dir_all(world.network.path("parent/my-project")).unwrap();
+        fs::create_dir(world.network.path("repository")).unwrap();
+        git("init -q");
+        git("commit -q --allow-empty -m first");
+        git("worktree add -q ../parent/my-project");
+        create(&world).await;
+
+        git("worktree remove ../parent/my-project");
+        git("worktree add -q --force ../parent/my-project");
+        create(&world).await;
+
+        git("worktree move ../parent/my-project ../moved");
+        world.report().await;
+        sleep(3 * schedule::PAUSE).await;
+        assert!(has_copy(&world, "devbox"));
+    }
+}

@@ -162,7 +162,7 @@ impl Records {
         match &record {
             Some(record) if record.id != key.id => return Ok(Err(CreationRefusal::NameTaken)),
             Some(Record { state, .. }) => match state {
-                RecordState::Deleting => return Ok(Err(CreationRefusal::BeingDeleted)),
+                RecordState::Deleting => return Ok(Err(CreationRefusal::NameTaken)),
                 // Someone else can have deleted the directory, or put something in its place.
                 RecordState::Created => {
                     self.claim(client)?;
@@ -209,16 +209,19 @@ impl Records {
         Ok(Ok(()))
     }
 
+    /// Whether the server has a sync with this name and this ID.
+    pub fn has(&self, key: &SyncKey) -> io::Result<bool> {
+        let record = self.read(&key.name)?;
+        Ok(record.is_some_and(|record| record.id == key.id))
+    }
+
     /// Deletes a sync, or finishes an attempt that was interrupted. This first waits for the programs in its
     /// directory, which could otherwise write into another sync that gets the name.
     pub fn delete(&self, key: &SyncKey) -> io::Result<Deletion> {
-        match self.read(&key.name)? {
-            Some(record) if record.id == key.id => {}
-            _ => {
-                return Ok(Deletion::Done {
-                    had_directory: false,
-                });
-            }
+        if !self.has(key)? {
+            return Ok(Deletion::Done {
+                had_directory: false,
+            });
         }
         // No program starts from here on.
         let recorded = self.write(key, RecordState::Deleting);

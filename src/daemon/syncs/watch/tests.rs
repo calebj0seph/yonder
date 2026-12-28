@@ -18,8 +18,10 @@ use crate::{
     sync::scan::Reads,
 };
 
+mod a_deleted_directory;
 mod a_full_disk;
 mod a_missing_ignore_file;
+mod a_replaced_sync;
 mod connection;
 mod convergence;
 mod executable_bits;
@@ -69,7 +71,7 @@ impl World {
 
     async fn registered(&self) -> Sync {
         let key = key(&self.syncs, "my-project").await.unwrap();
-        self.syncs.sync(&key).await.unwrap()
+        self.syncs.registered(&key).await.unwrap()
     }
 
     /// Starts the daemon again, which watches what it did before.

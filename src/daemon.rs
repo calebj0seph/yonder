@@ -30,6 +30,7 @@ mod log;
 mod primary;
 pub(crate) mod registry;
 mod servers;
+pub use servers::LOGIN_REFUSED;
 mod syncs;
 #[cfg(test)]
 mod tests;
@@ -104,28 +105,37 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
     // This can take a while, and the first command must not wait for it.
     let watching = Arc::clone(&syncs);
     tokio::spawn(async move { watching.watch_all().await });
-    let last_connection = serve(&mut listener, endpoint, syncs).await;
+    let stopping = serve(&mut listener, endpoint, Arc::clone(&syncs)).await;
+    if let Err(error) = syncs.store_deletions().await {
+        warn!(
+            "could not store which directories were deleted: {}",
+            error.message
+        );
+    }
     // A file that stays behind only costs the next command an attempt to connect.
     let _ = fs::remove_file(directory.endpoint());
     info!("stopped");
-    // The end of the connection tells the command that the lock is free. On Windows, it ends with the listener.
+    // The end of the connections tells the commands that the lock is free. On Windows, it ends with the listener.
     drop(lock);
-    drop((last_connection, listener));
+    drop((stopping, listener));
     Ok(Ending::Stopped)
 }
 
-/// Answers commands until one asks the daemon to stop, and returns the connection of that command.
+/// The connections of the commands that wait for the end of the daemon.
+type Stopping = (
+    Connection<ServerStream>,
+    mpsc::UnboundedReceiver<Connection<ServerStream>>,
+);
+
+/// Answers commands until one asks the daemon to stop. The caller keeps the returned connections open until
+/// another daemon can start.
 ///
 /// The caller keeps the listener until the daemon ends, because another program could otherwise take the
 /// address while the daemon still answers.
-async fn serve(
-    listener: &mut Listener,
-    endpoint: Endpoint,
-    syncs: Arc<Syncs>,
-) -> Connection<ServerStream> {
+async fn serve(listener: &mut Listener, endpoint: Endpoint, syncs: Arc<Syncs>) -> Stopping {
     let endpoint = Arc::new(endpoint);
     let started = Instant::now();
-    let (stop, mut stopped) = mpsc::channel(1);
+    let (stop, mut stopped) = mpsc::unbounded_channel();
     loop {
         select! {
             connection = ipc::accept(listener) => match connection {
@@ -144,7 +154,7 @@ async fn serve(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
-            Some(connection) = stopped.recv() => return connection,
+            Some(connection) = stopped.recv() => return (connection, stopped),
         }
     }
 }
@@ -154,7 +164,7 @@ async fn answer(
     endpoint: &Endpoint,
     started: Instant,
     syncs: &Arc<Syncs>,
-    stop: mpsc::Sender<Connection<ServerStream>>,
+    stop: mpsc::UnboundedSender<Connection<ServerStream>>,
 ) -> io::Result<()> {
     endpoint.greet(&mut connection).await?;
     let mut flushed = None;
@@ -193,8 +203,8 @@ async fn answer(
                 connection.send(&()).await?;
             }
             Request::Stop => {
-                // Sending fails only when another command has already stopped the daemon.
-                let _ = stop.send(connection).await;
+                // Sending fails only when the daemon has ended already.
+                let _ = stop.send(connection);
                 break;
             }
         }

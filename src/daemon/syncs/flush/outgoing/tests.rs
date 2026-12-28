@@ -171,6 +171,30 @@ fn a_file_that_changed_after_the_scan_is_sent_as_it_is_now() {
     assert_eq!(changes.contents.decompress().unwrap(), b"now");
 }
 
+#[test]
+fn a_small_file_that_only_grows_is_sent_as_it_was_at_the_start() {
+    let place = Place::new();
+    place.write("log", b"start");
+    let known = LocalDirectory::find(&place.root())
+        .unwrap()
+        .path()
+        .to_owned();
+    let log = place.root().join("log");
+    let grow = move |moment| {
+        if moment == Moment::FileRead {
+            let mut log = fs::File::options().append(true).open(&log).unwrap();
+            std::io::Write::write_all(&mut log, b" and more").unwrap();
+        }
+    };
+    let (sent, messages) = place.send(&["log"], || {
+        test_moments::set(&known, Some(Arc::new(grow)));
+    });
+    test_moments::set(&known, None);
+    assert_eq!(sent.unwrap().unread, []);
+    let [changes] = changes(messages).try_into().unwrap();
+    assert_eq!(changes.contents.decompress().unwrap(), b"start");
+}
+
 /// Windows has no bit in its file system, so the one of the scan counts.
 #[test]
 fn a_file_is_sent_with_its_executable_bit() {
@@ -221,30 +245,6 @@ fn a_file_whose_content_the_server_has_is_not_read() {
         (changes.puts[0].entry, changes.puts[0].length),
         (CHANGED, None)
     );
-}
-
-#[test]
-fn a_small_file_that_only_grows_is_sent_as_it_was_at_the_start() {
-    let place = Place::new();
-    place.write("log", b"start");
-    let known = LocalDirectory::find(&place.root())
-        .unwrap()
-        .path()
-        .to_owned();
-    let log = place.root().join("log");
-    let grow = move |moment| {
-        if moment == Moment::FileRead {
-            let mut log = fs::File::options().append(true).open(&log).unwrap();
-            std::io::Write::write_all(&mut log, b" and more").unwrap();
-        }
-    };
-    let (sent, messages) = place.send(&["log"], || {
-        test_moments::set(&known, Some(Arc::new(grow)));
-    });
-    test_moments::set(&known, None);
-    assert_eq!(sent.unwrap().unread, []);
-    let [changes] = changes(messages).try_into().unwrap();
-    assert_eq!(changes.contents.decompress().unwrap(), b"start");
 }
 
 #[test]

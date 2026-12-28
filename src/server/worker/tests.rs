@@ -115,6 +115,40 @@ async fn an_answered_request_makes_room_for_another() {
     }
 }
 
+/// The client can repeat a deletion whose answer was lost, after it has created the next sync.
+#[tokio::test]
+async fn a_deletion_of_an_older_sync_leaves_a_file_on_its_way_alone() {
+    let (root, _directory) = root().await;
+    let key = key();
+    root.records.create(&root.client, &key).unwrap().unwrap();
+    let mut worker = Worker::new(root);
+    let mut answer = |request| worker.answer(request, &|_| true);
+    let content = b"content";
+    let start = Request::StartFile {
+        key: key.clone(),
+        number: 1,
+        path: "file".to_owned().try_into().unwrap(),
+        size: content.len() as u64,
+        transfer: Transfer::Whole,
+    };
+    let changed = Reply::Changed {
+        failed: Vec::new(),
+        overwritten: Vec::new(),
+    };
+    assert_eq!(answer(start), changed);
+    let older = SyncKey {
+        id: Id::random(),
+        ..key.clone()
+    };
+    let deleted = Reply::SyncDeleted {
+        had_directory: false,
+    };
+    assert_eq!(answer(Request::DeleteSync(older)), deleted);
+    let content = Compressed::new(content);
+    let data = Request::FileData { key, content };
+    assert_eq!(answer(data), changed);
+}
+
 /// The files keep the places for which the other syncs wait, so nothing else can make room.
 #[tokio::test]
 async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
