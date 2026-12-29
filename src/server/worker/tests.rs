@@ -738,17 +738,15 @@ async fn only_a_check_of_all_files_tells_other_modes_from_other_content() {
     }
 }
 
-/// Reading the large file takes many times as long as the other request.
+/// The slow sync has more replies than the queue has room for, and stops until somebody takes them.
 #[tokio::test]
 async fn a_slow_sync_does_not_hold_up_another() {
-    let (root, directory) = root().await;
+    let (root, _directory) = root().await;
     let [slow, quick] = ["slow", "quick"].map(named);
     for key in [&slow, &quick] {
         root.records.create(&root.client, key).unwrap().unwrap();
     }
-    let file = std::fs::File::create(directory.path().join("slow/large")).unwrap();
-    file.set_len(512 * 1024 * 1024).unwrap();
-    let path = "large".to_owned().try_into().unwrap();
+    let path = "missing".to_owned().try_into().unwrap();
     let entry = Entry::file(ContentId([0; 32]));
     let sync = root.records.open_sync(&slow).unwrap();
     sync.index
@@ -756,27 +754,37 @@ async fn a_slow_sync_does_not_hold_up_another() {
         .unwrap();
     drop(sync);
 
-    let (replies, mut received) = mpsc::channel(4);
+    let (replies, mut received) = mpsc::channel(1);
     let mut workers = Workers::new(root, replies);
-    let checks = [(slow, FileCheck::All), (quick, FileCheck::None)];
-    for (id, (key, check)) in checks.into_iter().enumerate() {
-        let name = key.name.clone();
-        let digest = Digest::of(&Index::new());
-        let compare = Request::CompareIndex { key, digest, check };
-        let request = frame(id as u64, compare);
-        workers.send(&name, request).unwrap();
-    }
-    let mut receive = async || {
-        let mut reply = received.recv().await.unwrap();
-        while let Reply::Compares(_) = reply.message {
-            reply = received.recv().await.unwrap();
-        }
-        reply
+    let check = Request::CompareIndex {
+        key: slow.clone(),
+        digest: Digest::of(&Index::new()),
+        check: FileCheck::All,
     };
-    let first = receive().await;
-    assert_eq!((first.request_id, first.message), (1, Reply::IndexEqual));
-    let second = receive().await;
-    assert!(matches!(second.message, Reply::Drifted(_)));
+    workers.send(&slow.name, frame(0, check)).unwrap();
+    while received.is_empty() {
+        sleep(Duration::from_millis(1)).await;
+    }
+    workers
+        .send(&quick.name, frame(1, compare(&quick)))
+        .unwrap();
+    let unanswered = |key: &SyncKey| {
+        let queue = &workers.shared.queues.lock().unwrap()[&key.name];
+        queue.unanswered.load(Ordering::Relaxed)
+    };
+    let answered = async {
+        while unanswered(&quick) > 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let answered = timeout(Duration::from_secs(60), answered).await;
+    answered.expect("the other sync waits for the slow one");
+    assert!(unanswered(&slow) > 0);
+    let mut reply = received.recv().await.unwrap();
+    while reply.request_id == 0 {
+        reply = received.recv().await.unwrap();
+    }
+    assert_eq!(reply.message, Reply::IndexEqual);
 }
 
 /// Someone changed a file and gave it back its old time. Only reading it shows that.
