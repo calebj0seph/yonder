@@ -25,7 +25,7 @@ use super::{
     open_sync::{LargeFile, OpenSync},
     program_lock::{self, ProgramLock},
     staging::{self, Staging},
-    system::{self, flush_directory, is_disk_full},
+    system::{flush_directory, is_disk_full},
     tree, untracked,
 };
 use crate::{
@@ -248,8 +248,8 @@ impl Records {
             return Ok(Ok(Vec::new()));
         };
         let copied = self.require(base).and_then(|()| {
-            let base = system::open_directory(&self.root, base.name.as_str())?;
-            let left_out = untracked::copy(&staging, &base, skipped)?;
+            let base = SyncDirectory::open(&self.root, &base.name, Arc::default())?;
+            let left_out = untracked::copy(&staging, &base.directory, skipped)?;
             self.write(key, RecordState::Created)?;
             Ok(untracked::put_in_place(&staging, &self.root, name.as_str()).unwrap_or(left_out))
         });

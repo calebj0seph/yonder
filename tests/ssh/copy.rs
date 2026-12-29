@@ -704,6 +704,21 @@ mod mounts {
         assert_eq!(copy.client.on_server(&listed), "file\n");
     }
 
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn over_the_base_give_nothing_to_a_copy() {
+        let copy = Copy::new("mounts-over-a-base");
+        let place = format!("{}/my-project", copy.root);
+        let _mount = Mount::new(&["-t", "tmpfs", "tmpfs"], &place);
+        fs::write(format!("{place}/file"), "mounted").unwrap();
+        let (exit_code, created) = copy_to_feature(&copy);
+        assert_eq!(exit_code, 1, "{created:#}");
+        let message = created["error"]["message"].as_str().unwrap();
+        assert!(message.contains("something is mounted on"), "{message}");
+        let listed = format!("ls {}/my-feature", copy.root);
+        assert_eq!(copy.client.on_server(&listed), "");
+    }
+
     /// Mounts a small disk at the data root of a new sync. `limit` is an option of `tmpfs`.
     fn small_disk(name: &str, limit: &str) -> (Mount, String) {
         let root = format!("/home/tester/{name}-{OS}");
