@@ -195,18 +195,16 @@ impl Failure {
         }
         let hint = reported.hint.unwrap_or_default();
         reported.hint = Some(format!(
-            "{hint} Then run `yonder server check {name}`. Until that succeeds, Yonder does not try to log \
-             in by itself."
+            "{hint} Then run `yonder server check {name}`, because Yonder does not log in \
+             by itself before that succeeds."
         ));
         Self::LoginRefused(reported)
     }
 
     fn other(name: &ServerName, mut error: CliError, caller: Caller) -> Self {
         error.hint = Some(format!(
-            "{} After a failure, Yonder tries again only after {} seconds, or after `yonder server check \
-             {name}` succeeds.",
+            "{} Then run `yonder server check {name}`, after which Yonder tries again at once.",
             error.hint.unwrap_or_default(),
-            RETRY_DELAY.as_secs(),
         ));
         let at = Instant::now();
         Self::Other { error, at, caller }

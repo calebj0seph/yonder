@@ -506,7 +506,7 @@ mod failure {
         copy.expect_success();
         let index = format!("rm {}/.yonder/indexes/*.redb", copy.root);
         copy.client.on_server(&index);
-        copy.expect_failure("index-lost", 6, "first save the files");
+        copy.expect_failure("index-lost", 6, "save the files");
     }
 
     /// A stopped process answers no ping, as after a lost network. The daemon tries once more, and the

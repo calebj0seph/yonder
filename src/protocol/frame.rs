@@ -37,7 +37,7 @@ pub enum FrameError {
     #[error("could not encode or decode a frame: {0}")]
     Encoding(#[from] postcard::Error),
     #[error(
-        "received a message that this version of Yonder does not know. It has the ID {request_id} \
+        "received a message that this build of Yonder does not know. It has the ID {request_id} \
          and starts with \"{}\"",
         .start.escape_ascii()
     )]

@@ -623,9 +623,9 @@ fn timed_out(name: &SyncName, server: &ServerName, limit: Duration) -> CliError 
              background",
             limit.as_secs()
         ),
-        "Run the same command again to wait for it. The result then also has the files that this flush \
-         restores. `yonder sync list` shows `flushing` until it ends. If it never does, `yonder daemon \
-         restart` ends it, and everything else that the daemon does."
+        "Run the same command again to wait for it. If it never ends, run `yonder \
+         daemon restart`, which ends every flush, and every program that `yonder \
+         exec` runs."
             .to_owned(),
     )
 }

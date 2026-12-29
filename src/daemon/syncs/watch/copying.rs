@@ -176,8 +176,8 @@ fn with_retry(error: CliError, name: &SyncName, server: &ServerName) -> CliError
         return error;
     }
     let retry = format!(
-        "Yonder tries again by itself within {} minutes. `yonder flush {name} --server \
-         {server}` does not wait for that.",
+        "Yonder tries again within {} minutes, or at once with `yonder flush {name} \
+         --server {server}`.",
         LAST_RETRY.as_secs() / 60
     );
     CliError {

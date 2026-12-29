@@ -388,8 +388,8 @@ impl Records {
 
     fn read(&self, name: &SyncName) -> io::Result<Option<Record>> {
         let advice = format!(
-            "Look at the directory `{name}` next to `.yonder`, and move or delete it by hand. Then \
-             delete that file. Without it, Yonder does not touch the directory"
+            "Move or delete the directory `{name}` next to `.yonder` by hand, and then \
+             delete that file"
         );
         read(
             &self.private,

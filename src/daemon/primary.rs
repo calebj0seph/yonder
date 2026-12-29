@@ -184,9 +184,9 @@ impl Primary {
                         "another connection keeps the data root locked{}",
                         process.unwrap_or_default()
                     ),
-                    "One client at a time can use a data root. Stop the other one, or give this \
-                     client a data root of its own. If two servers in your configuration file lead \
-                     to the same data root, use only one of them."
+                    "Stop the other client, or give this one a data root of its own, with `root` \
+                     in the configuration file. If two servers in that file lead to the same data \
+                     root, use only one of them."
                         .to_owned(),
                 ))
             }
@@ -194,15 +194,10 @@ impl Primary {
                 "server-root-of-other-client",
                 4,
                 format!("the data root `{}` belongs to another client", self.root),
-                format!(
-                    "This machine counts as another client if it lost its list of syncs, for example \
-                     when it was set up again. In that case, or if the other client is gone for good, \
-                     first delete `.yonder/client` in the data root. Then run `yonder server check {}`, \
-                     and after that `yonder sync list`, which shows the syncs there as orphans. \
-                     Otherwise give this client a data root of its own, with `root` in the \
-                     configuration file.",
-                    self.requests.server
-                ),
+                "Give this client a data root of its own, with `root` in the configuration \
+                 file. Delete `.yonder/client` in the data root only if the other client is \
+                 gone for good, or is this machine before it lost its list of syncs."
+                    .to_owned(),
             )),
             reply => Err(unexpected(&reply)),
         }
@@ -258,8 +253,8 @@ impl Primary {
                 "a program that `yonder exec` started still runs in the sync's directory. Nothing in the \
                  directory has been deleted"
                     .to_owned(),
-                "The server is already ending the program. Run the same command again in a few seconds. If \
-                 this error stays, end the program on the server."
+                "The server is already ending the program, so run the same command again in a \
+                 few seconds. If this error stays, end the program on the server."
                     .to_owned(),
             )),
             reply => Err(unexpected(&reply)),
@@ -371,10 +366,10 @@ pub fn index_lost(name: &SyncName, reason: &Failure) -> CliError {
             reason.quoted()
         ),
         format!(
-            "If someone moved `.yonder/indexes` in the data root on the server, put it back. Otherwise the \
-             sync has to be deleted and created again. That deletes its directory on every server, so \
-             first save the files that you need from there. `yonder sync delete {name}` shows what it \
-             would delete."
+            "If someone moved `.yonder/indexes` in the data root on the server, put it \
+             back. Otherwise save the files that you need from every server, and then run \
+             `yonder sync delete {name}`, which deletes them there, and create the sync \
+             again."
         ),
     )
 }

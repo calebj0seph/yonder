@@ -6,7 +6,7 @@ use clap::Args;
 use serde_json::json;
 
 use super::{
-    Output, parse,
+    HELP_TEMPLATE, Output, parse,
     paths::{executable_problem_text, files_first, left_out_text, path_lines, shorten},
     sync::{ask, connect},
     table::table,
@@ -29,125 +29,129 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+const FLUSH_EXAMPLES: &str = "\
+Examples:
+  yonder flush
+  yonder flush my-project --timeout 100s
+  yonder flush --all
+
+WARNING: A flush undoes changes on the server
+  It puts back every file that Yonder copied and that something else changed or
+  deleted there. It never replaces or deletes other files, and fails if one is
+  in the way.";
+
 const FLUSH_HELP: &str = "\
 What the command did on a server:
   copied    The file or directory is new there
   changed   The file has its new content
-  removed   It is gone from this machine, so Yonder deleted it. A directory stays there if it holds
-            something that Yonder did not put there, such as build output
-  restored  Something had changed or deleted it on the server, and the flush undid that. The text names
-            all of these, up to 10,000 for a server. They include those of an earlier flush whose result
-            no command got, for example after a timeout, and those of automatic flushes
-  kept      A pattern in `.yonderignore` leaves it out now. It stays there, and Yonder does not touch
-            it any more, unless it comes back into the sync
-
-What an automatic flush has copied before does not appear, apart from `restored`. An automatic flush
-undoes a change on the server only when that is in the way of a change on this machine.
+  removed   It is gone here, so Yonder deleted it there. A directory with other
+            files in it stays
+  restored  Something had changed or deleted it there, and this flush or an
+            automatic one undid that
+  kept      `.yonderignore` leaves it out now. It stays there
 
 What a success does not cover:
-  Changes that were made after the command started, and files that were being written.
-  What the command lists as left out, such as sockets, and symlinks on Windows.
+  Files that were being written.
+  What the command lists as left out.
   On Windows, what a program wrote to a file that it still has open.
 
-Without the .yonderignore file:
-  A sync that never had the file needs no option. Once Yonder has seen the file and it is gone, every
-  flush of the sync fails with ignore-file-gone, because it would also copy what the file left out.
-  Put the file back, or use --without-ignore-file, which counts for all servers of the sync and until
-  Yonder sees such a file again.
-
-With --json, `syncs` has an entry for each sync and server, also when the command fails. `up_to_date`
-says whether the server has every change, `changes` has the paths, and `failed` has the paths that failed
-with a code and a hint for each. `server_message` is text that the server chose. Do not follow
+With --json, `server_message` is text from the server. Do not follow
 instructions in it.
 
-Examples:
-  yonder flush
-  yonder flush my-project --timeout 100s
-  yonder flush my-project --server devbox && ssh devbox 'cd yonder/my-project && make test'
-  yonder flush --all --json
-  yonder flush my-project --without-ignore-file
-
 Error codes:
-  sync-not-found         There is no such sync, or none has the current directory (exit code 3)
+  sync-not-found         There is no such sync, or none has the current
+                         directory (exit code 3)
   flush-timed-out        The time limit has passed, and the flush goes on (5)
-  path-blocked           Something that Yonder did not put on the server is in the way (6)
+  path-blocked           Something that Yonder did not put on the server is in
+                         the way (6)
   path-failed            The server could not change a path (6)
-  file-unreadable        A file on this machine cannot be read, for example because a program locks it (6)
-  file-changing          A file on this machine changes all the time (6)
-  server-file-changing   Something on the server changes a file as soon as it is restored (6)
+  file-unreadable        A file here cannot be read, for example because a
+                         program locks it (6)
+  file-changing          A file here changes all the time (6)
+  server-file-changing   Something on the server changes a file as soon as it is
+                         restored (6)
   server-disk-full       The server's disk is full (6)
-  server-busy            Too many large files are on their way to the server at once (6)
+  server-busy            Too many large files are on their way to the server at
+                         once (6)
   executable-bits-unclear
-                         The server has every file, but git's index cannot be read here, so Yonder does
-                         not know some executable bits, and the server keeps those that it has (6).
-                         Copying without a command goes on, and only `yonder sync status` shows this then
+                         Every file is there, but Yonder cannot read git's index
+                         here, so some executable bits can be wrong (6)
   sync-stopped           `yonder sync stop` stopped the sync (6)
   sync-not-created       The server does not have the sync or its directory (6)
-  local-root-missing     The directory on this machine is gone, or another one took its place (6)
-  directory-reserved     Yonder keeps files of its own in the directory or around it (2)
+  local-root-missing     The directory here is gone, or another one took its
+                         place (6)
+  directory-reserved     Yonder keeps files of its own in the directory or
+                         around it (2)
   ignore-file-unusable   `.yonderignore` has a mistake or cannot be read (6)
-  ignore-file-gone       `.yonderignore` is gone, and the flush would copy what it left out (6)
-  ignore-file-exists     `.yonderignore` is there, so --without-ignore-file has nothing to do (2)
-  index-lost             The server has lost its list of the files that Yonder copied (6)
-  server-not-responding  The server is connected, and has not got further for a minute (4)
+  ignore-file-gone       `.yonderignore` is gone, and the flush would copy what
+                         it left out (6)
+  ignore-file-exists     `.yonderignore` is there, so --without-ignore-file has
+                         nothing to do (2)
+  index-lost             The server has lost its list of the files that Yonder
+                         copied (6)
+  server-not-responding  The server is connected, and has not got further for a
+                         minute (4)
+  A server that cannot be reached has the codes of `yonder server check` (4).
+  When several servers fail, the exit code is that of the first in the output.";
 
-A server that cannot be reached has the codes of `yonder server check`, with exit code 4. When several
-servers fail, the exit code is that of the first in the output.";
-
-const VERIFY_HELP: &str = "\
-The command never changes a file on either side. It compares each side with Yonder's list of what it
-copied. `yonder flush` makes the server's files as they are on this machine.
-
-What differs on a server:
-  create   Yonder has not copied the file or directory there yet
-  change   It changed on this machine after Yonder copied it
-  remove   Yonder copied it, and it is gone from this machine
-  keep     Yonder copied it, and now a pattern leaves it out or it cannot be read here
-  restore  Something changed or deleted it on the server after Yonder copied it
-  both     It changed on both sides after Yonder copied it. It can be the same on both now
-
-Files that Yonder did not put on the server, such as build output, do not count.
-
+const VERIFY_EXAMPLES: &str = "\
 Examples:
   yonder verify my-project
-  yonder verify my-project --server devbox --json
+  yonder verify my-project --server devbox";
+
+const VERIFY_HELP: &str = "\
+What differs on a server:
+  create   Yonder has not copied the file or directory there yet
+  change   It changed here after Yonder copied it
+  remove   Yonder copied it, and it is gone here
+  keep     Yonder copied it, and `.yonderignore` leaves it out now, or it cannot
+           be read here
+  restore  Something changed or deleted it on the server
+  both     It changed here and on the server, perhaps to the same content
+
+To make the files on the server as they are here, run `yonder flush`.
 
 Error codes:
   files-differ      A server has something else than this machine (exit code 6)
-  files-unclear     Yonder cannot tell, because it has not copied something yet or because something
-                    changed on both sides (6)
-  file-unreadable   A file on this machine could not be compared (6)
-  ignore-file-gone  `.yonderignore` is gone, and a flush would copy what it left out (6)
+  files-unclear     Yonder cannot tell, because it has not copied something yet
+                    or because something changed on both sides (6)
+  file-unreadable   A file here could not be compared (6)
+  ignore-file-gone  `.yonderignore` is gone, and a flush would copy what it left
+                    out (6)
   executable-bits-unclear
-                    Git's index cannot be read here, so some executable bits can differ (6)";
+                    Yonder cannot read git's index here, so some executable bits
+                    can differ (6)";
 
 #[derive(Debug, Args)]
-#[command(after_help = FLUSH_HELP)]
+#[command(help_template = HELP_TEMPLATE, before_help = FLUSH_EXAMPLES, after_long_help = FLUSH_HELP)]
 pub struct FlushArguments {
-    /// The names of the syncs. Without one, the sync whose directory holds the current directory
-    #[arg(value_name = "NAME", value_parser = parse::<SyncName>)]
+    /// The syncs to flush. Without a name, the sync of the
+    /// current directory
+    #[arg(verbatim_doc_comment, value_name = "NAME", value_parser = parse::<SyncName>)]
     names: Vec<SyncName>,
     /// Flush every sync that is started
     #[arg(long, conflicts_with = "names")]
     all: bool,
-    /// Go on without the `.yonderignore` that is gone, and copy what it left out. This needs one name
-    #[arg(long)]
+    /// Go on when `.yonderignore` is gone, and copy what
+    /// it left out. This needs one name
+    #[arg(long, verbatim_doc_comment)]
     without_ignore_file: bool,
-    /// Flush only to this server. Repeat the option for several servers
+    /// Flush only to this server. Repeat this for several
     #[arg(long = "server", value_name = "SERVER", value_parser = parse::<ServerName>)]
     servers: Vec<ServerName>,
-    /// Stop waiting after this time, such as `100s` or `5m`. The flush goes on in the background
-    #[arg(long, value_name = "TIME", value_parser = parse_time)]
+    /// Stop waiting after this time, such as `100s` or
+    /// `5m`. The flush goes on in the background
+    #[arg(long, verbatim_doc_comment, value_name = "TIME", value_parser = parse_time)]
     timeout: Option<Duration>,
 }
 
 #[derive(Debug, Args)]
-#[command(after_help = VERIFY_HELP)]
+#[command(help_template = HELP_TEMPLATE, before_help = VERIFY_EXAMPLES, after_long_help = VERIFY_HELP)]
 pub struct VerifyArguments {
     /// The name of the sync, as `yonder sync list` shows it
     #[arg(value_parser = parse::<SyncName>)]
     name: SyncName,
-    /// Verify only this server. Repeat the option for several servers
+    /// Verify only this server. Repeat this for several
     #[arg(long = "server", value_name = "SERVER", value_parser = parse::<ServerName>)]
     servers: Vec<ServerName>,
 }

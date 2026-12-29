@@ -502,9 +502,9 @@ fn not_created(name: &SyncName, sync: &Sync, server: &ServerName) -> CliError {
         6,
         format!("{server} does not have the sync `{name}` or its directory"),
         format!(
-            "Run `yonder sync create \"{directory}\" --name {name}{}` with the other options that you used \
-             before. It creates the sync where it is missing, or says why it cannot. The next flush copies the \
-             files again.",
+            "Run `yonder sync create \"{directory}\" --name {name}{}` with the other \
+             options that you used before. It creates the sync where it is missing, and \
+             the next flush copies the files again.",
             servers.collect::<String>()
         ),
     )
@@ -532,9 +532,9 @@ fn local_root_missing(name: &SyncName, sync: &Sync) -> CliError {
             sync.directory
         ),
         format!(
-            "Put the original directory back. If it is gone for good, first save the files that you \
-             need from the server, because deleting the sync deletes them there. `yonder sync delete \
-             {name}` shows what it would delete."
+            "Put the original directory back. If it is gone for good, save the files that \
+             you need from the server, and then run `yonder sync delete {name}`, which \
+             deletes them there."
         ),
     )
 }

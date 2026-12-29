@@ -14,7 +14,7 @@ use daemon::{DAEMON_HELP, DaemonCommand};
 use exec::{ExecArguments, HelperArguments};
 use flush::{FlushArguments, VerifyArguments};
 use server::ServerCommand;
-use sync::{PathArguments, SyncCommand};
+use sync::{IGNORE_FILE_HELP, PathArguments, SyncCommand};
 
 mod daemon;
 mod exec;
@@ -27,41 +27,61 @@ mod table;
 /// The version of the JSON output. Raise it when a field changes its meaning or goes away.
 const SCHEMA: u32 = 1;
 
-const HELP_AFTER: &str = "\
+/// The examples and the warnings come before the options, because few readers get further.
+const HELP_TEMPLATE: &str = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+{before-help}{all-args}{after-help}";
+
+const ROOT_EXAMPLES: &str = "\
 Examples:
   yonder server add devbox user@devbox.example.com
-  yonder server check devbox
   yonder sync create ./my-project --server devbox
-  yonder sync list --json
-  yonder flush my-project
   yonder exec my-project --server devbox \"make test\"
-  yonder path my-project
+  yonder sync list
+
+WARNING: Deleting a synced directory can delete its copies on servers.";
+
+const ROOT_HELP: &str = "\
+Yonder copies changes by itself. One round is called a flush.
+
+Everything is copied, also `.git`, except what `.yonderignore` lists. See
+`yonder sync --help`.
+
+After a restart of this machine, nothing is copied before a command such as
+`yonder sync list`.
 
 Exit codes:
   0  Success
   1  Unexpected error
-  2  Wrong arguments, a name or a directory that is taken, or a configuration file that is not valid
+  2  Wrong arguments, a name or a directory that is taken, or a configuration
+     file that is not valid
   3  No server or sync with that name
   4  The server is not available
   5  The time limit has passed
-  6  The sync needs attention, for example because a file is in the way or cannot be read
+  6  The sync needs attention, for example because a file is in the way
   7  The daemon cannot be used, or is from another build
-
-`yonder exec` ends with the exit code of the program that it ran, or with 255 for any of these.
-
-Errors go to standard error. With --json, standard output also gets
-{\"schema\": 1, \"error\": {\"code\": ..., \"message\": ..., \"hint\": ...}}, next to what the
-command found out before it failed. `yonder exec` writes that to standard error, because its
-standard output belongs to the program.
-The code is stable, so scripts can match it.";
+  Errors go to standard error. With --json, standard output also has
+  {\"schema\": 1, \"error\": {\"code\": ..., \"message\": ..., \"hint\": ...}}.
+  Codes do not change, so scripts can match them. `yonder exec` has the exit
+  code of its program, or 255 if Yonder failed.";
 
 const CONFIGURATION_HELP: &str = "\
-Yonder keeps the servers in a file that you can also edit:
+The configuration file, which you can also edit:
   Windows  %APPDATA%\\yonder\\config.toml
-  Others   ~/.config/yonder/config.toml, or yonder/config.toml in $XDG_CONFIG_HOME
+  Others   ~/.config/yonder/config.toml, or yonder/config.toml in
+           $XDG_CONFIG_HOME
 
-To use another `ssh` program for every server, put this line at the top of the file:
-  ssh = '/path/to/ssh'";
+To use another `ssh` program for every server, put this at the top of the file:
+  ssh = '/path/to/ssh'
+
+To make `yonder exec` start sooner, keep up to 8 logins ready for a server. This
+is off by default:
+  [servers.devbox]
+  exec_ready = 2
+WARNING: Every program that can use Yonder can then run commands on the server
+without a new login.";
 
 const RESTRICTED_LOGIN_HELP: &str = "\
 Restricted logins:
@@ -88,9 +108,17 @@ Restricted logins:
   AcceptEnv in sshd_config must not accept variables of the program loader, such as LD_PRELOAD. They
   could run a client's code before the sandbox starts. OpenSSH accepts none by default.";
 
-/// Syncs directories with servers in real time over SSH.
+/// Copies directories to servers over SSH, and keeps them up to date
+///
+/// Nothing is copied back, so edit files here.
 #[derive(Debug, Parser)]
-#[command(version, after_long_help = HELP_AFTER)]
+#[command(
+    version,
+    verbatim_doc_comment,
+    help_template = HELP_TEMPLATE,
+    before_help = ROOT_EXAMPLES,
+    after_long_help = ROOT_HELP
+)]
 struct Cli {
     /// Print one JSON document on standard output
     #[arg(long, global = true)]
@@ -106,37 +134,28 @@ enum Command {
     Server(ServerCommand),
     /// Create, compare, list, stop, start and delete syncs
     ///
-    /// A sync joins a directory on this machine to a directory on one or more servers. Yonder watches the
-    /// directory and copies every change in the background. `yonder flush` waits until the servers have
-    /// them all.
-    #[command(subcommand)]
+    /// A sync is a directory on this machine, and its copies on one or more servers.
+    #[command(subcommand, verbatim_doc_comment, after_long_help = IGNORE_FILE_HELP)]
     Sync(SyncCommand),
-    /// Copy every change to the servers, and return when they have it
+    /// Copy every change to the servers, and wait for it
     ///
-    /// When the command succeeds, every change that was complete before it started is on every server that
-    /// it was for, and every file that Yonder put there is as on this machine. Yonder never replaces or
-    /// deletes anything else there. If something is in the way, the command names it and fails.
-    ///
-    /// Yonder also copies changes by itself, unless the sync was created or started with --no-watch. That
-    /// makes this command quicker and does not replace it, because only this command says that everything
-    /// has arrived. It also undoes every change that something else made to these files on the server.
-    /// Yonder by itself undoes only what is in the way of a change on this machine.
-    ///
-    /// The first flush of a sync copies everything, which can take long. The flush goes on in the
-    /// background when the command ends early, and the next flush of the sync continues from there. To
-    /// end a flush, run `yonder daemon restart`, which ends everything that the daemon does.
+    /// You need this before you use the files on a server yourself. `yonder exec`
+    /// does it by itself. A success means that every change from before the command
+    /// is on the servers.
+    #[command(verbatim_doc_comment)]
     Flush(FlushArguments),
-    /// Read every file on both sides, and show what differs
+    /// Read and compare every file on both sides
     ///
-    /// A flush trusts the size and the time of a file, and reads it only when one of them has changed.
-    /// This command reads everything, so it also finds a change that shows in neither.
+    /// A flush reads a file only when its size or time has changed. This command also
+    /// finds a change that kept both. It changes no file.
+    #[command(verbatim_doc_comment)]
     Verify(VerifyArguments),
     /// Copy every change to a server, and run a command there in the sync's directory
     Exec(ExecArguments),
     /// Print a sync's directory on a server
     Path(PathArguments),
-    /// Manage the background process that keeps running between commands
-    #[command(subcommand, after_help = DAEMON_HELP)]
+    /// Manage the daemon, Yonder's background process
+    #[command(subcommand, after_long_help = DAEMON_HELP)]
     Daemon(DaemonCommand),
     #[command(hide = true, after_long_help = RESTRICTED_LOGIN_HELP)]
     Serve(ServeArguments),

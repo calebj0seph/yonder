@@ -328,8 +328,8 @@ fn in_use(name: &SyncName, server: &ServerName) -> CliError {
             "the copy of `{name}` on {server} is no orphan, because it belongs to a sync of this machine"
         ),
         format!(
-            "`yonder sync delete {name}` deletes the sync. If `yonder sync list` shows `in-use` for {server}, \
-             first give that server the name back that it had when the sync was created."
+            "Run `yonder sync delete {name}`. If `yonder sync list` shows `in-use` for \
+             {server}, first give that server its old name back."
         ),
     )
 }

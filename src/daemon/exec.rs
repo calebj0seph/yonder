@@ -242,8 +242,8 @@ fn not_started(reason: NotStarted, request: &ExecRequest) -> CliError {
                 "the directory of `{}` on {server} is not the one to which the command flushed the sync",
                 request.sync
             ),
-            "Nothing has run. Run the command again to flush the sync to the new one. Someone can have \
-             replaced the directory, or the name of the server leads to another machine now."
+            "Nothing has run. Run the command again, which flushes the sync to the \
+             directory that is there now."
                 .to_owned(),
         ),
         NotStarted::Directory(failure) => CliError::new(

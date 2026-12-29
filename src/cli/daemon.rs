@@ -12,7 +12,8 @@ use crate::{
 
 pub const DAEMON_HELP: &str = "\
 Error codes (exit code 7):
-  daemon-other-build    The daemon is from another build. Run `yonder daemon restart`
+  daemon-other-build    The daemon is from another build. Run
+                        `yonder daemon restart`
   daemon-start-failed   The daemon could not start
   daemon-not-answering  The daemon runs but does not answer
   daemon-stopped        The daemon stopped before it answered";
@@ -23,22 +24,29 @@ pub enum DaemonCommand {
     Status,
     /// Start the daemon in the background, unless it is running
     ///
-    /// Commands that need the daemon do this themselves. On Windows, some programs end every
-    /// process that a command started when the command ends, and that can include the daemon. To
-    /// keep the daemon, start it outside such a program first.
+    /// Commands that need the daemon start it themselves.
+    ///
+    /// On Windows, some programs also end the daemon when they end a command that
+    /// started it. If that happens, run `yonder daemon start` in a terminal outside
+    /// that program first.
+    #[command(verbatim_doc_comment)]
     Start,
     /// Stop the daemon. The next command that needs it starts it again
     ///
-    /// Until then, Yonder watches no directory and copies no changes. This ends every flush, and every program that `yonder exec` runs on a server.
+    /// Until then, Yonder copies nothing and watches no directory. This ends every
+    /// flush, and every program that `yonder exec` runs on a server.
+    #[command(verbatim_doc_comment)]
     Stop,
     /// Stop the daemon if it is running, and start this build of it
     ///
     /// This ends every flush, and every program that `yonder exec` runs on a server.
+    #[command(verbatim_doc_comment)]
     Restart,
     /// Run the daemon in the foreground until a command stops it
     ///
-    /// It prints its log on standard error too. If a daemon is already running, the command says so
-    /// and succeeds.
+    /// It also prints its log on standard error. If a daemon is running already, the
+    /// command says so and succeeds.
+    #[command(verbatim_doc_comment)]
     Run(RunArguments),
 }
 

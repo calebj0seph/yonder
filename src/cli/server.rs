@@ -9,7 +9,7 @@ use std::{
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-use super::{Output, parse, table::table};
+use super::{HELP_TEMPLATE, Output, parse, table::table};
 use crate::{
     config::{self, Config, Server, ServerName},
     daemon::{self, directory::StateDirectory},
@@ -37,31 +37,33 @@ warning: Yonder runs without a sandbox on this server, because a command there p
 const ADD_EXAMPLES: &str = "\
 Examples:
   yonder server add devbox user@devbox.example.com
-  yonder server add devbox ssh://user@devbox.example.com:2222
   yonder server add devbox devbox --root /srv/yonder
   yonder server add devbox devbox --remote-command \"~/bin/yonder\"
 
-Quote a path that starts with `~`, so that your own shell does not expand it.";
+Quote a path that starts with `~`, so that your shell does not expand it.";
 
 const CHECK_EXAMPLES: &str = "\
 Examples:
-  yonder server check devbox
-  yonder server check devbox --json
+  yonder server check devbox";
+
+const CHECK_HELP: &str = "\
+Without the sandbox, the command prints a warning:
+  The sandbox keeps Yonder on the server from changing files outside the data
+  root, starting programs and opening network connections.
 
 Error codes (exit code 4):
-  server-auth-failed          The SSH server refused the login. Do not retry it unchanged
+  server-auth-failed          The SSH server refused the login. Do not retry it
+                              unchanged
   server-binary-missing       The server has no `yonder` command
-  server-version-mismatch     The two sides run different versions or builds of Yonder
-  server-output-corrupt       Something else, such as a startup file, printed text first
+  server-version-mismatch     The two sides run different builds of Yonder
+  server-output-corrupt       Something else, such as a startup file, printed
+                              text first
   server-sandbox-unavailable  The server's system cannot provide the sandbox
   server-root-unusable        The server cannot use the data root, or refuses to
-  server-root-mismatch        The server uses another data root than the configured one
-  server-unreachable          Any other failure, with the last lines that `ssh` printed";
-
-const LIST_EXAMPLES: &str = "\
-Examples:
-  yonder server list
-  yonder server list --json";
+  server-root-mismatch        The server uses another data root than the
+                              configured one
+  server-unreachable          Any other failure, with the last lines that `ssh`
+                              printed";
 
 const REMOVE_EXAMPLES: &str = "\
 Examples:
@@ -71,62 +73,63 @@ Examples:
 pub enum ServerCommand {
     /// Check a server, and add it to the configuration
     ///
-    /// Yonder connects with your `ssh` program, so your SSH configuration, keys and agent apply.
-    /// Install `yonder` on the server first. The check creates the data root there when it is
-    /// missing. When the check fails, nothing is added to the configuration.
+    /// The server needs Linux on x86-64 or ARM64, or macOS on Apple silicon. Its
+    /// sandbox needs Linux 6.2 or later. Install the same build of `yonder` there, in
+    /// the PATH or at --remote-command.
     ///
-    /// If your known hosts file does not have the server's host key, and you run this command in
-    /// a terminal without --json, then `ssh` asks you to approve the key. Otherwise the check
-    /// fails and the hint says how to approve it.
-    #[command(after_help = ADD_EXAMPLES)]
+    /// Yonder logs in with your `ssh` program and its configuration. In a terminal, it
+    /// asks about an unknown host key. When the check fails, nothing is added.
+    #[command(verbatim_doc_comment, help_template = HELP_TEMPLATE, before_help = ADD_EXAMPLES)]
     Add(AddArguments),
-    /// Connect to a server, and report its version, data root, sandbox and round trip time
+    /// Connect to a server, and report its version and data root
     ///
-    /// The check succeeds once the server has answered a ping. It also works while another client uses
-    /// the server.
+    /// This also works while another client uses the server. It creates the data root
+    /// when it is missing, and waits at most 15 seconds, or 30 on Windows.
     ///
-    /// The sandbox keeps Yonder on the server from opening or changing files outside the data root,
-    /// starting programs and opening network connections. The command prints a warning, and
-    /// `"sandboxed": false` in JSON, when the server runs without it. The server creates the data
-    /// root when it is missing.
-    ///
-    /// The command waits at most 15 seconds for the server. On Windows it can try twice, which
-    /// takes at most 30 seconds.
-    ///
-    /// If the daemon runs, the command tells it about the check, so that it closes its ready connections and
-    /// tries the server again after a failure. When the daemon does not confirm that, the command fails with
-    /// exit code 7, although the server has answered.
-    #[command(after_help = CHECK_EXAMPLES)]
+    /// After a failure, a successful check lets the daemon (Yonder's background
+    /// process) connect again at once.
+    #[command(
+        verbatim_doc_comment,
+        help_template = HELP_TEMPLATE,
+        before_help = CHECK_EXAMPLES,
+        after_long_help = CHECK_HELP
+    )]
     Check(NameArgument),
     /// List the servers in the configuration, without connecting to them
-    #[command(after_help = LIST_EXAMPLES)]
     List,
     /// Remove a server from the configuration
     ///
-    /// Nothing changes on the server itself. If the daemon runs, the command warns about syncs that still
-    /// use the server. In JSON, "syncs" has their names, or null without a daemon.
-    #[command(after_help = REMOVE_EXAMPLES)]
+    /// Nothing changes on the server itself. To delete the copies there, run
+    /// `yonder sync delete` for each sync first, because Yonder cannot reach the
+    /// server any more after this.
+    ///
+    /// The command warns about syncs that still use the server, if the daemon
+    /// (Yonder's background process) runs. In JSON, "syncs" has their names, or null
+    /// without a daemon.
+    #[command(verbatim_doc_comment, help_template = HELP_TEMPLATE, before_help = REMOVE_EXAMPLES)]
     Remove(NameArgument),
 }
 
 #[derive(Debug, Args)]
 pub struct AddArguments {
-    /// A name of your choice, with lower-case letters, digits, `.`, `_` and `-`
+    /// Your name for it, with a-z, 0-9, `.`, `_` and `-`
     #[arg(value_parser = parse::<ServerName>)]
     name: ServerName,
-    /// Where `ssh` connects to: `user@host`, `ssh://user@host:port` or a host alias from your SSH
-    /// configuration file
-    #[arg(value_parser = parse::<Destination>)]
+    /// `user@host`, `ssh://user@host:port`, or a host from
+    /// your SSH configuration
+    #[arg(verbatim_doc_comment, value_parser = parse::<Destination>)]
     destination: Destination,
-    /// The directory on the server that holds every sync, starting with `/` or `~/`
-    #[arg(long, value_name = "PATH", default_value = "~/yonder", value_parser = parse::<DataRoot>)]
+    /// The directory on the server for all syncs, the
+    /// data root. Starts with `/` or `~/`
+    #[arg(long, verbatim_doc_comment, value_name = "PATH", default_value = "~/yonder",
+        value_parser = parse::<DataRoot>)]
     root: DataRoot,
-    /// The name or the path of `yonder` on the server
+    /// The `yonder` command on the server
     #[arg(long, value_name = "COMMAND", default_value = "yonder", value_parser = parse::<RemoteCommand>)]
     remote_command: RemoteCommand,
-    /// The `ssh` program to run on this machine instead of the default one, as an absolute path or
-    /// a name in the PATH
-    #[arg(long, value_name = "PROGRAM", value_parser = parse::<SshProgram>)]
+    /// Another `ssh` program on this machine, as an
+    /// absolute path or a name in the PATH
+    #[arg(long, verbatim_doc_comment, value_name = "PROGRAM", value_parser = parse::<SshProgram>)]
     ssh: Option<SshProgram>,
 }
 

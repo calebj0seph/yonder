@@ -291,8 +291,7 @@ async fn keep_running(
 /// Says why a sync is not watched, and what to do.
 pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> CliError {
     let again = format!(
-        "Yonder tries again within {} minutes, or at once after `{}`.",
-        schedule::LAST_RETRY.as_secs() / 60,
+        "`{}` tries again at once, and until then `yonder flush {name}` copies the changes.",
         start_command(name, true)
     );
     let (code, message, hint) = match error {
@@ -313,8 +312,7 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
                     .to_owned(),
                 format!(
                     "Stop a sync that nobody needs now, because the limit of open files (`ulimit \
-                     -n`) allows no more. {again} Until then, `yonder flush {name}` copies the \
-                     changes."
+                     -n`) allows no more. {again}"
                 ),
             )
         }
@@ -324,23 +322,23 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
                 .to_owned(),
             format!(
                 "Raise the limit `fs.inotify.max_user_watches`, for example with `sudo sysctl \
-                 fs.inotify.max_user_watches=1048576`, or stop a sync that nobody needs now. {again} \
-                 Until then, `yonder flush {name}` copies the changes."
+                 fs.inotify.max_user_watches=1048576`, or stop a sync that nobody needs now. \
+                 {again}"
             ),
         ),
         WatchError::TooManyWatchers => (
             "watch-limit",
             "this system does not let you have more watchers or more open files".to_owned(),
             format!(
-                "Raise the limit `fs.inotify.max_user_instances`, for example with `sudo sysctl \
-                 fs.inotify.max_user_instances=1024`, or stop a sync that nobody needs now. {again} \
-                 Until then, `yonder flush {name}` copies the changes."
+                "Raise the limit `fs.inotify.max_user_instances`, for example with `sudo \
+                 sysctl fs.inotify.max_user_instances=1024`, or stop a sync that nobody needs \
+                 now. {again}"
             ),
         ),
         WatchError::Failed(reason) => (
             "watch-failed",
             reason.clone(),
-            format!("{again} Until then, `yonder flush {name}` copies the changes."),
+            again,
         ),
     };
     let directory = &sync.directory;

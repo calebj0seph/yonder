@@ -86,7 +86,7 @@ pub type Answered = Result<(Reply, Answer), CliError>;
 
 pub struct Requests {
     /// The name of the server.
-    pub server: String,
+    server: String,
     /// The absolute path of the data root on the server.
     root: String,
     state: Mutex<State>,
@@ -297,9 +297,9 @@ impl Requests {
                 self.server,
                 MAX_MEMORY / MIB
             ),
-            "Try again when fewer commands and flushes use the server. The file lists of watched syncs take up \
-             this memory too. If there are many large ones, end those that you no longer need with `yonder sync \
-             stop <NAME>` or `yonder sync delete <NAME>`."
+            "Try again when fewer commands and flushes use the server. If that does not \
+             help, stop large syncs that you do not need now with `yonder sync stop \
+             <NAME>`."
                 .to_owned(),
         )
     }
@@ -554,7 +554,8 @@ fn lost(reason: &str) -> CliError {
         CONNECTION_LOST,
         4,
         format!("the connection ended before the server answered: {reason}"),
-        "Try again, which connects again. What was interrupted continues where it stopped."
+        "Run the same command again. Yonder then connects again, and continues where \
+         it stopped."
             .to_owned(),
     )
 }
@@ -571,8 +572,8 @@ pub fn not_responding(message: String) -> CliError {
         "server-not-responding",
         4,
         message,
-        "Check on the server whether its disk still answers. When it does, try again. If \
-         that does not help, `yonder daemon restart` connects again, and also ends what other \
+        "Check on the server whether its disk still answers, and try again. If that \
+         does not help, run `yonder daemon restart`, which also ends what other \
          commands have in progress."
             .to_owned(),
     )

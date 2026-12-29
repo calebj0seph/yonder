@@ -178,8 +178,8 @@ impl Syncs {
             "Or choose another name with `--name`.".to_owned()
         } else if is_new {
             format!(
-                "Then run the same command again. To use another name instead, delete this sync first. \
-                 `yonder sync delete {name}` shows how."
+                "Then run the same command again, or delete this sync with `yonder sync \
+                 delete {name}` to use another name."
             )
         } else {
             "Then run the same command again.".to_owned()
@@ -270,8 +270,9 @@ impl Syncs {
                 }
                 let hint = if existing.directory.is_same(&directory) {
                     format!(
-                        "Use `{name}` as it is. The servers of a sync cannot change yet, and another \
-                         name does not help, because a directory can be in one sync only."
+                        "Use `{name}` as it is, because the servers of a sync cannot change yet. To start \
+                         over, run `yonder sync delete {name}`, which first shows what it would delete on \
+                         the servers, also files that are only there."
                     )
                 } else {
                     "Choose another name with `--name`.".to_owned()
@@ -394,16 +395,16 @@ fn refused(
                 "the data root already has `{name}`, which is not the directory of a sync that \
                  Yonder knows"
             ),
-            format!("Move it on {server} away. {next_step}"),
+            format!("Move it away on {server}. {next_step}"),
         ),
         CreationRefusal::NameTaken => CliError::new(
             "server-name-taken",
             2,
             format!("the server already has another sync called `{name}`"),
             format!(
-                "If `yonder sync list` shows the other sync as an orphan, its directory can have the \
-                 only copy of some files. Copy those that you need from the server, and then delete the \
-                 orphan with `yonder sync delete {name} --orphan {server}`. {next_step}"
+                "If `yonder sync list` shows it as an orphan, copy the files that you need \
+                 from the server, which can be the only copy, and then run `yonder sync \
+                 delete {name} --orphan {server}`. {next_step}"
             ),
         ),
     }

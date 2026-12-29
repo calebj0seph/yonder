@@ -35,7 +35,7 @@ const CHANGING: &str = "file-changing";
 /// Describes a path at which the server did not do what we asked. The message and the hint are our own, and
 /// what the server says is apart from them.
 pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerName) -> FailedPath {
-    let place = format!("in the directory that `yonder path {name} --server {server}` prints");
+    let find = format!("Run `yonder path {name} --server {server}` to find the directory.");
     let (code, message, reason, hint) = match &failed.reason {
         FailureReason::Blocked(reason) => (
             "path-blocked",
@@ -43,7 +43,7 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
              mounted there",
             Some(reason),
             format!(
-                "Look at the path {place}. Move what is there somewhere else, or unmount it, and try again."
+                "{find} Move what is in the way somewhere else, or unmount it, and try again."
             ),
         ),
         FailureReason::DiskFull(reason) => (
@@ -62,8 +62,7 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
         ),
         FailureReason::NeedsNewFile => (
             EXECUTABLE_BIT_NOT_SET,
-            "its executable bit needs a new file on the server, because the one that is there belongs to \
-             another user, has another name or cannot be read",
+            "Yonder can set its executable bit only with a new file on the server",
             None,
             format!("Run `yonder flush {name} --server {server}`, which replaces the file."),
         ),
@@ -71,7 +70,7 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
             "path-failed",
             "the server could not change it",
             Some(reason),
-            format!("Look at the path {place}, for example at who can write there, and try again."),
+            format!("{find} Look for example at who can write there, and try again."),
         ),
     };
     FailedPath {

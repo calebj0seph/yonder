@@ -14,9 +14,8 @@ use crate::{
 
 /// What to do about a server that syncs use and the configuration does not have.
 pub const MISSING_SERVER_ADVICE: &str = "\
-Add the server again under this name, or change its name back in the configuration file. If the server \
-is gone for good, run `yonder sync delete <NAME> --skip-unreachable` for each sync that uses \
-it. That also deletes the sync on its other servers.";
+Add the server again under this name. If it is gone for good, run `yonder sync delete <NAME> \
+--skip-unreachable` for each sync that uses it, which also deletes the sync on its other servers.";
 
 /// The code of the error for a server that the configuration does not have.
 pub const SERVER_NOT_FOUND: &str = "server-not-found";
@@ -93,8 +92,8 @@ impl From<ConfigError> for CliError {
             ConfigError::Missing(_) => (
                 CONFIG_MISSING,
                 2,
-                "Without it, Yonder knows no server. Put the file back, or create an empty one if you have no \
-                 servers any more. Then run the command again."
+                "Put the file back, because Yonder knows no server without it. If you have no \
+                 servers any more, create an empty one."
                     .to_owned(),
             ),
             ConfigError::ServerExists(name) => (
@@ -118,9 +117,8 @@ impl From<DaemonError> for CliError {
         let (code, hint) = match error {
             DaemonError::Config(error) => return error.into(),
             DaemonError::Registry { source, .. } if source.kind() == io::ErrorKind::InvalidData => {
-                let hint = "Correct the file, or restore a copy of it. If you delete it, this \
-                            machine forgets its syncs, and every server that has some treats it as \
-                            another client. The error that you then get says how to go on.";
+                let hint = "Correct the file, or restore a copy of it. Do not delete it, because this \
+                            machine would then forget its syncs, and their servers would refuse it.";
                 return Self::new("state-unavailable", 1, message, hint.to_owned());
             }
             DaemonError::NoHomeDirectory(_)
@@ -137,7 +135,7 @@ impl From<DaemonError> for CliError {
             }
             DaemonError::Start(_) => (
                 "daemon-start-failed",
-                "Run `yonder daemon run`, which shows what happens.",
+                "Run `yonder daemon run`, which prints the daemon's log in this terminal.",
             ),
             DaemonError::Stopped => ("daemon-stopped", "Run the command again."),
         };

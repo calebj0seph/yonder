@@ -147,7 +147,12 @@ async fn goes_on_with_the_base_after_a_lost_connection_and_a_restart() {
     place.network.cut("devbox").await;
     place.network.cut_after("devbox", &[600, 600, 600]);
     let copy = flush_named(&place.syncs, "my-feature").await;
-    expect_failure(&copy, "server-connection-lost", 4, "Try again");
+    expect_failure(
+        &copy,
+        "server-connection-lost",
+        4,
+        "Run the same command again",
+    );
     assert!(place.has_base("my-feature"));
     place.syncs = place.network.syncs();
     let sent = place.send().await;
@@ -250,7 +255,7 @@ async fn goes_on_with_the_base_after_something_was_in_the_way() {
     let in_the_way = place.network.path("devbox/my-feature/large");
     fs::write(&in_the_way, "someone's").unwrap();
     let copy = flush_named(&place.syncs, "my-feature").await;
-    expect_failure(&copy, "path-blocked", 6, "Move what is there");
+    expect_failure(&copy, "path-blocked", 6, "Move what is in the way");
     fs::remove_file(in_the_way).unwrap();
     let sent = place.send().await;
     assert!(sent < FEW, "{sent}");

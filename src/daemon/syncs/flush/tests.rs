@@ -1542,7 +1542,7 @@ mod failure {
         let (network, syncs) = with_sync(&["devbox"]).await;
         fs::remove_dir_all(network.path("devbox/.yonder/indexes")).unwrap();
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "index-lost", 6, "first save the files");
+        expect_failure(&copy, "index-lost", 6, "save the files");
     }
 
     #[tokio::test]
@@ -1639,7 +1639,12 @@ mod lost_connection {
         let (network, syncs) = with_sync(&["devbox"]).await;
         cut_connections(&network, 10).await;
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "server-connection-lost", 4, "Try again");
+        expect_failure(
+            &copy,
+            "server-connection-lost",
+            4,
+            "Run the same command again",
+        );
         assert_eq!(network.login_count("devbox"), 2 + MAX_RECONNECTIONS);
     }
 

@@ -99,9 +99,9 @@ impl ConnectError {
                     .to_owned()
             }
             Self::LoginFailed(_) => format!(
-                "Make `ssh {destination}` log in without asking for anything, for example by \
-                 loading the key into an SSH agent. Fix this before you try again, because an SSH \
-                 server can block your address after a few failed logins."
+                "Before you try again, make `ssh {destination}` log in without asking for \
+                 anything, for example by loading the key into an SSH agent, because more \
+                 failed logins can block your address."
             ),
             Self::UnknownHostKey(_) => format!(
                 "Run `ssh {destination}` in a terminal, compare the fingerprint with the server's, \
@@ -113,9 +113,9 @@ impl ConnectError {
                  `ssh-keygen -R <host>` and run `ssh {destination}` to accept the new one."
             ),
             Self::BinaryMissing(_) => {
-                "Install Yonder on the server. If it is installed outside the PATH that SSH \
-                 commands get, name its path with `--remote-command \"~/path/to/yonder\"` when you \
-                 add the server, or with `remote_command` in the configuration file."
+                "Install Yonder on the server in the PATH that SSH commands get, or name its \
+                 path with `remote_command` in the configuration file, or with \
+                 `--remote-command \"~/path/to/yonder\"` when you add the server."
                     .to_owned()
             }
             Self::NoHelper => {
@@ -129,18 +129,17 @@ impl ConnectError {
                     .to_owned()
             }
             Self::VersionMismatch(_) | Self::UnknownMessage(_) => {
-                "Install the same version of Yonder on this machine and on the server.".to_owned()
+                "Install the same build of Yonder on this machine and on the server.".to_owned()
             }
             Self::Refused(Refusal::SandboxUnavailable(_)) => {
-                "On Linux, the server needs version 6.2 or later with Landlock and seccomp filters \
-                 enabled. If the server cannot have a sandbox, its administrator can turn it off. \
-                 `yonder serve --help` on the server explains how, under `--no-sandbox`."
+                "A Linux server needs version 6.2 or later, with Landlock and seccomp filters \
+                 enabled. If it cannot have that, `yonder serve --help` on the server \
+                 explains `--no-sandbox`."
                     .to_owned()
             }
             Self::Refused(Refusal::RootUnusable(_)) => {
-                "Correct the directory on the server. To use another one, name it with `--root` \
-                 when you add the server, or with `root` in the configuration file. If the login \
-                 has a forced command, that command names the directory instead."
+                "Correct the directory on the server, or name another one with `root` in the \
+                 configuration file, or with `--root` when you add the server."
                     .to_owned()
             }
             Self::UnusablePath(_) => {
@@ -153,8 +152,8 @@ impl ConnectError {
                     .to_owned()
             }
             Self::NoReply(_) => {
-                "Commands and shell startup files on the server must leave standard input to \
-                 Yonder. Look for one that reads it, such as a script around `yonder`."
+                "Look on the server for a startup file or a script around `yonder` that reads \
+                 standard input, which it must leave to Yonder."
                     .to_owned()
             }
             Self::Closed(_) | Self::NoAnswer(_) => format!(
