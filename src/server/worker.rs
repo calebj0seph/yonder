@@ -480,8 +480,8 @@ impl Worker {
         let steps = Arc::clone(&self.steps);
         let index = &self.open(key)?.index;
         let reads_all = match file_check {
-            FileCheck::None | FileCheck::Modes => None,
-            FileCheck::Changed => Some(false),
+            FileCheck::None => None,
+            FileCheck::Modes | FileCheck::Changed => Some(false),
             FileCheck::All => Some(true),
         };
         let mut learned = Learned::default();

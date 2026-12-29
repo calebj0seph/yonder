@@ -915,12 +915,17 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
     };
     start(&mut worker);
     assert_eq!(staged(), 1);
+    let digest = Digest::of(&Index::new());
     // `yonder sync status` can ask this in the middle of a flush.
-    worker.answer(compare(&key), &|_| true);
+    let status = Request::CompareIndex {
+        key: key.clone(),
+        digest,
+        check: FileCheck::Modes,
+    };
+    assert_eq!(worker.answer(status, &|_| true), Reply::IndexEqual);
     assert_eq!(staged(), 1);
 
     let check = FileCheck::Changed;
-    let digest = Digest::of(&Index::new());
     let changes = Changes {
         removals: Vec::new(),
         puts: Vec::new(),

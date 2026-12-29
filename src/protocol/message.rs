@@ -137,7 +137,7 @@ const GIVE_UP_ROOM: usize = 1024 * 1024;
 
 impl Request {
     /// Whether a flush sends the request only after the end of a large file, or when it has given the file
-    /// up. Another command can ask for a comparison without a check in the middle of a flush.
+    /// up. Another command can ask for a comparison in the middle of a flush.
     pub fn gives_up_file(&self) -> bool {
         match self {
             Self::Apply { .. } | Self::StartFile { .. } => true,
@@ -221,8 +221,9 @@ pub enum Transfer {
 pub enum FileCheck {
     /// It does not look at the files.
     None,
-    /// It only shows modes. The parts of the index then have the executable bit that a file has where the index
-    /// itself does not specify one, so they are for people and not for the next change.
+    /// As [`Changed`](Self::Changed), and it shows modes. The parts of the index then have the executable bit that
+    /// a file has where the index itself does not specify one, so they are for people and not for the next change.
+    /// Such a comparison can come in the middle of a flush.
     Modes,
     /// It reads the files that something can have changed, as far as their size, modification time
     /// and inode show.

@@ -106,7 +106,8 @@ Examples:
 const STATUS_HELP: &str = "\
 What `yonder flush` would do on a server:
   create  Yonder has not copied the file or directory there yet
-  change  The file differs there, or it is a file on one side and a directory on the other
+  change  The file differs there, or something else has changed or deleted there what Yonder copied, or
+          it is a file on one side and a directory on the other
   remove  Yonder copied it, and it is gone from this machine, or something is in its place that
           Yonder cannot sync
   keep    Yonder copied it, and now a pattern leaves it out or it cannot be read here. It stays there,
@@ -115,10 +116,12 @@ What `yonder flush` would do on a server:
 
 The path of a directory ends with `/`. The text names files before directories.
 
-The command compares with Yonder's list of what it copied to a server, and does not look at the files
-there. `yonder verify` does. Files that something else made there, such as build output, do not appear, even at a path that
-Yonder would create. Yonder never replaces or deletes them. Only a file that is already the same as the
-one here becomes Yonder's, as if Yonder had copied it.
+The command looks at everything that Yonder copied to a server, and changes nothing there. It reads only the
+files that it has not read yet, or whose size, time or inode is new. `yonder verify` reads all of them.
+
+Files that something else made there, such as build output, do not appear, even at a path that Yonder
+would create. Yonder never replaces or deletes them. Only a file that is already the same as the one here
+becomes Yonder's, as if Yonder had copied it.
 
 The .yonderignore file:
   Yonder syncs everything except what the file `.yonderignore` at the root of the directory leaves
@@ -221,8 +224,8 @@ pub enum SyncCommand {
     /// Show which files and directories of a sync differ on each of its servers
     ///
     /// The command names some of them, and all of them with --json. It changes nothing. The first
-    /// run reads every file. Later ones read only the files that have a new size or time, or that were
-    /// new in the last run.
+    /// run reads every file. Later ones read only the files that look changed, or that were new in the
+    /// last run.
     ///
     /// For a sync that is watched, the command also says how much automatic flushes have sent, and which
     /// paths most often. A path that changes all the time may be missing in `.yonderignore`. In `most_sent` of

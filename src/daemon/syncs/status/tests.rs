@@ -6,6 +6,7 @@ use crate::{
         fake::Network,
         syncs::tests::{create, expect_error, key, name, network, replace_directory, states},
     },
+    ipc::sync::FlushedSyncs,
     server::index::tests::{many_files, write},
     sync::{index::Entry, source::tests::plain_file},
 };
@@ -32,10 +33,16 @@ async fn with_sync() -> (Network, Arc<Syncs>) {
     (network, syncs)
 }
 
-/// Adds files to the server's index of the sync.
+/// Adds files to the server's index of the sync, and creates those whose content is their name.
 async fn write_on_server(network: &Network, syncs: &Syncs, files: &Index) {
     let id = key(syncs, "my-project").await.unwrap().id;
     write(&network.path("devbox/.yonder"), &id, files);
+    let theirs = network.path("devbox/my-project");
+    for (path, entry) in files {
+        if *entry == plain_file(path.as_str().as_bytes()) {
+            fs::write(theirs.join(path.as_str()), path.as_str()).unwrap();
+        }
+    }
 }
 
 async fn status(syncs: &Syncs) -> Reports {
@@ -90,14 +97,43 @@ mod differences {
         assert_eq!(reports.syncs[0].local_files.as_ref().unwrap().count, 2);
     }
 
+    /// Automatic flushes leave these alone, so only the user can find out about them.
     #[tokio::test]
-    async fn are_empty_when_both_sides_are_equal() {
+    async fn name_what_someone_else_did_on_the_server() {
         let (network, syncs) = with_sync().await;
-        write_on_server(&network, &syncs, &index(&[("a", "a"), ("b", "b")])).await;
+        let ours = network.path("my-project");
+        for directory in ["empty", "gone"] {
+            fs::create_dir(ours.join(directory)).unwrap();
+        }
+        for file in ["gone/file", "removed", "untouched"] {
+            fs::write(ours.join(file), "content").unwrap();
+        }
+        let flushed = FlushedSyncs::Named([name("my-project")].into());
+        syncs
+            .flush(flushed, Default::default(), None)
+            .await
+            .unwrap();
         assert_eq!(
             paths(&status(&syncs).await),
             [const { Vec::<&str>::new() }; 4]
         );
+
+        let theirs = network.path("devbox/my-project");
+        fs::write(theirs.join("a"), "theirs").unwrap();
+        fs::write(theirs.join("b"), "theirs").unwrap();
+        fs::write(theirs.join("removed"), "theirs").unwrap();
+        fs::remove_dir(theirs.join("empty")).unwrap();
+        fs::remove_dir_all(theirs.join("gone")).unwrap();
+        // Both sides have changed this one, and it counts once.
+        fs::write(ours.join("b"), "ours").unwrap();
+        fs::remove_file(ours.join("removed")).unwrap();
+        let change = vec!["a", "b", "empty/", "gone/", "gone/file"];
+        let expected = [vec![], change, vec!["removed"], vec![]];
+        for _ in 0..2 {
+            assert_eq!(paths(&status(&syncs).await), expected);
+        }
+        assert_eq!(fs::read_to_string(theirs.join("a")).unwrap(), "theirs");
+        assert!(!theirs.join("gone").exists());
     }
 
     /// The index takes more frames than the queues on the way can hold. On a busy machine that takes longer than

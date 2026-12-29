@@ -8,7 +8,10 @@ use super::{
     report::{report_with, with_errors},
 };
 use crate::{
-    daemon::{primary::INDEX_LOST, servers::Caller},
+    daemon::{
+        primary::{Compared, INDEX_LOST},
+        servers::Caller,
+    },
     error::CliError,
     ipc::sync::{DifferentPaths, Reports, State, UnavailableServer},
     protocol::message::FileCheck,
@@ -53,14 +56,23 @@ impl Syncs {
         let servers: Vec<_> = servers.map(|server| server.server.clone()).collect();
         let compared = self
             .ask(&servers, Caller::Viewer, async |primary| {
-                let compared = primary
+                let Compared { drifted, index, .. } = primary
                     .compare_index(key.clone(), scanned.digest, FileCheck::Modes)
                     .await?;
-                let Some(index) = compared.index else {
-                    return Ok(DifferentPaths::default());
-                };
                 let scanned = Arc::clone(&scanned);
-                let compare = move || different_paths(&scanned.for_server(&index).scan, &index);
+                let compare = move || {
+                    let mut differences = index.map_or_else(DifferentPaths::default, |index| {
+                        different_paths(&scanned.for_server(&index).scan, &index)
+                    });
+                    // What is gone here is to be removed, whatever something else did to it there.
+                    let ours = &scanned.scan.index;
+                    let drifted = drifted.iter().filter(|path| ours.contains_key(path));
+                    let change = &mut differences.change;
+                    change.extend(texts(drifted.cloned(), ours));
+                    change.sort_unstable();
+                    change.dedup();
+                    differences
+                };
                 Ok(blocking(compare).await)
             })
             .await;
