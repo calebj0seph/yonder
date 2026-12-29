@@ -11,6 +11,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     io::{self, Read},
+    mem::replace,
     thread::sleep,
     time::{Duration, SystemTime},
 };
@@ -85,7 +86,7 @@ pub fn copy(staging: &Staging, base: &Dir, skipped: &[WirePath]) -> io::Result<V
         placed: postcard::from_bytes(&list).map_err(io::Error::other)?,
         start: start.modified,
         mount: system::mount_of(base)?,
-        skipped: skipped.iter().map(WirePath::as_str).collect(),
+        skipped: skipped.iter().cloned().map(WirePath::into_string).collect(),
         target: open_directory(&staging.directory, COPY)?,
         left_out: Vec::new(),
     };
@@ -134,7 +135,7 @@ struct Copy<'a> {
     /// In nanoseconds since 1970.
     start: i128,
     mount: u64,
-    skipped: BTreeSet<&'a str>,
+    skipped: BTreeSet<String>,
     target: Dir,
     left_out: Vec<LeftOut>,
 }
@@ -142,7 +143,7 @@ struct Copy<'a> {
 impl Copy<'_> {
     /// Copies the units in a directory that has something of Yonder.
     fn enter(&mut self, from: &Dir, path: &str) -> Result<(), Obstacle> {
-        for name in names(from, path)? {
+        for name in self.names(from, path)? {
             let path = match &name {
                 Ok(name) => join(path, name),
                 Err(cause) => cause.path.clone(),
@@ -158,6 +159,43 @@ impl Copy<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Returns the names in a directory. A path of Yonder or a skipped one can have another spelling than the disk, for
+    /// example on macOS, where a directory keeps its capitalisation. We then add the path in the spelling of the disk.
+    fn names(&mut self, from: &Dir, path: &str) -> Result<Names, LeftOut> {
+        let names = names(from, path)?;
+        let id = |name: &str| {
+            let found = system::status(from, name).map_err(|error| unread(path, &error))?;
+            Ok(found.map(|found| (found.mount, found.inode)))
+        };
+        let start = join(path, "");
+        for paths in [&mut self.placed, &mut self.skipped] {
+            let below = paths.range(start.clone()..);
+            let below = below.map_while(|other| other.strip_prefix(&*start)?.split('/').next());
+            let (mut unlisted, mut previous) = (Vec::new(), "");
+            for name in below {
+                if replace(&mut previous, name) != name
+                    && !names.contains(&Ok(name.to_owned()))
+                    && let id @ Some(_) = id(name)?
+                {
+                    unlisted.push((join(path, name), id));
+                }
+            }
+            let mut new = Vec::new();
+            for name in names.iter().flatten().filter(|_| !unlisted.is_empty()) {
+                let id = id(name)?;
+                // Each hard link to a file of Yonder counts, because nothing says which one is the file.
+                for (old, _) in unlisted.iter().filter(|(_, other)| *other == id) {
+                    let below = paths.range(old.clone()..);
+                    let rests = below.map_while(|other| other.strip_prefix(&**old));
+                    let rests = rests.filter(|rest| rest.is_empty() || rest.starts_with('/'));
+                    new.extend(rests.map(|rest| join(path, name) + rest));
+                }
+            }
+            paths.extend(new);
+        }
+        Ok(names)
     }
 
     fn visit(&mut self, from: &Dir, name: &str, path: &str) -> Result<(), Obstacle> {
@@ -177,7 +215,7 @@ impl Copy<'_> {
         Ok(())
     }
 
-    fn copy_unit(&self, from: &Dir, name: &str, path: &str) -> Result<(), Obstacle> {
+    fn copy_unit(&mut self, from: &Dir, name: &str, path: &str) -> Result<(), Obstacle> {
         let way = path.rsplit_once('/').map_or(".", |(way, _)| way);
         self.target.create_dir_all(way)?;
         let to = self.target.open_dir(way)?;
@@ -191,7 +229,7 @@ impl Copy<'_> {
         copied
     }
 
-    fn copy(&self, from: &Dir, name: &str, to: &Dir, path: &str) -> Result<(), Obstacle> {
+    fn copy(&mut self, from: &Dir, name: &str, to: &Dir, path: &str) -> Result<(), Obstacle> {
         match self.look(from, name, path)?.kind {
             Kind::File => self.copy_file(from, name, to, path),
             Kind::Symlink => {
@@ -203,10 +241,10 @@ impl Copy<'_> {
                 let mut is_complete = true;
                 to.create_dir(name)?;
                 let to = open_directory(to, name)?;
-                for name in names(&from, path)? {
+                for name in self.names(&from, path)? {
                     let name = name?;
                     let path = join(path, &name);
-                    if self.skipped.contains(&*path) {
+                    if self.skipped.contains(&path) {
                         is_complete = false;
                     } else {
                         self.copy(&from, &name, &to, &path)?;
@@ -264,7 +302,7 @@ impl Copy<'_> {
     /// Fails with what has changed in a unit since the start. No program can set the change time, so a unit in
     /// which none is later was the same all the time. A time in the future counts too, because it would be newer
     /// than those of the first flush.
-    fn check(&self, from: &Dir, name: &str, path: &str) -> Result<(), LeftOut> {
+    fn check(&mut self, from: &Dir, name: &str, path: &str) -> Result<(), LeftOut> {
         if self.skipped.contains(path) {
             return Ok(());
         }
@@ -272,7 +310,7 @@ impl Copy<'_> {
         // What has changed in a directory says more than the directory.
         if found.kind == Kind::Directory {
             let directory = self.open(from, name, path)?;
-            for name in names(&directory, path)? {
+            for name in self.names(&directory, path)? {
                 let name = name?;
                 self.check(&directory, &name, &join(path, &name))?;
             }
@@ -287,8 +325,10 @@ impl Copy<'_> {
     }
 }
 
+type Names = BTreeSet<Result<String, LeftOut>>;
+
 /// Returns the names in a directory in their order, and an error for each one that no path of Yonder can have.
-fn names(directory: &Dir, path: &str) -> Result<BTreeSet<Result<String, LeftOut>>, LeftOut> {
+fn names(directory: &Dir, path: &str) -> Result<Names, LeftOut> {
     let invalid = |name: OsString| {
         let path = join(path, &name.to_string_lossy());
         left_out(&path, Reason::UnsupportedName, "is not valid Unicode")

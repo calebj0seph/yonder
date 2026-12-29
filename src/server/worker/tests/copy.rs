@@ -118,6 +118,20 @@ impl Place {
         assert_eq!(answer, nothing_failed());
     }
 
+    fn remove_from_base(&mut self, removals: Vec<Removal>) {
+        let apply = Request::Apply {
+            key: self.base.clone(),
+            base: None,
+            changes: Changes {
+                removals,
+                puts: Vec::new(),
+                contents: Compressed::new(b""),
+            },
+        };
+        let answer = self.base_worker.answer(apply, &|_| true);
+        assert_eq!(answer, nothing_failed());
+    }
+
     fn read(&self, path: &str) -> Option<String> {
         fs::read_to_string(self.path(path)).ok()
     }
@@ -198,17 +212,7 @@ async fn leaves_the_files_of_yonder_to_the_first_flush() {
         ("src", "directory"),
         ("src/main", "main"),
     ]);
-    let forget = Request::Apply {
-        key: place.base.clone(),
-        base: None,
-        changes: Changes {
-            removals: vec![Removal::Forget(wire_path("secret"))],
-            puts: Vec::new(),
-            contents: Compressed::new(b""),
-        },
-    };
-    let answer = place.base_worker.answer(forget, &|_| true);
-    assert_eq!(answer, nothing_failed());
+    place.remove_from_base(vec![Removal::Forget(wire_path("secret"))]);
     // Yonder has nothing in one of these directories.
     place.write("base/src/cache/main");
     place.write("base/empty/cache");
@@ -400,6 +404,88 @@ mod before_the_first_flush {
     }
 }
 
+/// macOS finds a file under each form of an accent, and on most volumes under each capitalisation.
+#[cfg(target_os = "macos")]
+mod with_other_spellings {
+    use super::*;
+
+    const SPELLINGS: [[&str; 2]; 4] = [
+        ["Src", "src"],
+        ["Ma\u{df}e", "MASSE"],
+        [
+            "\u{39a}\u{3cc}\u{3c3}\u{3bc}\u{3bf}\u{3c2}",
+            "\u{39a}\u{38c}\u{3a3}\u{39c}\u{39f}\u{3a3}",
+        ],
+        ["caf\u{e9}", "cafe\u{301}"],
+    ];
+
+    /// The directory stays under its old name while something is in it. A volume that tells capitalisations apart then
+    /// has two directories.
+    #[tokio::test]
+    async fn of_a_directory_leaves_the_files_of_yonder_and_skipped_paths() {
+        for [old, new] in SPELLINGS {
+            let mut place = Place::new().await;
+            let [main, cache] = ["main", "cache"].map(|name| format!("{old}/{name}"));
+            place.put_into_base(&[(old, "directory"), (&cache, "ignored"), (&main, "old")]);
+            for name in ["log", "output"] {
+                place.write(&format!("base/{old}/{name}"));
+            }
+            let is_one_directory = place.path("base").join(new).exists();
+            let removals = vec![
+                Removal::Remove(wire_path(&main)),
+                Removal::Forget(wire_path(&cache)),
+                Removal::Remove(wire_path(old)),
+            ];
+            place.remove_from_base(removals);
+            place.put_into_base(&[(new, "directory"), (&format!("{new}/main"), "new")]);
+
+            assert_eq!(place.copy(&[&format!("{new}/log")]), []);
+            let names = fs::read_dir(place.path("new").join(old)).unwrap();
+            let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            let expected: &[_] = match is_one_directory {
+                true => &["output"],
+                false => &["log", "output"],
+            };
+            assert_eq!(names, expected, "{old}");
+        }
+    }
+
+    #[tokio::test]
+    async fn of_a_skipped_path_leave_it_out() {
+        for [on_disk, skipped] in SPELLINGS {
+            let mut place = Place::new().await;
+            for path in ["build/result", on_disk, &format!("build/{on_disk}/log")] {
+                place.write(&format!("base/{path}"));
+            }
+            if !place.path("base").join(skipped).exists() {
+                continue;
+            }
+            let log = place.path("base/build").join(on_disk).join("log");
+            place.after_each_unit(move || fs::write(&log, "more").unwrap());
+            assert_eq!(place.copy(&[skipped, &format!("build/{skipped}")]), []);
+            assert_eq!(place.read("new/build/result").as_deref(), Some("result"));
+            for path in [on_disk, &format!("build/{on_disk}")] {
+                assert!(!place.path("new").join(path).exists(), "{path}");
+            }
+        }
+    }
+
+    /// Nothing says which of the two names Yonder gave the file.
+    #[tokio::test]
+    async fn of_a_file_with_two_names_leave_out_both() {
+        let mut place = Place::new().await;
+        place.put_into_base(&[("main", "main")]);
+        fs::rename(place.path("base/main"), place.path("base/MAIN")).unwrap();
+        fs::hard_link(place.path("base/MAIN"), place.path("base/link")).unwrap();
+        let is_found = place.path("base/main").exists();
+        assert_eq!(place.copy(&[]), []);
+        for path in ["MAIN", "link"] {
+            assert_eq!(place.path("new").join(path).exists(), !is_found, "{path}");
+        }
+    }
+}
+
 /// Windows has no permissions, links and time of the last change.
 #[cfg(has_server)]
 mod on_a_server {
@@ -409,6 +495,25 @@ mod on_a_server {
 
     use super::*;
     use crate::server::system;
+
+    #[tokio::test]
+    async fn takes_a_directory_whose_name_differs_from_one_of_yonder_only_in_capitalisation() {
+        let mut place = Place::new().await;
+        place.put_into_base(&[("src", "directory"), ("src/main", "ours")]);
+        if place.path("base/SRC").exists() {
+            // Most volumes of macOS have only one of the two.
+            return;
+        }
+        place.write("base/SRC/main");
+        place.write("base/SRC/result");
+        assert_eq!(place.copy(&[]), []);
+        for name in ["main", "result"] {
+            assert_eq!(
+                place.read(&format!("new/SRC/{name}")).as_deref(),
+                Some(name)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn keeps_permissions_links_and_the_times_of_directories() {
