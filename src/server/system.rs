@@ -26,6 +26,9 @@ pub struct Status {
     pub size: u64,
     /// The modification time in nanoseconds since 1970.
     pub modified: i128,
+    /// When something last changed the content, the permissions or the names of a file, in the same unit. No
+    /// program can set it. On a system that does not say it, this is the modification time.
+    pub changed: i128,
     pub inode: u64,
     /// Whether the user can change the mode through the open file, and changes it only for this name. A file can
     /// have other names outside of the sync.

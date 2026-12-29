@@ -218,7 +218,7 @@ mod end {
             server
         }
 
-        async fn at(place: fn(&SyncKey) -> PathBuf) -> Self {
+        async fn at(place: impl Fn(&SyncKey) -> PathBuf) -> Self {
             let root = data_root();
             let mut client = Client::connect(&root).await;
             client.open_root().await;
@@ -382,6 +382,39 @@ mod end {
         let mut server = Halted::before_placing().await;
         expect_end_at_limit(&mut server.client).await;
         assert_eq!(server.file_count("first"), 0);
+    }
+
+    /// The process then ends with the copy, and the next connection deletes what is there.
+    #[tokio::test]
+    async fn does_not_wait_longer_for_a_copy() {
+        // The moments go by the ID of the new sync, so it follows from that of the base.
+        let new_id = |key: &SyncKey| key.id.as_str().chars().rev().collect::<String>();
+        let mut server = Halted::at(|key| new_id(key).into()).await;
+        let base = server.root.path().join(server.key.name.as_str());
+        std::fs::write(base.join("cache"), "content").unwrap();
+        let new = SyncKey {
+            name: format!("new-{}", server.key.name).try_into().unwrap(),
+            id: new_id(&server.key).try_into().unwrap(),
+        };
+        let list = Request::ListPaths {
+            key: server.key.clone(),
+            new: new.id.clone(),
+        };
+        assert_eq!(server.client.request(list).await, Reply::PathsListed);
+        let create = Request::CreateWithCopy {
+            key: new.clone(),
+            base: server.key.clone(),
+            skipped: Vec::new(),
+        };
+        server.client.send(create).await;
+        server.wait().await;
+        expect_end_at_limit(&mut server.client).await;
+
+        let private = server.root.path().join(".yonder");
+        let copy = private.join("staging").join(new.id.as_str()).join("copy");
+        assert!(copy.join("cache").exists());
+        let lock = std::fs::File::open(private.join("lock")).unwrap();
+        assert!(lock.try_lock().is_err(), "the lock is free during the copy");
     }
 
     #[tokio::test]
@@ -593,7 +626,7 @@ mod syncs {
         client.open_root().await;
         let key = key("my-project");
         let create = Request::CreateSync(key.clone());
-        assert_eq!(client.request(create).await, Reply::SyncCreated);
+        assert_eq!(client.request(create).await, Reply::SyncCreated(Vec::new()));
         assert!(root.path().join("my-project").is_dir());
 
         let created = ServerSync {
@@ -622,7 +655,7 @@ mod syncs {
             client.send(Request::CreateSync(key)).await;
         }
         for _ in 0..10 {
-            assert_eq!(client.receive().await, Reply::SyncCreated);
+            assert_eq!(client.receive().await, Reply::SyncCreated(Vec::new()));
         }
     }
 

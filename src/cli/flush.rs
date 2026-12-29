@@ -359,7 +359,7 @@ fn flushed_sync_text(sync: &FlushedSync) -> String {
     let mut left_out = sync.servers.iter().map(|copy| &copy.left_out);
     // Every server gets the same files, so one list is enough.
     if let Some(left_out) = left_out.find(|left_out| !left_out.is_empty()) {
-        text += &left_out_text(left_out);
+        text += &left_out_text("this machine", left_out);
     }
     text
 }
@@ -454,7 +454,7 @@ fn verify_text(verification: &Verification) -> String {
             text += &format!("\n\nOn {}:\n{}", copy.server, lines.join("\n"));
         }
     }
-    text + &left_out_text(&files.left_out) + &executable_problem_text(files)
+    text + &left_out_text("this machine", &files.left_out) + &executable_problem_text(files)
 }
 
 /// Parses a time such as `90`, `90s`, `5m` or `1h`. Without a unit, it is in seconds.

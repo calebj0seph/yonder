@@ -221,7 +221,7 @@ impl Staging {
     }
 
     /// Fails as on a full disk if new content of this size would not leave the [`RESERVE`].
-    fn check_room(&self, size: u64) -> io::Result<()> {
+    pub fn check_room(&self, size: u64) -> io::Result<()> {
         let room = system::free_space(&self.directory)?.saturating_sub(RESERVE);
         #[cfg(test)]
         let room = match self.private.read_to_string(ROOM) {

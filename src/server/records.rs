@@ -25,12 +25,12 @@ use super::{
     open_sync::{LargeFile, OpenSync},
     program_lock::{self, ProgramLock},
     staging::{self, Staging},
-    system::{flush_directory, is_disk_full},
-    tree,
+    system::{self, flush_directory, is_disk_full},
+    tree, untracked,
 };
 use crate::{
     protocol::message::{CreationRefusal, RecordState, ServerSync, SyncKey},
-    sync::{id::Id, name::SyncName},
+    sync::{id::Id, name::SyncName, path::WirePath, scan::LeftOut},
 };
 
 #[cfg(test)]
@@ -184,7 +184,15 @@ impl Records {
 
     /// Creates a sync, or finishes an attempt that was interrupted. The data root then belongs to
     /// `client`.
-    pub fn create(&self, client: &Id, key: &SyncKey) -> io::Result<Result<(), CreationRefusal>> {
+    ///
+    /// With `copy`, a sync that is not created yet gets what something else than Yonder made in the directory of a
+    /// base, apart from the paths to skip. Returns what the copy lacks.
+    pub fn create(
+        &self,
+        client: &Id,
+        key: &SyncKey,
+        copy: Option<(&SyncKey, &[WirePath])>,
+    ) -> io::Result<Result<Vec<LeftOut>, CreationRefusal>> {
         let name = &key.name;
         let record = self.read(name)?;
         let existing = self.existing(name)?;
@@ -200,9 +208,10 @@ impl Records {
                             // The client would otherwise take the files for copied. This comes first, so
                             // that an interruption leaves a directory that is still missing.
                             index::create(&self.private, &key.id)?;
-                            self.root.create_dir(name).map(Ok)
+                            self.root.create_dir(name)?;
+                            Ok(Ok(Vec::new()))
                         }
-                        Some(existing) if existing.is_dir() => Ok(Ok(())),
+                        Some(existing) if existing.is_dir() => Ok(Ok(Vec::new())),
                         Some(_) => Ok(Err(CreationRefusal::DirectoryExists)),
                     };
                 }
@@ -233,9 +242,27 @@ impl Records {
         flush_directory(&self.root)?;
         index::create(&self.private, &key.id)?;
         // A comparison on a full disk could not create it.
-        Staging::open(&self.private, &key.id)?;
-        self.write(key, RecordState::Created)?;
-        Ok(Ok(()))
+        let staging = Staging::open(&self.private, &key.id)?;
+        let Some((base, skipped)) = copy else {
+            self.write(key, RecordState::Created)?;
+            return Ok(Ok(Vec::new()));
+        };
+        let copied = self.require(base).and_then(|()| {
+            let base = system::open_directory(&self.root, base.name.as_str())?;
+            let left_out = untracked::copy(&staging, &base, skipped)?;
+            self.write(key, RecordState::Created)?;
+            Ok(untracked::put_in_place(&staging, &self.root, name.as_str()).unwrap_or(left_out))
+        });
+        // What is left after a failure would take up space until the next connection.
+        let _ = tree::remove(&staging.directory, untracked::COPY.as_ref());
+        let left_out = copied?;
+        flush_directory(&self.root)?;
+        Ok(Ok(left_out))
+    }
+
+    /// Notes what Yonder put into a sync, for a copy to the new sync `id`.
+    pub fn list_paths(&self, index: &ServerIndex, id: &Id) -> Result<(), IndexError> {
+        untracked::write_list(index, &Staging::open(&self.private, id)?)
     }
 
     /// Whether the server has a sync with this name and this ID.

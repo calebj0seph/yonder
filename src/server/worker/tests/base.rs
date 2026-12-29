@@ -22,7 +22,10 @@ impl Place {
         let (root, directory) = root().await;
         let (base, new) = (named("base"), named("new"));
         for key in [&base, &new] {
-            root.records.create(&root.client, key).unwrap().unwrap();
+            root.records
+                .create(&root.client, key, None)
+                .unwrap()
+                .unwrap();
         }
         Self {
             worker: Worker::new(root),

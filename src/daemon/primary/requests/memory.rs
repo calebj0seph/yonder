@@ -164,6 +164,11 @@ pub fn size_of_reply(reply: &Reply) -> usize {
             });
             size_of_list(syncs) + texts.sum::<usize>()
         }
+        Reply::SyncCreated(left_out) => {
+            let texts = left_out.iter();
+            let texts = texts.map(|one| allocated(one.path.len()) + allocated(one.message.len()));
+            size_of_list(left_out) + texts.sum::<usize>()
+        }
         Reply::IndexLost(reason) | Reply::DiskFull(reason) | Reply::Failed(reason) => {
             allocated(reason.0.len())
         }
@@ -172,7 +177,7 @@ pub fn size_of_reply(reply: &Reply) -> usize {
         | Reply::RootOfOtherClient
         | Reply::RootReplaced
         | Reply::Working
-        | Reply::SyncCreated
+        | Reply::PathsListed
         | Reply::CreationRefused(_)
         | Reply::SyncDeleted { .. }
         | Reply::ProgramRuns

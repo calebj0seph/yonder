@@ -34,7 +34,7 @@ use crate::{
         message::{Failure, FileCheck, MAX_OPEN_SYNCS, Reply, Request, SyncKey},
         recipe::ChunkSet,
     },
-    sync::{index::Digest, name::SyncName, path::WirePath},
+    sync::{id::Id, index::Digest, name::SyncName, path::WirePath},
 };
 
 #[cfg(test)]
@@ -360,7 +360,11 @@ impl Worker {
             Request::OpenRoot { .. } | Request::ListSyncs => {
                 unreachable!("the request is about a sync")
             }
-            Request::CreateSync(_) => ("create", self.create(&key)),
+            Request::CreateSync(_) => ("create", self.create(&key, None)),
+            Request::ListPaths { new, .. } => ("list the files of", self.list_paths(&key, &new)),
+            Request::CreateWithCopy { base, skipped, .. } => {
+                ("create", self.create(&key, Some((&base, &skipped))))
+            }
             Request::DeleteSync(_) => ("delete", self.delete(&key)),
             Request::CompareIndex { digest, check, .. } => (
                 "compare the files of",
@@ -439,16 +443,26 @@ impl Worker {
         })
     }
 
-    fn create(&mut self, key: &SyncKey) -> Result<Reply, IndexError> {
+    fn create(
+        &mut self,
+        key: &SyncKey,
+        copy: Option<(&SyncKey, &[WirePath])>,
+    ) -> Result<Reply, IndexError> {
         // It can replace the index of a directory that someone has deleted.
         self.close();
         // They are about the old index then. In one that stays, the next check finds the changed files again.
         self.corrections.clear();
-        let created = self.root.records.create(&self.root.client, key)?;
+        let created = self.root.records.create(&self.root.client, key, copy)?;
         Ok(match created {
-            Ok(()) => Reply::SyncCreated,
+            Ok(left_out) => Reply::SyncCreated(left_out),
             Err(refusal) => Reply::CreationRefused(refusal),
         })
+    }
+
+    fn list_paths(&mut self, key: &SyncKey, new: &Id) -> Result<Reply, IndexError> {
+        let root = Arc::clone(&self.root);
+        root.records.list_paths(&self.open(key)?.index, new)?;
+        Ok(Reply::PathsListed)
     }
 
     fn delete(&mut self, key: &SyncKey) -> Result<Reply, IndexError> {

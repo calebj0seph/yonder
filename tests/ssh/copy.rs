@@ -315,6 +315,87 @@ fn makes_a_sync_from_another_one_in_the_sandbox() {
     copy.client.succeed(&["verify", "my-feature"]);
 }
 
+/// Creates `my-feature` from `my-project` with what Yonder did not put there, and returns the exit code and the
+/// document.
+fn copy_to_feature(copy: &Copy) -> (i32, Value) {
+    let _ = fs::create_dir(copy.client.directory.path().join("my-feature"));
+    let create = ["sync", "create", "my-feature", "--server", "devbox"];
+    let from_base = [
+        "--base",
+        "my-project",
+        "--with-untracked",
+        "--no-watch",
+        "--skip-untracked",
+        "skipped/",
+    ];
+    copy.client.json(&[&create[..], &from_base].concat())
+}
+
+/// `make` compares times. In the new sync it has to make again exactly what depends on something else there.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn copies_results_that_make_can_go_on_with() {
+    let copy = Copy::new("untracked");
+    let rules = "all: changed same listing\n\
+                 changed: input; cat input > changed; echo changed >> made\n\
+                 same: other; cat other > same; echo same >> made\n\
+                 listing: data; ls data > listing; echo listing >> made\n";
+    let feature = copy.client.directory.path().join("my-feature");
+    fs::create_dir(&feature).unwrap();
+    for (path, content) in [("Makefile", rules), ("input", "old"), ("other", "same")] {
+        copy.write(path, content.as_bytes());
+        fs::write(feature.join(path), content).unwrap();
+    }
+    fs::write(feature.join("input"), "new").unwrap();
+    copy.expect_success();
+    let root = &copy.root;
+    // After the last build, a file goes from a directory that a rule reads.
+    copy.client.on_server(&format!(
+        "cd {root}/my-project && mkdir data skipped && touch data/a data/b && make -s && rm made && sleep 0.1 && \
+         rm data/b"
+    ));
+    let (exit_code, created) = copy_to_feature(&copy);
+    assert_eq!(exit_code, 0, "{created:#}");
+    copy.client.succeed(&["flush", "my-feature"]);
+    let script = format!(
+        "cd {root}/my-feature && make -s && cat changed same listing made && ls -d skipped || true"
+    );
+    let result = copy.client.on_server(&script);
+    assert_eq!(result, "newsamea\nchanged\nlisting\n");
+}
+
+/// The next connection deletes what is left, and the same command starts again.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn copies_again_after_something_has_killed_the_server() {
+    let copy = Copy::new("killed-copy");
+    let root = &copy.root;
+    // Many files, so that the copy takes a while.
+    copy.client.on_server(&format!(
+        "mkdir {root}/my-project/cache && cd {root}/my-project/cache && seq 20000 | xargs touch"
+    ));
+    let kill = format!(
+        "timeout 60 sh -c 'until [ -e {root}/.yonder/staging/*/copy/cache/1000 ]; do sleep 0.005; done' && \
+         pkill -9 -f '[s]erve --stdio.*killed-copy-{OS}'; ls -d {root}/.yonder/staging/*/copy/cache | wc -l"
+    );
+    let (exit_code, failed) = thread::scope(|scope| {
+        let killed = scope.spawn(|| copy.client.on_server(&kill));
+        // The other thread has to be there before the copy.
+        thread::sleep(Duration::from_secs(1));
+        let created = copy_to_feature(&copy);
+        assert_eq!(killed.join().unwrap(), "1\n");
+        created
+    });
+    assert_eq!(exit_code, 4, "{failed:#}");
+    copy.client.succeed(&["sync", "list"]);
+    let left = format!("ls {root}; ls -d {root}/.yonder/staging/*/copy 2>/dev/null | wc -l");
+    assert_eq!(copy.client.on_server(&left), "my-feature\nmy-project\n0\n");
+    let (exit_code, created) = copy_to_feature(&copy);
+    assert_eq!(exit_code, 0, "{created:#}");
+    let count = format!("ls {root}/my-feature/cache | wc -l");
+    assert_eq!(copy.client.on_server(&count), "20000\n");
+}
+
 /// Only Linux has the bit in its file system. On Windows it comes from git.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
@@ -602,6 +683,25 @@ mod mounts {
         // A file from the base would have its time.
         let script = format!("stat -c %Y {}/my-feature/mounted/file", copy.root);
         assert_ne!(copy.client.on_server(&script), "1000\n");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn keep_a_directory_out_of_a_copy() {
+        let copy = Copy::new("mounts-in-a-copy");
+        let mounted = format!("{}/my-project/cache/deep/mounted", copy.root);
+        copy.client.on_server(&format!(
+            "mkdir -p {mounted} && touch {mounted}/../file {}/my-project/file",
+            copy.root
+        ));
+        let _mount = Mount::new(&["-t", "tmpfs", "tmpfs"], &mounted);
+        let (exit_code, created) = copy_to_feature(&copy);
+        assert_eq!(exit_code, 0, "{created:#}");
+        let left_out = &created["servers"][0]["left_out"][0];
+        assert_eq!(left_out["path"], "cache");
+        assert_eq!(left_out["reason"], "mounted");
+        let listed = format!("ls {}/my-feature", copy.root);
+        assert_eq!(copy.client.on_server(&listed), "file\n");
     }
 
     /// Mounts a small disk at the data root of a new sync. `limit` is an option of `tmpfs`.

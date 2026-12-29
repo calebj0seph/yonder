@@ -711,7 +711,7 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
         let directory = world.network.path(SYNC);
         let created = world
             .syncs
-            .create(name("other"), directory, servers, true, None);
+            .create(name("other"), directory, servers, true, None, None);
         created.await.unwrap();
         sleep(SOON).await;
         assert!(!has_copy(&world, "devbox"));
@@ -727,7 +727,7 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
         let servers = BTreeSet::from([server("devbox")]);
         let created = world
             .syncs
-            .create(name(SYNC), other, servers, true, None)
+            .create(name(SYNC), other, servers, true, None, None)
             .await;
         assert!(created.unwrap().is_new);
         assert_eq!(world.on("devbox", "file"), None);
@@ -827,7 +827,7 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
         let started = Instant::now();
         let created = world
             .syncs
-            .create(name("other"), other, servers, true, None);
+            .create(name("other"), other, servers, true, None, None);
         created.await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(!verified.is_finished());
@@ -863,7 +863,7 @@ mod seen_by_a_real_watcher {
         let root = world.network.path("parent/my-project");
         let created = world
             .syncs
-            .create(name(SYNC), root, servers, true, None)
+            .create(name(SYNC), root, servers, true, None, None)
             .await;
         assert!(created.unwrap().is_new);
     }

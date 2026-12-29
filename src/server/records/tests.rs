@@ -26,7 +26,10 @@ impl Root {
     }
 
     fn create(&self, key: &SyncKey) -> Result<(), CreationRefusal> {
-        self.records.create(&self.client, key).unwrap()
+        self.records
+            .create(&self.client, key, None)
+            .unwrap()
+            .map(drop)
     }
 
     /// Leaves the record that an interruption leaves.
@@ -425,6 +428,27 @@ mod unplaced {
         assert!(!root.has_index(&key));
         drop(file.unwrap());
         expect_taken_back(&root, &key);
+    }
+
+    /// The server can end during the copy for a new sync, and also before that sync has an index.
+    #[test]
+    fn are_taken_back_beside_what_is_left_of_a_copy() {
+        for has_index in [true, false] {
+            let (root, key) = interrupted();
+            let new = super::key("new");
+            if has_index {
+                root.create(&new).unwrap();
+            }
+            root.interrupt(&new, RecordState::Creating);
+            let staging = root.path(".yonder/staging").join(new.id.as_str());
+            fs::create_dir_all(staging.join("copy/unit")).unwrap();
+            fs::write(staging.join("copy/unit/file"), "").unwrap();
+            fs::write(staging.join("list"), "").unwrap();
+            root.records.empty_all_staging().unwrap();
+            assert_eq!(staged(&root, &new).len(), 0, "{has_index}");
+            assert_eq!(staged(&root, &key).len(), 0, "{has_index}");
+            expect_taken_back(&root, &key);
+        }
     }
 
     #[test]

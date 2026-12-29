@@ -671,6 +671,7 @@ impl World {
             ["devbox".to_owned().try_into().unwrap()].into(),
             true,
             Some(name("base")),
+            None,
         );
         created.await.unwrap();
         let key = key(&syncs, "my-project").await.unwrap();

@@ -16,9 +16,9 @@ RUN --mount=type=cache,id=yonder-ssh-test-target,target=/target \
 
 FROM $BASE
 RUN if command -v apt-get; then \
-      apt-get update -qq && apt-get install -yqq openssh-server; \
+      apt-get update -qq && apt-get install -yqq openssh-server make; \
     else \
-      dnf install -yq openssh-server openssh-clients procps-ng /usr/bin/script; \
+      dnf install -yq openssh-server openssh-clients procps-ng make /usr/bin/script; \
     fi >/dev/null
 COPY tests/ssh /yonder/tests/ssh
 # Cargo builds the path of `yonder` into the tests.

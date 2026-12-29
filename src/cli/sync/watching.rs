@@ -145,7 +145,7 @@ pub fn unfinished_text(servers: &[ServerName]) -> String {
 }
 
 /// Says after the creation of a sync how the files get to the servers. `is_watched` is what the command wants.
-pub fn after_creation(Creation { sync, is_new }: &Creation, is_watched: bool) -> String {
+pub fn after_creation(Creation { sync, is_new, .. }: &Creation, is_watched: bool) -> String {
     let name = &sync.name;
     if sync.servers.iter().any(|on| on.state == State::Stopped) {
         let start = start_command(name, is_watched);
@@ -163,7 +163,7 @@ pub fn after_creation(Creation { sync, is_new }: &Creation, is_watched: bool) ->
     }
     let copied = after_start(name, sync.watching.as_ref().unwrap_or(&Watching::Off));
     if *is_new {
-        format!("Nothing has been copied yet. {copied}")
+        format!("Nothing has been sent yet. {copied}")
     } else {
         copied
     }

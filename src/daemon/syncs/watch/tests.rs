@@ -62,7 +62,14 @@ impl World {
         let servers = servers.iter().map(|name| server(name)).collect();
         let directory = self.network.path("my-project");
         self.syncs
-            .create(name("my-project"), directory, servers, is_watched, None)
+            .create(
+                name("my-project"),
+                directory,
+                servers,
+                is_watched,
+                None,
+                None,
+            )
             .await
     }
 
@@ -859,7 +866,7 @@ async fn a_line_break_in_the_name_of_the_directory_ends_no_line_of_a_message() {
     fs::write(root.join(".yonderignore"), "[b-a]\n").unwrap();
     let syncs = network.syncs();
     let servers = BTreeSet::from([server("devbox")]);
-    let created = syncs.create(name("my-project"), root, servers, true, None);
+    let created = syncs.create(name("my-project"), root, servers, true, None, None);
     created.await.unwrap();
     sleep(SOON).await;
     let report = syncs.list().await.unwrap().syncs.remove(0);

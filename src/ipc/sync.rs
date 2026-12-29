@@ -8,7 +8,7 @@ use crate::{
     config::ServerName,
     daemon::registry::Direction,
     error::CliError,
-    sync::{git, id::Id, name::SyncName, scan::LeftOut},
+    sync::{git, id::Id, name::SyncName, path::WirePath, scan::LeftOut},
 };
 
 /// A request about syncs. The daemon answers with a `Result`, whose value depends on the request
@@ -29,6 +29,8 @@ pub enum SyncRequest {
         is_watched: bool,
         /// Another sync, from whose copies the servers take the files that both have.
         base: Option<SyncName>,
+        /// The paths to skip in a copy of what Yonder did not put into the base, or `None` without such a copy.
+        skipped: Option<Vec<WirePath>>,
     },
     /// Returns [`Reports`] of every sync, including those that only a server knows.
     List,
@@ -81,6 +83,8 @@ pub struct Creation {
     pub sync: SyncReport,
     /// Whether the sync did not exist before.
     pub is_new: bool,
+    /// What the copy from the base lacks on each server.
+    pub left_out: Vec<(ServerName, Vec<LeftOut>)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

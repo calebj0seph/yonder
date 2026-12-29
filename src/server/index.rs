@@ -3,7 +3,7 @@
 //! Nothing else tells those files from others in the same directory. We therefore never replace an
 //! index that is missing or damaged by an empty one.
 
-use std::{fmt::Display, io};
+use std::{collections::BTreeSet, fmt::Display, io};
 
 use cap_std::fs::{Dir, OpenOptions};
 use redb::{
@@ -328,6 +328,21 @@ impl ServerIndex {
             send(part);
         }
         Ok(())
+    }
+
+    /// Returns the paths of everything that Yonder has put there, also of what was forgotten.
+    pub fn all_paths(&self) -> Result<BTreeSet<String>, IndexError> {
+        let read = || -> Result<_, redb::Error> {
+            let transaction = self.database.begin_read()?;
+            let mut paths = BTreeSet::new();
+            for table in [ENTRIES, FORGOTTEN] {
+                for item in transaction.open_table(table)?.iter()? {
+                    paths.insert(item?.0.value().to_owned());
+                }
+            }
+            Ok(paths)
+        };
+        read().map_err(|error| unusable(&self.place, error))
     }
 
     /// Visits the paths in their order, until `visit` returns false.

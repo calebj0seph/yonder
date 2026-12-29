@@ -29,8 +29,8 @@ pub fn files_first(paths: &[String]) -> Vec<&String> {
     paths
 }
 
-/// Returns the text about what Yonder does not sync, or nothing when there is nothing like that.
-pub fn left_out_text(left_out: &[LeftOut]) -> String {
+/// Returns the text about what was left out in a place, or nothing when there is nothing like that.
+pub fn left_out_text(place: &str, left_out: &[LeftOut]) -> String {
     if left_out.is_empty() {
         return String::new();
     }
@@ -38,7 +38,7 @@ pub fn left_out_text(left_out: &[LeftOut]) -> String {
         let path = escape_controls(&one.path);
         format!("{path}: {}", escape_controls(&one.message))
     });
-    format!("\n\nLeft out on this machine:\n  {}", lines.join("\n  "))
+    format!("\n\nLeft out on {place}:\n  {}", lines.join("\n  "))
 }
 
 /// Returns the reason that Yonder could not find out which files are executable, or nothing when it could.

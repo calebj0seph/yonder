@@ -440,7 +440,7 @@ async fn one_connection_can_use_hundreds_of_syncs() {
             id: Id::random(),
         };
         let created = request(Request::CreateSync(key.clone())).await;
-        assert_eq!(created, Reply::SyncCreated);
+        assert_eq!(created, Reply::SyncCreated(Vec::new()));
         let compare = Request::CompareIndex {
             key,
             digest: Digest::of(&Index::new()),

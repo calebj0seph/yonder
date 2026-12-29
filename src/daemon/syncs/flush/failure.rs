@@ -88,6 +88,7 @@ pub fn unread(left_out: &[LeftOut], after_scan: Vec<(WirePath, Unread)>) -> Vec<
             Reason::Unreadable => Some(unreadable(&one.path, message)),
             Reason::Changing => Some(changing(&one.path, message)),
             Reason::SpecialFile | Reason::Symlink | Reason::UnsupportedName => None,
+            Reason::Mounted | Reason::TooDeep | Reason::TooMany => None,
         }
     });
     let after_scan = after_scan.into_iter().map(|(path, reason)| match reason {

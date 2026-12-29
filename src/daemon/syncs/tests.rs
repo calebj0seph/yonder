@@ -42,7 +42,7 @@ pub async fn create(
     let servers: BTreeSet<_> = servers.iter().map(|name| server(name)).collect();
     let path = network.path(directory);
     let created = syncs
-        .create(name(directory), path, servers, false, None)
+        .create(name(directory), path, servers, false, None, None)
         .await;
     created.map(|created| created.sync)
 }
@@ -101,10 +101,47 @@ mod create {
             let servers = BTreeSet::from([server("devbox")]);
             let path = network.path("my-project");
             let created = syncs
-                .create(name("my-project"), path, servers, false, None)
+                .create(name("my-project"), path, servers, false, None, None)
                 .await;
             assert_eq!(created.unwrap().is_new, is_new);
         }
+    }
+
+    #[tokio::test]
+    async fn copies_only_where_it_failed_when_it_is_repeated() {
+        let servers = ["buildbox", "devbox"];
+        let network = network(&servers);
+        fs::create_dir(network.path("my-feature")).unwrap();
+        let syncs = network.syncs();
+        let base = create(&network, &syncs, "my-project", &servers).await;
+        base.unwrap();
+        for server in servers {
+            fs::write(network.path(server).join("my-project/cache"), server).unwrap();
+        }
+        let create_with_copy = || {
+            let servers = servers.map(|one| one.to_owned().try_into().unwrap());
+            let (name, base) = (name("my-feature"), name("my-project"));
+            let directory = network.path("my-feature");
+            syncs.create(
+                name,
+                directory,
+                servers.into(),
+                false,
+                Some(base),
+                Some(Vec::new()),
+            )
+        };
+
+        network.set_room("devbox", Some(1));
+        expect_error(create_with_copy().await, "server-disk-full");
+        let [first, second] = servers.map(|server| network.path(server).join("my-feature/cache"));
+        assert_eq!(fs::read_to_string(&first).unwrap(), "buildbox");
+        fs::remove_file(&first).unwrap();
+
+        network.set_room("devbox", None);
+        create_with_copy().await.unwrap();
+        assert!(!first.exists());
+        assert_eq!(fs::read_to_string(second).unwrap(), "devbox");
     }
 
     /// The hint for a missing copy says to run this command, also after such a change.
@@ -120,6 +157,7 @@ mod create {
                 network.path(directory),
                 servers,
                 false,
+                None,
                 None,
             );
             created.await
@@ -175,7 +213,7 @@ mod create {
         fs::create_dir(&inside).unwrap();
         let servers = BTreeSet::from([server("devbox")]);
         let created = syncs
-            .create(name("inside"), inside, servers, false, None)
+            .create(name("inside"), inside, servers, false, None, None)
             .await;
         expect_error(created, "directory-taken");
     }
@@ -190,7 +228,7 @@ mod create {
             let servers = BTreeSet::from([server("devbox")]);
             let path = network.path(directory);
             let created = syncs
-                .create(name("my-project"), path, servers, true, None)
+                .create(name("my-project"), path, servers, true, None, None)
                 .await;
             let error = expect_error(created, "directory-reserved");
             assert!(error.message.contains("client"), "{error:?}");
@@ -222,7 +260,14 @@ mod create {
         let servers = BTreeSet::from([server("devbox")]);
         let created = network
             .syncs()
-            .create(name("inner"), outer.join("inner"), servers, false, None)
+            .create(
+                name("inner"),
+                outer.join("inner"),
+                servers,
+                false,
+                None,
+                None,
+            )
             .await;
         set_mode(0o700).unwrap();
         let error = expect_error(created, "directory-unusable");
@@ -540,7 +585,7 @@ mod stop {
                 Request::DeleteSync(_) => vec![Reply::SyncDeleted {
                     had_directory: true,
                 }],
-                Request::CreateSync(_) => vec![Reply::SyncCreated],
+                Request::CreateSync(_) => vec![Reply::SyncCreated(Vec::new())],
                 Request::CompareIndex { .. } => vec![Reply::IndexEnd],
                 _ => vec![Reply::Syncs(Vec::new())],
             };
@@ -614,7 +659,14 @@ mod start {
         fs::create_dir_all(outer.join("inner")).unwrap();
         let syncs = network.syncs();
         let servers = BTreeSet::from([server("devbox")]);
-        let created = syncs.create(name("inner"), outer.join("inner"), servers, false, None);
+        let created = syncs.create(
+            name("inner"),
+            outer.join("inner"),
+            servers,
+            false,
+            None,
+            None,
+        );
         created.await.unwrap();
         let set_mode = |mode| fs::set_permissions(&outer, fs::Permissions::from_mode(mode));
         set_mode(0o000).unwrap();

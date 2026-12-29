@@ -104,6 +104,11 @@ pub enum Reason {
     Symlink,
     /// A file or a directory that cannot be read.
     Unreadable,
+    /// Something is mounted there. Only a server says this and the next two, about its own files.
+    Mounted,
+    TooDeep,
+    /// The list of these paths is not complete.
+    TooMany,
     /// A name that cannot be sent to a server or stored there.
     UnsupportedName,
 }
@@ -114,6 +119,7 @@ impl Reason {
         match self {
             Self::Changing | Self::Unreadable => true,
             Self::SpecialFile | Self::Symlink | Self::UnsupportedName => false,
+            Self::Mounted | Self::TooDeep | Self::TooMany => false,
         }
     }
 }

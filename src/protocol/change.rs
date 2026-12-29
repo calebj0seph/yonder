@@ -115,7 +115,7 @@ impl FailureReason {
 }
 
 /// Reads a list, and stops at an item too many before it takes up memory.
-fn at_most_max_changes<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+pub(super) fn at_most_max_changes<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

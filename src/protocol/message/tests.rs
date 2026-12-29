@@ -1,5 +1,6 @@
 use super::*;
 use crate::sync::index::ContentId;
+use crate::{protocol::change::MAX_CHANGES, sync::scan::Reason};
 
 #[test]
 fn escapes_control_characters_in_the_reason_for_a_failure() {
@@ -40,4 +41,20 @@ fn a_recipe_weighs_at_least_what_it_takes_up() {
     };
     let encoded = postcard::to_stdvec(&recipe).unwrap();
     assert!(recipe.weight() >= encoded.len());
+}
+
+/// A server could otherwise fill the memory of this machine with entries that take up one byte in the message.
+#[test]
+fn a_list_of_paths_that_stay_behind_has_a_limit() {
+    let left_out = LeftOut {
+        path: String::new(),
+        reason: Reason::Changing,
+        message: String::new(),
+    };
+    for (count, is_accepted) in [(MAX_CHANGES, true), (MAX_CHANGES + 1, false)] {
+        let created = Reply::SyncCreated(vec![left_out.clone(); count]);
+        let encoded = postcard::to_stdvec(&created).unwrap();
+        let decoded = postcard::from_bytes::<Reply>(&encoded);
+        assert_eq!(decoded.is_ok(), is_accepted, "{count}");
+    }
 }

@@ -59,6 +59,7 @@ mod system;
 #[cfg(test)]
 pub(crate) mod tests;
 mod tree;
+mod untracked;
 mod worker;
 
 /// The number of requests about no particular sync that are in progress at once.

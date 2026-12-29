@@ -57,6 +57,7 @@ fn new_status(kind: Kind, size: u64, modified: SystemTime) -> Status {
         kind,
         size,
         modified: nanoseconds(modified),
+        changed: nanoseconds(modified),
         inode: 0,
         has_own_mode: true,
         mode: None,
@@ -80,6 +81,15 @@ pub fn create_file(directory: &Dir, name: &str) -> io::Result<File> {
 }
 
 pub fn set_mode(_directory: &Dir, _name: &str, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
+/// A directory keeps the time of its copy.
+pub fn copy_attributes(from: &File, to: &File, _has_same_time: bool) -> io::Result<()> {
+    let from = from.metadata()?;
+    if !from.is_dir() {
+        to.set_modified(from.modified()?)?;
+    }
     Ok(())
 }
 

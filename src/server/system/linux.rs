@@ -1,12 +1,17 @@
 //! The operations as the server uses them.
 
-use std::{fs::File, io, os::fd::AsFd, sync::LazyLock};
+use std::{
+    fs::File,
+    io,
+    os::{fd::AsFd, unix::fs::MetadataExt},
+    sync::LazyLock,
+};
 
 use cap_std::fs::Dir;
 use rustix::{
     fs::{
-        Access, AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags, accessat, fchmod,
-        fstatvfs, makedev, openat, readlinkat, renameat_with, statx, symlinkat,
+        Access, AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags, StatxTimestamp, accessat,
+        fchmod, fstatvfs, makedev, openat, readlinkat, renameat_with, statx, symlinkat,
     },
     io::Errno,
     path::Arg,
@@ -73,7 +78,8 @@ fn read_status(directory: impl AsFd, name: impl Arg + Copy) -> io::Result<Status
         Err(error) => return Err(error.into()),
     };
     let mode = u32::from(status.stx_mode);
-    let seconds = i128::from(status.stx_mtime.tv_sec);
+    let nanoseconds =
+        |time: StatxTimestamp| i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec);
     let kind = match FileType::from_raw_mode(mode) {
         FileType::RegularFile => Kind::File,
         FileType::Directory => Kind::Directory,
@@ -84,7 +90,8 @@ fn read_status(directory: impl AsFd, name: impl Arg + Copy) -> io::Result<Status
     Ok(Status {
         kind,
         size: status.stx_size,
-        modified: seconds * 1_000_000_000 + i128::from(status.stx_mtime.tv_nsec),
+        modified: nanoseconds(status.stx_mtime),
+        changed: nanoseconds(status.stx_ctime),
         inode: status.stx_ino,
         has_own_mode: status.stx_nlink == 1 && is_own && (mode & 0o400 != 0 || *USER == 0),
         mode: Some(mode & 0o777),
@@ -131,6 +138,18 @@ pub fn set_mode(directory: &Dir, name: &str, mode: u32) -> io::Result<()> {
         open_file(directory, name)?,
         Mode::from_raw_mode(mode),
     )?)
+}
+
+/// Gives a copy of a file or a directory the permissions of the original, but not the bits that run a program as
+/// another user, and its modification time if `has_same_time`. The user can always delete a copied directory.
+pub fn copy_attributes(from: &File, to: &File, has_same_time: bool) -> io::Result<()> {
+    let from = from.metadata()?;
+    let access = if from.is_dir() { 0o700 } else { 0 };
+    fchmod(to, Mode::from_raw_mode(from.mode() & 0o777 | access))?;
+    if has_same_time {
+        to.set_modified(from.modified()?)?;
+    }
+    Ok(())
 }
 
 pub fn create_symlink(target: &[u8], directory: &Dir, name: &str) -> io::Result<()> {

@@ -174,14 +174,22 @@ mod creation {
 
     fn text(state: State, watching: Watching, is_new: bool) -> String {
         let sync = report(state, watching, None);
-        creation_text(&Creation { sync, is_new }, true)
+        creation_text(
+            &Creation {
+                sync,
+                is_new,
+                left_out: Vec::new(),
+            },
+            true,
+            false,
+        )
     }
 
     #[test]
     fn says_that_the_files_are_still_on_their_way() {
         let text = text(State::Connected, Watching::On, true);
         assert!(text.starts_with("Created my-project\n"), "{text}");
-        assert!(text.contains("Nothing has been copied yet"), "{text}");
+        assert!(text.contains("Nothing has been sent yet"), "{text}");
         assert!(
             text.contains("copies the files in the background"),
             "{text}"
@@ -209,7 +217,7 @@ mod creation {
     fn is_not_claimed_for_a_sync_that_exists() {
         let text = text(State::Connected, Watching::On, false);
         assert!(text.starts_with("This sync exists already"), "{text}");
-        assert!(!text.contains("Nothing has been copied"), "{text}");
+        assert!(!text.contains("Nothing has been sent"), "{text}");
         assert!(!text.contains("yonder sync start"), "{text}");
     }
 
@@ -227,8 +235,13 @@ mod creation {
         let created = Creation {
             sync,
             is_new: false,
+            left_out: Vec::new(),
         };
-        let text = creation_text(&created, false);
+        let text = creation_text(&created, false, true);
+        assert!(
+            text.contains("To copy again, delete the sync first"),
+            "{text}"
+        );
         assert!(
             text.contains("`yonder sync start my-project --no-watch`"),
             "{text}"

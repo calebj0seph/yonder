@@ -16,7 +16,7 @@ use crate::{
     error::CliError,
     ipc::sync::Creation,
     protocol::message::{CreationRefusal, RecordState, ServerSync, SyncKey},
-    sync::{id::Id, ignore::IGNORE_FILE, name::SyncName},
+    sync::{id::Id, ignore::IGNORE_FILE, name::SyncName, path::WirePath, scan::LeftOut},
     transport::escape_controls,
 };
 
@@ -31,6 +31,9 @@ impl Syncs {
     /// The files are not copied yet when this returns. A sync that stays after a failure is watched too,
     /// because some servers can have it.
     ///
+    /// With `skipped`, each server that makes the directory first copies what Yonder did not put into the base,
+    /// apart from these paths.
+    ///
     /// A sync whose directory was deleted a moment ago does not keep the name or the path.
     pub(super) async fn create(
         self: &Arc<Self>,
@@ -39,6 +42,7 @@ impl Syncs {
         servers: BTreeSet<ServerName>,
         is_watched: bool,
         base: Option<SyncName>,
+        skipped: Option<Vec<WirePath>>,
     ) -> Result<Creation, CliError> {
         self.make_way(&name, &directory).await?;
         let config = self.config().await?;
@@ -59,9 +63,9 @@ impl Syncs {
             None => self.turn(&key.id).await,
         };
         let sync = self.sync(&key).await?;
-        let created = self.create_on_servers(&key, &sync, is_new).await;
+        let created = self.create_on_servers(&key, &sync, is_new, skipped).await;
         self.update_watch(&key).await;
-        created?;
+        let left_out = created?;
         self.watching(&key.id).await;
         let report = self.report(&key.name, &sync).await?;
         // The user can have deleted the directory meanwhile.
@@ -69,6 +73,7 @@ impl Syncs {
         Ok(Creation {
             sync: report,
             is_new,
+            left_out,
         })
     }
 
@@ -134,7 +139,8 @@ impl Syncs {
         key: &SyncKey,
         sync: &Sync,
         is_new: bool,
-    ) -> Result<(), CliError> {
+        skipped: Option<Vec<WirePath>>,
+    ) -> Result<Vec<(ServerName, Vec<LeftOut>)>, CliError> {
         let name = &key.name;
         if let Some(error) = failure(self.check(&sync.servers).await) {
             if is_new {
@@ -158,9 +164,10 @@ impl Syncs {
             return Err(error);
         }
 
+        let copy = sync.base.as_ref().map(|base| base.key.clone()).zip(skipped);
         let created = self
             .ask(&sync.servers, Caller::Command, async |primary| {
-                primary.create_sync(key.clone()).await
+                primary.create_sync(key.clone(), copy.clone()).await
             })
             .await;
         let are_all_refused = created
@@ -194,6 +201,10 @@ impl Syncs {
             .filter(|(_, answer)| answer.is_ok())
             .map(|(server, _)| server.clone())
             .collect();
+        let left_out = created
+            .iter()
+            .filter_map(|(server, answer)| Some((server.clone(), answer.as_ref().ok()?.clone())));
+        let left_out = left_out.collect();
         if let Some(mut error) = failure(created) {
             if !is_kept {
                 self.forget(key, None).await?;
@@ -212,7 +223,7 @@ impl Syncs {
             }
             return Err(error);
         }
-        Ok(())
+        Ok(left_out)
     }
 
     /// Puts a new sync into the registry, and returns it with its first turn. An equal sync that is there

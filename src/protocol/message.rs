@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    change::{Changes, FailedPath, Removal},
+    change::{Changes, FailedPath, Removal, at_most_max_changes},
     content::Compressed,
     recipe::{Chunk, ChunkSet},
 };
@@ -22,6 +22,7 @@ use crate::{
         index::{Digest, Entry},
         name::SyncName,
         path::WirePath,
+        scan::LeftOut,
     },
     transport::escape_controls,
 };
@@ -60,6 +61,18 @@ pub enum Request {
     ///
     /// The first sync makes the data root belong to the client.
     CreateSync(SyncKey),
+    /// Notes everything that Yonder put into the sync `key`, for a [`CreateWithCopy`](Self::CreateWithCopy) of the
+    /// sync with the ID `new`. The copy starts at this moment. The server answers with [`Reply::PathsListed`].
+    ListPaths { key: SyncKey, new: Id },
+    /// Creates a sync as [`CreateSync`](Self::CreateSync) does. If it is not created yet, it gets a copy of what
+    /// something else than Yonder made in the directory of `base`. A [`ListPaths`](Self::ListPaths) for it has
+    /// to come before this.
+    CreateWithCopy {
+        key: SyncKey,
+        base: SyncKey,
+        /// The paths that stay behind, with everything in them.
+        skipped: Vec<WirePath>,
+    },
     /// Deletes a sync's directory with everything in it, and then its record. It succeeds when there
     /// is no such sync, so repeating the request finishes an attempt that was interrupted.
     DeleteSync(SyncKey),
@@ -151,6 +164,8 @@ impl Request {
             | Self::OpenRoot { .. }
             | Self::ListSyncs
             | Self::CreateSync(_)
+            | Self::ListPaths { .. }
+            | Self::CreateWithCopy { .. }
             | Self::DeleteSync(_) => false,
         }
     }
@@ -160,6 +175,8 @@ impl Request {
         match self {
             Self::OpenRoot { .. } | Self::ListSyncs => None,
             Self::CreateSync(key)
+            | Self::ListPaths { key, .. }
+            | Self::CreateWithCopy { key, .. }
             | Self::DeleteSync(key)
             | Self::CompareIndex { key, .. }
             | Self::Apply { key, .. }
@@ -270,7 +287,9 @@ pub enum Reply {
     /// to the same request follow.
     Working,
     Syncs(Vec<ServerSync>),
-    SyncCreated,
+    /// Names what a copy lacks.
+    SyncCreated(#[serde(deserialize_with = "at_most_max_changes")] Vec<LeftOut>),
+    PathsListed,
     CreationRefused(CreationRefusal),
     SyncDeleted {
         /// Whether this request deleted a directory. An earlier one can have done it already.

@@ -1,11 +1,15 @@
 //! The `yonder sync` commands and `yonder path`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::{self, IsTerminal},
+    path::{Path, PathBuf},
+};
 
 use clap::{Args, Subcommand};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use super::paths::left_out_text;
 use status::status_text;
 use watching::{
     after_creation, after_start, last_flush_text, unfinished_text, warnings, watched_text,
@@ -20,7 +24,7 @@ use crate::{
         Creation, Deletion, Reports, ServerReport, Started, State, Stopped, SyncReport,
         SyncRequest, UnavailableServer, Watching,
     },
-    sync::name::SyncName,
+    sync::{name::SyncName, path::WirePath},
     transport::escape_controls,
 };
 
@@ -309,6 +313,27 @@ pub struct CreateArguments {
     /// exists already, this option changes nothing.
     #[arg(long, value_name = "SYNC", value_parser = parse::<SyncName>)]
     base: Option<SyncName>,
+    /// Also copy what something else than Yonder made in the base's directory on each server
+    ///
+    /// This happens once, before the new sync gets its directory on the server. Files and directories keep their
+    /// times, and changed files of the new directory come after that. A directory into which Yonder puts files too, or
+    /// from which you skip something, gets a new time, which says nothing about the other files in it. Links are
+    /// made anew, so they are newer than what they point to. A program that compares times therefore sees the
+    /// directory as if the files of the base had been switched in place. What a program wrote about the base's files
+    /// comes along unchanged, and what has the path of the base's directory in it still leads there.
+    ///
+    /// What changes during the copy is left out as a whole, and named. So is what cannot be copied, such as a socket
+    /// or what is mounted there. Files that Yonder put there stay behind, also when `.yonderignore` leaves them out
+    /// now. The copy takes up the same space again. Yonder never copies into a directory that exists, so delete the
+    /// sync and create it again to copy again.
+    #[arg(long, requires = "base")]
+    with_untracked: bool,
+    /// A path that --with-untracked leaves behind, relative to the directory, which you can repeat
+    ///
+    /// Write `/` between the names. A path is no pattern, and stands for itself and everything in it.
+    #[arg(long, value_name = "PATH", requires = "with_untracked",
+        value_parser = |path: &str| parse::<WirePath>(path.trim_end_matches('/')))]
+    skip_untracked: Vec<WirePath>,
 }
 
 #[derive(Debug, Args)]
@@ -440,9 +465,13 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
         servers: arguments.servers.into_iter().collect(),
         is_watched,
         base: arguments.base.clone(),
+        skipped: arguments.with_untracked.then_some(arguments.skip_untracked),
     };
+    if arguments.with_untracked && io::stderr().is_terminal() {
+        eprintln!("Copying what the base has besides the files of Yonder can take a while.");
+    }
     let created: Creation = ask(request).await?;
-    let mut text = creation_text(&created, is_watched);
+    let mut text = creation_text(&created, is_watched, arguments.with_untracked);
     // A sync that exists keeps the base that it has got.
     let base = arguments.base.filter(|_| created.is_new);
     if let Some(base) = &base {
@@ -450,7 +479,17 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
             "\n\nThe servers take the files that `{base}` has too from their copies of it."
         );
     }
-    let json = json!({ "sync": sync_json(&created.sync), "created": created.is_new, "base": base });
+    let mut not_copied = Vec::new();
+    for (server, left_out) in &created.left_out {
+        text += &left_out_text(server.as_str(), left_out);
+        not_copied.push(json!({ "server": server, "left_out": left_out }));
+    }
+    let json = json!({
+        "sync": sync_json(&created.sync),
+        "created": created.is_new,
+        "base": base,
+        "servers": not_copied,
+    });
     Ok(Output { text, json })
 }
 
@@ -473,13 +512,18 @@ fn started_output(name: &SyncName, started: &Started) -> Output {
     }
 }
 
-fn creation_text(created: &Creation, is_watched: bool) -> String {
+fn creation_text(created: &Creation, is_watched: bool, with_untracked: bool) -> String {
     let text = sync_text(&created.sync);
     let next = after_creation(created, is_watched);
     if created.is_new {
         format!("Created {text}\n\n{next}")
     } else {
-        format!("This sync exists already:\n\n{text}\n\n{next}")
+        let copied = if with_untracked {
+            "\n\nNothing was copied on a server that had this sync already. To copy again, delete the sync first."
+        } else {
+            ""
+        };
+        format!("This sync exists already:\n\n{text}\n\n{next}{copied}")
     }
 }
 

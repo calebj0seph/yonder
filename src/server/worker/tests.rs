@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod base;
+mod copy;
 
 /// A data root with an opened connection, and the end of the queue that takes the replies.
 async fn root() -> (Arc<OpenRoot>, TestDirectory) {
@@ -111,7 +112,10 @@ async fn an_answered_request_makes_room_for_another() {
     let (root, _directory) = root().await;
     let (replies, mut received) = mpsc::channel(1);
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let mut workers = Workers::new(root, replies);
     for id in 0..3 {
         workers.send(&key.name, frame(id, compare(&key))).unwrap();
@@ -127,7 +131,10 @@ async fn an_answered_request_makes_room_for_another() {
 async fn a_deletion_of_an_older_sync_leaves_a_file_on_its_way_alone() {
     let (root, _directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let mut worker = Worker::new(root);
     let mut answer = |request| worker.answer(request, &|_| true);
     let content = b"content";
@@ -164,7 +171,10 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
         .map(|number| named(&format!("sync-{number}")))
         .collect();
     for key in &keys {
-        root.records.create(&root.client, key).unwrap().unwrap();
+        root.records
+            .create(&root.client, key, None)
+            .unwrap()
+            .unwrap();
     }
     let (replies, mut received) = mpsc::channel(1000);
     let mut workers = Workers::new(root, replies);
@@ -218,7 +228,10 @@ mod life {
             .map(|number| named(&format!("sync-{number}")))
             .collect();
         for key in &keys {
-            root.records.create(&root.client, key).unwrap().unwrap();
+            root.records
+                .create(&root.client, key, None)
+                .unwrap()
+                .unwrap();
         }
         let (replies, received) = mpsc::channel(4);
         (Workers::new(root, replies), keys, received, directory)
@@ -490,7 +503,7 @@ async fn requests_about_one_sync_run_in_their_order() {
         answers.push(received.recv().await.unwrap().message);
     }
     let had_directory = true;
-    assert_eq!(answers[0], Reply::SyncCreated);
+    assert_eq!(answers[0], Reply::SyncCreated(Vec::new()));
     assert_eq!(
         answers[1],
         Reply::Changed {
@@ -500,7 +513,7 @@ async fn requests_about_one_sync_run_in_their_order() {
     );
     assert_eq!(answers[2], Reply::SyncDeleted { had_directory });
     assert!(matches!(answers[3], Reply::Failed(_)), "{answers:?}");
-    assert_eq!(answers[4], Reply::SyncCreated);
+    assert_eq!(answers[4], Reply::SyncCreated(Vec::new()));
     assert!(directory.path().join("my-project").is_dir());
 }
 
@@ -509,7 +522,10 @@ async fn requests_about_one_sync_run_in_their_order() {
 async fn a_correction_that_failed_comes_before_the_next_request() {
     let (root, _directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let path = "file".to_owned().try_into().unwrap();
     let record = Some(Record::unread(Entry::Directory));
     let sync = root.records.open_sync(&key).unwrap();
@@ -529,7 +545,10 @@ async fn a_correction_that_failed_comes_before_the_next_request() {
 async fn corrections_of_an_old_index_never_get_into_a_new_one() {
     let (root, directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let path: WirePath = "file".to_owned().try_into().unwrap();
     let record = Some(Record::unread(Entry::Directory));
     let mut worker = Worker::new(root);
@@ -537,7 +556,10 @@ async fn corrections_of_an_old_index_never_get_into_a_new_one() {
 
     worker.corrections = vec![(path.clone(), record)];
     std::fs::remove_dir(directory.path().join("my-project")).unwrap();
-    assert_eq!(worker.answer(create, &|_| true), Reply::SyncCreated);
+    assert_eq!(
+        worker.answer(create, &|_| true),
+        Reply::SyncCreated(Vec::new())
+    );
     let index = &worker.open(&key).unwrap().index;
     assert_eq!(index.get(&path).unwrap(), None);
 }
@@ -547,7 +569,10 @@ async fn corrections_of_an_old_index_never_get_into_a_new_one() {
 async fn after_an_error_a_file_without_its_place_has_no_record() {
     let (root, directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let path: WirePath = "file".to_owned().try_into().unwrap();
     let entry = Entry::file(ContentId::of(b"new"));
     let mut worker = Worker::new(Arc::clone(&root));
@@ -583,7 +608,7 @@ async fn an_index_is_closed_before_the_data_root_is_free() {
         let root = open_root(directory.path(), client.clone(), &mpsc::channel(1).0)
             .await
             .unwrap();
-        root.records.create(&client, &key).unwrap().unwrap();
+        root.records.create(&client, &key, None).unwrap().unwrap();
         let mut worker = Worker::new(Arc::new(root));
         assert_eq!(worker.answer(compare(&key), &|_| true), Reply::IndexEqual);
         drop(worker);
@@ -602,7 +627,10 @@ async fn an_index_is_closed_before_the_data_root_is_free() {
 async fn an_answer_names_what_a_failed_request_overwrote_before() {
     let (root, _directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let path = || "file".to_owned().try_into().unwrap();
     let mut worker = Worker::new(root);
     worker.overwritten = vec![path()];
@@ -633,7 +661,10 @@ async fn an_answer_names_what_a_failed_request_overwrote_before() {
 async fn what_failed_requests_overwrote_has_a_limit() {
     let (root, _directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let paths = (0..100_000).map(|number| format!("file-{number}").try_into().unwrap());
     let mut worker = Worker::new(root);
     worker.overwritten = paths.collect();
@@ -653,7 +684,10 @@ async fn what_failed_requests_overwrote_has_a_limit() {
 async fn an_index_that_someone_moves_or_replaces_is_lost_at_once() {
     let (root, directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let mut worker = Worker::new(root);
     let compare = compare(&key);
     let index = format!(".yonder/indexes/{}.redb", key.id.as_str());
@@ -688,7 +722,10 @@ async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them
 
     let (root, directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let content = ContentId::of(b"content");
     let index = |modes: [Executable; 4]| -> Vec<(WirePath, Entry)> {
         let names = ["a", "b", "c", "gone"].into_iter();
@@ -747,7 +784,10 @@ async fn only_a_check_of_all_files_tells_other_modes_from_other_content() {
 
     let (root, directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let [content, mode, both] = ["content", "mode", "both"].map(|name| {
         let text = if name == "mode" { "old" } else { "new" };
         let bits = if name == "content" { 0o755 } else { 0o644 };
@@ -799,7 +839,10 @@ async fn a_slow_sync_does_not_hold_up_another() {
     let (root, _directory) = root().await;
     let [slow, quick] = ["slow", "quick"].map(named);
     for key in [&slow, &quick] {
-        root.records.create(&root.client, key).unwrap().unwrap();
+        root.records
+            .create(&root.client, key, None)
+            .unwrap()
+            .unwrap();
     }
     let path = "missing".to_owned().try_into().unwrap();
     let entry = Entry::file(ContentId([0; 32]));
@@ -847,7 +890,10 @@ async fn a_slow_sync_does_not_hold_up_another() {
 async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
     let (root, directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let file = directory.path().join("my-project/file");
     let write = |content: &str| {
         std::fs::write(&file, content).unwrap();
@@ -895,7 +941,10 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
 async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
     let (root, directory) = root().await;
     let key = key();
-    root.records.create(&root.client, &key).unwrap().unwrap();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
     let mut worker = Worker::new(root);
     let staging = directory
         .path()
@@ -965,7 +1014,10 @@ mod recipes_of_all_syncs {
             let (root, _directory) = root().await;
             let workers = ["first", "second"].map(|name| {
                 let key = named(name);
-                root.records.create(&root.client, &key).unwrap().unwrap();
+                root.records
+                    .create(&root.client, &key, None)
+                    .unwrap()
+                    .unwrap();
                 (Worker::new(Arc::clone(&root)), key)
             });
             Self {

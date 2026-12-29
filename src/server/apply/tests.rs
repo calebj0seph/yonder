@@ -49,7 +49,7 @@ impl Place {
             name: "my-project".to_owned().try_into().unwrap(),
             id: Id::random(),
         };
-        records.create(&Id::random(), &key).unwrap().unwrap();
+        records.create(&Id::random(), &key, None).unwrap().unwrap();
         Self {
             sync: records.open_sync(&key).unwrap(),
             records,

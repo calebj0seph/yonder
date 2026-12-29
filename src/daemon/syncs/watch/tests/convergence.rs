@@ -324,7 +324,7 @@ impl World {
         let base = others.next().filter(|_| has_base).map(name);
         let created = self
             .syncs
-            .create(name(sync), directory, servers, is_watched, base)
+            .create(name(sync), directory, servers, is_watched, base, None)
             .await;
         if created.is_ok() {
             self.complete.insert(sync);

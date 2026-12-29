@@ -22,6 +22,7 @@ use crate::{
         index::{Digest, Index},
         name::SyncName,
         path::WirePath,
+        scan::LeftOut,
     },
     transport::Connection,
 };
@@ -211,9 +212,32 @@ impl Primary {
         }
     }
 
-    pub async fn create_sync(&self, key: SyncKey) -> Result<Result<(), CreationRefusal>, CliError> {
-        match self.request(Request::CreateSync(key)).await? {
-            Reply::SyncCreated => Ok(Ok(())),
+    /// Creates a sync. With a base, the server first copies what Yonder did not put there, apart from the paths to
+    /// skip, and this returns what stays behind.
+    pub async fn create_sync(
+        &self,
+        key: SyncKey,
+        copy: Option<(SyncKey, Vec<WirePath>)>,
+    ) -> Result<Result<Vec<LeftOut>, CreationRefusal>, CliError> {
+        let reply = match copy {
+            None => self.request(Request::CreateSync(key)).await?,
+            Some((base, skipped)) => {
+                let list = Request::ListPaths {
+                    key: base.clone(),
+                    new: key.id.clone(),
+                };
+                match self.request(list).await? {
+                    Reply::PathsListed => {}
+                    Reply::IndexLost(reason) => return Err(index_lost(&base.name, &reason)),
+                    reply => return Err(unexpected(&reply)),
+                }
+                // Copying many files can take any time.
+                let create = Request::CreateWithCopy { key, base, skipped };
+                self.send(create).await?.answer_without_limit().await?.0
+            }
+        };
+        match reply {
+            Reply::SyncCreated(left_out) => Ok(Ok(left_out)),
             Reply::CreationRefused(refusal) => Ok(Err(refusal)),
             reply => Err(unexpected(&reply)),
         }
