@@ -7,8 +7,8 @@ use std::{
 use crate::{ipc, unix::keep_open_files};
 
 /// Starts `yonder daemon run` in a new session, so that it has no terminal. The end of a terminal
-/// would end it, and `ssh` could ask for a password there.
-pub fn launch(working_directory: &Path) -> io::Result<Child> {
+/// would end it, and `ssh` could ask for a password there. No job object can end it, so the second value is `false`.
+pub fn launch(working_directory: &Path) -> io::Result<(Child, bool)> {
     // The process could not say that its socket has no room for such a long path.
     ipc::address(working_directory)?;
     let mut command = Command::new(std::env::current_exe()?);
@@ -21,5 +21,5 @@ pub fn launch(working_directory: &Path) -> io::Result<Child> {
     // The daemon would otherwise inherit the files that our own parent passed on, and a program that reads from
     // such a pipe until its end would wait for the daemon as well.
     keep_open_files()?;
-    command.spawn()
+    Ok((command.spawn()?, false))
 }

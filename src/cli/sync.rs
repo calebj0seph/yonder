@@ -15,10 +15,10 @@ use watching::{
     after_creation, after_start, last_flush_text, unfinished_text, warnings, watched_text,
 };
 
-use super::{HELP_TEMPLATE, Output, parse, table::table};
+use super::{HELP_TEMPLATE, Output, daemon::start, parse, table::table};
 use crate::{
     config::ServerName,
-    daemon::{self, Daemon, directory::StateDirectory},
+    daemon::{Daemon, directory::StateDirectory},
     error::CliError,
     ipc::sync::{
         Creation, Deletion, Reports, ServerReport, Started, State, Stopped, SyncReport,
@@ -582,7 +582,7 @@ async fn delete(arguments: DeleteArguments) -> Result<Output, CliError> {
 
 /// Connects to the daemon, which is started if it is not running.
 pub async fn connect() -> Result<Daemon, CliError> {
-    let daemon = daemon::start(&StateDirectory::prepare()?).await?;
+    let daemon = start(&StateDirectory::prepare()?).await?;
     Ok(daemon.require_our_build()?)
 }
 

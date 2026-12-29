@@ -66,12 +66,14 @@ async fn try_connect(
 /// Several commands can do this at once. Each starts a process, and the lock lets one of them
 /// become the daemon. The others exit with success. When such a process has exited and there is no
 /// daemon, the process that held the lock was a daemon that was about to stop, so we start another.
-pub async fn start(directory: &StateDirectory) -> Result<AnyDaemon, DaemonError> {
+///
+/// The second value says whether this started it in a job object of Windows, which can end it at any time.
+pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), DaemonError> {
     let deadline = Instant::now() + TIME_LIMIT;
-    let mut launched = None;
+    let (mut launched, mut is_in_job) = (None, false);
     loop {
         if let Some(daemon) = connect(directory).await? {
-            return Ok(daemon);
+            return Ok((daemon, is_in_job));
         }
         if Instant::now() >= deadline {
             return Err(DaemonError::NotAnswering);
@@ -88,7 +90,9 @@ pub async fn start(directory: &StateDirectory) -> Result<AnyDaemon, DaemonError>
             },
         };
         if needs_process {
-            launched = Some(launch::launch(directory.path()).map_err(DaemonError::Start)?);
+            let process;
+            (process, is_in_job) = launch::launch(directory.path()).map_err(DaemonError::Start)?;
+            launched = Some(process);
         }
         sleep(RETRY_INTERVAL).await;
     }

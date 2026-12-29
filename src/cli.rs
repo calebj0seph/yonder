@@ -3,6 +3,7 @@
 use std::{
     io::{self, Write},
     process::ExitCode,
+    sync::OnceLock,
 };
 
 use clap::{Args, Parser, Subcommand};
@@ -26,6 +27,9 @@ mod table;
 
 /// The version of the JSON output. Raise it when a field changes its meaning or goes away.
 const SCHEMA: u32 = 1;
+
+/// Whether this command has the option `--json`. A command for `yonder exec` can have the same word in it.
+static IS_JSON: OnceLock<bool> = OnceLock::new();
 
 /// The examples and the warnings come before the options, because few readers get further.
 const HELP_TEMPLATE: &str = "\
@@ -224,6 +228,7 @@ pub fn run() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return report_usage(&error),
     };
+    IS_JSON.get_or_init(|| cli.json);
     let result = match cli.command {
         Command::Server(command) => block_on(server::execute(command, cli.json)).map(succeeded),
         Command::Sync(command) => block_on(sync::execute(command)).map(succeeded),

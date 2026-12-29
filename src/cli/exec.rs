@@ -258,7 +258,7 @@ fn unix_text(text: &[u8]) -> Vec<u8> {
 }
 
 /// Prints what does not keep the program from running, before it starts.
-fn print_warning(warning: &CliError, is_json: bool) {
+pub fn print_warning(warning: &CliError, is_json: bool) {
     if is_json {
         let document = json!({ "schema": SCHEMA, "warning": warning.json() });
         let _ = writeln!(io::stderr(), "{document}");

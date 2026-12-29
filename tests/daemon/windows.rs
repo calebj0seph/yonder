@@ -86,35 +86,42 @@ fn starts_from_a_path_that_is_not_valid_unicode() {
 mod job {
     use super::*;
 
-    /// Runs `yonder daemon start` in a job that ends its processes, and then ends the job.
-    fn start_in_job(user: &User, limits: &mut ExtendedLimitInfo) {
+    /// Runs `yonder daemon start --json` in a job that ends its processes, and then ends the job. Returns what the
+    /// command printed on standard error.
+    fn start_in_job(user: &User, limits: &mut ExtendedLimitInfo) -> String {
         let job = Job::create_with_limit_info(limits.limit_kill_on_job_close()).unwrap();
         // `cmd` waits for a line, so that it is in the job before it starts `yonder`.
         let mut shell = user
             .command_of("cmd".as_ref())
             .args(["/d", "/c"])
-            .raw_arg(r#"set /p line= & "%YONDER%" daemon start"#)
+            .raw_arg(r#"set /p line= & "%YONDER%" daemon start --json"#)
             .env("YONDER", env!("CARGO_BIN_EXE_yonder"))
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         job.assign_process(shell.as_raw_handle() as isize).unwrap();
         shell.stdin.take().unwrap().write_all(b"\r\n").unwrap();
-        assert!(shell.wait().unwrap().success());
+        let output = shell.wait_with_output().unwrap();
+        process_id(&result(&output));
+        String::from_utf8(output.stderr).unwrap()
     }
 
     #[test]
     fn leaves_a_job_that_allows_it() {
         let user = User::new();
-        start_in_job(&user, ExtendedLimitInfo::new().limit_breakaway_ok());
+        let errors = start_in_job(&user, ExtendedLimitInfo::new().limit_breakaway_ok());
+        assert_eq!(errors, "");
         assert_eq!(user.run("status").1["running"], true);
     }
 
     #[test]
-    fn starts_in_a_job_that_it_cannot_leave() {
+    fn warns_in_a_job_that_the_daemon_cannot_leave() {
         let user = User::new();
-        start_in_job(&user, &mut ExtendedLimitInfo::new());
+        let errors = start_in_job(&user, &mut ExtendedLimitInfo::new());
+        let warning: Value = serde_json::from_str(&errors).unwrap();
+        assert_eq!(warning["warning"]["code"], "daemon-can-end");
         // The end of the job ended the daemon as well, and the next command starts another.
         assert_eq!(user.run("status").1["running"], false);
         assert_eq!(user.run("start").1["running"], true);

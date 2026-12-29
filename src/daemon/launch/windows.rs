@@ -7,8 +7,9 @@ use std::{
 
 use winsafe::co::CREATE;
 
-/// Starts `yonder daemon run` with a hidden console, which the programs that it starts share.
-pub fn launch(working_directory: &Path) -> io::Result<Child> {
+/// Starts `yonder daemon run` with a hidden console, which the programs that it starts share. Returns the
+/// process, and whether it had to stay in a job object, which can end it.
+pub fn launch(working_directory: &Path) -> io::Result<(Child, bool)> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .args(["daemon", "run"])
@@ -25,8 +26,9 @@ pub fn launch(working_directory: &Path) -> io::Result<Child> {
     let flags = CREATE::NO_WINDOW | CREATE::BREAKAWAY_FROM_JOB;
     match command.creation_flags(flags.raw()).spawn() {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            command.creation_flags(CREATE::NO_WINDOW.raw()).spawn()
+            let process = command.creation_flags(CREATE::NO_WINDOW.raw()).spawn()?;
+            Ok((process, true))
         }
-        result => result,
+        result => Ok((result?, false)),
     }
 }

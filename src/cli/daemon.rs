@@ -3,7 +3,7 @@
 use clap::{Args, Subcommand};
 use serde_json::json;
 
-use super::Output;
+use super::{IS_JSON, Output, exec::print_warning};
 use crate::{
     BUILD,
     daemon::{self, AnyDaemon, Ending, directory::StateDirectory},
@@ -69,7 +69,7 @@ pub async fn execute(command: DaemonCommand) -> Result<Output, CliError> {
                 json: json!({ "running": false }),
             }),
         },
-        DaemonCommand::Start => status(daemon::start(&directory).await?, &directory).await,
+        DaemonCommand::Start => status(start(&directory).await?, &directory).await,
         DaemonCommand::Stop => {
             let was_running = daemon::stop(&directory).await?;
             let text = if was_running {
@@ -84,10 +84,25 @@ pub async fn execute(command: DaemonCommand) -> Result<Output, CliError> {
         }
         DaemonCommand::Restart => {
             daemon::stop(&directory).await?;
-            status(daemon::start(&directory).await?, &directory).await
+            status(start(&directory).await?, &directory).await
         }
         DaemonCommand::Run(arguments) => run(&arguments, &directory).await,
     }
+}
+
+/// Starts the daemon if it is not running, and warns when it can end too early.
+pub async fn start(directory: &StateDirectory) -> Result<AnyDaemon, CliError> {
+    let (daemon, is_in_job) = daemon::start(directory).await?;
+    if is_in_job {
+        let warning = CliError::new(
+            "daemon-can-end",
+            0,
+            "the daemon can end together with the program that runs this command".to_owned(),
+            "To avoid that, run `yonder daemon restart` in a terminal of your own.".to_owned(),
+        );
+        print_warning(&warning, IS_JSON.get() == Some(&true));
+    }
+    Ok(daemon)
 }
 
 async fn status(daemon: AnyDaemon, directory: &StateDirectory) -> Result<Output, CliError> {
