@@ -238,6 +238,8 @@ async fn that_leave_out_some_of_many_failures_change_their_number() {
         }
     }
     fs::write(network.path("my-project/z"), noise(1, MANY_PARTS)).unwrap();
+    // The server can refuse the large file before Yonder looks at the patterns again, which it does for this one.
+    fs::write(network.path("my-project/zz"), "small").unwrap();
     before_large_file(&network, |root| {
         fs::write(root.join(".yonderignore"), "build/\n").unwrap();
     });

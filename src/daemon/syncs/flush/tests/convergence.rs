@@ -958,10 +958,11 @@ impl World {
         );
         let mut in_the_way = others.clone();
         // The server knows only the old spelling, so it takes what someone put there for something that is
-        // in the way of the new one.
+        // in the way of the new one. A file of ours is in the way too, as long as nobody can read the new one.
         in_the_way.extend(old_spellings.into_iter().filter_map(|(path, ours)| {
             let found = *copy.get(&path)?;
-            (found != ours).then_some((path, found))
+            let is_locked = locked.iter().any(|lock| covers(lock, &path));
+            (found != ours || is_locked).then_some((path, found))
         }));
         for result in &results {
             check_result(result, &in_the_way, &states, &locked, &disturbed, cuts);
@@ -1502,6 +1503,28 @@ fn phase_with(client: Vec<Edit>, server: Vec<Edit>) -> Phase {
         restarts: false,
         base: Vec::new(),
     }
+}
+
+/// The server keeps the file `A` as long as nobody can read what has its name now, and the file is in the way of the
+/// directory. This shows something only on a volume that ignores capitalisation.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_directory_can_be_blocked_by_a_file_with_another_capitalisation() {
+    let edit = |edit| phase_with(vec![edit], Vec::new());
+    let unreadable = Phase {
+        flush: Flush::Locked {
+            paths: vec!["a".into()],
+            locks_edited: false,
+            is_known: false,
+        },
+        ..edit(Edit::ChangeKind("a".into()))
+    };
+    let phases = [
+        edit(Edit::Write("A".into(), 1, false)),
+        unreadable,
+        phase_with(Vec::new(), Vec::new()),
+    ];
+    World::new(&[]).await.run(&phases).await;
 }
 
 #[tokio::test(start_paused = true)]

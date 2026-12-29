@@ -40,6 +40,43 @@ pub fn keep_open_files() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code)]
+unsafe extern "C" {
+    fn fsgetpath(
+        path: *mut libc::c_char,
+        size: libc::size_t,
+        volume: *mut libc::fsid_t,
+        object: u64,
+    ) -> libc::ssize_t;
+}
+
+/// Whether an open file or directory is no longer on its volume. Fails when the volume cannot tell, or is gone too.
+///
+/// The path `/.vol/<volume>/<object>` asks the same without `unsafe` code, but can also say that nothing is there
+/// while something is being renamed.
+#[cfg(target_os = "macos")]
+pub fn is_gone(file: &fs::File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let object = file.metadata()?.ino();
+    let mut volume = rustix::fs::fstatfs(file)?.f_fsid;
+    // Only the error counts, so a path that is too long for this does not matter.
+    let mut path = [0; 1024];
+    // SAFETY: The declaration is that of Apple's `sys/fsgetpath.h`. `path` is valid for writes of its length, which
+    // is all that `fsgetpath` writes, and `volume` for reads. Any number may stand for an object.
+    #[expect(unsafe_code)]
+    let length = unsafe { fsgetpath(path.as_mut_ptr(), path.len(), &raw mut volume, object) };
+    if length >= 0 {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    match error.kind() {
+        io::ErrorKind::NotFound => Ok(true),
+        _ => Err(error),
+    }
+}
+
 /// Returns the leader of the session in which a process is, or `None` when the system does not say, as for a
 /// process that has gone or a leader that has no ID in our namespace.
 ///

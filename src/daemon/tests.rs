@@ -73,12 +73,14 @@ async fn closes_the_connection_of_a_program_that_proves_nothing() {
     assert!(!matches!(closed, Ok(Some(_))), "{closed:?}");
 }
 
-/// These are more programs than a pipe on Windows has instances.
 #[tokio::test]
 async fn answers_a_command_while_many_programs_prove_nothing() {
     let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
-    let programs = join_all((0..300).map(|_| endpoint.open()));
+    // A pipe on Windows has fewer than 300 instances. On macOS, a socket refuses a program while 128 others wait for
+    // the daemon, and a command then tries again.
+    let count = if cfg!(target_os = "macos") { 100 } else { 300 };
+    let programs = join_all((0..count).map(|_| endpoint.open()));
     let connected = async { tokio::join!(programs, connect(&directory)) };
     let connected = tokio::time::timeout(Duration::from_secs(10), connected).await;
     let (programs, daemon) = connected.expect("the programs hold every connection");

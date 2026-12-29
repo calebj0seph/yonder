@@ -164,8 +164,7 @@ impl OpenDirectory {
     /// the system does not say.
     pub fn is_deleted(&self) -> bool {
         let handle = self.handle.try_clone().map(Dir::into_std_file);
-        let link_count = handle.and_then(|handle| link_count_of(&handle));
-        link_count.is_ok_and(|count| count == 0)
+        handle.is_ok_and(|handle| has_no_name(&handle).unwrap_or(false))
     }
 }
 
@@ -216,18 +215,24 @@ fn place_of(directory: &File) -> io::Result<(u64, u64)> {
     Ok((information.volume_serial_number(), information.file_index()))
 }
 
-/// Returns the number of names that a directory has in its file system. Each system counts in its own way,
-/// and only a deleted directory has none.
-#[cfg(unix)]
-fn link_count_of(directory: &File) -> io::Result<u64> {
+/// Whether a directory has no name in its file system any more. Each system counts the names in its own way, and
+/// only a deleted directory has none.
+#[cfg(target_os = "linux")]
+fn has_no_name(directory: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
 
-    Ok(directory.metadata()?.nlink())
+    Ok(directory.metadata()?.nlink() == 0)
+}
+
+/// Whether a directory is gone from its volume. The count of its names stays the same when it is deleted.
+#[cfg(target_os = "macos")]
+fn has_no_name(directory: &File) -> io::Result<bool> {
+    crate::unix::is_gone(directory)
 }
 
 #[cfg(windows)]
-fn link_count_of(directory: &File) -> io::Result<u64> {
-    Ok(winapi_util::file::information(directory)?.number_of_links())
+fn has_no_name(directory: &File) -> io::Result<bool> {
+    Ok(winapi_util::file::information(directory)?.number_of_links() == 0)
 }
 
 #[cfg(unix)]

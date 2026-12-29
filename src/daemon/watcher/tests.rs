@@ -45,12 +45,18 @@ impl Place {
             let _ = report.send(notice);
         });
         let watcher = watch_with_notify()(&root, on_notice).unwrap();
-        Self {
+        let place = Self {
             directory,
             notices,
             _watcher: watcher,
             last_count: Cell::default(),
+        };
+        if cfg!(target_os = "macos") {
+            // It can still report how the directory was made.
+            thread::sleep(Duration::from_secs(2));
+            place.changes();
         }
+        place
     }
 
     fn root(&self) -> PathBuf {
