@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 mod tests;
 
 /// The longest path, in bytes. Linux accepts no longer one in a single call.
-const MAX_LENGTH: usize = 4095;
+pub const MAX_LENGTH: usize = 4095;
 
 /// The longest name in a path, in bytes, which is the limit of Linux.
 const MAX_NAME_LENGTH: usize = 255;

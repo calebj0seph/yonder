@@ -1,6 +1,7 @@
 //! Flushing one sync to one server whenever something has changed.
 
 use std::{
+    convert::Infallible,
     future::pending,
     hash::{DefaultHasher, Hash, Hasher},
     sync::Weak,
@@ -106,11 +107,11 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) 
             let is_off = watching.wait_for(|watching| *watching != Watching::On);
             is_off.await.expect("the sender outlives this");
             watch_ended.cancel();
-            pending().await
+            pending::<Infallible>().await
         };
         let (mut flushed, sent, _) = select! {
             flushed = syncs.flush_copy(&key, &server, caller, &watch_ended) => flushed,
-            () = watch_ends => unreachable!("only the flush ends"),
+            never = watch_ends => match never {},
         };
         drop(syncs);
         // This counts however the flush ended.

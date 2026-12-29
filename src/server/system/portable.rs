@@ -6,7 +6,7 @@ use std::{fs::File, io, time::SystemTime};
 use cap_std::fs::{Dir, OpenOptions};
 
 use super::{Kind, Status};
-use crate::protocol::message::DirectoryId;
+use crate::{protocol::message::DirectoryId, sync::source::nanoseconds};
 
 pub use crate::sync::source::open_directory;
 
@@ -53,11 +53,10 @@ pub fn mount_of(_directory: &Dir) -> io::Result<u64> {
 }
 
 fn new_status(kind: Kind, size: u64, modified: SystemTime) -> Status {
-    let since_1970 = modified.duration_since(SystemTime::UNIX_EPOCH);
     Status {
         kind,
         size,
-        modified: since_1970.map_or(0, |time| time.as_nanos().cast_signed()),
+        modified: nanoseconds(modified),
         inode: 0,
         has_own_mode: true,
         mode: None,

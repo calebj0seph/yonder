@@ -16,6 +16,7 @@ use crate::{
     sync::{
         index::{Digest, Digester, Entry, Executable},
         path::WirePath,
+        source::nanoseconds,
     },
 };
 
@@ -124,9 +125,7 @@ pub fn show_modes(position: &mut Position<'_>, entries: &mut [(WirePath, Entry)]
 /// time. A file could otherwise change again within one step of its file system's clock, and nothing
 /// would show it.
 fn settled_time() -> i128 {
-    let settled = SystemTime::now() - TIME_RESOLUTION;
-    let since_1970 = settled.duration_since(SystemTime::UNIX_EPOCH);
-    since_1970.map_or(0, |time| time.as_nanos().cast_signed())
+    nanoseconds(SystemTime::now() - TIME_RESOLUTION)
 }
 
 /// Compares what is at a path with the record of it.

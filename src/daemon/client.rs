@@ -76,19 +76,19 @@ pub async fn start(directory: &StateDirectory) -> Result<AnyDaemon, DaemonError>
         if Instant::now() >= deadline {
             return Err(DaemonError::NotAnswering);
         }
-        let exit_code = match &mut launched {
-            Some(process) => launch::exit_code(process).map_err(DaemonError::Start)?,
-            None => Some(0),
+        let needs_process = match &mut launched {
+            None => true,
+            Some(process) => match launch::exit_code(process).map_err(DaemonError::Start)? {
+                None => false,
+                Some(0) => true,
+                Some(code) => {
+                    let message = format!("its process ended with exit code {code}");
+                    return Err(DaemonError::Start(io::Error::other(message)));
+                }
+            },
         };
-        match exit_code {
-            None => {}
-            Some(0) => {
-                launched = Some(launch::launch(directory.path()).map_err(DaemonError::Start)?);
-            }
-            Some(code) => {
-                let message = format!("its process ended with exit code {code}");
-                return Err(DaemonError::Start(io::Error::other(message)));
-            }
+        if needs_process {
+            launched = Some(launch::launch(directory.path()).map_err(DaemonError::Start)?);
         }
         sleep(RETRY_INTERVAL).await;
     }

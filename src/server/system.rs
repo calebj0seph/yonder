@@ -77,7 +77,7 @@ pub fn with_executable(mode: u32, wanted: Executable) -> u32 {
     if fits(mode & 0o100 != 0, wanted) {
         mode
     } else if wanted == Executable::Yes {
-        mode | (mode & 0o444) >> 2
+        mode | ((mode & 0o444) >> 2)
     } else {
         mode & !0o111
     }

@@ -10,9 +10,10 @@ use tokio::{
     process::Command,
     time::timeout,
 };
+use winsafe::co::FILE_FLAG;
 
 use super::SshProcess;
-use crate::transport::output::OutputReader;
+use crate::{ipc::random_hex, transport::output::OutputReader};
 
 #[cfg(test)]
 mod tests;
@@ -27,8 +28,6 @@ const HANDLE_TYPES: &str = "c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE";
 /// Base64 of a 32-bit count of extra handles (0), the type of each standard handle (2, which is
 /// overlapped) and a byte of padding.
 const THREE_OVERLAPPED_HANDLES: &str = "AAAAAAICAgA=";
-
-const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
 const VERSION_TIME_LIMIT: Duration = Duration::from_secs(5);
 
@@ -85,9 +84,7 @@ enum Direction {
 /// Another user could open the pipe before we open the child's end. Opening the child's end then
 /// fails, before anything is written.
 async fn pipe(direction: Direction) -> io::Result<(NamedPipeServer, Stdio)> {
-    let mut id = [0; 16];
-    getrandom::fill(&mut id)?;
-    let name = format!(r"\\.\pipe\yonder-{:032x}", u128::from_ne_bytes(id));
+    let name = format!(r"\\.\pipe\yonder-{}", random_hex()?);
     let is_to_child = matches!(direction, Direction::ToChild);
     let ours = ServerOptions::new()
         .access_outbound(is_to_child)
@@ -99,7 +96,7 @@ async fn pipe(direction: Direction) -> io::Result<(NamedPipeServer, Stdio)> {
     let childs = OpenOptions::new()
         .read(is_to_child)
         .write(!is_to_child)
-        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .custom_flags(FILE_FLAG::OVERLAPPED.raw())
         .open(&name)?;
     // The child's end is already open, so this returns at once. Tokio reads nothing before it.
     ours.connect().await?;

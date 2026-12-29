@@ -92,16 +92,17 @@ pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
     if metadata.uid() != our_user() {
         return Err(RootError::OtherOwner(real_path));
     }
-    if metadata.mode() & 0o077 != 0 {
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o077 != 0 {
         return Err(RootError::OpenToOthers {
             path: real_path,
-            mode: metadata.mode() & 0o7777,
+            mode,
         });
     }
-    if metadata.mode() & 0o700 != 0o700 {
+    if mode & 0o700 != 0o700 {
         return Err(RootError::ClosedToOwner {
             path: real_path,
-            mode: metadata.mode() & 0o7777,
+            mode,
         });
     }
     Ok(root)

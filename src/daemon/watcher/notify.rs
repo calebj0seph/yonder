@@ -180,17 +180,16 @@ pub(super) fn is_on_network(root: &Path) -> bool {
 /// Whether a directory is on a file system that another machine or another system can change.
 #[cfg(target_os = "linux")]
 pub(super) fn is_on_network(root: &Path) -> bool {
-    /// The numbers of NFS, SMB (three versions), 9P (as for the drives of Windows in a Linux of its
-    /// own), Ceph, AFS and FUSE (as for `sshfs`), from `statfs(2)`.
+    /// The numbers of these file systems, from `statfs(2)`.
     const SHARED: [u32; 8] = [
-        0x6969,
-        0x517b,
-        0xff53_4d42,
-        0xfe53_4d42,
-        0x0102_1997,
-        0x00c3_6400,
-        0x5346_414f,
-        0x6573_5546,
+        0x6969,      // NFS
+        0x517b,      // SMB 1, through `smbfs`
+        0xff53_4d42, // SMB 1, through `cifs`
+        0xfe53_4d42, // SMB 2 and later
+        0x0102_1997, // 9P, as for the drives of Windows in a Linux of its own
+        0x00c3_6400, // Ceph
+        0x5346_414f, // AFS
+        0x6573_5546, // FUSE, as for `sshfs`
     ];
     // The type is a signed number of 32 bits on some systems, and one of 64 bits on others.
     rustix::fs::statfs(root).is_ok_and(|found| SHARED.contains(&(found.f_type as u32)))

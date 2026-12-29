@@ -22,6 +22,9 @@ mod tests;
 /// The number of links on the way to one file that we follow. Linux has the same limit.
 const MAX_LINKS: usize = 40;
 
+/// The most that we read of a `.git` file, in bytes. It holds only one path.
+const MAX_GIT_FILE_SIZE: u64 = 64 * 1024;
+
 /// The place of a repository's index.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Repository {
@@ -78,7 +81,7 @@ fn find_git_directory(top: &Path, root: &Path) -> Result<Option<PathBuf>, Refuse
         return Ok(Some(place));
     }
     let mut link = String::new();
-    found.take(64 * 1024).read_to_string(&mut link)?;
+    found.take(MAX_GIT_FILE_SIZE).read_to_string(&mut link)?;
     Ok(link
         .strip_prefix("gitdir:")
         .map(|target| top.join(target.trim())))

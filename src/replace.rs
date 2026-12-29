@@ -57,7 +57,7 @@ fn move_over(new: &Path, old: &Path) -> io::Result<()> {
         let replaced = match (new.to_str(), old.to_str()) {
             (Some(new), Some(old)) => {
                 winsafe::ReplaceFile(old, new, None, winsafe::co::REPLACEFILE::default())
-                    .map_err(|error| io::Error::from_raw_os_error(error.raw().cast_signed()))
+                    .map_err(crate::windows::os_error)
             }
             _ => Err(io::Error::other("the path is not valid Unicode")),
         };

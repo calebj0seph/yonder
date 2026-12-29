@@ -9,7 +9,7 @@ use std::{
     io::{self, Read},
 };
 
-use crate::sync::index::Executable;
+use crate::sync::{index::Executable, path};
 
 #[cfg(test)]
 pub mod tests;
@@ -17,15 +17,25 @@ pub mod tests;
 /// The largest index that we read. One for a million files has about 150 MiB.
 const MAX_SIZE: u64 = 256 * 1024 * 1024;
 
-/// The longest path, as in [`WirePath`](crate::sync::path::WirePath). An index of version 4 can repeat a long
-/// path in a few bytes, so without a limit a small file could take very long.
-const MAX_PATH_LENGTH: usize = 4095;
+/// The longest path. An index of version 4 can repeat a long path in a few bytes, so without a limit a small
+/// file could take very long.
+const MAX_PATH_LENGTH: usize = path::MAX_LENGTH;
 
 /// The length of an entry before its object ID.
 const FIELDS_LENGTH: usize = 40;
 
 /// The place of the mode in an entry.
 const MODE_START: usize = 24;
+
+/// The flag of an entry that has two more bytes of flags.
+const EXTENDED: u16 = 0x4000;
+
+/// The flags that hold the length of the path. A path that is too long for them has all of them set.
+const PATH_LENGTH_MASK: u16 = 0xfff;
+
+/// The lengths of an object ID.
+const SHA1_LENGTH: usize = 20;
+const SHA256_LENGTH: usize = 32;
 
 /// The content of an index that we can read.
 #[derive(Debug)]
@@ -71,8 +81,8 @@ impl IndexFile {
         // The index does not say how long its hashes are, and reading the configuration of git would need
         // another parser. With the wrong length, the paths and the end of the file do not fit.
         let check = |hash_length| visit(&content, hash_length, |_, _| {}).map(|()| hash_length);
-        let hash_length = check(20).or_else(|error| {
-            check(32).map_err(|other| match other {
+        let hash_length = check(SHA1_LENGTH).or_else(|error| {
+            check(SHA256_LENGTH).map_err(|other| match other {
                 Unusable::Damaged => error,
                 other => other,
             })
@@ -114,7 +124,7 @@ fn visit(
         let fields = rest.take(FIELDS_LENGTH + hash_length)?;
         let mode = Bytes(&fields[MODE_START..]).number()?;
         let flags = rest.short()?;
-        if version >= 3 && flags & 0x4000 != 0 {
+        if version >= 3 && flags & EXTENDED != 0 {
             rest.take(2)?;
         }
         let kept = if version == 4 {
@@ -125,7 +135,9 @@ fn visit(
         };
         let end = rest.until_nul()?;
         let length = kept + end.len();
-        if length > MAX_PATH_LENGTH || length.min(0xfff) != usize::from(flags & 0xfff) {
+        if length > MAX_PATH_LENGTH
+            || length.min(PATH_LENGTH_MASK.into()) != usize::from(flags & PATH_LENGTH_MASK)
+        {
             return Err(Unusable::Damaged);
         }
         if version < 4 {
@@ -134,7 +146,7 @@ fn visit(
             rest.take(length.next_multiple_of(8) - length)?;
         }
 
-        let stage = flags >> 12 & 3;
+        let stage = (flags >> 12) & 3;
         let order = end.cmp(&path[kept..]);
         let is_in_order = order.is_gt() || order.is_eq() && stage > last_stage;
         // The paths of a split index can be empty, and its extension comes later.

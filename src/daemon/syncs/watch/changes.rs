@@ -208,7 +208,8 @@ fn is_ignore_file(path: &Path) -> bool {
     name == IGNORE_FILE || cfg!(windows) && name.eq_ignore_ascii_case(IGNORE_FILE)
 }
 
-/// Whether a path at the root can lead to `.yonderignore`. Windows ignores the capitalisation.
+/// Whether a path at the root can lead to `.yonderignore`. Linux has file systems too that ignore the
+/// capitalisation, and a wrong yes only costs a scan.
 fn can_be_ignore_file(path: &Path) -> bool {
     let mut names = path.components();
     names.next().is_some_and(|name| {

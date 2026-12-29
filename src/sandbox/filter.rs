@@ -82,7 +82,9 @@ pub fn install() -> Result<(), seccompiler::Error> {
 
     // Tokio needs a pair of stream sockets, which can only reach each other. A socket of another
     // type could still send to any Unix socket by its path.
-    let is_type = |kind| deny_when(1, SeccompCmpOp::MaskedEq(0xf), kind as u64);
+    // The bits above the type are flags, such as `SOCK_CLOEXEC`.
+    const TYPE_MASK: u64 = 0xf;
+    let is_type = |kind| deny_when(1, SeccompCmpOp::MaskedEq(TYPE_MASK), kind as u64);
     let pairs = vec![
         deny_when(0, SeccompCmpOp::Ne, libc::AF_UNIX as u64)?,
         is_type(libc::SOCK_DGRAM)?,

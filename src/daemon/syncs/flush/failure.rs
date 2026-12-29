@@ -83,19 +83,19 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
 /// Describes what could not be read during the scan, and the files that could not be read after it.
 pub fn unread(left_out: &[LeftOut], after_scan: Vec<(WirePath, Unread)>) -> Vec<FailedPath> {
     let in_scan = left_out.iter().filter_map(|one| {
-        let code = match one.reason {
-            Reason::Unreadable => UNREADABLE,
-            Reason::Changing => CHANGING,
-            Reason::SpecialFile | Reason::Symlink | Reason::UnsupportedName => return None,
-        };
-        Some(new_unread(&one.path, code, one.message.clone()))
+        let message = one.message.clone();
+        match one.reason {
+            Reason::Unreadable => Some(unreadable(&one.path, message)),
+            Reason::Changing => Some(changing(&one.path, message)),
+            Reason::SpecialFile | Reason::Symlink | Reason::UnsupportedName => None,
+        }
     });
-    let after_scan = after_scan.into_iter().map(|(path, reason)| {
-        let (code, message) = match reason {
-            Unread::Unreadable(message) => (UNREADABLE, message),
-            Unread::Changing => (CHANGING, "it changed while Yonder read it".to_owned()),
-        };
-        new_unread(path.as_str(), code, message)
+    let after_scan = after_scan.into_iter().map(|(path, reason)| match reason {
+        Unread::Unreadable(message) => unreadable(path.as_str(), message),
+        Unread::Changing => {
+            let message = "it changed while Yonder read it";
+            changing(path.as_str(), message.to_owned())
+        }
     });
     in_scan.chain(after_scan).collect()
 }
@@ -104,15 +104,16 @@ pub fn is_unread(failed: &FailedPath) -> bool {
     [UNREADABLE, CHANGING].contains(&&*failed.code)
 }
 
-fn new_unread(path: &str, code: &'static str, message: String) -> FailedPath {
-    let hint = if code == CHANGING {
-        "Try again when nothing writes there. If the server does not need it, leave it out \
-         with `.yonderignore`."
-    } else {
-        "Close the program that uses it, or change its permissions, and try again. If the \
-         server does not need it, leave it out with `.yonderignore`."
-    };
-    new(path, code, message, hint)
+fn unreadable(path: &str, message: String) -> FailedPath {
+    let hint = "Close the program that uses it, or change its permissions, and try again. If the \
+                server does not need it, leave it out with `.yonderignore`.";
+    new(path, UNREADABLE, message, hint)
+}
+
+fn changing(path: &str, message: String) -> FailedPath {
+    let hint = "Try again when nothing writes there. If the server does not need it, leave it out \
+                with `.yonderignore`.";
+    new(path, CHANGING, message, hint)
 }
 
 /// Describes files that something on the server changes again and again.

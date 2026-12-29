@@ -75,6 +75,7 @@ pub struct Scan {
     pub size: u64,
     /// How the files above [`MAX_SMALL_FILE`] looked when we read them.
     pub large: Arc<HashMap<WirePath, Stat>>,
+    /// In the order of the paths, because we look for single paths in it.
     pub left_out: Vec<LeftOut>,
     /// `None` when there is no `.yonderignore`.
     pub patterns: Option<Arc<Patterns>>,

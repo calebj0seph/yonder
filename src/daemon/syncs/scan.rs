@@ -309,19 +309,18 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
             "Check that you can list the directory, and try again.".to_owned(),
         ),
         ScanError::IgnoreFileGone => CliError::new(
-        IGNORE_FILE_GONE,
-        6,
-        format!(
-            "`.yonderignore` is gone from `{}`. Without it, Yonder would also copy the files that it left \
-             out, so nothing is copied for now",
-            directory
+            IGNORE_FILE_GONE,
+            6,
+            format!(
+                "`.yonderignore` is gone from `{directory}`. Without it, Yonder would also copy the files \
+                 that it left out, so nothing is copied for now"
+            ),
+            format!(
+                "Put the file back. If nobody needs it any more, run `yonder flush {name} \
+                 --without-ignore-file`, after which every server of the sync also gets the files that it \
+                 left out."
+            ),
         ),
-        format!(
-            "Put the file back. If nobody needs it any more, run `yonder flush {name} \
-             --without-ignore-file`, after which every server of the sync also gets the files that it left \
-             out."
-        ),
-    ),
         ScanError::NotNoted(error) => registry_unavailable(error),
         ScanError::Stopped => unreachable!("only a caller that has gone stops a scan"),
     }

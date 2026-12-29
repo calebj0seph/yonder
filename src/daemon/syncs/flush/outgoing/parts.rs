@@ -82,9 +82,9 @@ impl Sender {
             chunk_count: chunks.len() as u32,
         };
         let number = self.start_file(put, size, transfer)?;
-        let last_start = (chunks.len() - 1) / CHUNKS_PER_MESSAGE * CHUNKS_PER_MESSAGE;
-        let (first, last) = chunks.split_at(last_start);
-        for part in first.chunks(CHUNKS_PER_MESSAGE) {
+        let mut parts = chunks.chunks(CHUNKS_PER_MESSAGE);
+        let last = parts.next_back().unwrap_or_default();
+        for part in parts {
             if self.is_refused(number) {
                 // The answer to the start of the file has the reason.
                 return Ok(Some(put.entry));
