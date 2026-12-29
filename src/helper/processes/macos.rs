@@ -55,8 +55,8 @@ pub fn in_session(leader: Pid) -> Vec<Process> {
     processes.filter(Process::is_in_session).collect()
 }
 
-/// Returns the path that leads to an open directory now. It is empty when the directory was deleted, and then no
-/// program can start there.
+/// Returns the path that leads to an open directory now. After the directory was deleted, it is the last one that led
+/// there.
 pub fn path_of(directory: impl AsFd) -> PathBuf {
     let path = getpath(directory).unwrap_or_default();
     OsString::from_vec(path.into_bytes()).into()

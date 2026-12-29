@@ -4,7 +4,7 @@ use std::{fs, io, os::fd::AsFd};
 
 use cap_std::fs::Dir;
 use rustix::{
-    fs::{AtFlags, StatxFlags, StatxTimestamp, makedev, statx},
+    fs::{Access, AtFlags, StatxFlags, StatxTimestamp, accessat, makedev, statx},
     io::Errno,
     path::Arg,
 };
@@ -62,4 +62,11 @@ pub fn read_raw(directory: impl AsFd, name: impl Arg) -> io::Result<Raw> {
         // The device number would not do, because a bind mount can come from the same file system.
         mount: status.stx_mnt_id,
     })
+}
+
+/// Whether we can run a file of another user.
+pub fn can_run(directory: impl AsFd, name: impl Arg, _raw: &Raw) -> bool {
+    // Access control lists decide too, which only the kernel knows for certain.
+    let flags = AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW;
+    accessat(directory, name, Access::EXEC_OK, flags).is_ok()
 }

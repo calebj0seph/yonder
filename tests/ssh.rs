@@ -576,7 +576,7 @@ mod without_landlock {
         let message = error["message"].as_str().unwrap();
         assert!(message.contains("version 3 of Landlock"), "{message}");
         let hint = error["hint"].as_str().unwrap();
-        assert!(hint.contains("Linux 6.2 or later"), "{hint}");
+        assert!(hint.contains("version 6.2 or later"), "{hint}");
     }
 
     #[test]

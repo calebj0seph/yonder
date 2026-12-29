@@ -7,6 +7,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::PathBuf,
     process::Stdio,
+    sync::Mutex,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -124,14 +125,13 @@ impl Root {
 
     /// Starts a helper, which waits for a request.
     async fn connect(&self, mut yonder: Command) -> Helper {
-        let mut guard = yonder
+        yonder
             .args(["exec-helper", "--root"])
             .arg(self.directory.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+            .kill_on_drop(true);
+        let mut guard = one_at_a_time(|| yonder.spawn()).unwrap();
         let (stdin, stdout) = (guard.stdin.take().unwrap(), guard.stdout.take().unwrap());
         let (link, carried) = connect(stdin, stdout).await;
         Helper {
@@ -143,14 +143,18 @@ impl Root {
         }
     }
 
-    /// Starts a script that prints one line of process IDs, and returns them.
+    /// Starts a script that prints one line of process IDs, and returns them. It finds [`OWN_GROUP`] in `$0`.
     async fn run_script(&self, script: &str) -> (Helper, Vec<Pid>) {
-        let mut helper = self.ask(self.start(&["sh", "-c", script])).await;
+        let mut helper = self.ask(self.start(&["sh", "-c", script, OWN_GROUP])).await;
         helper.expect_start().await;
         let ids = helper.read_ids().await;
         (helper, ids)
     }
 }
+
+/// A script for `perl` that runs a program in a process group of its own. Once it is in that, it prints the IDs in the
+/// first argument, and then its own.
+const OWN_GROUP: &str = r#"setpgrp; $| = 1; print shift, " $$\n"; exec @ARGV"#;
 
 async fn connect(
     stdin: ChildStdin,
@@ -240,17 +244,26 @@ impl Helper {
     }
 }
 
+/// Starts a program while no other test does. macOS keeps a new pipe from other programs only in a second step. One
+/// that starts in between would hold the pipe open, and a helper would not notice that its client has gone.
+fn one_at_a_time<T>(start: impl FnOnce() -> T) -> T {
+    static STARTS: Mutex<()> = Mutex::new(());
+    let _alone = STARTS.lock().unwrap();
+    start()
+}
+
 fn output_of(program: &str, arguments: &[&str]) -> String {
-    let output = std::process::Command::new(program).args(arguments).output();
+    let output = one_at_a_time(|| std::process::Command::new(program).args(arguments).output());
     String::from_utf8(output.unwrap().stdout).unwrap()
 }
 
 /// Whether a process has not ended. One that has ended can stay in the list of processes, because its parent,
-/// such as the first process of a container, may never wait for it.
+/// such as the first process of a container, may never wait for it. macOS lists one for a moment with the state `E`,
+/// in which it runs no code any more.
 fn is_running(id: Pid) -> bool {
     if cfg!(target_os = "macos") {
         let state = output_of("ps", &["-o", "stat=", "-p", &id.to_string()]);
-        return !state.is_empty() && !state.starts_with('Z');
+        return !state.is_empty() && !state.contains(['E', 'Z']);
     }
     let status = fs::read_to_string(format!("/proc/{id}/stat"));
     status.is_ok_and(|status| !status.contains(") Z ") && !status.contains(") X "))
@@ -561,8 +574,9 @@ mod input {
 
     /// Starts a program that reads nothing, and sends it all the input that is allowed.
     async fn with_full_window(root: &Root) -> Helper {
-        let script = "trap 'exit 42' INT; echo; while :; do sleep 0.01; done";
-        let mut start = root.start(&["sh", "-c", script]);
+        // The shell of macOS loses an interrupt now and then.
+        let script = r#"$SIG{INT} = sub { exit 42 }; $| = 1; print "\n"; sleep 1 while 1"#;
+        let mut start = root.start(&["perl", "-e", script]);
         start.has_input = true;
         let mut helper = root.ask(start).await;
         helper.expect_start().await;
@@ -773,7 +787,8 @@ mod early_end {
     async fn ends_everything_when_the_connection_closes() {
         let root = Root::new();
         // The first program leads a group of its own, and the shell ignores `SIGTERM`.
-        let script = r#"trap "" TERM; (trap - TERM; exec perl -e 'setpgrp; exec @ARGV' sleep 1000) & echo $$ $!; wait; sleep 1000"#;
+        let script =
+            r#"trap "" TERM; (trap - TERM; exec perl -e "$0" $$ sleep 1000) & wait; sleep 1000"#;
         let (helper, ids) = root.run_script(script).await;
         expect_gone(&mut helper.disconnect(), &ids).await;
     }
@@ -817,7 +832,7 @@ mod early_end {
     #[tokio::test]
     async fn ends_everything_when_something_kills_the_helper() {
         let root = Root::new();
-        let script = "perl -e 'setpgrp; exec @ARGV' sleep 1000 & echo $PPID $$ $!; wait";
+        let script = r#"perl -e "$0" "$PPID $$" sleep 1000 & wait"#;
         let (mut helper, ids) = root.run_script(script).await;
         kill_process(ids[0], Signal::KILL).unwrap();
         expect_gone(&mut helper.guard, &ids).await;
@@ -837,14 +852,14 @@ mod early_end {
 #[tokio::test]
 async fn is_not_what_yonder_serve_answers_as() {
     let root = Root::new();
-    let mut server = Command::new(env!("CARGO_BIN_EXE_yonder"))
+    let mut server = Command::new(env!("CARGO_BIN_EXE_yonder"));
+    server
         .args(["serve", "--stdio", "--no-sandbox", "--root"])
         .arg(root.directory.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    let mut server = one_at_a_time(|| server.spawn()).unwrap();
     let answer = receive_banner::<_, ToHelper>(server.stdout.take().unwrap()).await;
     assert!(answer.unwrap_err().is_from_server());
 }

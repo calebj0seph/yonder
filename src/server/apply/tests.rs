@@ -788,9 +788,10 @@ mod on_a_server {
     }
 
     #[test]
-    fn a_link_that_linux_does_not_accept_fails_alone() {
+    fn a_link_that_the_system_does_not_accept_fails_alone() {
         let mut place = Place::new();
-        let failed = place.apply(&[], &[("bad", Link("")), ("good", Link("a"))]);
+        let too_long = "a".repeat(5000);
+        let failed = place.apply(&[], &[("bad", Link(&too_long)), ("good", Link("a"))]);
         assert_eq!(failed.len(), 1);
         assert_eq!(place.indexed(), ["good"]);
     }

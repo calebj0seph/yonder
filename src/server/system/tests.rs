@@ -48,6 +48,8 @@ mod on_a_server {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use rustix::fs::{CWD, FileType, Mode, mknodat};
+    #[cfg(target_os = "macos")]
+    use rustix::process::getgroups;
 
     use super::*;
 
@@ -90,6 +92,36 @@ mod on_a_server {
         let permissions = fs::Permissions::from_mode(0o6755);
         fs::set_permissions(directory.path().join("one"), permissions).unwrap();
         assert_eq!(status(&handle, "one").unwrap().unwrap().mode, Some(0o755));
+    }
+
+    /// They belong to `root`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_status_says_which_files_of_the_system_we_can_run() {
+        for (directory, name, expected) in [("/bin", "ls", true), ("/private/etc", "hosts", false)]
+        {
+            let handle = Dir::open_ambient_dir(directory, ambient_authority()).unwrap();
+            let status = status(&handle, name).unwrap().unwrap();
+            assert_eq!(status.is_executable, Some(expected), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_of_another_user_is_executable_for_the_group_or_for_others() {
+        let (handle, _directory) = place();
+        let ours = getgroups().unwrap()[0].as_raw();
+        for (group, mode, expected) in [
+            (ours, 0o750, true),
+            (ours, 0o745, false),
+            (u32::MAX, 0o750, false),
+            (u32::MAX, 0o745, true),
+        ] {
+            let mut raw = macos::read_raw(&handle, "one").unwrap();
+            (raw.group, raw.mode) = (group, mode);
+            let can_run = macos::can_run(&handle, "one", &raw);
+            assert_eq!(can_run, expected, "{group} {mode:o}");
+        }
     }
 }
 

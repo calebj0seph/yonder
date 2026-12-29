@@ -82,7 +82,7 @@ Executable files:
 When the command returns:
   It returns when the program has ended and nobody has its output or errors open any more, as `ssh` does.
   What the program left running then goes on. To start something in the background, redirect its output:
-  `-- sh -c 'nohup ./server >log 2>&1 &'`. Without that, the command waits for the server's end.
+  `-- sh -c './server >log 2>&1 &'`. Without that, the command waits for the server's end.
 
 How to end the program early:
   End this command, in any way. The server then sends SIGTERM to the program and everything that it

@@ -156,11 +156,16 @@ enum Command {
 /// Before it reads anything from the client, the command enters a sandbox. It can then no longer
 /// read, write, create, rename or delete anything outside the data root, change the mode, owner or
 /// times of a file there, start programs, open network connections or share memory with other
-/// processes. It can still find out whether a file outside exists, see its size, owner, mode, times
-/// and extended attributes, and see where a symlink leads. It can also use files that were already
-/// open when it started, which an SSH server does not pass on. It can change the
-/// priority and the resource limits of the user's other processes and, before Linux 6.12, send
-/// signals to them. The sandbox needs Linux 6.2 or later with Landlock and seccomp filters enabled.
+/// processes. It can still find out whether a file outside exists, and see where a symlink leads. It
+/// can also use files that were already open when it started, which an SSH server does not pass on.
+///
+/// On Linux, it can also see the size, owner, mode, times and extended attributes of a file outside,
+/// change the priority and the resource limits of the user's other processes and, before Linux 6.12,
+/// send signals to them. The sandbox needs Linux 6.2 or later with Landlock and seccomp filters
+/// enabled.
+///
+/// On macOS, the sandbox does not tell upper and lower case apart, even on a volume that does. A directory
+/// beside the data root whose name differs from it only in that is not protected.
 #[derive(Debug, Args)]
 struct ServeArguments {
     /// Talk to the client on standard input and output, which is the only way so far

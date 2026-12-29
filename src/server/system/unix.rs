@@ -10,8 +10,8 @@ use std::{
 use cap_std::fs::Dir;
 use rustix::{
     fs::{
-        Access, AtFlags, FileType, Mode, OFlags, RawMode, RenameFlags, accessat, fchmod, fstatvfs,
-        openat, readlinkat, renameat_with, symlinkat,
+        FileType, Mode, OFlags, RawMode, RenameFlags, fchmod, fstatvfs, openat, readlinkat,
+        renameat_with, symlinkat,
     },
     io::Errno,
     path::Arg,
@@ -58,6 +58,8 @@ pub struct Raw {
     /// The kind and the permissions.
     pub mode: u32,
     pub user: u32,
+    #[cfg(target_os = "macos")]
+    pub group: u32,
     pub link_count: u64,
     pub size: u64,
     pub modified: i128,
@@ -86,9 +88,7 @@ fn read_status(directory: impl AsFd, name: impl Arg + Copy) -> io::Result<Status
         has_own_mode: raw.link_count == 1 && is_own && (mode & 0o400 != 0 || *USER == 0),
         mode: Some(mode & 0o777),
         is_executable: Some(if kind == Kind::File && !is_own {
-            // The permissions for others and for groups decide, which only the kernel knows for certain.
-            let flags = AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW;
-            accessat(&directory, name, Access::EXEC_OK, flags).is_ok()
+            native::can_run(&directory, name, &raw)
         } else {
             mode & 0o100 != 0
         }),

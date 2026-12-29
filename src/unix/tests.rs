@@ -35,3 +35,11 @@ fn a_start_of_the_system_has_one_id() {
     assert_eq!(id.len(), 36, "{id}");
     assert_eq!(boot_session().unwrap(), id);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_profile_that_is_not_valid_confines_nothing() {
+    let error = confine_to_profile(c"(version 1)(unknown)").unwrap_err();
+    assert!(!error.to_string().is_empty());
+    std::fs::read_dir("/").unwrap();
+}

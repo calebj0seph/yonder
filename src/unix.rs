@@ -2,7 +2,10 @@
 //! with `unsafe` code, and every function here is safe to call in any state.
 
 #[cfg(all(has_server, target_os = "macos"))]
-use std::{ffi::CStr, ptr};
+use std::{
+    ffi::{CStr, c_char, c_int},
+    ptr,
+};
 use std::{fs, io};
 
 #[cfg(has_server)]
@@ -101,4 +104,37 @@ pub fn boot_session() -> io::Result<String> {
     }
     let id = CStr::from_bytes_with_nul(&id).map_err(io::Error::other)?;
     id.to_str().map(str::to_owned).map_err(io::Error::other)
+}
+
+#[cfg(all(has_server, target_os = "macos"))]
+#[expect(unsafe_code)]
+unsafe extern "C" {
+    fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
+    fn sandbox_free_error(error: *mut c_char);
+}
+
+/// Confines this process, with all its threads, to what a sandbox profile allows, for the rest of its life.
+#[cfg(all(has_server, target_os = "macos"))]
+pub fn confine_to_profile(profile: &CStr) -> io::Result<()> {
+    let mut error = ptr::null_mut();
+    // SAFETY: The declarations are those of Apple's `sandbox.h`. `profile` ends with a NUL and is only read, and
+    // `error` is valid for a write. The header reserves all flags but `SANDBOX_NAMED`, for which `profile` is a
+    // name. We rely on the form that Chromium uses, in which the flags are 0 and `profile` is the text.
+    #[expect(unsafe_code)]
+    let result = unsafe { sandbox_init(profile.as_ptr(), 0, &raw mut error) };
+    if result == 0 {
+        return Ok(());
+    }
+    if error.is_null() {
+        return Err(io::Error::other("macOS gives no reason"));
+    }
+    // SAFETY: After a failure, `error` points to a string that ends with a NUL and that belongs to us until
+    // `sandbox_free_error`. We copy it before that, and do not use it later.
+    #[expect(unsafe_code)]
+    let reason = unsafe {
+        let reason = CStr::from_ptr(error).to_string_lossy().into_owned();
+        sandbox_free_error(error);
+        reason
+    };
+    Err(io::Error::other(reason))
 }

@@ -49,7 +49,7 @@ impl Drop for Leader {
 /// because its parent, such as the first process of a container, may never wait for it.
 fn is_running(id: Pid) -> bool {
     if cfg!(target_os = "macos") {
-        let script = format!("ps -o stat= -p {id} | grep -q '^[^Z]'");
+        let script = format!("ps -o stat= -p {id} | grep -qv '[EZ]'");
         let found = Command::new("sh").args(["-c", &script]).status();
         return found.unwrap().success();
     }
@@ -62,7 +62,7 @@ fn is_running(id: Pid) -> bool {
 
 #[tokio::test]
 async fn ends_processes_in_other_groups() {
-    let script = "perl -e 'setpgrp; exec @ARGV' sleep 1000 & echo $!";
+    let script = r#"perl -e 'setpgrp; $| = 1; print "$$\n"; exec @ARGV' sleep 1000 &"#;
     let (mut leader, ids) = Leader::start(script);
     end(leader.id()).await;
     assert!(!is_running(ids[0]));

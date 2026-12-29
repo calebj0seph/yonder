@@ -132,9 +132,9 @@ impl ConnectError {
                 "Install the same version of Yonder on this machine and on the server.".to_owned()
             }
             Self::Refused(Refusal::SandboxUnavailable(_)) => {
-                "The server needs Linux 6.2 or later with Landlock and seccomp filters enabled. If \
-                 it cannot have that, its administrator can turn off the sandbox. `yonder serve \
-                 --help` on the server explains how, under `--no-sandbox`."
+                "On Linux, the server needs version 6.2 or later with Landlock and seccomp filters \
+                 enabled. If the server cannot have a sandbox, its administrator can turn it off. \
+                 `yonder serve --help` on the server explains how, under `--no-sandbox`."
                     .to_owned()
             }
             Self::Refused(Refusal::RootUnusable(_)) => {

@@ -156,7 +156,7 @@ mod run {
     #[ignore = "needs tests/ssh/run.sh"]
     fn returns_while_a_background_process_goes_on() {
         let client = client("exec-background");
-        let output = client.exec(&["sh", "-c", "nohup sleep 1000 >log 2>&1 & echo $!"]);
+        let output = client.exec(&["sh", "-c", "sleep 1000 >log 2>&1 & echo $!"]);
         assert_eq!(output.status.code(), Some(0));
         let id = String::from_utf8(output.stdout).unwrap();
         // This fails if the process has gone.
