@@ -10,6 +10,7 @@ use std::{
 use cap_std::fs::Dir;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use unicode_normalization::UnicodeNormalization;
 
 use super::{
     path::WirePath,
@@ -27,7 +28,8 @@ const MAX_SIZE: u64 = 1024 * 1024;
 
 /// The patterns, with the syntax and the meaning of a `.gitignore` file at the root.
 ///
-/// Upper and lower case differ on every system, so that a pattern means the same for each client.
+/// Upper and lower case differ on every system, so that a pattern means the same for each client. An accent can be a
+/// part of its letter or a character after it. Both forms are the same here, because macOS takes them for one name.
 #[derive(Clone)]
 pub struct Patterns(Gitignore);
 
@@ -59,6 +61,11 @@ pub enum IgnoreFileError {
          brackets, as in `[_.-]`, and use `/` between names"
     )]
     Backslash { line: usize },
+    #[error(
+        "line {line}: Yonder cannot read a character outside of ASCII, such as `é`, inside `[...]`. Write one \
+         pattern for each letter"
+    )]
+    NotAscii { line: usize },
     #[error("the patterns are too complex: {0}")]
     TooComplex(ignore::Error),
     #[error("it changed again and again while Yonder scanned the directory")]
@@ -157,7 +164,7 @@ impl Patterns {
             if pattern.starts_with('#') {
                 continue;
             }
-            let pattern = as_in_git(pattern).ok_or(IgnoreFileError::Backslash { line })?;
+            let pattern = compose(&as_in_git(pattern, line)?);
             builder
                 .add_line(None, &pattern)
                 .map_err(|error| IgnoreFileError::Pattern { line, error })?;
@@ -169,21 +176,34 @@ impl Patterns {
     /// Whether a pattern leaves out a path whose parent directories are not left out. The path is
     /// relative to the root.
     pub fn leaves_out_entry(&self, path: &Path, is_directory: bool) -> bool {
+        // Most names are like this, and a scan asks about each one.
+        if path.as_os_str().is_ascii() {
+            return self.0.matched(path, is_directory).is_ignore();
+        }
+        // A name that is not valid Unicode stays as it is.
+        let composed = path.to_str().map(compose);
+        let path = composed.as_ref().map_or(path, Path::new);
         self.0.matched(path, is_directory).is_ignore()
     }
+}
+
+/// Makes each accent a part of its letter where Unicode has such a letter (the form NFC).
+fn compose(text: &str) -> String {
+    text.nfc().collect()
 }
 
 /// Rewrites a pattern so that the `ignore` crate gives it the meaning that it has in git.
 ///
 /// The crate reads `{a,b}` as a choice, so we put a backslash before each brace that is not literal yet.
-/// It does not take a backslash in a class for an escape, nor on Windows one after `**`. We return `None`
-/// for these, because we could otherwise copy a file that the user leaves out.
-fn as_in_git(pattern: &str) -> Option<String> {
+/// It does not take a backslash in a class for an escape, nor on Windows one after `**`. A class matches one
+/// byte, as in git, so it never matches a character outside of ASCII. We refuse these, because we could
+/// otherwise copy a file that the user leaves out.
+fn as_in_git(pattern: &str, line: usize) -> Result<String, IgnoreFileError> {
     let mut escaped = String::with_capacity(pattern.len());
     let mut rest = pattern;
     while let Some(first) = rest.chars().next() {
         if rest.starts_with(r"**\") {
-            return None;
+            return Err(IgnoreFileError::Backslash { line });
         }
         // What a backslash or a class such as `[{}]` covers is literal already.
         let length = match first {
@@ -197,12 +217,17 @@ fn as_in_git(pattern: &str) -> Option<String> {
         }
         let (unchanged, after) = rest.split_at(length);
         if first == '[' && unchanged.contains('\\') {
-            return None;
+            return Err(IgnoreFileError::Backslash { line });
         }
-        escaped.push_str(unchanged);
+        if first == '[' && unchanged.contains(']') && !unchanged.is_ascii() {
+            return Err(IgnoreFileError::NotAscii { line });
+        }
+        // Between a letter and its accent, a backslash would keep the two from becoming one character.
+        let is_needless = first == '\\' && !unchanged.is_ascii();
+        escaped.push_str(&unchanged[usize::from(is_needless)..]);
         rest = after;
     }
-    Some(escaped)
+    Ok(escaped)
 }
 
 /// Returns the length of the class at the start of a pattern, or `None` when it has no end.

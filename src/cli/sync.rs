@@ -130,16 +130,17 @@ becomes Yonder's, as if Yonder had copied it.
 The .yonderignore file:
   Yonder syncs everything except what the file `.yonderignore` at the root of the directory leaves
   out, including `.git` and hidden files. The file has the syntax of `.gitignore`, and upper and
-  lower case differ on every system. For example:
+  lower case differ on every system. Both ways in which Unicode writes an accent are the same. For
+  example:
 
     .git
     output/
     *.log
 
   Yonder reads no other ignore file, neither `.gitignore` nor a `.yonderignore` further down. The
-  file cannot be a link or larger than 1 MiB, and cannot have a `\\` inside `[...]` or after `**`.
-  If the file goes away, Yonder copies nothing until it is back or you say that nobody needs it.
-  `yonder flush --help` has more about that.
+  file cannot be a link or larger than 1 MiB, and cannot have a `\\` inside `[...]` or after `**`,
+  nor a character outside of ASCII inside `[...]`. If the file goes away, Yonder copies nothing until
+  it is back or you say that nobody needs it. `yonder flush --help` has more about that.
 
 What else is left out:
   Sockets, named pipes and devices, names that are not valid Unicode or too long for Linux, and files

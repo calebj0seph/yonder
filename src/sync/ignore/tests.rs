@@ -59,6 +59,22 @@ mod patterns {
         expect("build\n", "build/a", "Build/a");
     }
 
+    /// A Mac takes both forms of a name for one, so a pattern can have another form than the name on the disk.
+    #[test]
+    fn mean_both_forms_of_an_accent() {
+        let [composed, decomposed] = ["caf\u{e9}", "cafe\u{301}"];
+        for (ours, theirs) in [(composed, decomposed), (decomposed, composed)] {
+            expect(ours, theirs, "cafe");
+            expect(&format!("{ours}/"), &format!("x/{theirs}/a"), theirs);
+            expect(&format!("*\n!{ours}"), "a", theirs);
+        }
+        expect("\u{e9}", "e\u{301}", "E\u{301}");
+        for pattern in ["e\\\u{301}", "\\\u{e9}"] {
+            expect(pattern, "e\u{301}", "e");
+            expect(pattern, "\u{e9}", "e");
+        }
+    }
+
     #[test]
     fn can_come_from_a_windows_editor() {
         expect("\u{feff}first\r\nsecond\r\n", "first", "third");
@@ -85,7 +101,7 @@ mod git {
         ("{a}\nb}\n{c", &["a", "{a}", "b", "b}", "c", "{c"]),
         ("\\{a\\}", &["a", "{a}"]),
         ("[{]a[}]", &["a", "{a}"]),
-        ("[!!]{b,c}[d]\n[é]", &["abd", "a{b,c}d", "é"]),
+        ("[!!]{b,c}[d]", &["abd", "a{b,c}d"]),
         ("[a]{b,c}", &["ab", "ac", "a{b,c}"]),
         ("a", &["a", "b", "x/a", "a/x"]),
         ("/a", &["a", "x/a"]),
@@ -259,6 +275,32 @@ mod file {
         ] {
             assert!(parse(pattern).is_ok(), "{pattern}");
         }
+    }
+
+    /// A class matches one byte, as in git, and such a character has more.
+    #[test]
+    fn cannot_have_a_class_with_a_character_outside_of_ascii() {
+        for pattern in [
+            "caf[\u{e9}e]",
+            "[e\u{301}]",
+            "[!\u{e9}]",
+            "[a-\u{e9}]",
+            // The composed form of this sign is an ordinary `K`.
+            "[\u{212a}]",
+            // The name of a group of characters has no end here, so all of this is a class.
+            "[[:\u{e9}:]",
+        ] {
+            let error = parse(format!("target\n{pattern}\n")).err().unwrap();
+            assert!(
+                matches!(error, IgnoreFileError::NotAscii { line: 2 }),
+                "{error}"
+            );
+        }
+        for pattern in ["# [\u{e9}]", "\\[\u{e9}]", "[a]\u{e9}", "\u{e9}?"] {
+            assert!(parse(pattern).is_ok(), "{pattern}");
+        }
+        let error = parse("[ab/\u{e9}").err().unwrap();
+        assert!(matches!(error, IgnoreFileError::Pattern { .. }), "{error}");
     }
 
     /// Redirected output of old Windows shells has this encoding.

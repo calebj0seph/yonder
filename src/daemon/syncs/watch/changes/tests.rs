@@ -81,6 +81,13 @@ mod patterns {
         }
     }
 
+    #[test]
+    fn hide_the_removal_of_a_name_with_another_form_of_an_accent() {
+        let place = Place::scanned("caf\u{e9}\n");
+        assert!(!place.counts("cafe\u{301}", ChangeKind::Removed));
+        assert!(place.counts("cafe", ChangeKind::Removed));
+    }
+
     /// Windows reports the directory with every change in it.
     #[test]
     fn hide_a_directory_only_while_it_is_one() {
