@@ -1,6 +1,7 @@
 //! The text about watched syncs and automatic flushes.
 
 use crate::{
+    advice::start_command,
     cli::paths::shorten,
     config::ServerName,
     daemon::LOGIN_REFUSED,
@@ -143,14 +144,22 @@ pub fn unfinished_text(servers: &[ServerName]) -> String {
     warnings.collect()
 }
 
-/// Says after the creation of a sync how the files get to the servers.
-pub fn after_creation(Creation { sync, is_new }: &Creation) -> String {
+/// Says after the creation of a sync how the files get to the servers. `is_watched` is what the command wants.
+pub fn after_creation(Creation { sync, is_new }: &Creation, is_watched: bool) -> String {
     let name = &sync.name;
     if sync.servers.iter().any(|on| on.state == State::Stopped) {
-        return format!(
-            "It is stopped, so nothing is copied. `yonder sync start {name}` starts it and copies what \
-             its servers do not have."
-        );
+        let start = start_command(name, is_watched);
+        return if is_watched {
+            format!(
+                "It is stopped, so nothing is copied. `{start}` starts it and copies what its servers do not \
+                 have."
+            )
+        } else {
+            format!(
+                "It is stopped, so nothing is copied. `{start}` starts it, and `yonder flush {name}` then \
+                 copies what its servers do not have."
+            )
+        };
     }
     let copied = after_start(name, sync.watching.as_ref().unwrap_or(&Watching::Off));
     if *is_new {

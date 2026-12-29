@@ -97,6 +97,7 @@ fn says_to_start_a_stopped_sync_before_a_flush() {
     let mut report = report(Some(differences));
     report.servers[0].state = State::Stopped;
     let text = status_text(&report);
+    assert!(text.contains("`yonder sync start my-project --no-watch`"));
     let start = text.find("`yonder sync start my-project`").unwrap();
     assert!(start < text.find("`yonder flush my-project`").unwrap());
 }

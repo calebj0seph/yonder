@@ -16,6 +16,8 @@ use crate::{
     test_directory::TestDirectory,
 };
 
+mod base;
+
 /// A data root with an opened connection, and the end of the queue that takes the replies.
 async fn root() -> (Arc<OpenRoot>, TestDirectory) {
     let directory = TestDirectory::new();
@@ -462,6 +464,7 @@ async fn requests_about_one_sync_run_in_their_order() {
     let key = key();
     let empty = Request::Apply {
         key: key.clone(),
+        base: None,
         changes: Changes {
             removals: Vec::new(),
             puts: Vec::new(),
@@ -870,6 +873,7 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
     };
     let apply = Request::Apply {
         key: key.clone(),
+        base: None,
         changes,
     };
     let flush = Request::CompareIndex {

@@ -6,15 +6,16 @@ use super::{
     Answer, Syncs, blocking, combine, join, local_root_missing, scan::reserved, turns::LoneTurn,
 };
 use crate::{
+    advice::start_command,
     config::ServerName,
     daemon::{
         local::LocalDirectory,
-        registry::{Direction, OwedDeletion, Sync, SyncState},
+        registry::{Base, Direction, OwedDeletion, Sync, SyncState},
         servers::Caller,
     },
     error::CliError,
     ipc::sync::Creation,
-    protocol::message::{CreationRefusal, SyncKey},
+    protocol::message::{CreationRefusal, RecordState, ServerSync, SyncKey},
     sync::{id::Id, ignore::IGNORE_FILE, name::SyncName},
     transport::escape_controls,
 };
@@ -37,14 +38,21 @@ impl Syncs {
         directory: PathBuf,
         servers: BTreeSet<ServerName>,
         is_watched: bool,
+        base: Option<SyncName>,
     ) -> Result<Creation, CliError> {
         self.make_way(&name, &directory).await?;
         let config = self.config().await?;
         for server in &servers {
             config.server(server)?;
         }
+        // The files of a sync that exists come from the base that it has got, or from none.
+        let is_known = self.registry.lock().await.syncs().contains_key(&name);
+        let base = match base.filter(|_| !is_known) {
+            Some(base) => Some(self.find_base(&name, base, &servers).await?),
+            None => None,
+        };
         let state = SyncState::started(is_watched);
-        let (key, first_turn) = self.register(name, directory, servers, state).await?;
+        let (key, first_turn) = self.register(name, directory, servers, state, base).await?;
         let is_new = first_turn.is_some();
         let _turn = match first_turn {
             Some(turn) => turn,
@@ -62,6 +70,63 @@ impl Syncs {
             sync: report,
             is_new,
         })
+    }
+
+    /// Returns the sync from which the servers of a new one take files, if each of them has it.
+    async fn find_base(
+        &self,
+        name: &SyncName,
+        base: SyncName,
+        servers: &BTreeSet<ServerName>,
+    ) -> Result<SyncKey, CliError> {
+        if base == *name {
+            let message = format!("`{name}` cannot be its own base");
+            return Err(CliError::usage(message));
+        }
+        let found = async {
+            let key = self.find(&base).await?;
+            self.sync(&key).await?;
+            Ok(key)
+        };
+        let key = found.await.map_err(|error: CliError| CliError {
+            hint: Some(
+                "Choose another base, which `yonder sync list` shows, or leave out `--base`."
+                    .to_owned(),
+            ),
+            ..error
+        })?;
+        let created = ServerSync {
+            key,
+            state: RecordState::Created,
+        };
+        let answers = self
+            .ask(servers, Caller::Command, async |primary| {
+                Ok(primary.list_syncs().await?.contains(&created))
+            })
+            .await;
+        let without: Vec<_> = answers
+            .iter()
+            .filter(|(_, has_base)| matches!(has_base, Ok(false)))
+            .map(|(server, _)| server.clone())
+            .collect();
+        if let Some(error) = failure(answers) {
+            return Err(error);
+        }
+        let key = created.key;
+        if !without.is_empty() {
+            return Err(CliError::new(
+                "base-not-on-server",
+                2,
+                format!(
+                    "`{}` is not on {}, so no file can come from it there",
+                    key.name,
+                    join(&without)
+                ),
+                "Choose a base that is on every server of the new sync, or leave out `--base`."
+                    .to_owned(),
+            ));
+        }
+        Ok(key)
     }
 
     async fn create_on_servers(
@@ -151,13 +216,14 @@ impl Syncs {
     }
 
     /// Puts a new sync into the registry, and returns it with its first turn. An equal sync that is there
-    /// already is returned without a turn.
+    /// already is returned without a turn, and `base` changes nothing about it.
     async fn register(
         self: &Arc<Self>,
         name: SyncName,
         path: PathBuf,
         servers: BTreeSet<ServerName>,
         state: SyncState,
+        base: Option<SyncKey>,
     ) -> Result<(SyncKey, Option<LoneTurn>), CliError> {
         let shown_path = escape_controls(&path.display().to_string());
         let found = blocking(move || LocalDirectory::find(&path)).await;
@@ -228,6 +294,10 @@ impl Syncs {
                 id: Id::random(),
                 has_seen_ignore_file: ignore_file.symlink_metadata().is_ok(),
                 directory,
+                base: base.map(|key| Base {
+                    key,
+                    servers: servers.clone(),
+                }),
                 servers,
                 direction: Direction::ClientToServer,
                 state,
@@ -278,7 +348,10 @@ fn already_watched(name: &SyncName) -> CliError {
         "sync-exists",
         2,
         format!("there is already a sync called `{name}`, whose changes Yonder copies by itself"),
-        format!("`yonder sync start {name} --no-watch` turns that off and keeps the sync."),
+        format!(
+            "`{}` turns that off and keeps the sync.",
+            start_command(name, false)
+        ),
     )
 }
 

@@ -252,7 +252,7 @@ fn remove(
         Removal::Forget(_) => Ok(false),
     };
     if deleted.is_ok() {
-        let is_kept = matches!(removal, Removal::Forget(_)) && record.entry != Entry::Directory;
+        let is_kept = matches!(removal, Removal::Forget(_));
         entries.set_forgotten(path, is_kept.then_some(&record))?;
         entries.set(path, None)?;
     }
@@ -415,7 +415,10 @@ fn plan(
     let changed_mode = found.changed_mode(executable);
     let can_keep = changed_mode.is_none() || found.has_own_mode;
     let Some(record) = previous else {
-        let forgotten = entries.get_forgotten(path)?;
+        // An empty directory of someone else can be in the place of a file that was forgotten.
+        let forgotten = entries
+            .get_forgotten(path)?
+            .filter(|record| (record.entry == Entry::Directory) == is_directory);
         let is_same_size = |staged: &Staged| found.kind != Kind::File || staged.size == found.size;
         let there = if forgotten.is_some() || new.staged.as_ref().is_some_and(is_same_size) {
             read_unowned(&place, path, &found, forgotten.as_ref())
@@ -444,12 +447,13 @@ fn plan(
                     is_undoing: is_undoing && can_keep,
                 })
             }
-            Ok(_) if is_directory => Err(blocked(path, DIRECTORY_IN_THE_WAY)),
+            Ok(_) if is_directory && forgotten.is_none() => {
+                Err(blocked(path, DIRECTORY_IN_THE_WAY))
+            }
             Ok(there) => match forgotten {
-                Some(record) if has_content(there, &record.entry) => {
-                    let placement = if *entry == Entry::Directory {
-                        // A rename cannot put a directory in the place of a file.
-                        if let Err(failure) = delete_file(parent, path) {
+                Some(record) if is_directory || has_content(there, &record.entry) => {
+                    let placement = if is_directory || *entry == Entry::Directory {
+                        if let Err(failure) = clear(parent, path, is_directory) {
                             return Ok(Err(failure));
                         }
                         deleted.push(path.clone());
@@ -500,17 +504,7 @@ fn plan(
         }));
     }
 
-    // A rename cannot put a file in the place of a directory, or a directory in the place of a file.
-    let removed = if is_directory {
-        delete_empty(parent, path).and_then(|is_deleted| {
-            is_deleted
-                .then_some(())
-                .ok_or_else(|| blocked(path, DIRECTORY_IN_THE_WAY))
-        })
-    } else {
-        delete_file(parent, path)
-    };
-    Ok(removed.map(|()| {
+    Ok(clear(parent, path, is_directory).map(|()| {
         deleted.push(path.clone());
         if is_undoing {
             overwritten.push(path.clone());
@@ -522,6 +516,19 @@ fn plan(
             is_undoing: false,
         }
     }))
+}
+
+/// Deletes a file or an empty directory of ours. A rename cannot put a file in the place of a directory, or a
+/// directory in the place of a file.
+fn clear(parent: &Dir, path: &WirePath, is_directory: bool) -> Result<(), FailedPath> {
+    if !is_directory {
+        return delete_file(parent, path);
+    }
+    if delete_empty(parent, path)? {
+        Ok(())
+    } else {
+        Err(blocked(path, DIRECTORY_IN_THE_WAY))
+    }
 }
 
 /// Finds out how a file gets only another executable bit.
@@ -565,7 +572,7 @@ fn plan_mode(
 /// Whether a file loses an executable bit that something else than Yonder has set, or gets one back, when it
 /// becomes as the client wants it.
 fn undoes_mode(found: &Status, record: &Record, wanted: Executable) -> bool {
-    // Yonder makes a file without the bit when the client cannot tell.
+    // Yonder makes a file without the bit when the client cannot tell, unless it copies one from another sync.
     let expected = match record.entry.executable() {
         Executable::NotSpecified => Executable::No,
         known => known,
@@ -692,15 +699,23 @@ pub fn find_blocked(
 ) -> Result<Option<FailedPath>, IndexError> {
     let is_ours = index.get(path)?.is_some();
     let forgotten = index.get_forgotten(path)?;
+    let is_empty = |parent| {
+        let directory = system::open_directory(parent, path.name());
+        let names = directory.and_then(|directory| directory.entries());
+        names.is_ok_and(|mut names| names.next().is_none())
+    };
     Ok(match directory.position().find(path) {
         Ok(Place {
             is_mount_point: true,
             ..
         }) => Some(blocked(path, MOUNT_IN_THE_WAY)),
         Ok(Place {
-            found: Some(found), ..
+            found: Some(found),
+            parent,
+            ..
         }) if !is_ours && found.kind == Kind::Directory => {
-            Some(blocked(path, DIRECTORY_IN_THE_WAY))
+            let was_ours = forgotten.is_some_and(|record| record.entry == Entry::Directory);
+            (!was_ours || !is_empty(parent)).then(|| blocked(path, DIRECTORY_IN_THE_WAY))
         }
         Ok(
             place @ Place {

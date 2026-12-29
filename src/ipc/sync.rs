@@ -27,6 +27,8 @@ pub enum SyncRequest {
         /// Whether the daemon copies changes by itself. An existing sync must not differ in this, unless it
         /// is stopped or this is `true`.
         is_watched: bool,
+        /// Another sync, from whose copies the servers take the files that both have.
+        base: Option<SyncName>,
     },
     /// Returns [`Reports`] of every sync, including those that only a server knows.
     List,

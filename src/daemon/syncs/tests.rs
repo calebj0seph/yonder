@@ -6,7 +6,7 @@ use crate::{
         fake::{Condition, Network},
         syncs::watch::LAST_RETRY,
     },
-    ipc::sync::{Reports, State, SyncReport},
+    ipc::sync::{FlushedSyncs, Reports, State, SyncReport},
     protocol::message::{Reply, Request},
 };
 
@@ -41,7 +41,9 @@ pub async fn create(
 ) -> Result<SyncReport, CliError> {
     let servers: BTreeSet<_> = servers.iter().map(|name| server(name)).collect();
     let path = network.path(directory);
-    let created = syncs.create(name(directory), path, servers, false).await;
+    let created = syncs
+        .create(name(directory), path, servers, false, None)
+        .await;
     created.map(|created| created.sync)
 }
 
@@ -98,7 +100,9 @@ mod create {
         for is_new in [true, false] {
             let servers = BTreeSet::from([server("devbox")]);
             let path = network.path("my-project");
-            let created = syncs.create(name("my-project"), path, servers, false).await;
+            let created = syncs
+                .create(name("my-project"), path, servers, false, None)
+                .await;
             assert_eq!(created.unwrap().is_new, is_new);
         }
     }
@@ -111,7 +115,13 @@ mod create {
         let syncs = network.syncs();
         let create = async |directory: &str| {
             let servers = BTreeSet::from([server("devbox")]);
-            let created = syncs.create(name("my-project"), network.path(directory), servers, false);
+            let created = syncs.create(
+                name("my-project"),
+                network.path(directory),
+                servers,
+                false,
+                None,
+            );
             created.await
         };
         create("my-project").await.unwrap();
@@ -164,7 +174,9 @@ mod create {
         let inside = network.path("my-project/inside");
         fs::create_dir(&inside).unwrap();
         let servers = BTreeSet::from([server("devbox")]);
-        let created = syncs.create(name("inside"), inside, servers, false).await;
+        let created = syncs
+            .create(name("inside"), inside, servers, false, None)
+            .await;
         expect_error(created, "directory-taken");
     }
 
@@ -177,7 +189,9 @@ mod create {
         for directory in ["", "client", "client/inside"] {
             let servers = BTreeSet::from([server("devbox")]);
             let path = network.path(directory);
-            let created = syncs.create(name("my-project"), path, servers, true).await;
+            let created = syncs
+                .create(name("my-project"), path, servers, true, None)
+                .await;
             let error = expect_error(created, "directory-reserved");
             assert!(error.message.contains("client"), "{error:?}");
         }
@@ -479,6 +493,68 @@ mod stop {
         syncs.start(&name("my-project"), false).await.unwrap();
         let started = [("my-project", "devbox", State::Connected)];
         assert_eq!(states(&syncs.list().await.unwrap()), started);
+    }
+
+    /// The server can work on the last change of the deleted sync for ever.
+    #[tokio::test(start_paused = true)]
+    async fn does_not_wait_for_the_changes_of_an_earlier_sync_with_the_same_name() {
+        #[derive(Debug, PartialEq)]
+        enum Connection {
+            Open,
+            Ended,
+            Replaced,
+        }
+        for connection in [Connection::Open, Connection::Ended, Connection::Replaced] {
+            let network = network(&["devbox"]);
+            fs::write(network.path("my-project/file"), "content").unwrap();
+            let syncs = network.syncs();
+            create(&network, &syncs, "my-project", &["devbox"])
+                .await
+                .unwrap();
+            let answer = |request: &Request| match request {
+                Request::Apply { .. } => vec![Reply::Working],
+                Request::DeleteSync(_) => vec![Reply::SyncDeleted {
+                    had_directory: true,
+                }],
+                Request::CreateSync(_) => vec![Reply::SyncCreated],
+                Request::CompareIndex { .. } => vec![Reply::IndexEnd],
+                _ => vec![Reply::Syncs(Vec::new())],
+            };
+            network.set("devbox", Condition::Answers(answer));
+            network.cut("devbox").await;
+            let flush = tokio::spawn({
+                let syncs = Arc::clone(&syncs);
+                async move {
+                    let names = FlushedSyncs::Named([name("my-project")].into());
+                    syncs.flush(names, BTreeSet::new(), None).await
+                }
+            });
+            let devbox = server("devbox");
+            let has_started = || {
+                let primary = syncs.servers.current(&devbox);
+                primary.is_some_and(|primary| !primary.unfinished_changes().is_empty())
+            };
+            while !has_started() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            flush.abort();
+            let sync = name("my-project");
+            syncs.delete(sync.clone(), false, true).await.unwrap();
+            create(&network, &syncs, "my-project", &["devbox"])
+                .await
+                .unwrap();
+            if connection != Connection::Open {
+                network.set("devbox", Condition::Down);
+                network.cut("devbox").await;
+            }
+            if connection == Connection::Replaced {
+                let connected = syncs.servers.primary(&devbox, Caller::Command).await;
+                assert!(connected.is_err());
+            }
+            let stopped = timeout(Duration::from_secs(1), syncs.stop(&sync)).await;
+            let stopped = stopped.unwrap_or_else(|_| panic!("held up, {connection:?}"));
+            assert_eq!(stopped.unwrap().unfinished_servers, [], "{connection:?}");
+        }
     }
 }
 

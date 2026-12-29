@@ -6,7 +6,7 @@ use super::*;
 use crate::test_directory::TestDirectory;
 use crate::{
     protocol::{
-        change::{Changes, Put},
+        change::{Changes, ContentSource, Put},
         content::Compressed,
         message::{SyncKey, Transfer},
         recipe::MAX_CHUNKS,
@@ -90,9 +90,12 @@ impl Place {
 
     /// Makes changes, and returns the paths that failed.
     fn apply(&mut self, removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Vec<FailedPath> {
-        let applied = self
-            .sync
-            .apply(&self.directory(), &changes(removals, new), &mut Vec::new());
+        let applied = self.sync.apply(
+            &self.directory(),
+            None,
+            &changes(removals, new),
+            &mut Vec::new(),
+        );
         let applied = applied.unwrap();
         self.sync.index.set_all(&applied.corrections).unwrap();
         applied.failed
@@ -140,7 +143,7 @@ fn changes(removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Changes {
         Put {
             path: path(name),
             entry,
-            length: Some(content.len() as u32),
+            source: ContentSource::Sent(content.len() as u32),
         }
     });
     Changes {
@@ -306,6 +309,48 @@ mod our_paths {
             assert_eq!(found.is_dir(), matches!(new, Directory));
             assert!(place.path("z").is_dir());
         }
+    }
+
+    /// Yonder made the directory, so nobody has to move it away.
+    #[test]
+    fn can_take_the_place_of_an_empty_directory_that_was_forgotten() {
+        let mut place = Place::with(&[("a", Directory)]);
+        assert_eq!(place.apply(&[Removal::Forget(path("a"))], &[]), []);
+        let find = |place: &Place| {
+            find_blocked(&place.directory(), &place.sync.index, &path("a"), 3).unwrap()
+        };
+        assert_eq!(find(&place), None);
+        place.write("a/b", "someone's");
+        assert!(find(&place).is_some());
+        place.expect_blocked(&[], &[("a", File("new"))], "a");
+        assert_eq!(place.read("a/b"), "someone's");
+
+        fs::remove_file(place.path("a/b")).unwrap();
+        place.put(&[("a", File("new"))]);
+        assert_eq!(place.read("a"), "new");
+    }
+
+    /// Someone else made this one, so Yonder does not delete it, although it is empty.
+    #[test]
+    fn are_blocked_by_a_directory_in_the_place_of_a_file_that_was_forgotten() {
+        let mut place = forgotten();
+        fs::remove_file(place.path("file")).unwrap();
+        fs::create_dir(place.path("file")).unwrap();
+        place.expect_blocked(&[], &[("file", File("new"))], "file");
+        assert!(place.path("file").is_dir());
+    }
+
+    /// It is not what Yonder has made there.
+    #[test]
+    fn are_blocked_by_a_file_in_the_place_of_a_directory_that_was_forgotten() {
+        let mut place = Place::with(&[("a", Directory)]);
+        assert_eq!(place.apply(&[Removal::Forget(path("a"))], &[]), []);
+        fs::remove_dir(place.path("a")).unwrap();
+        place.write("a", "someone's");
+        for new in [File("new"), Directory] {
+            place.expect_blocked(&[], &[("a", new)], "a");
+        }
+        assert_eq!(place.read("a"), "someone's");
     }
 
     /// The file has gone on the client, and Yonder does not delete a forgotten file because of that.
@@ -533,7 +578,7 @@ mod failures {
         changes.puts[0].entry = Entry::file(ContentId::of(b"other"));
         let applied = place
             .sync
-            .apply(&place.directory(), &changes, &mut Vec::new())
+            .apply(&place.directory(), None, &changes, &mut Vec::new())
             .unwrap();
         assert_eq!(applied.failed[0].path, path("a"));
         assert!(!place.path("a").exists());
@@ -545,9 +590,9 @@ mod failures {
         let mut place = Place::with(&[("b", File("old"))]);
         let file = ("b", File("new"));
         let mut too_short = changes(&[], &[file]);
-        too_short.puts[0].length = Some(4);
+        too_short.puts[0].source = ContentSource::Sent(4);
         let mut too_long = changes(&[], &[file]);
-        too_long.puts[0].length = Some(2);
+        too_long.puts[0].source = ContentSource::Sent(2);
         for changes in [
             changes(&[], &[file, ("a", File("new"))]),
             changes(&[], &[file, file]),
@@ -558,7 +603,7 @@ mod failures {
             assert!(
                 place
                     .sync
-                    .apply(&place.directory(), &changes, &mut Vec::new())
+                    .apply(&place.directory(), None, &changes, &mut Vec::new())
                     .is_err()
             );
             assert_eq!(place.read("b"), "old");
@@ -578,7 +623,7 @@ fn only_what_is_replaced_counts_as_overwritten() {
     let mut overwritten = Vec::new();
     let applied = place
         .sync
-        .apply(&place.directory(), &changes, &mut overwritten);
+        .apply(&place.directory(), None, &changes, &mut overwritten);
     assert_eq!(applied.unwrap().failed[0].path, path("kept"));
     assert_eq!(overwritten, [path("replaced")]);
 }
@@ -835,12 +880,14 @@ mod executable_bits {
             let mut changes = changes(&[], &[("file", File(content))]);
             changes.puts[0].entry = entry;
             if !has_content {
-                changes.puts[0].length = None;
+                changes.puts[0].source = ContentSource::InPlace;
                 changes.contents = Compressed::new(&[]);
             }
             let mut overwritten = Vec::new();
             let directory = self.directory();
-            let applied = self.sync.apply(&directory, &changes, &mut overwritten);
+            let applied = self
+                .sync
+                .apply(&directory, None, &changes, &mut overwritten);
             let applied = applied.unwrap();
             self.sync.index.set_all(&applied.corrections).unwrap();
             (applied.failed, overwritten)
@@ -1014,11 +1061,11 @@ mod executable_bits {
             content: ContentId::of(b"one"),
             executable: Yes,
         };
-        changes.puts[0].length = None;
+        changes.puts[0].source = ContentSource::InPlace;
         changes.contents = Compressed::new(&[]);
         let applied = place
             .sync
-            .apply(&place.directory(), &changes, &mut Vec::new());
+            .apply(&place.directory(), None, &changes, &mut Vec::new());
         set_mode(0o700).unwrap();
         let failed = applied.unwrap().failed;
         assert_eq!(failed.len(), 1);
@@ -1204,7 +1251,7 @@ mod executable_bits {
             let removal = changes(&[remove("file")], &[]);
             place
                 .sync
-                .apply(&directory, &removal, &mut overwritten)
+                .apply(&directory, None, &removal, &mut overwritten)
                 .unwrap();
             assert_eq!(overwritten, named);
         }

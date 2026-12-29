@@ -174,7 +174,7 @@ mod creation {
 
     fn text(state: State, watching: Watching, is_new: bool) -> String {
         let sync = report(state, watching, None);
-        creation_text(&Creation { sync, is_new })
+        creation_text(&Creation { sync, is_new }, true)
     }
 
     #[test]
@@ -218,6 +218,24 @@ mod creation {
         let text = text(State::Stopped, Watching::Off, false);
         assert!(text.contains("`yonder sync start my-project`"), "{text}");
         assert!(!text.contains("yonder flush"), "{text}");
+    }
+
+    /// Yonder deletes a watched sync on its servers with its directory.
+    #[test]
+    fn names_no_start_with_a_watch_to_a_user_who_wants_none() {
+        let sync = report(State::Stopped, Watching::Off, None);
+        let created = Creation {
+            sync,
+            is_new: false,
+        };
+        let text = creation_text(&created, false);
+        assert!(
+            text.contains("`yonder sync start my-project --no-watch`"),
+            "{text}"
+        );
+        assert!(!text.contains("`yonder sync start my-project`"), "{text}");
+        // Only this copies something then.
+        assert!(text.contains("`yonder flush my-project`"), "{text}");
     }
 }
 

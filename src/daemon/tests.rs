@@ -92,6 +92,7 @@ async fn finishes_a_request_of_a_command_that_has_gone() {
     let network = Network::new(&["devbox"]);
     let (_parent, directory) = serving(network.syncs()).await;
     let request = SyncRequest::Create {
+        base: None,
         is_watched: false,
         name: "my-project".to_owned().try_into().unwrap(),
         directory: network.path("devbox"),
@@ -133,6 +134,7 @@ async fn with_strange_server(answer: fn(&protocol::Request) -> Vec<Reply>) -> Ne
     let network = Network::new(&["devbox"]);
     std::fs::create_dir(network.path("my-project")).unwrap();
     let create = SyncRequest::Create {
+        base: None,
         is_watched: false,
         name: my_project(),
         directory: network.path("my-project"),
@@ -248,6 +250,7 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
         daemon.require_our_build().unwrap()
     };
     let create = SyncRequest::Create {
+        base: None,
         is_watched: false,
         name: my_project(),
         directory: network.path("my-project"),

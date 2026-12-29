@@ -10,19 +10,19 @@ use tokio::sync::Semaphore;
 use super::{
     apply::{Applied, New, apply, disk_full, failed, find_blocked},
     assembly::{Assembly, Recipe},
-    directory::SyncDirectory,
+    directory::{Position, SyncDirectory},
     index::{IndexError, ServerIndex},
-    staging::{Incoming, OTHER_CONTENT, Staging},
+    staging::{Incoming, OTHER_CONTENT, Staged, Staging},
 };
 use crate::{
     protocol::{
-        change::{Changes, FailedPath, FailureReason, Removal},
+        change::{Changes, ContentSource, FailedPath, FailureReason, Put, Removal},
         content::Compressed,
         message::{SyncKey, Transfer},
         recipe::{Chunk, ChunkSet, MAX_CHUNKS},
     },
     sync::{
-        index::{ContentId, Entry},
+        index::{ContentId, Entry, Executable},
         path::WirePath,
     },
 };
@@ -50,10 +50,11 @@ pub enum LargeFile {
 }
 
 impl OpenSync {
-    /// Makes the changes of one message.
+    /// Makes the changes of one message. `base` is the directory from which it copies files.
     pub fn apply(
         &mut self,
         directory: &SyncDirectory,
+        base: Option<&SyncDirectory>,
         changes: &Changes,
         overwritten: &mut Vec<WirePath>,
     ) -> Result<Applied, IndexError> {
@@ -64,7 +65,7 @@ impl OpenSync {
             return Err(io::Error::other("the changes are in the wrong order").into());
         }
         let contents = changes.contents.decompress().map_err(io::Error::other)?;
-        let (new, mut refused) = self.stage(changes, &contents)?;
+        let (new, mut refused) = self.stage(directory, base, changes, &contents)?;
         let mut applied = apply(
             directory,
             &self.index,
@@ -77,23 +78,48 @@ impl OpenSync {
         Ok(applied)
     }
 
-    /// Writes the new files to the staging directory. Returns them, and those that cannot be written.
+    /// Writes the new files to the staging directory. Returns them, and those that cannot be written. Files
+    /// that the base does not have are in neither list.
     fn stage(
         &mut self,
+        directory: &SyncDirectory,
+        base: Option<&SyncDirectory>,
         changes: &Changes,
         contents: &[u8],
     ) -> Result<(Vec<New>, Vec<FailedPath>), IndexError> {
         let mut new = Vec::new();
         let mut refused = Vec::new();
         let mut rest = contents;
+        let mut base = base.map(SyncDirectory::position);
+        let mut target = directory.position();
         for put in &changes.puts {
-            let Some(length) = put.length else {
-                new.push(New {
-                    path: put.path.clone(),
-                    entry: put.entry,
-                    staged: None,
-                });
-                continue;
+            let length = match put.source {
+                ContentSource::Sent(length) => length,
+                ContentSource::InPlace => {
+                    new.push(New {
+                        path: put.path.clone(),
+                        entry: put.entry,
+                        staged: None,
+                    });
+                    continue;
+                }
+                ContentSource::Base(size) => {
+                    let Some(base) = &mut base else { continue };
+                    // A build knows from the time that a file has changed.
+                    let is_replaced = target
+                        .find(&put.path)
+                        .is_ok_and(|place| place.found.is_some());
+                    match copy_from_base(&mut self.staging, base, put, size, !is_replaced) {
+                        Ok(None) => {}
+                        Ok(Some(staged)) => new.push(New {
+                            path: put.path.clone(),
+                            entry: put.entry,
+                            staged: Some(staged),
+                        }),
+                        Err(error) => refused.push(disk_full(&put.path, &error).ok_or(error)?),
+                    }
+                    continue;
+                }
             };
             let Some(content) = rest.split_off(..length as usize) else {
                 return Err(io::Error::other("the contents are too short").into());
@@ -311,6 +337,34 @@ impl OpenSync {
     fn take_incoming(&mut self) -> LargeFile {
         std::mem::replace(&mut self.incoming, LargeFile::None)
     }
+}
+
+/// Copies a file from the base of a new sync, if it has the content that the client wants. Something else can
+/// have changed it, so only the bytes that were copied count. A program that knows the content of a file
+/// can find out in this way whether the base has it.
+fn copy_from_base(
+    staging: &mut Staging,
+    base: &mut Position<'_>,
+    put: &Put,
+    size: u64,
+    keeps_time: bool,
+) -> io::Result<Option<Staged>> {
+    let Ok(place) = base.find(&put.path) else {
+        return Ok(None);
+    };
+    if place.is_mount_point {
+        return Ok(None);
+    }
+    let Ok(Some((file, status))) = place.open_file(put.path.name()) else {
+        return Ok(None);
+    };
+    if status.size != size {
+        return Ok(None);
+    }
+    // The client decides about the executable bit if it knows it. Yonder has to read the file later.
+    let is_unknown = put.entry.executable() == Executable::NotSpecified;
+    let mode = status.mode.filter(|_| is_unknown).map(|mode| mode | 0o400);
+    staging.copy(file, &status, &put.entry, mode, keeps_time)
 }
 
 fn unexpected() -> io::Error {

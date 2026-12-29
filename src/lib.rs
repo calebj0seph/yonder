@@ -1,5 +1,6 @@
 //! The library behind the `yonder` command.
 
+mod advice;
 pub mod cli;
 pub mod config;
 pub mod daemon;

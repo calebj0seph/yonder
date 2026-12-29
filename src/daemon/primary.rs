@@ -130,13 +130,13 @@ impl Primary {
     }
 
     /// Returns the syncs for which the server can still change files.
-    pub fn unfinished_changes(&self) -> BTreeSet<SyncName> {
+    pub fn unfinished_changes(&self) -> BTreeSet<SyncKey> {
         self.requests.unfinished_changes()
     }
 
     /// Waits until the server has answered to every change of a sync. Returns `false` when the connection
     /// ended before that.
-    pub async fn finish_changes(&self, sync: &SyncName) -> bool {
+    pub async fn finish_changes(&self, sync: &SyncKey) -> bool {
         self.requests.finish_changes(sync).await
     }
 

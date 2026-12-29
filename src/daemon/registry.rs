@@ -62,6 +62,24 @@ pub struct Sync {
     /// Whether somebody has found a `.yonderignore` in the directory. If the file then goes away, nothing is
     /// copied until it is back or `yonder flush --without-ignore-file` clears this.
     pub has_seen_ignore_file: bool,
+    pub base: Option<Base>,
+}
+
+/// Another sync, from whose copies on the servers a new one takes the files that both have.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Base {
+    /// The other sync can be deleted, and another one can have its name.
+    pub key: SyncKey,
+    /// The servers to which no flush of the new sync has succeeded yet.
+    pub servers: BTreeSet<ServerName>,
+}
+
+impl Sync {
+    /// Returns the base from which a server still has to take files.
+    pub fn base_on(&self, server: &ServerName) -> Option<&SyncKey> {
+        let base = self.base.as_ref()?;
+        base.servers.contains(server).then_some(&base.key)
+    }
 }
 
 /// A sync that this client has deleted, and that some servers still have.

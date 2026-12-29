@@ -125,6 +125,8 @@ struct Phase {
     cuts: Vec<u64>,
     /// Whether the daemon starts again before the flush.
     restarts: bool,
+    /// What someone does to the server's copy of the base, after the same edits as on the client.
+    base: Vec<Edit>,
 }
 
 /// What happens during a flush.
@@ -245,9 +247,10 @@ fn phase() -> impl Strategy<Value = Phase> {
             1 => vec(0_u64..60_000, 1..5),
         ],
         any::<bool>(),
+        vec(quiet_edit(), 0..12),
     )
         .prop_map(
-            |(patterns, edits, server, has_conflicts, wait, flush, cuts, restarts)| Phase {
+            |(patterns, edits, server, has_conflicts, wait, flush, cuts, restarts, base)| Phase {
                 patterns,
                 client: edits.0,
                 pause: edits.1,
@@ -258,6 +261,7 @@ fn phase() -> impl Strategy<Value = Phase> {
                 flush,
                 cuts,
                 restarts,
+                base,
             },
         )
 }
@@ -643,20 +647,30 @@ struct World {
     key: SyncKey,
     /// The paths that someone has edited on the server since a flush of the user restored them.
     edited_there: Vec<WirePath>,
-    /// Yonder's files and links that the patterns left out when they last changed, or did before that, as
-    /// Yonder wrote them.
+    /// What Yonder has written, and the patterns left out when they last changed or before that.
     forgotten: Tree,
 }
 
 impl World {
-    async fn new() -> Self {
+    /// Creates the sync from a base that something has edited in the same way as the client's directory.
+    async fn new(edits: &[Edit]) -> Self {
         let network = network(&["devbox"]);
         bits::prepare(&network.path("my-project"));
         let syncs = network.syncs();
-        create(&network, &syncs, "my-project", &["devbox"])
-            .await
-            .unwrap();
-        syncs.start(&name("my-project"), true).await.unwrap();
+        fs::create_dir(network.path("base")).unwrap();
+        create(&network, &syncs, "base", &["devbox"]).await.unwrap();
+        for edit in edits {
+            edit.apply(&network.path("my-project"));
+            edit.apply(&network.path("devbox/base"));
+        }
+        let created = syncs.create(
+            name("my-project"),
+            network.path("my-project"),
+            ["devbox".to_owned().try_into().unwrap()].into(),
+            true,
+            Some(name("base")),
+        );
+        created.await.unwrap();
         let key = key(&syncs, "my-project").await.unwrap();
         Self {
             network,
@@ -702,6 +716,23 @@ impl World {
         self.network.path("devbox/my-project")
     }
 
+    /// Returns the server's copy of the base.
+    fn base(&self) -> PathBuf {
+        self.network.path("devbox/base")
+    }
+
+    /// Returns when each file on the server was changed.
+    fn times(&self, copy: &Tree) -> BTreeMap<WirePath, SystemTime> {
+        let files = copy
+            .iter()
+            .filter(|(_, node)| matches!(node, Node::File(_)));
+        let times = files.map(|(path, _)| {
+            let found = fs::metadata(self.copy().join(path.as_str())).unwrap();
+            (path.clone(), found.modified().unwrap())
+        });
+        times.collect()
+    }
+
     /// Flushes, and connects again at once even if that has just failed.
     async fn flush(&self) -> FlushedCopy {
         let server: ServerName = "devbox".to_owned().try_into().unwrap();
@@ -744,6 +775,7 @@ impl World {
         let ours_before = folded(exact_ours_before.clone());
         let before = folded(read_tree(&self.copy()));
         let bits_before = bits::on_server(&self.copy());
+        let times_before = self.times(&before);
         if !cuts.is_empty() {
             // The next flush needs a new connection, which breaks.
             self.network.cut("devbox").await;
@@ -850,6 +882,16 @@ impl World {
                 .filter(|(path, _)| !is_disturbed(path));
             let unseen = self.unseen();
             check_restored(&results, &unseen, undisturbed, trees, &states[0], &patterns);
+        }
+        if states.len() == 1 && disturbed.is_empty() {
+            let times = self.times(trees[1]);
+            for (path, before) in times_before {
+                if trees[0].get(&path) != trees[1].get(&path)
+                    && let Some(now) = times.get(&path)
+                {
+                    assert!(*now >= before, "{path:?} is another file, and looks older");
+                }
+            }
         }
         let old_spellings = find_old_spellings(&exact_ours, &states);
         let ours = folded(exact_ours);
@@ -1134,7 +1176,7 @@ impl World {
         let _turn = self.syncs.turn(&self.key.id).await;
         for (path, entry) in self.index().await {
             self.forgotten.remove(&path);
-            if entry != Entry::Directory && is_left_out(patterns, &path, false) {
+            if is_left_out(patterns, &path, entry == Entry::Directory) {
                 self.forgotten.insert(path, entry.into());
             }
         }
@@ -1182,6 +1224,18 @@ impl World {
             if phase.restarts {
                 self.restart().await;
             }
+            // The base has much of what the client has now.
+            for edit in phase.client.iter().chain(&phase.base) {
+                edit.apply(&self.base());
+            }
+            let base = read_tree(&self.base());
+            for (path, node) in &base {
+                // Every file there is older than any that a flush sends.
+                if let Node::File(_) = node {
+                    let file = open(&self.base().join(path.as_str())).unwrap();
+                    file.set_modified(next_old_time()).unwrap();
+                }
+            }
             sleep(phase.wait).await;
             let mut flush = phase.flush.clone();
             if let Flush::Locked {
@@ -1194,6 +1248,7 @@ impl World {
                 paths.extend(edited.map(Path::to_owned));
             }
             self.flush_and_check(&flush, &phase.cuts).await;
+            assert_eq!(read_tree(&self.base()), base, "the base has changed");
             if !phase.cuts.is_empty() {
                 // The connection can still be one that breaks, and with it an answer that names what the
                 // next flush overwrites.
@@ -1406,6 +1461,7 @@ async fn a_new_capitalisation_can_be_blocked_on_a_server_that_ignores_it() {
         },
         cuts: Vec::new(),
         restarts: false,
+        base: Vec::new(),
     };
     let change_kind = |path: &str| Edit::ChangeKind(path.into());
     let phases = [
@@ -1417,7 +1473,7 @@ async fn a_new_capitalisation_can_be_blocked_on_a_server_that_ignores_it() {
             vec!["a/a".into()],
         ),
     ];
-    World::new().await.run(&phases).await;
+    World::new(&[]).await.run(&phases).await;
 }
 
 fn phase_with(client: Vec<Edit>, server: Vec<Edit>) -> Phase {
@@ -1432,6 +1488,7 @@ fn phase_with(client: Vec<Edit>, server: Vec<Edit>) -> Phase {
         flush: Flush::Twice,
         cuts: Vec::new(),
         restarts: false,
+        base: Vec::new(),
     }
 }
 
@@ -1450,7 +1507,7 @@ async fn a_file_that_was_left_out_can_be_replaced_when_it_comes_back() {
             ..phase_with(vec![replacement], Vec::new())
         };
         let written = phase_with(vec![Edit::Write("b".into(), 0, false)], Vec::new());
-        World::new().await.run(&[written, left_out, back]).await;
+        World::new(&[]).await.run(&[written, left_out, back]).await;
     }
 }
 
@@ -1481,7 +1538,7 @@ mod disturbed {
     #[cfg(has_server)]
     #[tokio::test(start_paused = true)]
     async fn a_file_that_becomes_a_link_cannot_go_missing() {
-        let mut world = World::new().await;
+        let mut world = World::new(&[]).await;
         world
             .run(&[phase_with(
                 vec![Edit::Write("a".into(), 3, false)],
@@ -1501,7 +1558,7 @@ mod disturbed {
     /// The flush deletes the file on the server first, because the index has a directory there.
     #[tokio::test(start_paused = true)]
     async fn a_large_file_in_the_place_of_a_directory_can_be_gone_after_a_lost_connection() {
-        let mut world = World::new().await;
+        let mut world = World::new(&[]).await;
         world
             .run(&[phase_with(
                 vec![Edit::CreateDirectory("a".into())],
@@ -1530,7 +1587,7 @@ proptest! {
             .start_paused(true)
             .build()
             .unwrap();
-        runtime.block_on(async { World::new().await.run(&phases).await });
+        runtime.block_on(async { World::new(&phases[0].client).await.run(&phases).await });
         drop(runtime);
         TestDirectory::delete_all();
     }

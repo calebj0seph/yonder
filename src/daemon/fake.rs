@@ -34,6 +34,7 @@ use super::{
 use crate::{
     config::Config,
     protocol::{
+        change::ContentSource,
         frame::Frame,
         hello::{ClientDetails, Role, ServerDetails, SessionId, greet_client, greet_server},
         message::{Reply, Request},
@@ -541,7 +542,10 @@ fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
             let contents = changes.contents.decompress().unwrap();
             let mut start = 0;
             changes.puts.iter().find_map(|put| {
-                let length = put.length.unwrap_or_default() as usize;
+                let length = match put.source {
+                    ContentSource::Sent(length) => length as usize,
+                    ContentSource::InPlace | ContentSource::Base(_) => 0,
+                };
                 let content = &contents[start..start + length];
                 start += length;
                 let path = put.path.as_str();

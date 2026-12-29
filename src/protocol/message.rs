@@ -78,7 +78,13 @@ pub enum Request {
         check: FileCheck,
     },
     /// Changes files and directories. The server answers with [`Reply::Changed`].
-    Apply { key: SyncKey, changes: Changes },
+    Apply {
+        key: SyncKey,
+        /// Another sync, from whose directory the server copies what comes from
+        /// [`ContentSource::Base`](super::change::ContentSource::Base). It does not have to exist any more.
+        base: Option<SyncKey>,
+        changes: Changes,
+    },
     /// Starts to send a file that is too large for [`Apply`](Self::Apply). The server answers with
     /// [`Reply::Changed`], which already names the path when the server refuses the file, for example because
     /// something is in the way. An answer to a later part names it when the disk has no space for the file.
@@ -228,7 +234,7 @@ pub enum FileCheck {
 
 /// Identifies a sync. The server never touches the directory of a sync that has the same name and
 /// another ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SyncKey {
     pub name: SyncName,
     pub id: Id,

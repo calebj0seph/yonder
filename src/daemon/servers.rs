@@ -22,8 +22,11 @@ use super::{
 use crate::{
     config::{self, Config, ConfigError, ServerName},
     error::CliError,
-    protocol::hello::{ClientDetails, Role, SessionId},
-    sync::{id::Id, name::SyncName},
+    protocol::{
+        hello::{ClientDetails, Role, SessionId},
+        message::SyncKey,
+    },
+    sync::id::Id,
     transport::{
         self, Connection,
         error::ConnectError,
@@ -130,7 +133,7 @@ struct State {
     helper_failure: Option<Failure>,
     /// The syncs for which an earlier connection ended before the server answered to every change. The
     /// server can still make these changes until another connection opens the data root.
-    unfinished: BTreeSet<SyncName>,
+    unfinished: BTreeSet<SyncKey>,
     /// Whether the daemon has had the data root open. Before that, changes from an earlier daemon can still
     /// be on their way.
     has_connected: bool,
@@ -452,7 +455,7 @@ impl Servers {
     pub async fn finish_changes(
         &self,
         name: &ServerName,
-        sync: &SyncName,
+        sync: &SyncKey,
         deadline: Instant,
     ) -> bool {
         let open = {

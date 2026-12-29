@@ -159,6 +159,11 @@ impl Turns {
         Arc::clone(syncs.entry(sync.clone()).or_default())
     }
 
+    /// Returns the turns of a sync that something has used. This adds nothing for a sync that is gone.
+    pub fn find(&self, sync: &Id) -> Option<Arc<SyncTurns>> {
+        self.syncs.lock().unwrap().get(sync).cloned()
+    }
+
     /// Forgets everything about a sync that is gone.
     pub fn forget(&self, sync: &Id) {
         self.syncs.lock().unwrap().remove(sync);

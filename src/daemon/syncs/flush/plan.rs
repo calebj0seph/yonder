@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::outgoing::Unread;
 use crate::{
-    protocol::change::Removal,
+    protocol::{change::Removal, message::SyncKey},
     sync::{
         compare::{Differences, compare},
         index::{Entry, Index},
@@ -27,6 +27,8 @@ pub struct Plan {
     pub kept: Vec<WirePath>,
     /// The reasons for that, apart from those that the scan has.
     pub unread: Vec<(WirePath, Unread)>,
+    /// The sync from whose copy the server takes the files, so that no content of a file is sent.
+    pub base: Option<SyncKey>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -141,6 +143,7 @@ impl Plan {
             removals: removals.into_values().rev().collect(),
             kept,
             unread,
+            base: None,
         }
     }
 

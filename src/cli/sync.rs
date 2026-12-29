@@ -35,6 +35,7 @@ Examples:
   yonder sync create ./my-project --server devbox --server buildbox
   yonder sync create . --name my-feature --server devbox --json
   yonder sync create ./my-project --server devbox --no-watch
+  yonder sync create ./my-feature --server devbox --base my-project
 
 Error codes:
   directory-unusable       The directory does not exist, or cannot be read (exit code 2)
@@ -44,7 +45,9 @@ Error codes:
                            command has --no-watch (2)
   server-directory-exists  The server has a directory with this name that is not a sync (2)
   server-name-taken        The server has another sync with this name (2)
-  server-not-found         The configuration has no server with that name (3)";
+  server-not-found         The configuration has no server with that name (3)
+  sync-not-found           There is no sync with the name of the base (3)
+  base-not-on-server       A server of the new sync does not have the base (2)";
 
 const LIST_HELP: &str = "\
 The list does not compare files, so `local_files` and `differences` in the JSON document are null.
@@ -286,6 +289,21 @@ pub struct CreateArguments {
     name: Option<SyncName>,
     #[command(flatten)]
     watch: WatchArgument,
+    /// An existing sync, so that files which are the same in both are not sent again
+    ///
+    /// Each server copies the files that both syncs have at the same path from its directory of that sync,
+    /// which has to be on every server that you name. It checks the content of each file, and never changes
+    /// the base. Yonder sends every other file as a whole, also a large one with a small change.
+    ///
+    /// A file from the base keeps the modification time that it has there, also when it is newer in your
+    /// directory. A file that Yonder sends gets the time of its arrival. Where git does not say whether a file
+    /// is executable, one from the base is as executable as it is there.
+    ///
+    /// Once a server has had every file, the two syncs have nothing to do with each other there. A base that is
+    /// stopped still serves. If you delete it, Yonder sends the files that are still missing. For a sync that
+    /// exists already, this option changes nothing.
+    #[arg(long, value_name = "SYNC", value_parser = parse::<SyncName>)]
+    base: Option<SyncName>,
 }
 
 #[derive(Debug, Args)]
@@ -410,17 +428,25 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
         Some(name) => name,
         None => name_of(&directory)?,
     };
+    let is_watched = !arguments.watch.no_watch;
     let request = SyncRequest::Create {
         name,
         directory,
         servers: arguments.servers.into_iter().collect(),
-        is_watched: !arguments.watch.no_watch,
+        is_watched,
+        base: arguments.base.clone(),
     };
     let created: Creation = ask(request).await?;
-    Ok(Output {
-        text: creation_text(&created),
-        json: json!({ "sync": sync_json(&created.sync), "created": created.is_new }),
-    })
+    let mut text = creation_text(&created, is_watched);
+    // A sync that exists keeps the base that it has got.
+    let base = arguments.base.filter(|_| created.is_new);
+    if let Some(base) = &base {
+        text += &format!(
+            "\n\nThe servers take the files that `{base}` has too from their copies of it."
+        );
+    }
+    let json = json!({ "sync": sync_json(&created.sync), "created": created.is_new, "base": base });
+    Ok(Output { text, json })
 }
 
 fn started_output(name: &SyncName, started: &Started) -> Output {
@@ -442,9 +468,9 @@ fn started_output(name: &SyncName, started: &Started) -> Output {
     }
 }
 
-fn creation_text(created: &Creation) -> String {
+fn creation_text(created: &Creation, is_watched: bool) -> String {
     let text = sync_text(&created.sync);
-    let next = after_creation(created);
+    let next = after_creation(created, is_watched);
     if created.is_new {
         format!("Created {text}\n\n{next}")
     } else {

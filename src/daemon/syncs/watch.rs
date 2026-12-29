@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use super::{Syncs, blocking, local_root_missing, scan::Seen, turns::SyncTurns};
 use crate::{
+    advice::start_command,
     daemon::{
         local::LocalDirectory,
         registry::{Sync, SyncState},
@@ -291,8 +292,9 @@ async fn keep_running(
 /// Says why a sync is not watched, and what to do.
 pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> CliError {
     let again = format!(
-        "Yonder tries again within {} minutes, or at once after `yonder sync start {name}`.",
-        schedule::LAST_RETRY.as_secs() / 60
+        "Yonder tries again within {} minutes, or at once after `{}`.",
+        schedule::LAST_RETRY.as_secs() / 60,
+        start_command(name, true)
     );
     let (code, message, hint) = match error {
         WatchError::RootGone => return local_root_missing(name, sync),

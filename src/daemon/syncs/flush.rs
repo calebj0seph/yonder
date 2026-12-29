@@ -18,6 +18,7 @@ use super::{
     Syncs, blocking, not_created, refuse_other_server, scan::scan_failed, turns::ServerCopy,
 };
 use crate::{
+    advice::how_to_start,
     config::ServerName,
     daemon::{
         local::OpenDirectory,
@@ -152,8 +153,10 @@ impl Syncs {
     pub fn confirm(&self, report: &FlushReport) {
         for sync in &report.syncs {
             for shown in &sync.servers {
-                if let Some(changes) = &shown.changes {
-                    let copy = self.turns.of(&sync.id).copy(&shown.server);
+                if let Some(changes) = &shown.changes
+                    && let Some(turns) = self.turns.find(&sync.id)
+                {
+                    let copy = turns.copy(&shown.server);
                     copy.unseen.lock().unwrap().remove(&changes.restored);
                 }
             }
@@ -326,6 +329,7 @@ impl Syncs {
             }
             let (root, _) = self.open_root(name, &sync).await?;
             let root = Arc::new(root);
+            progress.base = sync.base_on(server).cloned();
             let source = Source {
                 syncs: self,
                 name,
@@ -372,6 +376,11 @@ impl Syncs {
                         if !blocking(move || root.is_in_place()).await {
                             turns.changes.report_missing_root();
                             return Err(self.root_missing(name, &sync));
+                        }
+                        // Programs can run from now on. If they have made something from a file, a later version
+                        // of that file must not come with the old time of the base.
+                        if progress.failed.is_empty() && sync.base_on(server).is_some() {
+                            self.finish_base(key, server).await?;
                         }
                         return Ok(primary);
                     }
@@ -459,6 +468,21 @@ impl Syncs {
         let server_copy = Arc::clone(&server_copy);
         let copy = blocking(move || finish(copy, progress, &server_copy)).await;
         (copy, sent, flushed)
+    }
+
+    /// Notes that a flush to a server has succeeded, so that it takes nothing from the base any more.
+    async fn finish_base(&self, key: &SyncKey, server: &ServerName) -> Result<(), CliError> {
+        let (key, server) = (key.clone(), server.clone());
+        let finish = self.change(move |content| {
+            let Some(sync) = content.sync_mut(&key) else {
+                return;
+            };
+            if let Some(base) = &mut sync.base {
+                base.servers.remove(&server);
+            }
+            sync.base.take_if(|base| base.servers.is_empty());
+        });
+        finish.await
     }
 
     /// Finds out whether a server failed because it does not have the sync any more.
@@ -574,7 +598,7 @@ pub(super) fn stopped(name: &SyncName) -> CliError {
         "sync-stopped",
         6,
         format!("`{name}` is stopped, so nothing was copied"),
-        format!("Start it with `yonder sync start {name}`, and run the command again."),
+        format!("{} Run the command again after that.", how_to_start(name)),
     )
 }
 

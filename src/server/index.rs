@@ -34,7 +34,7 @@ const DIRECTORY: &str = "indexes";
 /// client's cache, so that neither file can be taken for the other.
 const ENTRIES: TableDefinition<&str, &[u8]> = TableDefinition::new("entries");
 
-/// The files that a pattern on the client leaves out now, with what the index said about them. They stay on the
+/// The paths that a pattern on the client leaves out now, with what the index said about them. They stay on the
 /// server, and Yonder may replace them if they come back. A comparison does not see them.
 ///
 /// A path can also be here while the index has it. The index counts then.
@@ -249,7 +249,7 @@ impl ServerIndex {
         self.get_from(ENTRIES, path)
     }
 
-    /// Returns what the index said about a file before it was forgotten.
+    /// Returns what the index said about a path before it was forgotten.
     pub fn get_forgotten(&self, path: &WirePath) -> Result<Option<Record>, IndexError> {
         self.get_from(FORGOTTEN, path)
     }
@@ -352,8 +352,8 @@ impl Entries<'_> {
             .transpose()
     }
 
-    /// Keeps what the index says about a file that a pattern leaves out now, or with `None` nothing, because the
-    /// file has gone.
+    /// Keeps what the index says about a path that a pattern leaves out now, or with `None` nothing, because what
+    /// was there has gone.
     pub fn set_forgotten(
         &mut self,
         path: &WirePath,

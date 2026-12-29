@@ -278,7 +278,9 @@ impl Syncs {
 
     /// Whether the directory of a sync was deleted while it was watched.
     pub(super) async fn is_directory_deleted(&self, sync: &Id) -> bool {
-        let turns = self.turns.of(sync);
+        let Some(turns) = self.turns.find(sync) else {
+            return false;
+        };
         blocking(move || turns.root.is_deleted()).await
     }
 }

@@ -56,9 +56,21 @@ impl Removal {
 pub struct Put {
     pub path: WirePath,
     pub entry: Entry,
-    /// The length of the file's content or of the link's target, in bytes. A directory has 0. `None` for a
-    /// file whose content the server has at the path already, so that only its executable bit changes.
-    pub length: Option<u32>,
+    pub source: ContentSource,
+}
+
+/// Where the server gets the content of a [`Put`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContentSource {
+    /// From [`Changes::contents`]. This is the length of the file's content or of the link's target, in bytes.
+    /// A directory has 0.
+    Sent(u32),
+    /// From the file at the path, which has it already, so that only its executable bit changes.
+    InPlace,
+    /// From the file at the same path in the base that the request names. This is the size of the content in
+    /// bytes. If the file has other content or cannot be read, the server changes nothing at the path and does
+    /// not call that a failure. The client sees it in the next comparison, and then sends the content.
+    Base(u64),
 }
 
 /// A path at which the server did not do what a request asks. It has not created or replaced anything

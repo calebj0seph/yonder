@@ -70,6 +70,7 @@ impl Daemon {
 
     async fn create(&self) {
         self.ask(SyncRequest::Create {
+            base: None,
             name: name(),
             directory: self.network.path("my-project"),
             servers: [server()].into(),

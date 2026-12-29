@@ -49,7 +49,7 @@ use crate::{
     error::CliError,
     ipc::flush::FailedPath,
     protocol::{
-        change::{FailedPath as FailedPathOnServer, FailureReason, Removal},
+        change::{ContentSource, FailedPath as FailedPathOnServer, FailureReason, Removal},
         message::{DirectoryId, FileCheck, Reply, Request, SyncKey},
     },
     sync::{
@@ -150,6 +150,8 @@ pub struct Progress {
     pub directory: Option<DirectoryId>,
     /// The memory of the answers that have paths in `restored`.
     memory: Vec<Reserved>,
+    /// The sync from whose copy the server takes files in the next round. It does that once in a flush.
+    pub base: Option<SyncKey>,
 }
 
 /// The files that went to the server, also those that the server then refused.
@@ -173,9 +175,10 @@ impl SentContent {
         match request {
             Request::Apply { changes, .. } => {
                 let puts = changes.puts.iter();
-                // Without a length, only the executable bit goes to the server.
-                let files =
-                    puts.filter(|put| put.entry != Entry::Directory && put.length.is_some());
+                let files = puts.filter(|put| {
+                    let is_sent = matches!(put.source, ContentSource::Sent(_));
+                    is_sent && put.entry != Entry::Directory
+                });
                 content.paths = files.map(|put| put.path.as_str().to_owned()).collect();
                 // The compression of nothing also has a size.
                 if !content.paths.is_empty() {
@@ -298,6 +301,7 @@ pub async fn run(
             // An automatic flush would undo edits on the server that nobody has asked it to look for.
             needs_new_file = failures.needing_new_file();
         }
+        let has_used_base = !done.is_outdated && progress.base.take().is_some();
         if done.is_final && needs_new_file.is_empty() {
             break;
         }
@@ -308,6 +312,8 @@ pub async fn run(
                 let error = IgnoreFileError::Changing.into();
                 return Err(scan_failed(source.name, source.sync, &error));
             }
+        } else if has_used_base {
+            // The round did not send the files that the base lacks, so it does not count.
         } else if round == MAX_ROUNDS {
             if progress.failed.is_empty() {
                 progress.failed = failure::changing_on_server(&done.drifted);
@@ -427,6 +433,7 @@ impl Source<'_> {
                 Removal::Remove(path) => progress.forgotten.remove(path),
             };
         }
+        plan.base.clone_from(&progress.base);
         let kept = std::mem::take(&mut plan.kept);
         let unread = std::mem::take(&mut plan.unread);
 

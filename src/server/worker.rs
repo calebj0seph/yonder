@@ -363,9 +363,14 @@ impl Worker {
                 "compare the files of",
                 self.compare(&key, &digest, check, send),
             ),
-            Request::Apply { changes, .. } => {
+            Request::Apply { base, changes, .. } => {
+                // Without a base that can be used, the client sends the files.
+                let base = base.and_then(|base| {
+                    let records = &self.root.records;
+                    records.existing_directory(&base, &self.steps).ok()
+                });
                 let change = |sync: &mut OpenSync, directory: &_, overwritten: &mut _| {
-                    sync.apply(directory, &changes, overwritten)
+                    sync.apply(directory, base.as_ref(), &changes, overwritten)
                 };
                 ("change the files of", self.change(&key, change))
             }

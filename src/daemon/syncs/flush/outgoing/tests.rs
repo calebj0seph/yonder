@@ -242,8 +242,8 @@ fn a_file_whose_content_the_server_has_is_not_read() {
     assert!(sent.newer.is_empty() && sent.gone.is_empty() && sent.unread.is_empty());
     let [changes] = changes(messages).try_into().unwrap();
     assert_eq!(
-        (changes.puts[0].entry, changes.puts[0].length),
-        (CHANGED, None)
+        (changes.puts[0].entry, changes.puts[0].source),
+        (CHANGED, ContentSource::InPlace)
     );
 }
 
@@ -462,4 +462,33 @@ mod large_file {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].step, Step::StartFile(1));
     }
+}
+
+/// The server then does not have to copy a file of another size.
+#[test]
+fn a_file_from_the_base_is_sent_as_its_size() {
+    let place = Place::new();
+    place.write("a", b"content");
+    let (sender, mut plan, queues) = place.sender(CHANGED, &["a", "gone"], false, 1000);
+    plan.base = Some(sender.key.clone());
+    let (sent, messages) = send_all(sender, plan, queues);
+    assert_eq!(sent.unwrap().gone, [path("gone")]);
+    let [changes] = changes(messages).try_into().unwrap();
+    let puts = changes.puts.iter().map(|put| (put.entry, put.source));
+    assert!(puts.eq([(CHANGED, ContentSource::Base(7))]));
+}
+
+/// The server compares the content that the scan saw, which the base can have.
+#[test]
+fn a_large_file_from_the_base_that_has_grown_is_sent_as_the_scan_saw_it() {
+    let place = Place::new();
+    let size = MAX_SMALL_FILE as usize + 1;
+    place.write("log", &vec![0; size]);
+    let (sender, mut plan, queues) = place.sender(CHANGED, &["log"], false, 1000);
+    plan.base = Some(sender.key.clone());
+    place.write("log", &vec![0; size + 10]);
+    let (_, messages) = send_all(sender, plan, queues);
+    let [changes] = changes(messages).try_into().unwrap();
+    let source = changes.puts[0].source;
+    assert_eq!(source, ContentSource::Base(size as u64));
 }

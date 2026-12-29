@@ -20,7 +20,7 @@ use crate::{
     daemon::primary::requests::memory::Counted,
     daemon::syncs::scan::Seen,
     protocol::{
-        change::{Changes, MAX_CHANGES, MAX_PATHS_LENGTH, Put, Removal},
+        change::{Changes, ContentSource, MAX_CHANGES, MAX_PATHS_LENGTH, Put, Removal},
         content::{Compressed, MAX_CONTENT_LENGTH},
         message::{Request, SyncKey, Transfer},
         recipe::ChunkSet,
@@ -118,6 +118,8 @@ pub struct Sender {
     ignore_file: Option<IgnoreFile>,
     seen: Seen,
     key: SyncKey,
+    /// The base of the plan.
+    base: Option<SyncKey>,
     queue: mpsc::Sender<Outgoing>,
     batch: Batch,
     /// The number of the last large file on the connection, which other flushes share.
@@ -147,6 +149,7 @@ impl Sender {
             ignore_file,
             key: seen.key.clone(),
             seen,
+            base: None,
             queue,
             batch: Batch::default(),
             last_file,
@@ -167,6 +170,7 @@ impl Sender {
     }
 
     fn send_all(&mut self, plan: Plan) -> Result<(), Interrupted> {
+        self.base = plan.base;
         for removal in plan.removals {
             self.remove(removal)?;
         }
@@ -179,9 +183,10 @@ impl Sender {
                 Entry::Directory => self.send_directory(&put)?,
                 Entry::Symlink(_) => self.send_link(&put)?,
                 Entry::File { .. } if put.has_content => {
-                    self.put(put.path.clone(), put.entry, None)?;
+                    self.put_from(ContentSource::InPlace, put.path.clone(), put.entry, &[])?;
                     true
                 }
+                Entry::File { .. } if self.base.is_some() => self.ask_base(&put)?,
                 Entry::File { .. } => self.send_file(&put)?,
             };
             if !is_there {
@@ -212,23 +217,33 @@ impl Sender {
         Ok(())
     }
 
-    /// Adds a new entry. A file that the server has already comes without its content.
-    fn put(
+    /// Adds a new entry with its content.
+    fn put(&mut self, path: WirePath, entry: Entry, content: &[u8]) -> Result<(), Interrupted> {
+        self.put_from(
+            ContentSource::Sent(content.len() as u32),
+            path,
+            entry,
+            content,
+        )
+    }
+
+    /// Adds a new entry, whose content is empty unless the source says that it is sent.
+    fn put_from(
         &mut self,
+        source: ContentSource,
         path: WirePath,
         entry: Entry,
-        content: Option<&[u8]>,
+        content: &[u8],
     ) -> Result<(), Interrupted> {
-        let bytes = content.unwrap_or_default();
-        if !self.batch.has_room(&path, bytes.len()) {
+        if !self.batch.has_room(&path, content.len()) {
             self.send_batch()?;
         }
         self.batch.paths_length += path.as_str().len();
-        self.batch.contents.extend_from_slice(bytes);
+        self.batch.contents.extend_from_slice(content);
         self.batch.puts.push(Put {
             path,
             entry,
-            length: content.map(|content| content.len() as u32),
+            source,
         });
         Ok(())
     }
@@ -238,7 +253,7 @@ impl Sender {
         // The scan lists directories by their path, so it can have followed a link that took the place of
         // one, and have found names outside of the synced directory.
         match self.opener.is_directory(&put.path) {
-            Ok(true) => self.put(put.path.clone(), put.entry, Some(&[]))?,
+            Ok(true) => self.put(put.path.clone(), put.entry, &[])?,
             Ok(false) => self.report_unread(put, Unread::Changing),
             Err(error) if is_gone(&error) => return Ok(false),
             Err(error) => self.report_unread(put, Unread::Unreadable(error.to_string())),
@@ -264,8 +279,27 @@ impl Sender {
             }
         };
         let entry = Entry::Symlink(ContentId::of(&target));
-        self.put(put.path.clone(), entry, Some(&target))?;
+        self.put(put.path.clone(), entry, &target)?;
         self.report_newer(put, entry);
+        Ok(true)
+    }
+
+    /// Asks the server to take a file from the base. The server compares the content with what the scan has
+    /// found, so this does not read the file. Returns whether there is still something at the path.
+    fn ask_base(&mut self, put: &PlannedPut) -> Result<bool, Interrupted> {
+        match self.opener.open(&put.path) {
+            Ok(Opened::File(file, stat)) => {
+                // Windows renames no directory in which something is open, and the connection can be slow.
+                drop(file);
+                // A large file can have grown since the scan, whose content the entry has.
+                let size = put.seen.unwrap_or(stat).size;
+                let source = ContentSource::Base(size);
+                self.put_from(source, put.path.clone(), put.entry, &[])?;
+            }
+            Ok(Opened::Gone) => return Ok(false),
+            Ok(Opened::OtherKind) => self.report_unread(put, Unread::Changing),
+            Err(error) => self.report_unread(put, Unread::Unreadable(error.to_string())),
+        }
         Ok(true)
     }
 
@@ -342,7 +376,7 @@ impl Sender {
         // The connection can be slow, and Windows renames no directory in which something is open.
         drop(file);
         let entry = put.newer_entry(ContentId::of(&content), &metadata);
-        self.put(put.path.clone(), entry, Some(&content))?;
+        self.put(put.path.clone(), entry, &content)?;
         Ok(Some(entry))
     }
 
@@ -488,6 +522,7 @@ impl Sender {
         }
         let request = Request::Apply {
             key: self.key.clone(),
+            base: self.base.clone(),
             changes: Changes {
                 removals: batch.removals,
                 puts: batch.puts,

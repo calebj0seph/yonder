@@ -15,7 +15,7 @@ use crate::{
     error::CliError,
     protocol::{
         frame::Frame,
-        message::{DirectoryId, FileCheck, Reply, Request},
+        message::{DirectoryId, FileCheck, Reply, Request, SyncKey},
         recipe::ChunkSet,
     },
     sync::{index::Entry, name::SyncName, path::WirePath},
@@ -99,7 +99,7 @@ enum State {
     Open(Open),
     /// The connection has ended, and every request fails with this error. The server had not answered to every
     /// change of these syncs.
-    Ended(CliError, BTreeSet<SyncName>),
+    Ended(CliError, BTreeSet<SyncKey>),
 }
 
 struct Open {
@@ -112,9 +112,10 @@ struct Open {
 }
 
 struct Waiting {
+    /// The server limits the requests for each name.
     sync: Option<SyncName>,
-    /// Whether the request can change files that others see.
-    is_change: bool,
+    /// The sync in which the request can change files that others see.
+    changed_sync: Option<SyncKey>,
     weight: usize,
     expected: Expected,
     /// Who asked, and the answer so far. `None` when the answer did not fit into the budget or when nobody
@@ -158,7 +159,10 @@ impl Requests {
         message: Request,
     ) -> Result<Pending, CliError> {
         let sync = message.key().map(|key| key.name.clone());
-        let is_change = matches!(message, Request::Apply { .. } | Request::EndFile { .. });
+        let changed_sync = match &message {
+            Request::Apply { key, .. } | Request::EndFile { key, .. } => Some(key.clone()),
+            _ => None,
+        };
         let weight = message.weight();
         let limits = message.limits();
         let is_unlimited = matches!(message, Request::GiveUpFile { .. });
@@ -201,7 +205,7 @@ impl Requests {
             let (asker, answered) = oneshot::channel();
             let waiting = Waiting {
                 sync,
-                is_change,
+                changed_sync,
                 weight,
                 expected: Expected::after(&message),
                 asker: Some((asker, Answer::default())),
@@ -315,13 +319,13 @@ impl Requests {
     }
 
     /// Returns the syncs for which the server can still change files, because it has not answered yet.
-    pub fn unfinished_changes(&self) -> BTreeSet<SyncName> {
+    pub fn unfinished_changes(&self) -> BTreeSet<SyncKey> {
         self.lock().unfinished_changes()
     }
 
     /// Waits until the server has answered to every change of a sync. Returns `false` when the connection
     /// ended before that.
-    pub async fn finish_changes(&self, sync: &SyncName) -> bool {
+    pub async fn finish_changes(&self, sync: &SyncKey) -> bool {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -352,11 +356,13 @@ impl Requests {
 }
 
 impl State {
-    fn unfinished_changes(&self) -> BTreeSet<SyncName> {
+    fn unfinished_changes(&self) -> BTreeSet<SyncKey> {
         match self {
             Self::Open(open) => {
-                let changes = open.waiting.values().filter(|waiting| waiting.is_change);
-                changes.filter_map(|change| change.sync.clone()).collect()
+                let waiting = open.waiting.values();
+                waiting
+                    .filter_map(|waiting| waiting.changed_sync.clone())
+                    .collect()
             }
             Self::Ended(_, unfinished) => unfinished.clone(),
         }

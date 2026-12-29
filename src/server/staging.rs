@@ -5,12 +5,15 @@
 
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
 };
 
 use cap_std::fs::Dir;
 
-use super::system;
+use super::{
+    directory::Counted,
+    system::{self, Status},
+};
 use crate::sync::{
     id::Id,
     index::{ContentId, Entry},
@@ -34,8 +37,18 @@ const RESERVE: u64 = 16 * 1024 * 1024;
 #[cfg(test)]
 pub const ROOM: &str = "test-room";
 
+#[cfg(test)]
+thread_local! {
+    /// What another program does after the first read of the next copy.
+    pub static DURING_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The reason to refuse a file with another hash than its entry has.
 pub const OTHER_CONTENT: &str = "the content is not what the client announced";
+
+/// The most bytes of a file that a copy holds in memory.
+const COPY_BUFFER: u64 = 256 * 1024;
 
 /// The staged files of one sync.
 pub struct Staging {
@@ -95,6 +108,60 @@ impl Staging {
             self.discard(&staged);
         }
         written.map(|()| staged)
+    }
+
+    /// Copies an open file that has the content of `entry`, with these permissions if there are any, and with its
+    /// modification time if `keeps_time` is set. Returns `None`, and keeps nothing, when it has other content or
+    /// cannot be read.
+    pub fn copy(
+        &mut self,
+        mut from: Counted<'_>,
+        status: &Status,
+        entry: &Entry,
+        mode: Option<u32>,
+        keeps_time: bool,
+    ) -> io::Result<Option<Staged>> {
+        let Ok(modified) = from.file.metadata().and_then(|file| file.modified()) else {
+            return Ok(None);
+        };
+        let (mut file, staged) = self.create(status.size)?;
+        let copied = (|| {
+            let mut hasher = blake3::Hasher::new();
+            let mut buffer = vec![0; status.size.clamp(1, COPY_BUFFER) as usize];
+            // Another program can write to the file faster than we read it.
+            let mut rest = from.by_ref().take(status.size);
+            loop {
+                let Ok(length) = rest.read(&mut buffer) else {
+                    return Ok(false);
+                };
+                if length == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..length]);
+                self.write(&mut file, &buffer[..length])?;
+                #[cfg(test)]
+                if let Some(action) = DURING_COPY.take() {
+                    action();
+                }
+            }
+            let content = ContentId(hasher.finalize().into());
+            if !entry.has_content_of(&Entry::file(content)) {
+                return Ok(false);
+            }
+            if let Some(mode) = mode {
+                system::set_mode(&self.directory, &staged.name, mode)?;
+            }
+            if keeps_time {
+                // After this, nothing writes to the copy any more.
+                file.set_modified(modified)?;
+            }
+            Ok(true)
+        })();
+        drop(file);
+        if !matches!(copied, Ok(true)) {
+            self.discard(&staged);
+        }
+        copied.map(|is_copied| is_copied.then_some(staged))
     }
 
     /// Deletes a file that gets no place. One that is left takes up space until the next

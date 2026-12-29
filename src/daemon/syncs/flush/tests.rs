@@ -37,6 +37,7 @@ use crate::{
     test_moments::{self, Moment},
 };
 
+mod base;
 mod changes_meanwhile;
 mod convergence;
 mod convergence_with_changes_meanwhile;
@@ -1487,7 +1488,24 @@ mod failure {
         syncs.stop(&name("my-project")).await.unwrap();
         let copy = flush(&syncs).await;
         expect_failure(&copy, "sync-stopped", 6, "`yonder sync start my-project`");
+        let without_watching = "`yonder sync start my-project --no-watch`";
+        expect_failure(&copy, "sync-stopped", 6, without_watching);
+        let difference = "deleting it also deletes the sync on every server";
+        expect_failure(&copy, "sync-stopped", 6, difference);
         assert!(!network.path("devbox/my-project/file").exists());
+    }
+
+    /// The daemon would otherwise keep something for each sync that it has ever had.
+    #[tokio::test]
+    async fn leaves_nothing_behind_for_a_sync_that_is_deleted_before_it_is_confirmed() {
+        let (_network, syncs) = with_sync(&["devbox"]).await;
+        let sync = key(&syncs, "my-project").await.unwrap();
+        let flushed = syncs.flush(named(&["my-project"]), BTreeSet::new(), None);
+        let flushed = flushed.await.unwrap();
+        let deleted = syncs.delete(sync.name.clone(), false, true).await;
+        deleted.unwrap();
+        syncs.confirm(&flushed);
+        assert!(syncs.turns.find(&sync.id).is_none());
     }
 
     /// Every file would otherwise look deleted.

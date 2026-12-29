@@ -248,18 +248,14 @@ impl Records {
 
     /// Opens the index and the staging directory of a sync.
     pub fn open_sync(&self, key: &SyncKey) -> Result<OpenSync, IndexError> {
-        match self.read(&key.name)? {
-            Some(record) if record.id == key.id && record.state == RecordState::Created => {
-                Ok(OpenSync {
-                    key: key.clone(),
-                    staging: Staging::open(&self.private, &key.id)?,
-                    index: ServerIndex::open(&self.private, &key.id)?,
-                    incoming: LargeFile::None,
-                    file_number: 0,
-                })
-            }
-            _ => Err(io::Error::other("the server does not have the sync").into()),
-        }
+        self.require(key)?;
+        Ok(OpenSync {
+            key: key.clone(),
+            staging: Staging::open(&self.private, &key.id)?,
+            index: ServerIndex::open(&self.private, &key.id)?,
+            incoming: LargeFile::None,
+            file_number: 0,
+        })
     }
 
     /// Whether an open sync still has the ID and the index file with which it was opened.
@@ -270,6 +266,24 @@ impl Records {
     /// Opens the directory of a sync that the server has.
     pub fn directory(&self, key: &SyncKey, steps: &Arc<Steps>) -> io::Result<SyncDirectory> {
         SyncDirectory::open(&self.root, &key.name, Arc::clone(steps))
+    }
+
+    /// As [`directory`](Self::directory), and fails when the server does not have the sync.
+    pub fn existing_directory(
+        &self,
+        key: &SyncKey,
+        steps: &Arc<Steps>,
+    ) -> io::Result<SyncDirectory> {
+        self.require(key)?;
+        self.directory(key, steps)
+    }
+
+    /// Fails unless the server has a sync with this name and this ID that is not being deleted.
+    fn require(&self, key: &SyncKey) -> io::Result<()> {
+        match self.read(&key.name)? {
+            Some(record) if record.id == key.id && record.state == RecordState::Created => Ok(()),
+            _ => Err(io::Error::other("the server does not have the sync")),
+        }
     }
 
     /// Opens the directory of a sync for a program, if both the data root and the sync belong to the client.
@@ -285,16 +299,12 @@ impl Records {
         if self.client()?.as_ref() != Some(client) {
             return Err(io::Error::other("the data root belongs to another client"));
         }
-        let require_sync = || match self.read(&key.name)? {
-            Some(record) if record.id == key.id && record.state == RecordState::Created => Ok(()),
-            _ => Err(io::Error::other("the server does not have the sync")),
-        };
         // The lock would leave a file behind for a sync that is not there.
-        require_sync()?;
+        self.require(key)?;
         let lock = self.share_program_lock(&key.id)?;
         // A deletion can have started or finished before we had the lock.
-        require_sync()?;
-        Ok((self.directory(key, &Arc::default())?, lock))
+        let directory = self.existing_directory(key, &Arc::default())?;
+        Ok((directory, lock))
     }
 
     #[cfg(has_server)]

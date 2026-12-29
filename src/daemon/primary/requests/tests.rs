@@ -617,12 +617,12 @@ async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
     for request in [start, recipe, part("my-project"), give_up] {
         line.send(request).await.unwrap();
     }
-    assert!(line.requests.finish_changes(&sync.name).await);
+    assert!(line.requests.finish_changes(&sync).await);
     let end = Request::EndFile {
         key: sync.clone(),
         entry,
     };
     line.send(end).await.unwrap();
     line.requests.end("reason");
-    assert_eq!(line.requests.unfinished_changes(), [sync.name].into());
+    assert_eq!(line.requests.unfinished_changes(), [sync].into());
 }

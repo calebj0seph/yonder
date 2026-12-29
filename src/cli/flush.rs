@@ -12,6 +12,7 @@ use super::{
     table::table,
 };
 use crate::{
+    advice::how_to_start,
     config::ServerName,
     error::CliError,
     ipc::{
@@ -295,8 +296,9 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
     let flush = format!("yonder flush {name}{}", options.collect::<String>());
     let hint = if verification.is_stopped {
         format!(
-            "The sync is stopped. After `yonder sync start {name}`, `{flush}` makes the files on the \
-             server as they are on this machine."
+            "The sync is stopped. {} After that, `{flush}` makes the files on the server as they are on this \
+             machine.",
+            how_to_start(name)
         )
     } else {
         format!("`{flush}` makes the files on the server as they are on this machine.")

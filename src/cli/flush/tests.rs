@@ -192,6 +192,7 @@ mod verification {
         let verification = verification(VerificationResult::Different, true);
         let hint = verify_error(&verification, &BTreeSet::new()).unwrap().hint;
         let hint = hint.unwrap();
+        assert!(hint.contains("`yonder sync start my-project --no-watch`"));
         let start = hint.find("`yonder sync start my-project`").unwrap();
         assert!(start < hint.find("`yonder flush my-project`").unwrap());
     }

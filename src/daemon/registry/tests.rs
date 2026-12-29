@@ -29,6 +29,7 @@ fn add_sync_called(registry: &mut Registry, name: &str) -> io::Result<SyncKey> {
         direction: Direction::ClientToServer,
         state: SyncState::Started,
         has_seen_ignore_file: false,
+        base: None,
     };
     registry.change(|content| drop(content.syncs.insert(key.name.clone(), sync)))?;
     Ok(key)

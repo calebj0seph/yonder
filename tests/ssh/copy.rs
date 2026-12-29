@@ -288,6 +288,33 @@ fn replaces_a_file_that_belongs_to_another_user() {
     copy.client.succeed(&["verify", "my-project"]);
 }
 
+/// The server sets the times and modes of its copies, which the sandbox allows only through an open file.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn makes_a_sync_from_another_one_in_the_sandbox() {
+    let copy = Copy::new("base");
+    copy.write("shared", b"content");
+    copy.write("other", b"old");
+    copy.expect_success();
+    copy.client
+        .on_server(&format!("touch -d @1000 {}/my-project/shared", copy.root));
+    let feature = copy.client.directory.path().join("my-feature");
+    fs::create_dir(&feature).unwrap();
+    fs::write(feature.join("shared"), b"content").unwrap();
+    fs::write(feature.join("other"), b"new").unwrap();
+    let create = ["sync", "create", "my-feature", "--server", "devbox"];
+    let from_base = ["--base", "my-project"];
+    let created = copy.client.succeed(&[&create[..], &from_base].concat());
+    assert_eq!(created["base"], "my-project", "{created:#}");
+    copy.client.succeed(&["flush", "my-feature"]);
+    let script = format!(
+        "cd {}/my-feature && stat -c %Y shared && cat shared other",
+        copy.root
+    );
+    assert_eq!(copy.client.on_server(&script), "1000\ncontentnew");
+    copy.client.succeed(&["verify", "my-feature"]);
+}
+
 /// Only Linux has the bit in its file system. On Windows it comes from git.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
@@ -550,6 +577,31 @@ mod mounts {
     #[ignore = "needs tests/ssh/run.sh"]
     fn are_never_changed_without_a_sandbox() {
         expect_untouched("bare-copied-mounts", "yonder-without-sandbox");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn give_no_files_to_a_sync_with_a_base() {
+        let copy = Copy::new("mounts-in-a-base");
+        fs::create_dir(copy.path("mounted")).unwrap();
+        copy.expect_success();
+        let outside = "/home/tester/mounts-in-a-base-outside";
+        let mounted = format!("{}/my-project/mounted", copy.root);
+        fs::create_dir(outside).unwrap();
+        fs::write(format!("{outside}/file"), "content").unwrap();
+        run("touch", &["-d", "@1000", &format!("{outside}/file")]);
+        run("chown", &["-R", "tester", outside]);
+        let _mount = Mount::new(&["--bind", outside], &mounted);
+        let feature = copy.client.directory.path().join("my-feature");
+        fs::create_dir_all(feature.join("mounted")).unwrap();
+        fs::write(feature.join("mounted/file"), "content").unwrap();
+        let create = ["sync", "create", "my-feature", "--server", "devbox"];
+        let from_base = ["--base", "my-project"];
+        copy.client.succeed(&[&create[..], &from_base].concat());
+        copy.client.succeed(&["flush", "my-feature"]);
+        // A file from the base would have its time.
+        let script = format!("stat -c %Y {}/my-feature/mounted/file", copy.root);
+        assert_ne!(copy.client.on_server(&script), "1000\n");
     }
 
     /// Mounts a small disk at the data root of a new sync. `limit` is an option of `tmpfs`.

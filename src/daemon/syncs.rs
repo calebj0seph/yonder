@@ -135,7 +135,11 @@ impl Syncs {
                 directory,
                 servers,
                 is_watched,
-            } => json!(self.create(name, directory, servers, is_watched).await),
+                base,
+            } => json!(
+                self.create(name, directory, servers, is_watched, base)
+                    .await
+            ),
             SyncRequest::List => json!(self.list().await),
             SyncRequest::Status { name } => {
                 // The answer can name every file, so writing it would stop the pings.
@@ -184,7 +188,7 @@ impl Syncs {
         self.set_state(&key, SyncState::Stopped).await?;
         self.commands.stop(&key.id);
         self.update_watch(&key).await;
-        let unfinished_servers = self.unfinished_servers(name, &sync, deadline).await;
+        let unfinished_servers = self.unfinished_servers(&key, &sync, deadline).await;
         Ok(Stopped { unfinished_servers })
     }
 
@@ -192,12 +196,12 @@ impl Syncs {
     /// Returns those that can still change files afterwards.
     async fn unfinished_servers(
         &self,
-        name: &SyncName,
+        key: &SyncKey,
         sync: &Sync,
         deadline: Instant,
     ) -> Vec<ServerName> {
         let finished = sync.servers.iter().map(async |server| {
-            let is_finished = self.servers.finish_changes(server, name, deadline).await;
+            let is_finished = self.servers.finish_changes(server, key, deadline).await;
             (!is_finished).then(|| server.clone())
         });
         join_all(finished).await.into_iter().flatten().collect()
@@ -224,7 +228,7 @@ impl Syncs {
             return Ok(Started {
                 watching,
                 unavailable_servers: Vec::new(),
-                unfinished_servers: self.unfinished_servers(name, &sync, deadline).await,
+                unfinished_servers: self.unfinished_servers(&key, &sync, deadline).await,
             });
         }
         // An automatic flush can go on with the servers that answer.

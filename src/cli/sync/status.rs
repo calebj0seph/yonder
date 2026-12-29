@@ -5,6 +5,7 @@ use super::{
     watching::{automatic_text, watched_text},
 };
 use crate::{
+    advice::how_to_start,
     cli::{
         paths::{executable_problem_text, is_directory, left_out_text, path_lines},
         table::table,
@@ -66,8 +67,8 @@ pub fn status_text(sync: &SyncReport) -> String {
         let name = &sync.name;
         text += &if servers.any(|on| on.state == State::Stopped) {
             format!(
-                "\n\nThe sync is stopped. After `yonder sync start {name}`, `yonder flush {name}` makes \
-                 the servers equal."
+                "\n\nThe sync is stopped. {} After that, `yonder flush {name}` makes the servers equal.",
+                how_to_start(name)
             )
         } else {
             format!("\n\n`yonder flush {name}` makes the servers equal.")

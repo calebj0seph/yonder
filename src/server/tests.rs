@@ -182,7 +182,7 @@ mod end {
     use super::*;
     use crate::{
         protocol::{
-            change::{Changes, Put},
+            change::{Changes, ContentSource, Put},
             content::Compressed,
         },
         sync::index::{ContentId, Entry},
@@ -282,10 +282,11 @@ mod end {
         let puts = (0..10).map(|number| Put {
             path: format!("{prefix}-{number}").try_into().unwrap(),
             entry,
-            length: Some(1),
+            source: ContentSource::Sent(1),
         });
         Request::Apply {
             key: key.clone(),
+            base: None,
             changes: Changes {
                 removals: Vec::new(),
                 puts: puts.collect(),

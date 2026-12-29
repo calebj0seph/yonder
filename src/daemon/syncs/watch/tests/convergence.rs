@@ -58,7 +58,8 @@ enum Step {
     Replace(&'static str),
     /// Someone deletes the directory `nested` on a server, and then the user edits a file in it.
     LoseDirectory(&'static str, &'static str),
-    Create(&'static str, bool),
+    /// Creates a sync, which can have the other one as its base. That one can be stopped, deleted or away.
+    Create(&'static str, bool, bool),
     Start(&'static str, bool),
     Stop(&'static str),
     /// Writes a file, and stops the sync while an automatic flush sends the file.
@@ -132,7 +133,8 @@ fn step() -> impl Strategy<Value = Step> {
         6 => edit.prop_map(|(sync, file, content)| Step::Edit(sync, file, content)),
         2 => sync().prop_map(Step::Replace),
         1 => (sync(), on()).prop_map(|(sync, on)| Step::LoseDirectory(sync, on)),
-        1 => (sync(), is_watched()).prop_map(|(sync, watched)| Step::Create(sync, watched)),
+        2 => (sync(), is_watched(), any::<bool>())
+            .prop_map(|(sync, watched, has_base)| Step::Create(sync, watched, has_base)),
         2 => (sync(), is_watched()).prop_map(|(sync, watched)| Step::Start(sync, watched)),
         2 => sync().prop_map(Step::Stop),
         2 => (sync(), any::<u8>()).prop_map(|(sync, content)| Step::StopFlush(sync, content)),
@@ -228,7 +230,7 @@ impl World {
             deleted: BTreeSet::new(),
         };
         for sync in SYNCS {
-            world.create(sync, true).await;
+            world.create(sync, true, false).await;
         }
         world
     }
@@ -308,7 +310,7 @@ impl World {
         }
     }
 
-    async fn create(&mut self, sync: &'static str, is_watched: bool) {
+    async fn create(&mut self, sync: &'static str, is_watched: bool, has_base: bool) {
         self.release(sync);
         let is_new = self.state(sync).await.is_none();
         if let (Some(is_accepted), true) = (self.without_patterns.get_mut(sync), is_new) {
@@ -318,9 +320,11 @@ impl World {
         }
         let servers: BTreeSet<ServerName> = SERVERS.map(server).into();
         let directory = self.network.path(sync);
+        let mut others = SYNCS.into_iter().filter(|other| *other != sync);
+        let base = others.next().filter(|_| has_base).map(name);
         let created = self
             .syncs
-            .create(name(sync), directory, servers, is_watched)
+            .create(name(sync), directory, servers, is_watched, base)
             .await;
         if created.is_ok() {
             self.complete.insert(sync);
@@ -353,7 +357,8 @@ impl World {
     async fn create_again(&mut self, sync: &'static str) {
         let state = self.state(sync).await;
         if state.is_some() {
-            self.create(sync, state == Some(SyncState::Started)).await;
+            self.create(sync, state == Some(SyncState::Started), false)
+                .await;
         }
     }
 
@@ -456,7 +461,7 @@ impl World {
         }
         fill(&root);
         self.without_patterns.remove(sync);
-        self.create(sync, true).await;
+        self.create(sync, true, false).await;
     }
 
     async fn rename_directory(&mut self, sync: &'static str, is_reported: bool, time: Duration) {
@@ -690,7 +695,9 @@ impl World {
             Step::Edit(sync, file, content) => self.edit(sync, file, content),
             Step::Replace(sync) => self.replace(sync),
             Step::LoseDirectory(sync, on) => self.lose_directory(sync, on).await,
-            Step::Create(sync, is_watched) => self.create(sync, is_watched).await,
+            Step::Create(sync, is_watched, has_base) => {
+                self.create(sync, is_watched, has_base).await;
+            }
             Step::Start(sync, is_watched) => {
                 self.release(sync);
                 let started = self.syncs.start(&name(sync), is_watched).await;
