@@ -15,15 +15,10 @@ async fn world() -> World {
     world
 }
 
-/// Changes a file, and nobody reports that.
-fn edit_unnoticed(world: &World) {
-    fs::write(world.network.path("my-project/file"), "new").unwrap();
-}
-
 #[tokio::test(start_paused = true)]
 async fn copies_what_nobody_reported() {
     let world = world().await;
-    edit_unnoticed(&world);
+    world.edit_unnoticed();
     sleep(CHECK_INTERVAL - SOON).await;
     assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
     sleep(CHECKED - CHECK_INTERVAL).await;
@@ -43,12 +38,12 @@ async fn comes_at_another_moment_for_each_server() {
     assert!(apart > Duration::from_secs(1), "{apart:?}");
 }
 
-/// A login can ask for a touch of a key.
+/// The configuration can lead to another machine now.
 #[tokio::test(start_paused = true)]
-async fn never_logs_in() {
+async fn waits_for_a_command_after_a_change_of_the_configuration() {
     let world = world().await;
-    world.network.cut("devbox").await;
-    edit_unnoticed(&world);
+    world.lead_to_another_root();
+    world.edit_unnoticed();
     sleep(HOUR).await;
     assert_eq!(world.network.login_count("devbox"), 1);
     assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));

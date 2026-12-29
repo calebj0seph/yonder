@@ -374,7 +374,7 @@ impl Source<'_> {
                 let scan = self.syncs.scan(self.name, self.sync, Reads::Changed);
                 scan.await?
             }
-            Caller::Watcher | Caller::Checker => select! {
+            Caller::Watcher => select! {
                 scanned = self.syncs.scan_automatically(self.name, self.sync) => scanned?,
                 () = self.gives_way_early() => return Err(interruption()),
             },
@@ -392,7 +392,7 @@ impl Source<'_> {
     pub async fn gives_way_early(&self) {
         match self.caller {
             Caller::Command | Caller::Viewer => self.gives_way().await,
-            Caller::Watcher | Caller::Checker => select! {
+            Caller::Watcher => select! {
                 () = self.copy.commands.any() => {}
                 () = self.gives_way() => {}
             },
@@ -404,7 +404,7 @@ impl Source<'_> {
     fn check(&self) -> FileCheck {
         match self.caller {
             Caller::Command | Caller::Viewer => FileCheck::Changed,
-            Caller::Watcher | Caller::Checker => FileCheck::None,
+            Caller::Watcher => FileCheck::None,
         }
     }
 

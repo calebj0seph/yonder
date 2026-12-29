@@ -145,10 +145,8 @@ pub enum Caller {
     Command,
     /// A command that promises to change no file, so nothing is copied because of it.
     Viewer,
-    /// An automatic flush after a change, or a login for a later command.
+    /// An automatic flush, or a login for a later command.
     Watcher,
-    /// The regular check, which never logs in.
-    Checker,
 }
 
 impl Caller {
@@ -156,7 +154,7 @@ impl Caller {
     pub fn is_automatic(self) -> bool {
         match self {
             Self::Command | Self::Viewer => false,
-            Self::Watcher | Self::Checker => true,
+            Self::Watcher => true,
         }
     }
 }
@@ -284,7 +282,6 @@ impl Servers {
                     }
                     return Ok(primary);
                 }
-                _ if caller == Caller::Checker => return Err(not_used(name)),
                 Outcome::Failed(failure) if let Some(error) = failure.forbids_retry() => {
                     return Err(error.clone());
                 }
@@ -593,8 +590,8 @@ impl State {
     }
 }
 
-/// The code of the error for an automatic flush to a server that no command has tried, or for a check
-/// without a connection. Nobody has to do anything about it.
+/// The code of the error for an automatic flush to a server that no command has tried. Nobody has to do
+/// anything about it.
 pub const NOT_USED: &str = "server-not-used";
 
 /// The code of the error for a refused login, which only a command from the user can repeat.

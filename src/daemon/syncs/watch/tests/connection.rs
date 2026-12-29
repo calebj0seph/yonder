@@ -198,9 +198,7 @@ async fn opens_after_a_start_that_follows_a_restart() {
 #[tokio::test(start_paused = true)]
 async fn opens_after_a_change_of_the_configuration_only_for_a_command() {
     let world = World::watched(&["devbox"]).await;
-    let config = fs::read_to_string(world.network.config_path()).unwrap();
-    let config = config.replace("/srv/yonder", "/srv/other");
-    fs::write(world.network.config_path(), config).unwrap();
+    world.lead_to_another_root();
     world.edit("file", "new");
     sleep(HOUR).await;
     assert_eq!(world.network.login_count("devbox"), 1);
@@ -211,8 +209,10 @@ async fn opens_after_a_change_of_the_configuration_only_for_a_command() {
 async fn opens_again_after_it_was_lost() {
     let world = World::watched(&["devbox"]).await;
     world.network.cut("devbox").await;
+    // The daemon notices the end, which must not hold up the change.
+    sleep(schedule::PAUSE).await;
     world.edit("file", "new");
-    sleep(SOON).await;
+    sleep(schedule::PAUSE * 2).await;
     assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
 }
 
@@ -372,4 +372,178 @@ async fn is_used_at_once_after_a_repair() {
     world.syncs.server_changed(&server("devbox")).await.unwrap();
     sleep(SOON).await;
     assert_eq!(world.on("devbox", "file").as_deref(), Some("newer"));
+}
+
+/// Nothing is there to send when the connection ends.
+mod lost_by_an_idle_sync {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn opens_again_without_a_command() {
+        let world = World::watched(&["devbox"]).await;
+        world.network.cut("devbox").await;
+        world.edit_unnoticed();
+        sleep(schedule::FIRST_RETRY - Duration::from_secs(1)).await;
+        assert_eq!(world.network.login_count("devbox"), 1);
+        sleep(Duration::from_secs(1) + SOON).await;
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
+        sleep(HOUR).await;
+        assert_eq!(world.network.login_count("devbox"), 2);
+    }
+
+    /// The copy learns of such a command only when its own flush would come.
+    #[tokio::test(start_paused = true)]
+    async fn does_not_open_at_once_because_of_a_command_before_the_end() {
+        // The daemon could notice the command first by chance.
+        for _ in 0..20 {
+            let world = World::watched(&["devbox"]).await;
+            world.edit("file", "new");
+            sleep(schedule::PAUSE / 2).await;
+            assert!(world.flush().await.up_to_date);
+            world.network.cut("devbox").await;
+            sleep(schedule::FIRST_RETRY - Duration::from_secs(1)).await;
+            assert_eq!(world.network.login_count("devbox"), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opens_again_within_minutes_after_the_server_was_away_for_long() {
+        let world = World::watched(&["devbox"]).await;
+        world.network.set("devbox", Condition::Down);
+        world.network.cut("devbox").await;
+        sleep(HOUR).await;
+        world.edit_unnoticed();
+        world.network.set("devbox", Condition::Up);
+        sleep(schedule::LAST_RETRY + SOON).await;
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
+    }
+
+    /// The server has nothing over this connection, as far as the daemon knows.
+    #[test]
+    fn does_not_hang_the_daemon_when_the_watch_has_failed() {
+        let (done, is_done) = std::sync::mpsc::channel();
+        // A task that never waits would also hold up a time limit of the runtime.
+        std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = runtime.enable_all().start_paused(true).build().unwrap();
+            runtime.block_on(async {
+                let mut world = World::watched(&["devbox"]).await;
+                world.stop_watching().await;
+                let directory = world.network.path("my-project");
+                fs::rename(&directory, world.network.path("moved")).unwrap();
+                world.restart().await;
+                world.report().await;
+                world.network.cut("devbox").await;
+                sleep(HOUR).await;
+                assert_eq!(world.network.login_count("devbox"), 2);
+            });
+            done.send(()).unwrap();
+        });
+        let done = is_done.recv_timeout(Duration::from_secs(30));
+        done.expect("the daemon hangs");
+    }
+
+    /// The server would otherwise keep the data root locked.
+    #[tokio::test(start_paused = true)]
+    async fn closes_when_the_user_removes_the_server() {
+        let world = World::watched(&["devbox"]).await;
+        world.network.configure(&[]);
+        world.syncs.config().await.unwrap();
+        world.network.configure(&["devbox"]);
+        // The data root lets in only one connection of this client.
+        let list = world.network.syncs().list().await.unwrap();
+        assert_eq!(list.syncs[0].servers[0].state, State::Connected);
+    }
+
+    /// An SSH server can block an address after many logins.
+    #[tokio::test(start_paused = true)]
+    async fn is_not_opened_all_the_time_when_the_server_ends_each_one() {
+        let world = World::watched(&["devbox"]).await;
+        for _ in 0..600 {
+            world.network.cut_if_connected("devbox").await;
+            sleep(Duration::from_millis(100)).await;
+        }
+        let login_count = world.network.login_count("devbox") - 1;
+        assert!((3..=4).contains(&login_count), "{login_count} logins");
+    }
+
+    /// The login succeeds, and must not count as a reason to try again at once.
+    #[tokio::test(start_paused = true)]
+    async fn is_not_opened_all_the_time_when_each_flush_breaks_it() {
+        let world = World::watched(&["devbox"]).await;
+        world.network.cut_after("devbox", &[150; 1000]);
+        world.network.cut("devbox").await;
+        // Two attempts, each of which connects twice more.
+        sleep(Duration::from_secs(60)).await;
+        assert_eq!(world.network.login_count("devbox"), 1 + 6);
+    }
+
+    /// The command says that the server is connected, so the change must not wait for the next attempt.
+    #[tokio::test(start_paused = true)]
+    async fn is_used_at_once_when_a_command_opens_it_first() {
+        let world = World::watched(&["devbox"]).await;
+        world.network.cut("devbox").await;
+        world.edit_unnoticed();
+        sleep(SOON).await;
+        world.report().await;
+        sleep(SOON).await;
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
+        sleep(HOUR).await;
+        assert_eq!(world.network.login_count("devbox"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn is_opened_only_by_a_command_after_a_refused_login() {
+        let world = World::watched(&["devbox"]).await;
+        world.network.set("devbox", Condition::RefusesLogins);
+        world.network.cut("devbox").await;
+        sleep(HOUR).await;
+        assert_eq!(world.network.login_count("devbox"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn is_opened_only_by_a_command_after_a_change_of_the_configuration() {
+        let world = World::watched(&["devbox"]).await;
+        world.lead_to_another_root();
+        world.network.cut("devbox").await;
+        sleep(HOUR).await;
+        assert_eq!(world.network.login_count("devbox"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn is_not_opened_after_the_sync_was_stopped() {
+        // Before the first attempt, and during it.
+        for (wait, login_count) in [(5, 1), (20, 2)] {
+            let world = World::watched(&["devbox"]).await;
+            world.network.set("devbox", Condition::Hangs);
+            world.network.cut("devbox").await;
+            sleep(Duration::from_secs(wait)).await;
+            world.stop().await;
+            sleep(HOUR).await;
+            assert_eq!(world.network.login_count("devbox"), login_count);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn is_tried_once_at_a_time_for_many_syncs() {
+        let world = World::watched(&["devbox"]).await;
+        for number in 1..20 {
+            let sync = format!("sync-{number}");
+            let directory = world.network.path(&sync);
+            fs::create_dir(&directory).unwrap();
+            let servers = [server("devbox")].into();
+            let created = world
+                .syncs
+                .create(name(&sync), directory, servers, true, None);
+            created.await.unwrap();
+        }
+        sleep(SOON).await;
+        world.network.set("devbox", Condition::Hangs);
+        world.network.cut("devbox").await;
+        // Each attempt takes 15 seconds. They begin after 15 and 60 seconds.
+        for (wait, attempts) in [(20, 1), (45, 2), (55, 2)] {
+            sleep(Duration::from_secs(wait)).await;
+            assert_eq!(world.network.login_count("devbox"), 1 + attempts);
+        }
+    }
 }

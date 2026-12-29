@@ -93,6 +93,18 @@ impl World {
             .report_change(path, ChangeKind::Modified);
     }
 
+    /// Writes a file of the client, and nobody reports that.
+    fn edit_unnoticed(&self) {
+        fs::write(self.network.path("my-project/file"), "new").unwrap();
+    }
+
+    /// Makes the configuration lead to other data roots.
+    fn lead_to_another_root(&self) {
+        let path = self.network.config_path();
+        let config = fs::read_to_string(&path).unwrap();
+        fs::write(path, config.replace("/srv/yonder", "/srv/other")).unwrap();
+    }
+
     /// Returns the content of a file on a server.
     fn on(&self, server: &str, path: &str) -> Option<String> {
         let copy = self.network.path(server).join("my-project");

@@ -140,9 +140,11 @@ impl Primary {
         self.requests.finish_changes(sync).await
     }
 
-    /// Waits until the connection has ended, and returns the error for that.
-    pub async fn ended(&self) -> CliError {
-        self.requests.ended().await
+    /// Waits until the connection has ended, and returns the error for that. The result does not keep the
+    /// connection open.
+    pub fn ended(&self) -> impl Future<Output = CliError> + use<> {
+        let requests = Arc::clone(&self.requests);
+        async move { requests.ended().await }
     }
 
     /// Waits until fewer flushes use the connection than the server can have syncs open. Without this, the

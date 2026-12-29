@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::future::OptionFuture;
 use tokio::{
     select,
     time::{Instant, sleep_until},
@@ -50,27 +51,30 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) 
     let copy = turns.copy(&server);
     let find_copied = || {
         let current = syncs.upgrade()?.servers.current(&server);
-        Some(copy.copied(current.as_ref()))
+        let copied = copy.copied(current.as_ref());
+        // The branch for the end sets this to 0, and only another flush changes that. The branch would otherwise
+        // be ready again at once, and this loop would hold up the whole daemon.
+        let current = current.filter(|_| copied > 0);
+        Some((copied, current.map(|current| current.ended())))
     };
     let mut changes = turns.changes.subscribe();
     let mut watching = turns.watching.subscribe();
     let mut schedule = Schedule::default();
-    let mut last_check = Instant::now();
     loop {
         let count = *changes.borrow_and_update();
-        let Some(copied) = find_copied() else {
+        let Some((copied, ended)) = find_copied() else {
             return;
         };
-        let (at, caller) = match schedule.due(count, copied) {
-            Some(due) => (due, Caller::Watcher),
-            None => {
-                let compared = copy.compared_at();
-                let last = compared.map_or(last_check, |compared| compared.max(last_check));
-                (last + interval, Caller::Checker)
-            }
-        };
-        let is_check = caller == Caller::Checker;
+        let due = schedule.due(count, copied);
+        let is_check = due.is_none();
+        let at = due.unwrap_or_else(|| {
+            let compared = copy.compared_at();
+            compared.unwrap_or_else(Instant::now) + interval
+        });
         select! {
+            // The time comes first, because changes can come all the time. A command comes before the end of the
+            // connection, because one from before that end is no reason to connect again.
+            biased;
             () = sleep_until(at) => {}
             _ = changes.changed() => continue,
             () = copy.repaired.notified() => {
@@ -82,10 +86,17 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) 
                 schedule.retry_now();
                 continue;
             }
+            // Otherwise nothing would connect again before the next change or command.
+            Some(_) = OptionFuture::from(ended), if is_check => {
+                copy.forget_copied();
+                // The server can need some seconds to release the data root.
+                schedule.finish(Instant::now(), count, Ending::Lost);
+                continue;
+            }
         }
         copy.commands.none().await;
         let count = *changes.borrow();
-        let Some(copied) = find_copied() else {
+        let Some((copied, _)) = find_copied() else {
             return;
         };
         if is_check != (count <= copied) {
@@ -110,7 +121,7 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) 
             pending::<Infallible>().await
         };
         let (mut flushed, sent, _) = select! {
-            flushed = syncs.flush_copy(&key, &server, caller, &watch_ended) => flushed,
+            flushed = syncs.flush_copy(&key, &server, Caller::Watcher, &watch_ended) => flushed,
             never = watch_ends => match never {},
         };
         drop(syncs);
@@ -121,11 +132,6 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) 
         let ending = match &flushed.error {
             None => Ending::UpToDate,
             Some(error) if error.code == INTERRUPTED => continue,
-            // The next connection leads to a flush.
-            Some(error) if is_check && error.code == NOT_USED => {
-                last_check = Instant::now();
-                continue;
-            }
             Some(error)
                 if error.exit_code == UNAVAILABLE
                     || [NOT_CONFIGURED, CONFIG_MISSING].contains(&&*error.code) =>

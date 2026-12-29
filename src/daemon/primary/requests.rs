@@ -10,6 +10,7 @@ use tokio::{
     sync::{Notify, mpsc, oneshot},
     time::{Instant, timeout_at},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::CliError,
@@ -93,6 +94,7 @@ pub struct Requests {
     pub budget: Budget,
     /// Wakes those that wait for an answer to make room.
     changed: Notify,
+    end: CancellationToken,
 }
 
 enum State {
@@ -140,6 +142,7 @@ impl Requests {
                 last_reply: Instant::now(),
             })),
             changed: Notify::new(),
+            end: CancellationToken::new(),
         }
     }
 
@@ -315,6 +318,7 @@ impl Requests {
             *state = State::Ended(error, unfinished);
         }
         drop(state);
+        self.end.cancel();
         self.changed.notify_waiters();
     }
 
@@ -343,15 +347,9 @@ impl Requests {
 
     /// Waits for the end of the connection, and returns the error for it.
     pub async fn ended(&self) -> CliError {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if let Err(error) = self.lock().open() {
-                return error;
-            }
-            changed.await;
-        }
+        self.end.cancelled().await;
+        let error = self.lock().open().err();
+        error.expect("the connection has ended")
     }
 }
 

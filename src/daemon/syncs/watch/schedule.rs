@@ -43,6 +43,8 @@ pub fn next_retry(previous: Option<Duration>) -> Duration {
 pub enum Ending {
     UpToDate,
     Failed,
+    /// The connection ended without a flush. A change here may open another one at once.
+    Lost,
     /// The connection failed, and an SSH server can block an address after a few of those.
     Unreachable,
 }
@@ -109,11 +111,13 @@ impl Schedule {
         Some(due)
     }
 
-    /// Notes the end of a flush. `count` is the number of changes before it started.
+    /// Notes the end of a flush, or of the connection. `count` is the number of changes before it started.
     pub fn finish(&mut self, started: Instant, count: u64, ending: Ending) {
         let now = Instant::now();
-        let rest = (now - started) * 2;
-        self.rest_until = Some(now + rest.clamp(SHORTEST_REST, LONGEST_REST));
+        if ending != Ending::Lost {
+            let rest = (now - started) * 2;
+            self.rest_until = Some(now + rest.clamp(SHORTEST_REST, LONGEST_REST));
+        }
         self.waiting = None;
         let previous = self.failure.take();
         let previous = previous.filter(|previous| previous.count == count);
@@ -132,10 +136,10 @@ impl Schedule {
         }
     }
 
-    /// Whether the last flush could not reach the server.
+    /// Whether there is no connection, as far as the last flush or the end of the connection says.
     pub fn waits_for_server(&self) -> bool {
         let failure = self.failure.as_ref();
-        failure.is_some_and(|failure| failure.ending == Ending::Unreachable)
+        failure.is_some_and(|failure| matches!(failure.ending, Ending::Lost | Ending::Unreachable))
     }
 
     /// Allows the next attempt at once, because a command has just reached the server or mended something.

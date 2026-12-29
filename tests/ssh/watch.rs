@@ -59,6 +59,38 @@ fn copies_changes_until_the_sync_is_stopped() {
     assert_eq!(sync["watching"]["state"], "off", "{sync:#}");
 }
 
+/// A command would connect too, so this uses none.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn connects_again_after_a_cut_although_nothing_was_reported() {
+    let client = Client::with_data_root("reconnected");
+    let file = client.directory.path().join("my-project/file");
+    // A change through a name in another directory is not reported.
+    let unwatched = client.directory.path().join("file");
+    fs::write(&file, "first").unwrap();
+    fs::hard_link(&file, &unwatched).unwrap();
+    client.succeed(&["sync", "create", "my-project", "--server", "devbox"]);
+    expect_on_server(&client, "reconnected", "file", "first");
+    fs::write(&unwatched, "second").unwrap();
+    thread::sleep(Duration::from_secs(5));
+    let name = format!("reconnected-{OS}");
+    let on_server = format!("cat ~/{name}/my-project/file; pkill -f '[s]erve .*{name}'");
+    let login_count = client.connection_count();
+    assert_eq!(client.on_server(&on_server), "first", "it was reported");
+    let started = Instant::now();
+    while client.connection_count() == login_count {
+        assert!(started.elapsed() < LIMIT, "it does not log in");
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Windows lists the file with its old size, until something opens it by this name.
+    if cfg!(unix) {
+        expect_on_server(&client, "reconnected", "file", "second");
+    }
+    fs::write(&file, "third").unwrap();
+    expect_on_server(&client, "reconnected", "file", "third");
+    assert_eq!(client.connection_count(), login_count + 1);
+}
+
 /// The daemon connects by itself only to a server that a command has reached.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]

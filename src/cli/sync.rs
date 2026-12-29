@@ -209,7 +209,9 @@ pub enum SyncCommand {
     ///
     /// This goes on until `yonder sync stop`, as long as the daemon runs. After a restart of this machine,
     /// the next command that needs the daemon starts it again. A server gets changes again when a command
-    /// has tried to reach it.
+    /// has tried to reach it. After a lost connection, Yonder tries again after 15 seconds, or at once when
+    /// something changes here. Each failed attempt doubles the wait, up to 5 minutes. A key that needs a touch
+    /// asks for one at each attempt.
     ///
     /// Running the command again for a sync that exists succeeds. It only creates what is missing on the
     /// servers, and does not start a sync that is stopped.
