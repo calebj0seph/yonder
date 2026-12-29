@@ -14,16 +14,19 @@ impl Leader {
     /// Runs a script that prints the IDs of processes on one line, and returns them.
     fn start(script: &str) -> (Self, Vec<Pid>) {
         let mut leader = Command::new("setsid")
-            .args(["sh", "-c", &format!("{script}\nexec sleep 1000")])
+            // Only the processes of the script keep the pipe open.
+            .args(["sh", "-c", &format!("{script}\nexec sleep 1000 >/dev/null")])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut line = String::new();
         let mut output = BufReader::new(leader.stdout.take().unwrap());
+        let leader = Self(leader);
         output.read_line(&mut line).unwrap();
+        assert!(!line.is_empty(), "no program printed an ID: {script}");
         let ids = line.split_whitespace().map(|id| id.parse().unwrap());
         let ids = ids.map(|id| Pid::from_raw(id).unwrap()).collect();
-        (Self(leader), ids)
+        (leader, ids)
     }
 
     fn id(&self) -> Pid {

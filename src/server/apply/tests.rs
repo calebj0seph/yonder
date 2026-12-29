@@ -1052,6 +1052,34 @@ mod executable_bits {
         }
     }
 
+    #[test]
+    fn that_someone_set_are_named_after_the_file_was_forgotten() {
+        for content in ["one", "two"] {
+            let mut place = Place::new();
+            place.expect_sent("one", No, true);
+            assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+            place.set_mode(0o755);
+            let sent = place.send(content, No, true);
+            assert_eq!(sent, (Vec::new(), vec![path("file")]), "{content}");
+            assert_eq!(place.mode(), 0o644);
+        }
+    }
+
+    /// The first attempt only finds out that the file needs a new one.
+    #[test]
+    fn that_stay_until_a_new_file_comes_are_named_only_then() {
+        let mut place = Place::new();
+        place.expect_sent("one", No, true);
+        assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+        place.set_mode(0o755);
+        fs::hard_link(place.path("file"), place.path("other")).unwrap();
+        let (failed, overwritten) = place.send("one", No, true);
+        assert_eq!(failed[0].reason, FailureReason::NeedsNewFile);
+        assert_eq!(overwritten, []);
+        let sent = place.send("one", No, true);
+        assert_eq!(sent, (Vec::new(), vec![path("file")]));
+    }
+
     /// The size and the time say that the file is the same.
     #[test]
     fn name_an_edit_when_only_a_new_file_can_have_them() {

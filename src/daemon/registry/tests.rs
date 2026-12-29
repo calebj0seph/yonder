@@ -1,6 +1,7 @@
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    process::{Command, Stdio},
     thread,
+    time::{Duration, Instant},
 };
 
 use super::*;
@@ -79,29 +80,36 @@ fn stores_with_a_deletion_that_another_sync_has_an_ignore_file() {
     assert_eq!(reopened.syncs().len(), 1);
 }
 
-/// A daemon that dies at a moment without the file would come back as another client.
+/// A daemon that comes back without the file would be another client.
 #[test]
-fn is_never_missing_during_a_change() {
+fn stays_in_its_place_when_the_daemon_dies_during_a_change() {
+    const PATH: &str = "YONDER_TEST_REGISTRY";
+
+    if let Some(path) = std::env::var_os(PATH) {
+        // This process stands for the daemon, and ends by itself if the test does.
+        let mut registry = Registry::open(path.into()).unwrap();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            add_sync(&mut registry).unwrap();
+        }
+        return;
+    }
     let (_directory, mut registry) = registry();
     add_sync(&mut registry).unwrap();
-    let path = registry.path.clone();
-    let is_done = AtomicBool::new(false);
-    let missing_count = thread::scope(|scope| {
-        let watcher = scope.spawn(|| {
-            let mut missing_count = 0;
-            while !is_done.load(Ordering::Relaxed) {
-                let found = fs::metadata(&path);
-                let is_missing = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
-                missing_count += usize::from(found.is_err_and(is_missing));
-            }
-            missing_count
-        });
-        let added = (0..200).try_for_each(|_| add_sync(&mut registry));
-        // The thread would otherwise go on for ever after a failure.
-        is_done.store(true, Ordering::Relaxed);
-        let missing_count = watcher.join().unwrap();
-        added.unwrap();
-        missing_count
-    });
-    assert_eq!(missing_count, 0);
+    let test = "daemon::registry::tests::stays_in_its_place_when_the_daemon_dies_during_a_change";
+    for number in 0..30 {
+        let before = fs::read(&registry.path).unwrap();
+        let mut daemon = Command::new(std::env::current_exe().unwrap());
+        daemon.args(["--exact", test]).env(PATH, &registry.path);
+        let mut daemon = daemon.stdout(Stdio::null()).spawn().unwrap();
+        while fs::read(&registry.path).is_ok_and(|now| now == before) {
+            assert_eq!(daemon.try_wait().unwrap(), None, "it changed nothing");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_micros(200 * number));
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        let reopened = Registry::open(registry.path.clone()).unwrap();
+        assert_eq!(reopened.client(), registry.client());
+    }
 }

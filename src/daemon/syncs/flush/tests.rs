@@ -550,6 +550,22 @@ mod executable_bits {
             assert_eq!(mode(&theirs), 0o644);
             expect_changed(&flush(&syncs).await, &[], &[]);
         }
+
+        #[tokio::test]
+        async fn that_someone_changed_while_a_pattern_left_out_the_file_are_named() {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            let ignore_file = network.path("my-project/.yonderignore");
+            fs::write(&ignore_file, "").unwrap();
+            expect_success(&flush(&syncs).await);
+            fs::write(&ignore_file, "file\n").unwrap();
+            expect_success(&flush(&syncs).await);
+            let theirs = network.path("devbox/my-project/file");
+            set_mode(&theirs, 0o755);
+            fs::write(&ignore_file, "").unwrap();
+            let copy = flush(&syncs).await;
+            assert_eq!(expect_success(&copy).restored.paths, ["file"]);
+            assert_eq!(mode(&theirs), 0o644);
+        }
     }
 
     #[cfg(windows)]

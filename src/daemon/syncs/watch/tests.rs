@@ -910,29 +910,47 @@ async fn a_directory_whose_report_was_lost_is_watched_later() {
     copied.await.expect("nothing watches the new directory");
 }
 
-/// A real watcher that takes a while to watch a new directory. It is busy with a report until then.
+/// A real watcher that is busy with a report of `path`, and watches no new directory, until the sender is
+/// dropped.
 #[cfg(target_os = "linux")]
-fn busy_after(path: &'static str) -> crate::daemon::watcher::StartWatcher {
+fn busy_after(
+    path: &'static str,
+) -> (
+    crate::daemon::watcher::StartWatcher,
+    std::sync::mpsc::Sender<()>,
+) {
     let start_watcher = watch_with_notify();
-    Box::new(move |root, on_notice| {
-        let on_notice = move |notice| {
-            let is_meant = matches!(&notice, Notice::Change(one) if one.path.ends_with(path));
-            on_notice(notice);
-            if is_meant {
-                std::thread::sleep(3 * schedule::PAUSE);
-            }
-        };
-        start_watcher(root, Box::new(on_notice))
-    })
+    let (busy, idle) = std::sync::mpsc::channel();
+    let idle = Arc::new(std::sync::Mutex::new(idle));
+    let start_watcher = Box::new(
+        move |root: &std::path::Path, on_notice: crate::daemon::watcher::OnNotice| {
+            let idle = Arc::clone(&idle);
+            let on_notice = move |notice| {
+                let is_meant = matches!(&notice, Notice::Change(one) if one.path.ends_with(path));
+                on_notice(notice);
+                if is_meant {
+                    let _ = idle.lock().unwrap().recv();
+                }
+            };
+            start_watcher(root, Box::new(on_notice))
+        },
+    );
+    (start_watcher, busy)
 }
 
-/// Writes a file in the directory `new` as soon as the server has the directory, and waits for the file.
+/// Writes a file in the directory `new` as soon as the server has the directory. Then lets the watcher go on,
+/// and waits for the file.
 #[cfg(target_os = "linux")]
-async fn expect_copied_from_new(world: &World) {
-    while !world.network.path("devbox/my-project/new").exists() {
-        sleep(Duration::from_millis(1)).await;
-    }
+async fn expect_copied_from_new(world: &World, busy: std::sync::mpsc::Sender<()>) {
+    let copied = async {
+        while !world.network.path("devbox/my-project/new").exists() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let copied = tokio::time::timeout(Duration::from_secs(15), copied).await;
+    copied.expect("nobody noticed the directory");
     fs::write(world.network.path("my-project/new/file"), "").unwrap();
+    drop(busy);
     let copied = async {
         while world.on("devbox", "new/file").is_none() {
             sleep(Duration::from_millis(10)).await;
@@ -947,11 +965,12 @@ async fn expect_copied_from_new(world: &World) {
 #[tokio::test]
 async fn an_edit_in_a_directory_that_waits_for_its_watch_is_copied() {
     let network = network(&["devbox"]);
-    let syncs = network.syncs_with(busy_after("new"));
+    let (start_watcher, busy) = busy_after("new");
+    let syncs = network.syncs_with(start_watcher);
     let world = World { network, syncs };
     world.create(&["devbox"], true).await.unwrap();
     fs::create_dir(world.network.path("my-project/new")).unwrap();
-    expect_copied_from_new(&world).await;
+    expect_copied_from_new(&world, busy).await;
 }
 
 /// The old patterns say that the directory does not matter, so its report alone causes nothing.
@@ -964,7 +983,7 @@ async fn an_edit_in_a_directory_that_the_old_patterns_left_out_is_copied() {
     let root = network.path("my-project");
     fs::write(root.join(IGNORE_FILE), "new/\n").unwrap();
     let gate = Arc::new(std::sync::Mutex::new(()));
-    let start_watcher = busy_after(IGNORE_FILE);
+    let (start_watcher, busy) = busy_after(IGNORE_FILE);
     let syncs = network.syncs_with(Box::new({
         let gate = Arc::clone(&gate);
         move |root, on_notice| {
@@ -993,7 +1012,7 @@ async fn an_edit_in_a_directory_that_the_old_patterns_left_out_is_copied() {
     fs::write(&patterns, "other/\n").unwrap();
     fs::rename(patterns, root.join(IGNORE_FILE)).unwrap();
     drop(held);
-    expect_copied_from_new(&world).await;
+    expect_copied_from_new(&world, busy).await;
 }
 
 /// `sync start` says that only `yonder flush` copies the changes then.

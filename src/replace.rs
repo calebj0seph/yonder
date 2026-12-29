@@ -8,7 +8,7 @@ use std::{
 
 /// Replaces the content of a file in one step, so that an interruption leaves either the old or
 /// the new content. A symlink keeps its place. On Windows, the new file has the access rules that its
-/// directory gives to every file.
+/// directory gives to every file, and another program can find no file for a moment.
 pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
     replace_with(path, content, |new, old| fs::rename(new, old))
 }

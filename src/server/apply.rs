@@ -418,6 +418,7 @@ fn plan(
         let has_content = |there: Option<Entry>, entry: &Entry| {
             there.is_some_and(|there| there.has_content_of(entry))
         };
+        let is_undoing = forgotten.is_some_and(|record| undoes_mode(&found, &record, executable));
         return Ok(match there {
             Ok(there) if has_content(there, entry) => {
                 discard(staging, new.staged.as_ref());
@@ -432,7 +433,8 @@ fn plan(
                 Ok(Decision {
                     placement,
                     previous: None,
-                    is_undoing: false,
+                    // Otherwise only the next attempt sets the mode, with a new file.
+                    is_undoing: is_undoing && can_keep,
                 })
             }
             Ok(_) if is_directory => Err(blocked(path, DIRECTORY_IN_THE_WAY)),
@@ -452,7 +454,7 @@ fn plan(
                     Ok(Decision {
                         placement,
                         previous: None,
-                        is_undoing: false,
+                        is_undoing,
                     })
                 }
                 Some(_) => Err(blocked(path, CHANGED_IN_THE_WAY)),
