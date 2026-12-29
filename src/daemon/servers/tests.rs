@@ -68,7 +68,9 @@ async fn leave_the_data_root_after_the_user_removed_them() {
 
     let other = network.servers();
     let primary = other.primary(&name(), Caller::Command).await;
-    assert!(primary.is_ok(), "the data root is still locked");
+    if let Err(error) = primary {
+        panic!("{error:?}");
+    }
 }
 
 mod failure {
