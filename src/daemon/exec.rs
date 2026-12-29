@@ -23,12 +23,9 @@ use super::{
 use crate::{
     error::CliError,
     ipc::exec::{Answer, ExecRequest, Frames, next, outcome_unknown},
-    protocol::{
-        exec::{FromHelper, FromProgram, NotStarted, ToHelper, ToProgram, frame},
-        message::Failure,
-    },
+    protocol::exec::{FromHelper, FromProgram, NotStarted, ToHelper, ToProgram, frame},
     sync::{id::Id, name::SyncName},
-    transport::{escape_controls, helper::HelperConnection, link::Link},
+    transport::{helper::HelperConnection, link::Link},
 };
 
 #[cfg(test)]
@@ -258,41 +255,18 @@ fn not_started(reason: NotStarted, request: &ExecRequest) -> CliError {
             ),
             "Correct the cause on the server, and run the command again.".to_owned(),
         ),
-        NotStarted::ProgramForbidden(failure) => program_not_started(
-            request,
-            &failure,
-            "The file is probably not executable. Run `chmod +x` on it here, or on Windows \
-             `git update-index --chmod=+x` after `git add`. Then run the command again.",
-        ),
-        NotStarted::InterpreterMissing(failure) => program_not_started(
-            request,
-            &failure,
-            "The file is there, but the server does not have the interpreter that its first line names. The \
-             file probably has Windows line endings, which become part of that name. Save it with LF line \
-             endings, and run the command again.",
-        ),
-        NotStarted::Program(failure) => program_not_started(
-            request,
-            &failure,
-            "The program has to be in the PATH that SSH commands get, or be a path from the directory of \
-             the sync, such as `./build.sh`. Startup files can add more to the PATH of a login shell, for \
-             example with `-- bash -lc '<command>'`.",
+        NotStarted::Shell(failure) => CliError::new(
+            "program-not-started",
+            1,
+            format!(
+                "could not start the login shell on {server}. {}",
+                failure.quoted()
+            ),
+            "Nothing has run. Look at the shell of your account on the server, which `echo $SHELL` shows \
+             there."
+                .to_owned(),
         ),
     }
-}
-
-fn program_not_started(request: &ExecRequest, failure: &Failure, hint: &str) -> CliError {
-    let program = request
-        .command
-        .first()
-        .map(|word| String::from_utf8_lossy(word));
-    let program = escape_controls(&program.unwrap_or_default());
-    let message = format!(
-        "could not start `{program}` on {}. {}",
-        request.server,
-        failure.quoted()
-    );
-    CliError::new("program-not-started", 1, message, hint.to_owned())
 }
 
 fn deleted(sync: &SyncName) -> CliError {

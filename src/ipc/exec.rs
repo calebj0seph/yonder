@@ -10,7 +10,7 @@ use crate::{
     config::ServerName,
     error::CliError,
     protocol::{
-        exec::FromProgram,
+        exec::{FromProgram, ShellCommand},
         frame::{Frame, FrameCodec},
     },
     sync::name::SyncName,
@@ -21,7 +21,7 @@ pub struct ExecRequest {
     pub sync: SyncName,
     pub server: ServerName,
     /// As in [`Start`](crate::protocol::exec::Start), like `has_input`.
-    pub command: Vec<Vec<u8>>,
+    pub command: ShellCommand,
     pub has_input: bool,
 }
 

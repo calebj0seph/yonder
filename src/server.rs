@@ -1,8 +1,8 @@
 //! The server's end of a connection, which `yonder serve` runs.
 
-use std::{convert::Infallible, io, path::Path, sync::Arc, time::Duration};
 #[cfg(has_server)]
-use std::{fs::File, path::PathBuf};
+use std::fs::File;
+use std::{convert::Infallible, io, path::Path, sync::Arc, time::Duration};
 
 #[cfg(has_server)]
 use cap_std::fs::Dir;
@@ -159,7 +159,6 @@ fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
 #[cfg(has_server)]
 pub struct ProgramDirectory {
     pub directory: Dir,
-    pub path: PathBuf,
     /// Keeps the server from deleting the directory.
     pub lock: ProgramLock,
 }
@@ -191,7 +190,6 @@ pub fn open_for_program(
     }
     Ok(Some(ProgramDirectory {
         directory: sync.directory,
-        path: root.join(&key.name),
         lock,
     }))
 }

@@ -61,9 +61,9 @@ fn has_ended(handle: &OwnedFd) -> bool {
     poll(&mut handle, Some(&Timespec::default())).is_ok_and(|count| count > 0)
 }
 
-/// Returns a path that leads to an open directory, wherever that is now. A child process can use it until
-/// it starts another program.
+/// Returns a path that leads to an open directory, wherever that is now. Every program of the user can use it as
+/// long as this process has the directory open.
 pub fn path_of(directory: impl AsFd) -> PathBuf {
     let number = directory.as_fd().as_raw_fd();
-    format!("/proc/self/fd/{number}").into()
+    format!("/proc/{}/fd/{number}", std::process::id()).into()
 }

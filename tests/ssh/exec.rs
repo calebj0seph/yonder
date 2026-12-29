@@ -26,6 +26,18 @@ impl Client {
         self.run(&[&EXEC[..], &["--"], command].concat())
     }
 
+    /// Sends a script to the standard input of `yonder exec`.
+    fn exec_script(&self, script: &str) -> Output {
+        let mut command = self.command(&EXEC);
+        command.stdin(Stdio::piped());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    }
+
     /// Runs a program that Yonder cannot run to its end, and returns the error.
     #[track_caller]
     fn expect_exec_failure(&self, command: &[&str]) -> Value {
@@ -37,7 +49,7 @@ impl Client {
     /// Runs a script that prints a line with this number of process IDs and does not end by itself.
     #[track_caller]
     fn start(&self, id_count: usize, script: &str) -> Running {
-        let arguments = [&EXEC[..], &["--json", "--", "sh", "-c", script]].concat();
+        let arguments = [&EXEC[..], &["--json", script]].concat();
         let mut command = self.command(&arguments);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
@@ -113,17 +125,73 @@ mod run {
         assert_eq!(String::from_utf8(output.stdout).unwrap(), directory);
     }
 
+    /// The scripts of the server set another login shell.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
-    fn passes_arguments_exactly_as_they_are() {
+    fn does_the_same_as_a_script_on_the_server() {
+        let script = r#"cd web && echo "it's $PWD"
+            for name in 'a b' "$HOME" '*' '\'; do
+                printf '%s\n' "$name" | sed 's/$/ $/'
+            done
+            cat; ps -o args= -p $$ | head -1 | cut -d ' ' -f 1 >&2; (exit 7)"#;
+        // The minus sign makes it a login shell.
+        for (name, shell) in [
+            ("yonder", "-bash\n"),
+            ("yonder-with-zsh", "-zsh\n"),
+            ("yonder-with-dash", "-dash\n"),
+        ] {
+            let client = with_sync(Client::with_remote_command(
+                &format!("exec-in-{name}"),
+                name,
+            ));
+            fs::create_dir(client.directory.path().join("my-project/web")).unwrap();
+            let directory = format!("/home/tester/exec-in-{name}-{OS}/my-project/web");
+            let home = "/home/tester";
+            let expected = format!("it's {directory}\na b $\n{home} $\n* $\n\\ $\n");
+            for script in [script.to_owned(), script.replace('\n', "\r\n")] {
+                let output = client.exec_script(&script);
+                let printed = String::from_utf8(output.stdout).unwrap();
+                assert_eq!(printed, expected, "{name}");
+                assert_eq!(String::from_utf8(output.stderr).unwrap(), shell, "{name}");
+                assert_eq!(output.status.code(), Some(7), "{name}");
+            }
+            expect_exact_arguments(&client);
+        }
+    }
+
+    #[track_caller]
+    fn expect_exact_arguments(client: &Client) {
         let arguments = [
             "", " ", "a b", "'", "\"", "a\\", "\\\"", "*", "$HOME", "`id`", "%PATH%", "a\nb",
             "--json", "--", "é😀", ";",
         ];
-        let output =
-            client("exec-arguments").exec(&[&["printf", "%s\\0"], &arguments[..]].concat());
+        let show = client.directory.path().join("my-project/show");
+        fs::write(show, r#"printf '%s\0' "$@""#).unwrap();
+        // No shell has a builtin with the name of this one.
+        let output = client.exec(&[&["sh", "show"], &arguments[..]].concat());
         let expected = arguments.map(|argument| format!("{argument}\0")).concat();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn has_the_exit_code_of_a_shell() {
+        let client = client("exec-codes");
+        for (command, expected) in [
+            ("exit 3", 3),
+            ("kill -TERM $$", 128 + 15),
+            ("sh -c 'kill -9 $$'", 128 + 9),
+            ("no-such-program", 127),
+            ("echo >script; ./script", 126),
+        ] {
+            let output = client.run(&[&EXEC[..], &[command]].concat());
+            assert_eq!(output.stdout, b"", "{command}");
+            assert_eq!(
+                output.status.code(),
+                Some(expected),
+                "{command}: {output:?}"
+            );
+        }
     }
 
     #[test]
@@ -150,6 +218,22 @@ mod run {
         assert_eq!(output.status.code(), Some(0));
         assert!(output.stdout == sent, "the output differs");
         assert!(output.stderr == sent, "the errors differ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn leaves_the_input_of_its_caller_alone() {
+        let client = client("exec-loop");
+        let directory = client.directory.path();
+        fs::write(directory.join("list"), "a\nb\nc\n").unwrap();
+        let script =
+            r#"while read x; do "$0" exec my-project --server devbox "cat; echo $x"; done"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script, env!("CARGO_BIN_EXE_yonder")]);
+        command.stdin(fs::File::open(directory.join("list")).unwrap());
+        let output = command.envs(client.environment()).output().unwrap();
+        assert_eq!(output.stdout, b"a\nb\nc\n", "{output:?}");
     }
 
     #[test]
@@ -281,13 +365,6 @@ mod failure {
         let programs =
             format!("ls -d {root}/.yonder/programs {root}/my-project/* 2>/dev/null || true");
         assert_eq!(client.on_server(&programs), "");
-    }
-
-    #[test]
-    #[ignore = "needs tests/ssh/run.sh"]
-    fn reports_a_program_that_does_not_exist() {
-        let error = client("exec-missing").expect_exec_failure(&["no-such-program"]);
-        assert_eq!(error["code"], "program-not-started", "{error:#}");
     }
 
     #[test]
@@ -481,6 +558,25 @@ mod early_end {
         running.child.kill().unwrap();
         client.expect_gone(&running.ids, 8);
         running.child.wait().unwrap();
+    }
+
+    /// The first program ends at `SIGTERM`. A shell that went on would start the next one.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn starts_nothing_more_of_a_script() {
+        for name in ["yonder", "yonder-with-zsh", "yonder-with-dash"] {
+            let client = with_sync(Client::with_remote_command(
+                &format!("exec-next-{name}"),
+                name,
+            ));
+            let script = "echo $$\nsleep 1000\ntouch next\nsleep 1000";
+            let mut running = client.start(1, script);
+            running.child.kill().unwrap();
+            client.expect_gone(&running.ids, 4);
+            running.child.wait().unwrap();
+            let left = client.on_server(&format!("ls ~/exec-next-{name}-{OS}/my-project"));
+            assert_eq!(left, "", "{name}");
+        }
     }
 
     #[test]
@@ -693,6 +789,18 @@ mod interrupt {
         let (rest, output) = running.wait();
         assert_eq!(rest, "last\n");
         assert_eq!(output.status.code(), Some(42));
+    }
+
+    /// As in a terminal, a shell gives up when the signal has ended its program.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn ends_a_script_with_its_program() {
+        let client = client("exec-interrupt-script");
+        let running = client.start(1, "echo $$\nsleep 1000\necho next");
+        running.interrupt();
+        let (rest, output) = running.wait();
+        assert_eq!(rest, "");
+        assert_eq!(output.status.code(), Some(130));
     }
 
     #[test]

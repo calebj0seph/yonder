@@ -151,6 +151,29 @@ mod errors {
         assert_eq!(output.status.code(), Some(2), "{output:?}");
     }
 
+    #[test]
+    fn refuses_a_command_that_nobody_can_run() {
+        let exec = ["exec", "my-project", "--server", "devbox", "--"];
+        // This is too long by so little that a reader that forgets the byte order mark stops before the last line.
+        let long = ["\u{feff}ls", &"\r\n".repeat(130_046), "exit 17"].concat();
+        for (arguments, input, expected) in [
+            (&exec[..4], " \r\n", "the command is empty"),
+            (&exec[..4], &long, "longer than 127 KiB"),
+            // The input may be meant for something else.
+            (&exec, "echo ran", "no program after `--`"),
+        ] {
+            let directory = configured(DEVBOX);
+            let file = directory.path().join("input");
+            fs::write(&file, input).unwrap();
+            let mut command = command(&directory, arguments);
+            command.stdin(fs::File::open(file).unwrap());
+            let output = command.output().unwrap();
+            let errors = String::from_utf8(output.stderr).unwrap();
+            assert!(errors.contains(expected), "{errors}");
+            assert_eq!(output.status.code(), Some(2));
+        }
+    }
+
     /// The option belongs to the program after `--`.
     #[test]
     fn prints_no_json_when_only_the_program_has_the_option() {

@@ -12,7 +12,10 @@ use crate::{
         flush::FlushReport,
         sync::{FlushedSyncs, Reports, Stopped, SyncRequest},
     },
-    protocol::message::{self as protocol, Reply},
+    protocol::{
+        exec::ShellCommand,
+        message::{self as protocol, Reply},
+    },
     sync::{index::Entry, name::SyncName},
     test_directory::TestDirectory,
 };
@@ -182,7 +185,7 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
         Request::Exec(ExecRequest {
             sync: my_project(),
             server: "devbox".to_owned().try_into().unwrap(),
-            command: vec![b"true".to_vec()],
+            command: ShellCommand::Text(b"true".to_vec()),
             has_input: false,
         })
     };

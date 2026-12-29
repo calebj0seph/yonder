@@ -1,10 +1,10 @@
-//! `yonder exec`, which runs a program on a server, and the command that it runs there.
+//! `yonder exec`, which runs a command on a server, and the command that it runs there.
 
 use std::{
     cell::Cell,
     ffi::OsString,
     future::pending,
-    io::{self, ErrorKind, IsTerminal, Write},
+    io::{self, ErrorKind, IsTerminal, Read, Write},
     process::ExitCode,
 };
 
@@ -24,7 +24,7 @@ use crate::{
     error::CliError,
     ipc::exec::{Answer, ExecRequest, Frames, next, outcome_unknown},
     protocol::exec::{
-        CHUNK_LENGTH, FromProgram, INPUT_WINDOW, MAX_ARGUMENTS_LENGTH, ToProgram, frame,
+        CHUNK_LENGTH, FromProgram, INPUT_WINDOW, MAX_COMMAND_LENGTH, ShellCommand, ToProgram, frame,
     },
     sync::name::SyncName,
     transport::remote::DataRoot,
@@ -40,112 +40,61 @@ const FAILED: u8 = 255;
 const INTERRUPTED: u8 = 128 + 2;
 const NO_READER: u8 = 128 + 13;
 
+const EXEC_USAGE: &str = "\
+yonder exec [OPTIONS] --server <SERVER> <NAME> [COMMAND]
+       yonder exec [OPTIONS] --server <SERVER> <NAME> -- <PROGRAM> [ARGUMENT]...";
+
 const EXEC_HELP: &str = "\
-The program:
-  It starts in the sync's directory on the server, with the environment that `ssh <host> <command>` has.
-  It gets the arguments exactly as they are, because no shell reads them. For pipes, variables or
-  patterns, start a shell yourself: `-- sh -c 'make test | tail'`.
-  Its input is empty without --stdin, and it has no terminal.
-  It does not see files that Yonder cannot sync, such as symlinks from Windows. `yonder flush` names them.
+Examples:
+  yonder exec my-project --server devbox \"make test 2>&1 | tail -20\"
+  yonder exec my-project --server devbox -- make test
+  yonder exec my-project --server devbox < steps.sh
+  yonder exec my-project --server devbox --stdin \"sort -u\" < names.txt
 
-  Some programs are only in the PATH of a login shell, because a startup file adds them. `-- bash -lc '...'`
-  reads the files of a login shell. If that is not enough, `-- bash -ic '...'` also reads all of `~/.bashrc`,
-  and prints two warnings about the missing terminal.
+The command:
+  It runs in the sync's directory, in a login shell without a terminal. The shell reads its startup
+  files for a login, which set the PATH, and not those for a terminal.
+  It can have several lines, also with Windows line endings.
+  Options of Yonder go before it. Several arguments are a program and its arguments, as after `--`.
+  Put text that you did not write after `--`, where no shell reads it.
+  Its input is empty without --stdin. $YONDER_DIRECTORY has the path of the sync's directory.
 
-Changes while the program runs:
-  Yonder goes on to copy every change of a sync that is watched, so files can change under the program. If
-  that disturbs it, use `yonder sync start my-project --no-watch`. This command still copies everything
-  before the program starts. Yonder never touches files that only the program makes. If it changes a file
-  that is synced, such as a test snapshot, a later flush puts the one from this machine back.
-
-Starting sooner:
-  Each command logs in to the server first. To keep connections ready for the next commands, add a line to
-  the server in the configuration file, which `yonder --help` names:
-    [servers.devbox]
-    exec_ready = 2
-  The first command still logs in. As soon as a command has its connection, Yonder logs in until this number
-  of connections is ready again, at most 8. It closes each one 10 minutes after its login if no command has
-  used it. Yonder can then log in six times at once, which a server with a `MaxStartups` below 10 can refuse.
-  A ready connection has already logged in, so every program that can use Yonder can run commands on the
-  server without another login. Leave this out if a key asks for a touch at each login, because programs
-  would start without one.
-  A program gets the account and the environment of its login. After a change of the SSH configuration, such
-  as another user for a host, or of a startup file on the server, a program can still run with the former ones
-  for up to 10 minutes. A successful `yonder server check` closes the ready connections at once.
-
-Executable files:
-  If git's index cannot be read on this machine, Yonder does not know which files are executable, and each
-  file on the server has the executable bit that Yonder copied last. The program starts all the same, after
-  a warning on standard error. With --json, that is a line like the one of an error, with \"warning\" in
-  place of \"error\".
-
-When the command returns:
-  It returns when the program has ended and nobody has its output or errors open any more, as `ssh` does.
-  What the program left running then goes on. To start something in the background, redirect its output:
-  `-- sh -c './server >log 2>&1 &'`. Without that, the command waits for the server's end.
-
-How to end the program early:
-  End this command, in any way. The server then sends SIGTERM to the program and everything that it
-  started, also in the background, and SIGKILL 5 seconds later. The same happens when the daemon stops,
-  when Yonder deletes the sync, and at most 20 seconds after the connection is lost. Only a
-  program that moved to a session of its own, for example with `setsid`, goes on.
-  Ctrl+C sends SIGINT to the program, and the command waits for it. A second Ctrl+C ends the command.
-  Another program should end this command instead of sending Ctrl+C, which Windows can turn off.
-  `yonder sync stop` does not end a program that runs, but keeps one from starting.
+While it runs:
+  Yonder goes on to copy changes of a watched sync.
+  `yonder exec` returns when the command has ended and nobody has its output open, so redirect the
+  output of background programs.
+  Ending `yonder exec` ends everything that the command started, with SIGTERM and 5 seconds later
+  SIGKILL. Ctrl+C sends SIGINT, and a second Ctrl+C ends `yonder exec`.
 
 Exit codes:
-  The one of the program, or 128 plus the number of the signal that ended it.
-  255 if Yonder failed. Standard error then ends with the error. With --json, the error is the last line
-  there, as {\"schema\": 1, \"error\": {\"code\": ..., \"message\": ..., \"hint\": ...}}. Standard output
-  has only what the program printed, and Yonder adds nothing to it when the program ran to its end.
-  130 after a second Ctrl+C, or after the first if the server has not said yet that the program started.
-  141 if whatever reads the output of this command has gone, for example `head` in `... | head`. This
-  command notices that only when the program prints again. The server then ends the program, as described
-  above.
-  2 if the options of this command are wrong, or if the arguments of the program are too long. Nothing has
-  run then.
-
-Examples:
-  yonder exec my-project --server devbox -- make test
-  yonder exec my-project --server devbox -- sh -c 'cd web && make test'
-  yonder exec my-project --server devbox --stdin -- psql my-database < query.sql
-
-Error codes after which the program may have run. Look at what it changed before you run it again:
-  exec-outcome-unknown   Something ended before the exit code of the program arrived, such as the
-                         connection or the daemon
-  sync-deleted           Yonder deletes the sync, because of `yonder sync delete` or because its directory
-                         was deleted
-
-Error codes after which nothing has run, as after any other code:
-  program-not-started    The server could not start the program, for example because it is not in the PATH
-                         or its file is not executable or has Windows line endings
-  exec-unavailable       This login only syncs files, because the server fixes its command or hides
-                         its boot ID
-  sync-stopped           The sync is stopped, or was stopped before the program started
-  server-changed         The program would have run in another directory than the one that the flush reached
-  ignore-file-gone       `.yonderignore` is gone, and the flush would copy what it left out
-  daemon-stopped         The daemon stopped before it asked the server to start the program
-  `yonder flush --help` and `yonder server check --help` list the codes of a flush that failed.";
+  The one of the command, or 128 plus the number of the signal that ended it.
+  255 if Yonder failed. After `exec-outcome-unknown` and `sync-deleted`, the command may have run, and
+  after any other error it has not.
+  130 after a second Ctrl+C, 141 if nobody reads the output, 2 for wrong arguments.";
 
 #[derive(Debug, Args)]
-#[command(after_help = EXEC_HELP)]
+#[command(override_usage = EXEC_USAGE, after_help = EXEC_HELP)]
 pub struct ExecArguments {
-    /// The name of the sync, as `yonder sync list` shows it
+    /// The name of the sync
     #[arg(value_name = "NAME", value_parser = parse::<SyncName>)]
     sync: SyncName,
-    /// The server on which the program runs
+    /// The server on which the command runs
     #[arg(long, value_parser = parse::<ServerName>)]
     server: ServerName,
-    /// Pass the standard input of this command on to the program
+    /// Pass the standard input on to the command
     #[arg(long)]
     stdin: bool,
     // This replaces the description of the option that every command has.
     /// Print an error of Yonder as JSON, on the last line of standard error
     #[arg(long)]
     json: bool,
-    /// The program and its arguments, after `--`
-    #[arg(last = true, required = true, value_name = "PROGRAM")]
+    /// One argument, which your login shell on the server reads. Without it, Yonder reads the command from
+    /// standard input
+    #[arg(num_args = 0.., allow_hyphen_values = true)]
     command: Vec<OsString>,
+    /// A program and its arguments, which reach it exactly as they are
+    #[arg(last = true, value_name = "PROGRAM")]
+    program: Vec<OsString>,
 }
 
 /// Start one program for a client on standard input and output
@@ -199,22 +148,113 @@ impl TryFrom<ExecArguments> for ExecRequest {
     type Error = CliError;
 
     fn try_from(arguments: ExecArguments) -> Result<Self, CliError> {
-        let command = arguments.command.into_iter().map(into_bytes);
-        let command = command.collect::<Result<Vec<_>, _>>()?;
-        if command.iter().map(Vec::len).sum::<usize>() > MAX_ARGUMENTS_LENGTH {
-            return Err(CliError::usage(format!(
-                "the program and its arguments are longer than {} KiB. Put them in a file in the sync, or \
-                 send them with `--stdin`",
-                MAX_ARGUMENTS_LENGTH / 1024
-            )));
-        }
+        let into_words = |words: Vec<_>| words.into_iter().map(into_bytes).collect();
+        let command: Result<Vec<_>, _> = into_words(arguments.command);
+        let program: Result<Vec<_>, _> = into_words(arguments.program);
         Ok(Self {
             sync: arguments.sync,
             server: arguments.server,
-            command,
+            command: shell_command(command?, program?, arguments.stdin)?,
             has_input: arguments.stdin,
         })
     }
+}
+
+/// `program` is what comes after `--`. One of the lists is empty, because words before `--` keep it for themselves.
+fn shell_command(
+    words: Vec<Vec<u8>>,
+    program: Vec<Vec<u8>>,
+    has_input: bool,
+) -> Result<ShellCommand, CliError> {
+    let has_loose_words = words.len() > 1;
+    let command = match (&words[..], &program[..]) {
+        ([], []) => ShellCommand::Text(unix_text(&read_command(has_input)?)),
+        ([text], []) => ShellCommand::Text(unix_text(text)),
+        _ => ShellCommand::Words([words, program].concat()),
+    };
+    let (first, length) = match &command {
+        ShellCommand::Text(text) => (text, text.len() + 1),
+        ShellCommand::Words(words) => (&words[0], words.iter().map(|word| word.len() + 1).sum()),
+    };
+    let mistake = if first.trim_ascii().is_empty() {
+        "the command is empty"
+    } else if first.contains(&0) {
+        "the command has a zero byte in it, so it is no UTF-8 text"
+    } else if first.starts_with(b"-") {
+        "no command starts with `-`, and `yonder exec` has no such option. If a program really has that name, \
+         write its path, such as `./-l`"
+    } else if has_loose_words && first.starts_with(b"'") {
+        "the command starts with a single quote, which `cmd` does not know. Put double quotes around the \
+         command"
+    } else if has_loose_words && first.iter().any(u8::is_ascii_whitespace) {
+        "options of Yonder go before the command. If the name of a program really has a space in it, put `--` \
+         before the name"
+    } else if !has_input && is_bare_shell(&command) {
+        "the shell would get no input, from which it reads its commands. Leave out the shell, and give the \
+         script to `yonder exec` directly, or add `--stdin`"
+    } else if length > MAX_COMMAND_LENGTH {
+        "the command is longer than 127 KiB. Put it into a script in the sync's directory, and run that"
+    } else {
+        return Ok(command);
+    };
+    Err(CliError::usage(mistake.to_owned()))
+}
+
+/// Whether the command is one of the usual ways to start a shell that reads its commands from its input, such as
+/// `bash -euo pipefail`. Everything else runs.
+fn is_bare_shell(command: &ShellCommand) -> bool {
+    let text = match command {
+        ShellCommand::Text(text) => String::from_utf8_lossy(text).into_owned(),
+        ShellCommand::Words(words) => String::from_utf8_lossy(&words.join(&b' ')).into_owned(),
+    };
+    let mut words = text.split_whitespace();
+    let name = words.next().and_then(|shell| shell.rsplit('/').next());
+    let options: Vec<_> = words.collect();
+    let is_known = |word: &&str| {
+        let letters = word.strip_prefix('-').unwrap_or_default();
+        let has_letters = letters.bytes().all(|byte| byte.is_ascii_alphabetic());
+        *word == "pipefail" || !letters.is_empty() && has_letters && !letters.contains('c')
+    };
+    // `bash -o` lists the settings.
+    let lists_settings = options
+        .last()
+        .is_some_and(|word| word.ends_with(['o', 'O']));
+    name.is_some_and(|name| ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(&name))
+        && options.iter().all(is_known)
+        && !lists_settings
+}
+
+/// Reads the command from standard input, but not much more than a command can have.
+fn read_command(has_input: bool) -> Result<Vec<u8>, CliError> {
+    // `clap` does not tell this apart. A script can write `-- "$@"` without having any arguments.
+    if std::env::args_os()
+        .next_back()
+        .is_some_and(|last| last == "--")
+    {
+        return Err(CliError::usage("there is no program after `--`".to_owned()));
+    }
+    if has_input || io::stdin().is_terminal() {
+        let message = "there is no command. Put it in quotes at the end, or send it to standard input without \
+                       `--stdin`";
+        return Err(CliError::usage(message.to_owned()));
+    }
+    let mut command = Vec::new();
+    // Every second byte at most is a carriage return that goes away, after the three of a byte order mark.
+    let mut input = io::stdin().take(3 + 2 * MAX_COMMAND_LENGTH as u64);
+    let read = input.read_to_end(&mut command);
+    read.map_err(|error| CliError::usage(format!("could not read standard input ({error})")))?;
+    Ok(command)
+}
+
+/// Replaces the line endings of Windows, and drops the byte order mark that some of its editors write first. A shell
+/// would take both for parts of a word, and go on after `cd` has failed.
+fn unix_text(text: &[u8]) -> Vec<u8> {
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+    let lines = text.split(|byte| *byte == b'\n');
+    let lines: Vec<_> = lines
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .collect();
+    lines.join(&b'\n')
 }
 
 /// Prints what does not keep the program from running, before it starts.

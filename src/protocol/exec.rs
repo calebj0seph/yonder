@@ -20,9 +20,9 @@ pub const CHUNK_LENGTH: usize = 32 * 1024;
 /// program reads nothing.
 pub const INPUT_WINDOW: usize = 64;
 
-/// The most that the program's name and its arguments can take up together, in bytes. A command line
-/// through `ssh` has the same limit, because Linux allows one argument of the shell no more.
-pub const MAX_ARGUMENTS_LENGTH: usize = 128 * 1024;
+/// The most that a command can take up, in bytes, with a zero byte at the end of each argument. Linux gives a program
+/// no argument above 128 KiB, and the helper adds something to the command. macOS allows more.
+pub const MAX_COMMAND_LENGTH: usize = 127 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToHelper {
@@ -33,7 +33,7 @@ pub enum ToHelper {
     End,
 }
 
-/// The program that the helper starts in the directory of a sync.
+/// What the helper runs in the directory of a sync.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Start {
     /// The directory to which the client has flushed the sync.
@@ -41,11 +41,17 @@ pub struct Start {
     /// The client to which the data root has to belong.
     pub client: Id,
     pub sync: SyncKey,
-    /// The name or path of the program, and its arguments. They are bytes, because they need not be valid
-    /// Unicode on Linux.
-    pub command: Vec<Vec<u8>>,
+    pub command: ShellCommand,
     /// Whether the client sends input. The program's input is otherwise empty.
     pub has_input: bool,
+}
+
+/// What the user's login shell runs, in bytes, because it need not be valid Unicode on Linux.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShellCommand {
+    Text(Vec<u8>),
+    /// A program and its arguments, which reach it exactly as they are.
+    Words(Vec<Vec<u8>>),
 }
 
 /// Tells a directory from every other one on any machine. A copy of it is another one.
@@ -79,13 +85,8 @@ pub enum NotStarted {
     OtherDirectory,
     /// The helper cannot use the directory of the sync.
     Directory(Failure),
-    /// The directory is there, but the system does not allow the helper to run the program, usually because its
-    /// file is not executable.
-    ProgramForbidden(Failure),
-    /// The file of the program is there, but not the interpreter that its first line names.
-    InterpreterMissing(Failure),
-    /// The directory is there, and the program could not be started in it for another reason.
-    Program(Failure),
+    /// The directory is there, but the login shell could not be started in it.
+    Shell(Failure),
 }
 
 /// What `yonder exec` receives from the program.

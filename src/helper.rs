@@ -1,4 +1,6 @@
-//! `yonder exec-helper`, which runs one program for a client in the directory of a sync.
+//! `yonder exec-helper`, which runs one command for a client in the directory of a sync.
+//!
+//! The user's login shell reads the command. "The program" below is that shell, or what it started.
 //!
 //! `ssh` starts it through a login with a shell. It has no sandbox, because the client chooses the program,
 //! and can run any program through that shell anyway. The [server](crate::server), which has a sandbox,
@@ -20,19 +22,20 @@
 
 use std::{
     convert::Infallible,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::File,
     future::pending,
     io::{self, Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
         unix::{
-            ffi::OsStrExt,
+            ffi::{OsStrExt, OsStringExt},
             fs::FileTypeExt,
             net::UnixStream,
             process::{CommandExt, ExitStatusExt},
         },
     },
+    path::PathBuf,
     process::{ExitStatus, Stdio},
     sync::Arc,
 };
@@ -55,8 +58,8 @@ use tokio_util::codec::FramedRead;
 use crate::{
     protocol::{
         exec::{
-            CHUNK_LENGTH, FromHelper, FromProgram, INPUT_WINDOW, NotStarted, Start, ToHelper,
-            ToProgram, frame,
+            CHUNK_LENGTH, FromHelper, FromProgram, INPUT_WINDOW, NotStarted, ShellCommand, Start,
+            ToHelper, ToProgram, frame,
         },
         frame::{Frame, FrameCodec},
         hello::send_banner,
@@ -75,6 +78,10 @@ mod session;
 
 /// What the guard answers when it has the lock.
 const LOCKED: [u8; 1] = [1];
+
+/// Comes before every command, because a startup file can have changed the directory. The variable has the path of
+/// [`processes::path_of`] until here, because the directory can have another name by now. Then it has the real path.
+const IN_DIRECTORY: &str = r#"cd "$YONDER_DIRECTORY" && cd "$(command pwd -P)" && export YONDER_DIRECTORY="$PWD" || exit; "#;
 
 type ToClient = mpsc::Sender<Frame<FromHelper>>;
 
@@ -191,7 +198,7 @@ pub async fn serve(
         opened = opened => opened,
     };
     let started = opened.and_then(|directory| start_program(directory, &start));
-    let (program, _lock) = match started {
+    let (program, _directory) = match started {
         Ok(started) => started,
         Err(reason) => {
             // The queue has room for the only message.
@@ -253,25 +260,32 @@ fn open_directory(root: &DataRoot, start: &Start) -> Result<ProgramDirectory, No
     Ok(directory)
 }
 
-/// Starts the program in a process group of its own, because some shell scripts end their whole group, which
-/// would otherwise have the helper in it.
+/// Starts the user's login shell for the command, in a process group of its own, because some shell scripts end
+/// their whole group, which would otherwise have the helper in it.
 fn start_program(
     directory: ProgramDirectory,
     start: &Start,
-) -> Result<(Child, ProgramLock), NotStarted> {
-    let ProgramDirectory {
-        directory,
-        path,
-        lock,
-    } = directory;
-    let mut words = start.command.iter().map(|word| OsStr::from_bytes(word));
-    let program = words.next().unwrap_or_default();
-    let mut command = std::process::Command::new(program);
+) -> Result<(Child, ProgramDirectory), NotStarted> {
+    let path = processes::path_of(&directory.directory);
+    // `sshd` always sets it, to the shell of the account.
+    let shell = PathBuf::from(std::env::var_os("SHELL").unwrap_or_default());
+    // The minus sign tells every shell that it is a login shell, and not every shell has an option for that.
+    let mut name = OsString::from("-");
+    name.push(shell.file_name().unwrap_or_default());
+    let (text, words) = match &start.command {
+        ShellCommand::Text(text) => (&text[..], &[][..]),
+        // Without `exec`, some shells stay, and hide what the program makes of a signal.
+        ShellCommand::Words(words) => (&br#"exec "$@""#[..], &words[..]),
+    };
+    let text = OsString::from_vec([IN_DIRECTORY.as_bytes(), text].concat());
+    let mut command = std::process::Command::new(&shell);
     command
-        .args(words)
-        // The path could lead somewhere else by now.
-        .current_dir(processes::path_of(&directory))
-        .env("PWD", path)
+        .arg0(&name)
+        .arg("-c")
+        .args([&text, &name])
+        .args(words.iter().map(|word| OsStr::from_bytes(word)))
+        .current_dir(&path)
+        .env("YONDER_DIRECTORY", path)
         .process_group(0)
         .stdin(if start.has_input {
             Stdio::piped()
@@ -280,23 +294,9 @@ fn start_program(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let started = Command::from(command).spawn();
-    let program = started.map_err(|error| {
-        let failure = Failure(error.to_string());
-        // Without a `/`, the system looks in the PATH.
-        let is_path = program.as_bytes().contains(&b'/');
-        match error.kind() {
-            io::ErrorKind::PermissionDenied => NotStarted::ProgramForbidden(failure),
-            // The system gives the same error for a program and for its interpreter.
-            io::ErrorKind::NotFound
-                if is_path && processes::path_of(&directory).join(program).exists() =>
-            {
-                NotStarted::InterpreterMissing(failure)
-            }
-            _ => NotStarted::Program(failure),
-        }
-    })?;
-    Ok((program, lock))
+    let program = Command::from(command).spawn();
+    let program = program.map_err(|error| NotStarted::Shell(Failure(error.to_string())))?;
+    Ok((program, directory))
 }
 
 /// Does what the client asks, until it asks for the end, breaks a rule or goes away.

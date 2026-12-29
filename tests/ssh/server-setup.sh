@@ -52,6 +52,15 @@ cat > /usr/local/bin/yonder-without-sandbox <<'SCRIPT'
 #!/bin/sh
 exec yonder "$@" --no-sandbox
 SCRIPT
+# These stand for accounts with another login shell.
+cat > /usr/local/bin/yonder-with-zsh <<'SCRIPT'
+#!/bin/sh
+SHELL=$(command -v zsh) exec yonder "$@"
+SCRIPT
+cat > /usr/local/bin/yonder-with-dash <<'SCRIPT'
+#!/bin/sh
+SHELL=$(command -v dash) exec yonder "$@"
+SCRIPT
 # Hides everything that the helper says after its banner, which has 22 bytes.
 cat > /usr/local/bin/yonder-mute-helper <<'SCRIPT'
 #!/bin/sh

@@ -34,7 +34,7 @@ Examples:
   yonder sync create ./my-project --server devbox
   yonder sync list --json
   yonder flush my-project
-  yonder exec my-project --server devbox -- make test
+  yonder exec my-project --server devbox \"make test\"
   yonder path my-project
 
 Exit codes:
@@ -131,11 +131,7 @@ enum Command {
     /// A flush trusts the size and the time of a file, and reads it only when one of them has changed.
     /// This command reads everything, so it also finds a change that shows in neither.
     Verify(VerifyArguments),
-    /// Copy every change to a server, and run a program there in the sync's directory
-    ///
-    /// The program starts only after a flush of the sync to that server has succeeded. The flush
-    /// does not notice a changed file that has the same size and time as before, which only `yonder verify`
-    /// finds. The command passes on the program's output while it runs, and ends with its exit code.
+    /// Copy every change to a server, and run a command there in the sync's directory
     Exec(ExecArguments),
     /// Print a sync's directory on a server
     Path(PathArguments),

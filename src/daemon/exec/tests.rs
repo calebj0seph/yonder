@@ -18,7 +18,7 @@ use crate::{
     },
     ipc::sync::SyncRequest,
     protocol::{
-        exec::CHUNK_LENGTH,
+        exec::{CHUNK_LENGTH, ShellCommand},
         frame::FrameCodec,
         message::{Failure, Reply, Request},
     },
@@ -104,7 +104,7 @@ impl Daemon {
         let request = ExecRequest {
             sync: name(),
             server: server(),
-            command: vec![b"make\x1b".to_vec()],
+            command: ShellCommand::Text(b"make".to_vec()),
             has_input: true,
         };
         let syncs = Arc::clone(&self.syncs);
@@ -239,7 +239,7 @@ mod before_the_start {
         let copy = daemon.network.path("devbox/my-project/file");
         assert_eq!(fs::read(copy).unwrap(), b"content");
         assert_eq!(start.sync.name, name());
-        assert_eq!(start.command, [b"make\x1b"]);
+        assert_eq!(start.command, ShellCommand::Text(b"make".to_vec()));
         assert!(start.has_input);
     }
 
@@ -832,33 +832,14 @@ mod early_end {
         let mut daemon = Daemon::new().await;
         let (mut command, _run) = daemon.exec();
         let helper = daemon.helpers.recv().await.unwrap();
-        let reason = NotStarted::Program(Failure("no\x1b such file".to_owned()));
+        let reason = NotStarted::Shell(Failure("no\x1b such file".to_owned()));
         let message = frame(FromHelper::NotStarted(reason));
         helper.outgoing.send(message).await.unwrap();
         let error = error(&mut command).await;
         assert_eq!(error.code, "program-not-started");
         let expected =
-            r#"could not start `make\u{1b}` on devbox. The server says: "no\u{1b} such file""#;
+            r#"could not start the login shell on devbox. The server says: "no\u{1b} such file""#;
         assert_eq!(error.message, expected);
-    }
-
-    #[tokio::test]
-    async fn explains_what_the_user_can_correct() {
-        let failure = || Failure("no".to_owned());
-        for (reason, advice) in [
-            (NotStarted::Program(failure()), "PATH"),
-            (NotStarted::ProgramForbidden(failure()), "chmod=+x"),
-            (NotStarted::InterpreterMissing(failure()), "line endings"),
-        ] {
-            let mut daemon = Daemon::new().await;
-            let (mut command, _run) = daemon.exec();
-            let helper = daemon.helpers.recv().await.unwrap();
-            let message = frame(FromHelper::NotStarted(reason));
-            helper.outgoing.send(message).await.unwrap();
-            let error = error(&mut command).await;
-            assert_eq!(error.code, "program-not-started");
-            assert!(error.hint.unwrap().contains(advice), "{advice}");
-        }
     }
 }
 

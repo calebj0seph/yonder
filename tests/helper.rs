@@ -22,13 +22,25 @@ use yonder::{
     protocol::{
         exec::{
             CHUNK_LENGTH, FlushedDirectory, FromHelper, FromProgram, INPUT_WINDOW, NotStarted,
-            Start, ToHelper, ToProgram, frame,
+            ShellCommand, Start, ToHelper, ToProgram, frame,
         },
         hello::receive_banner,
         message::{DirectoryId, SyncKey},
     },
     sync::id::Id,
     transport::link::{Link, LinkError, QUEUE_LENGTH, link},
+};
+
+/// The login shell of the tests, and its startup file. `sh` on macOS reads none when its name makes it a login shell.
+const SHELL: &str = if cfg!(target_os = "macos") {
+    "/bin/zsh"
+} else {
+    "/bin/sh"
+};
+const PROFILE: &str = if cfg!(target_os = "macos") {
+    ".zprofile"
+} else {
+    ".profile"
 };
 
 /// The longest wait for processes to end. A program that ignores `SIGTERM` takes 5 seconds.
@@ -43,6 +55,8 @@ const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 /// A data root with the sync `my-project`.
 struct Root {
     directory: TempDir,
+    /// The home directory of the login. The startup files of whoever runs the tests could print something.
+    home: TempDir,
     client: Id,
     key: SyncKey,
 }
@@ -58,6 +72,7 @@ impl Root {
                 id: Id::random(),
             },
             directory,
+            home: tempfile::tempdir().unwrap(),
         };
         fs::create_dir_all(root.path(".yonder/syncs")).unwrap();
         fs::create_dir(root.path("my-project")).unwrap();
@@ -100,10 +115,12 @@ impl Root {
             },
             client: self.client.clone(),
             sync: self.key.clone(),
-            command: command
-                .iter()
-                .map(|word| word.as_bytes().to_vec())
-                .collect(),
+            command: ShellCommand::Words(
+                command
+                    .iter()
+                    .map(|word| word.as_bytes().to_vec())
+                    .collect(),
+            ),
             has_input: false,
         }
     }
@@ -128,6 +145,8 @@ impl Root {
         yonder
             .args(["exec-helper", "--root"])
             .arg(self.directory.path())
+            .env("SHELL", SHELL)
+            .env("HOME", self.home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true);
@@ -295,9 +314,14 @@ mod start {
         let arguments = [
             "", " ", "a b", "'", "\"", "\\", "*", "$HOME", "`id`", "a\nb", "-x", "--", "é😀", ";",
         ];
-        let words = [&["printf", "%s\\0"], &arguments[..]].concat();
+        let show = root.path("my-project/show");
+        fs::write(&show, "#!/bin/sh\nprintf '%s\\0' \"$@\"").unwrap();
+        fs::set_permissions(&show, fs::Permissions::from_mode(0o755)).unwrap();
+        let words = [&["./show"], &arguments[..]].concat();
         let mut start = root.start(&words);
-        start.command.push(b"\xff".to_vec());
+        if let ShellCommand::Words(words) = &mut start.command {
+            words.push(b"\xff".to_vec());
+        }
         let mut helper = root.ask(start).await;
         helper.expect_start().await;
         let (output, _, status) = helper.finish().await;
@@ -323,15 +347,17 @@ mod start {
         assert_eq!(output, format!("{directory}\n"));
     }
 
-    /// A shell would correct a wrong value.
     #[tokio::test]
     async fn names_the_directory_in_the_environment() {
         let root = Root::new();
-        let mut helper = root.ask(root.start(&["printenv", "PWD"])).await;
-        helper.expect_start().await;
-        let directory = root.path("my-project").display().to_string();
-        let (output, _, _) = helper.finish().await;
-        assert_eq!(String::from_utf8(output).unwrap(), format!("{directory}\n"));
+        let directory = root.path("my-project").canonicalize().unwrap();
+        for variable in ["PWD", "YONDER_DIRECTORY"] {
+            let mut helper = root.ask(root.start(&["printenv", variable])).await;
+            helper.expect_start().await;
+            let (output, _, _) = helper.finish().await;
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(output, format!("{}\n", directory.display()));
+        }
     }
 
     #[tokio::test]
@@ -342,51 +368,40 @@ mod start {
         assert_eq!(helper.finish().await, (Vec::new(), Vec::new(), 0));
     }
 
+    /// A startup file sets the PATH for many tools.
     #[tokio::test]
-    async fn says_that_a_program_does_not_exist() {
+    async fn reads_the_startup_files_of_a_login() {
         let root = Root::new();
-        let mut helper = root.ask(root.start(&["no-such-program"])).await;
-        let Some(FromHelper::NotStarted(NotStarted::Program(reason))) = helper.receive().await
-        else {
+        let mut profile =
+            "greeting='it is read'; place=$(pwd -P); cd /; pwd() { echo /; }\n".to_owned();
+        // On macOS, only the path leads to the directory.
+        if cfg!(target_os = "linux") {
+            profile += r#"mv "$place" "$place-moved"; mkdir "$place""#;
+        }
+        fs::write(root.home.path().join(PROFILE), profile).unwrap();
+        fs::write(root.path("my-project/file"), "here").unwrap();
+        let text = "# A comment\necho \"$greeting\"; cat file; exit 3";
+        let mut start = root.start(&[]);
+        start.command = ShellCommand::Text(text.into());
+        let mut helper = root.ask(start).await;
+        helper.expect_start().await;
+        let expected = b"it is read\nhere".to_vec();
+        assert_eq!(helper.finish().await, (expected, Vec::new(), 3));
+    }
+
+    #[tokio::test]
+    async fn says_that_there_is_no_login_shell() {
+        let root = Root::new();
+        let mut yonder = Command::new("sh");
+        let script = r#"SHELL=/no-shell exec "$0" "$@""#;
+        yonder.args(["-c", script, env!("CARGO_BIN_EXE_yonder")]);
+        let mut helper = root.connect(yonder).await;
+        helper.request(ToHelper::Start(root.start(&["true"]))).await;
+        let Some(FromHelper::NotStarted(NotStarted::Shell(reason))) = helper.receive().await else {
             panic!("it started");
         };
         assert!(reason.0.contains("No such file"), "{reason}");
         assert_eq!(helper.receive().await, None);
-    }
-
-    #[tokio::test]
-    async fn says_that_a_program_is_not_executable() {
-        let root = Root::new();
-        fs::write(root.path("my-project/script"), "#!/bin/sh\n").unwrap();
-        let mut helper = root.ask(root.start(&["./script"])).await;
-        let Some(FromHelper::NotStarted(NotStarted::ProgramForbidden(reason))) =
-            helper.receive().await
-        else {
-            panic!("it says something else");
-        };
-        assert!(reason.0.contains("Permission denied"), "{reason}");
-    }
-
-    /// The carriage return belongs to the name of the interpreter.
-    #[tokio::test]
-    async fn says_that_a_script_with_windows_line_endings_has_no_interpreter() {
-        let root = Root::new();
-        let script = root.path("my-project/script");
-        fs::write(&script, "#!/bin/sh\r\necho\r\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        for program in ["./script", script.to_str().unwrap()] {
-            let mut helper = root.ask(root.start(&[program])).await;
-            let answer = helper.receive().await;
-            let is_expected = matches!(
-                answer,
-                Some(FromHelper::NotStarted(NotStarted::InterpreterMissing(_)))
-            );
-            assert!(is_expected, "{answer:?}");
-        }
-        let mut helper = root.ask(root.start(&["./missing"])).await;
-        let answer = helper.receive().await;
-        let is_expected = matches!(answer, Some(FromHelper::NotStarted(NotStarted::Program(_))));
-        assert!(is_expected, "{answer:?}");
     }
 }
 
