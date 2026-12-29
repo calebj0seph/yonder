@@ -17,6 +17,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -51,6 +52,9 @@ static TRACER: LazyLock<PathBuf> = LazyLock::new(|| {
 });
 
 const SOMEONES: &str = "someone's";
+
+/// The longest wait for an automatic flush.
+const TIME_LIMIT: Duration = Duration::from_secs(30);
 
 /// Stands for `ssh`. The last argument is the command for the server. The first connection after a test
 /// has written the file `trace` runs under the tracer. The server gets the number of open files that
@@ -322,49 +326,63 @@ fn a_flush_goes_on_after_the_server_was_killed() {
     assert!(count > 40, "{count}");
 }
 
-/// Another program creates a file at a path that Yonder is about to use. Returns how often it could.
-fn count_files_that_appear(path: &str) -> usize {
-    let origin = World::new();
-    let created_count = AtomicUsize::new(0);
-    for_each_change(|number| {
-        let world = origin.fork();
-        let place = world.copy().join(path);
-        let (flushed, log) = world.flush_with_tracer(number, place.to_str().unwrap());
-        if log.contains("created") {
-            created_count.fetch_add(1, Ordering::Relaxed);
-            assert_eq!(fs::read_to_string(&place).unwrap(), SOMEONES, "{number}");
-            let document = flushed.expect_err("the file is in the way");
-            let copy = &document["syncs"][0]["servers"][0];
-            let failed = copy["failed"].as_array().unwrap();
-            let failed: Vec<_> = failed
-                .iter()
-                .map(|one| (&one["path"], &one["code"]))
-                .collect();
-            assert_eq!(failed.len(), 1, "{number}: {document:#}");
-            assert_eq!(*failed[0].0, path, "{number}");
-            assert_eq!(*failed[0].1, "path-blocked", "{number}");
-            fs::remove_file(&place).unwrap();
-        } else {
-            // Something was there already.
-            flushed.unwrap_or_else(|error| panic!("{number}: {error:#}"));
-        }
-        world.expect_repair(number);
-        !log.is_empty()
-    });
-    created_count.into_inner()
+/// Another program creates a file at a path that Yonder is about to use, at the moment for which `number` stands.
+/// Checks that the file stays, and then deletes it. Returns what the tracer did.
+fn create_during_flush(world: &World, path: &str, number: usize) -> String {
+    let place = world.copy().join(path);
+    let (flushed, log) = world.flush_with_tracer(number, place.to_str().unwrap());
+    if log.contains("created") {
+        assert_eq!(fs::read_to_string(&place).unwrap(), SOMEONES, "{number}");
+        let document = flushed.expect_err("the file is in the way");
+        let copy = &document["syncs"][0]["servers"][0];
+        let failed = copy["failed"].as_array().unwrap();
+        let failed: Vec<_> = failed
+            .iter()
+            .map(|one| (&one["path"], &one["code"]))
+            .collect();
+        assert_eq!(failed.len(), 1, "{number}: {document:#}");
+        assert_eq!(*failed[0].0, path, "{number}");
+        assert_eq!(*failed[0].1, "path-blocked", "{number}");
+        fs::remove_file(&place).unwrap();
+    } else {
+        // Something was there already.
+        flushed.unwrap_or_else(|error| panic!("{number}: {error:#}"));
+    }
+    log
 }
 
 #[test]
 fn a_file_that_appears_at_a_new_path_is_never_replaced() {
-    let count = count_files_that_appear("new-file");
+    let origin = World::new();
+    let created_count = AtomicUsize::new(0);
+    for_each_change(|number| {
+        let world = origin.fork();
+        let log = create_during_flush(&world, "new-file", number);
+        world.expect_repair(number);
+        if log.contains("created") {
+            created_count.fetch_add(1, Ordering::Relaxed);
+        }
+        !log.is_empty()
+    });
+    let count = created_count.into_inner();
     assert!(count > 20, "{count}");
 }
 
-/// Yonder has deleted what was there, and has not made the directory yet.
+/// Yonder has deleted what was there, and makes the directory with its next change.
 #[test]
 fn a_file_that_appears_where_yonder_makes_a_directory_again_is_never_replaced() {
-    let count = count_files_that_appear("replaced");
-    assert!(count > 3, "{count}");
+    let world = World::new();
+    let log = create_during_flush(&world, "replaced", 0);
+    assert!(log.contains("created"), "{log}");
+    // An automatic flush sends only what the server has no record of, and a command would look at every file.
+    assert_eq!(world.run(&["sync", "start", "my-project"]).0, 0);
+    let file = world.copy().join("replaced/file");
+    let start = Instant::now();
+    while !file.exists() {
+        assert!(start.elapsed() < TIME_LIMIT, "the file does not come back");
+        thread::sleep(Duration::from_millis(20));
+    }
+    world.expect_copy(&["build", "left/build"], 0);
 }
 
 #[test]

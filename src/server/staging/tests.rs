@@ -15,21 +15,6 @@ fn private() -> (Dir, TestDirectory) {
     (handle, directory)
 }
 
-fn count(staging: &Staging) -> usize {
-    staging.directory.entries().unwrap().count()
-}
-
-#[test]
-fn nothing_is_left_of_an_earlier_connection() {
-    let (private, _directory) = private();
-    let id = Id::random();
-    let mut staging = Staging::open(&private, &id).unwrap();
-    staging.add(&entry(), CONTENT).unwrap();
-    drop(staging);
-    remove_all(&private).unwrap();
-    assert_eq!(count(&Staging::open(&private, &id).unwrap()), 0);
-}
-
 mod incoming {
     use super::*;
 

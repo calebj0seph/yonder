@@ -3,7 +3,8 @@
 //
 // Usage: tracer <number> <file> <program> [argument...]
 //
-// The number says which of these calls it waits for, from 1. It then kills the program, if the file is
+// The number says which of these calls it waits for, from 1. With 0, it waits for the one that makes a
+// directory with the name of the file, wherever that is among the calls. It then kills the program, if the file is
 // empty. Otherwise it creates the file, as another program can do at that moment, and lets the program
 // go on. It prints on standard error what it did.
 #define _GNU_SOURCE
@@ -12,8 +13,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -48,6 +51,21 @@ static int is_change(long call, const uint64_t *arguments) {
   default:
     return 0;
   }
+}
+
+// Whether a system call of a stopped thread makes a directory with this name.
+static int makes_directory(pid_t thread, long call, const uint64_t *arguments, const char *name) {
+  uint64_t address = 0;
+  if (call == SYS_mkdirat) address = arguments[1];
+#ifdef SYS_mkdir
+  if (call == SYS_mkdir) address = arguments[0];
+#endif
+  if (address == 0) return 0;
+  char found[256] = {0};
+  struct iovec here = {found, strlen(name) + 1};
+  struct iovec there = {(void *)address, here.iov_len};
+  if (here.iov_len > sizeof found) return 0;
+  return process_vm_readv(thread, &here, 1, &there, 1, 0) > 0 && strcmp(found, name) == 0;
 }
 
 static void create(const char *path) {
@@ -96,8 +114,10 @@ int main(int count, char **arguments) {
     if (signal == (SIGTRAP | 0x80)) {
       struct __ptrace_syscall_info info;
       ptrace(PTRACE_GET_SYSCALL_INFO, thread, sizeof info, &info);
-      if (info.op == PTRACE_SYSCALL_INFO_ENTRY && is_change((long)info.entry.nr, info.entry.args) &&
-          ++seen == wanted) {
+      long call = (long)info.entry.nr;
+      if (info.op == PTRACE_SYSCALL_INFO_ENTRY && is_change(call, info.entry.args) &&
+          (wanted == 0 ? makes_directory(thread, call, info.entry.args, strrchr(path, '/') + 1)
+                       : ++seen == wanted)) {
         if (path[0] == '\0') {
           // The client notices the end at once, and the test then reads this.
           dprintf(2, "tracer: killed\n");
@@ -106,6 +126,8 @@ int main(int count, char **arguments) {
           return 0;
         }
         create(path);
+        // The next flush can come over the same connection.
+        wanted = -1;
       }
       signal = 0;
     } else if (signal == SIGTRAP || signal == SIGSTOP) {

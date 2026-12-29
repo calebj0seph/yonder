@@ -213,13 +213,25 @@ mod interruption {
         });
     }
 
+    /// Returns the process that serves a client. The lock on the data root names it.
+    fn server(name: &str) -> String {
+        let lock = format!("/home/tester/{name}-{OS}/.yonder/lock");
+        read(Path::new(&lock))
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn leaves_no_name_without_a_file_when_the_server_is_killed() {
+        let name = "server-killed";
+        expect_complete_copy_after(name, |_| kill("-9", &server(name)));
+    }
+
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn leaves_no_name_without_a_file_when_a_signal_ends_the_server() {
         let name = "terminated";
         expect_complete_copy_after(name, |_| {
-            let lock = format!("/home/tester/{name}-{OS}/.yonder/lock");
-            let server = read(Path::new(&lock));
+            let server = server(name);
             kill("-TERM", &server);
             let signalled = Instant::now();
             while Path::new("/proc").join(&server).exists() {

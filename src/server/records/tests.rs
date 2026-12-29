@@ -1,7 +1,10 @@
-use std::fs;
+use std::{
+    fs,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 
 use super::*;
-use crate::test_directory::TestDirectory;
+use crate::{test_directory::TestDirectory, test_moments};
 
 /// A data root, with the client to which it belongs.
 struct Root {
@@ -308,5 +311,131 @@ mod place {
         fs::create_dir(&path).unwrap();
         fs::rename(old.join(".yonder"), path.join(".yonder")).unwrap();
         assert!(!records.is_in_place());
+    }
+}
+
+/// Tests of a new connection after one that ended before two files were in their places.
+mod unplaced {
+    use super::*;
+    use crate::{
+        server::index::{Record, Unplaced},
+        sync::{
+            index::{ContentId, Entry},
+            path::WirePath,
+        },
+    };
+
+    fn path(path: &str) -> WirePath {
+        path.to_owned().try_into().unwrap()
+    }
+
+    fn record(content: &[u8]) -> Record {
+        Record::unread(Entry::file(ContentId::of(content)))
+    }
+
+    /// Returns a data root whose sync has the staged files and the records of `new` and `replaced`.
+    fn interrupted() -> (Root, SyncKey) {
+        let (root, key) = (Root::new(), key("my-project"));
+        root.create(&key).unwrap();
+        let mut sync = root.records.open_sync(&key).unwrap();
+        let mut unplaced = Vec::new();
+        for (name, previous) in [("new", None), ("replaced", Some(record(b"old")))] {
+            let entry = record(b"new").entry;
+            let staged = sync.staging.add(&entry, b"new").unwrap().name;
+            let path = path(name);
+            unplaced.push(Unplaced {
+                staged,
+                path,
+                previous,
+            });
+        }
+        let changed = sync.index.change(|entries| {
+            for one in &unplaced {
+                entries.set(&one.path, Some(&record(b"new")))?;
+            }
+            entries.set_unplaced(&unplaced)
+        });
+        changed.unwrap();
+        (root, key)
+    }
+
+    #[track_caller]
+    fn expect_taken_back(root: &Root, key: &SyncKey) {
+        let index = root.records.open_sync(key).unwrap().index;
+        assert_eq!(index.get(&path("new")).unwrap(), None);
+        assert_eq!(index.get(&path("replaced")).unwrap(), Some(record(b"old")));
+        assert_eq!(staged(root, key).len(), 0);
+    }
+
+    /// Returns the paths of the staged files.
+    fn staged(root: &Root, key: &SyncKey) -> Vec<PathBuf> {
+        let staging = root.path(".yonder/staging").join(key.id.as_str());
+        let files = fs::read_dir(staging).into_iter().flatten();
+        files.map(|file| file.unwrap().path()).collect()
+    }
+
+    #[test]
+    fn are_taken_back_before_the_first_staged_file_is_deleted() {
+        let (root, key) = interrupted();
+        let place = Path::new(key.id.as_str());
+        let end = |_| panic!("the server ends here on purpose");
+        test_moments::set(place, Some(Arc::new(end)));
+        let repair = AssertUnwindSafe(|| root.records.empty_staging(&key.id));
+        assert!(catch_unwind(repair).is_err());
+        test_moments::set(place, None);
+        assert_eq!(staged(&root, &key).len(), 1);
+        expect_taken_back(&root, &key);
+    }
+
+    /// The staged file of a placement that failed can stay, because nothing depends on its deletion.
+    #[test]
+    fn stay_as_they_are_after_a_later_change() {
+        let (root, key) = interrupted();
+        let index = ServerIndex::open(&root.records.private, &key.id).unwrap();
+        index.set_all(&[(path("replaced"), None)]).unwrap();
+        drop(index);
+        let index = root.records.open_sync(&key).unwrap().index;
+        assert_eq!(index.get(&path("replaced")).unwrap(), None);
+    }
+
+    /// The disk can be full when a connection opens the data root, and the user has to be able to delete a sync.
+    #[test]
+    fn are_taken_back_before_the_sync_is_used_when_the_connection_could_not() {
+        let (root, key) = interrupted();
+        // Nobody else can open the index meanwhile.
+        let index = ServerIndex::open(&root.records.private, &key.id).unwrap();
+        root.records.empty_all_staging().unwrap();
+        drop(index);
+        expect_taken_back(&root, &key);
+    }
+
+    /// Windows does not delete a file that is open like this.
+    #[cfg(windows)]
+    #[test]
+    fn keep_the_sync_from_being_used_until_nothing_is_staged() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (root, key) = interrupted();
+        let mut options = fs::OpenOptions::new();
+        let file = options
+            .read(true)
+            .share_mode(1)
+            .open(&staged(&root, &key)[1]);
+        root.records.empty_all_staging().unwrap();
+        assert!(!root.has_index(&key));
+        drop(file.unwrap());
+        expect_taken_back(&root, &key);
+    }
+
+    #[test]
+    fn are_deleted_when_the_index_is_lost() {
+        let (root, key) = interrupted();
+        fs::remove_file(
+            root.path(".yonder/indexes")
+                .join(format!("{}.redb", key.id.as_str())),
+        )
+        .unwrap();
+        root.records.empty_all_staging().unwrap();
+        assert_eq!(staged(&root, &key).len(), 0);
     }
 }

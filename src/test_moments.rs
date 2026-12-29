@@ -12,6 +12,8 @@ pub enum Moment {
     IgnoreFileFound,
     /// The content of a file has just been read, and the size and the time come next.
     FileRead,
+    /// The server is changing the files of a sync, and its index does not have the changes yet.
+    Uncommitted,
     /// Any other moment.
     Between,
 }

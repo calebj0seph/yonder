@@ -38,6 +38,9 @@ use crate::{
 };
 
 #[cfg(test)]
+use crate::test_moments::Moment;
+
+#[cfg(test)]
 mod tests;
 
 /// The time after which a worker without a request closes its sync, even if no other worker waits. A worker
@@ -439,6 +442,8 @@ impl Worker {
     fn create(&mut self, key: &SyncKey) -> Result<Reply, IndexError> {
         // It can replace the index of a directory that someone has deleted.
         self.close();
+        // They are about the old index then. In one that stays, the next check finds the changed files again.
+        self.corrections.clear();
         let created = self.root.records.create(&self.root.client, key)?;
         Ok(match created {
             Ok(()) => Reply::SyncCreated,
@@ -538,9 +543,17 @@ impl Worker {
             let Applied {
                 failed,
                 corrections,
+                unused,
             } = change(sync, &directory, &mut overwritten)?;
             self.corrections = corrections;
             self.correct()?;
+            #[cfg(test)]
+            super::apply::reach(&directory, Moment::Between);
+            if let Some(open) = &self.open {
+                unused
+                    .iter()
+                    .for_each(|staged| open.staging.discard(staged));
+            }
             Ok(failed)
         })();
         match changed {
@@ -584,8 +597,10 @@ impl Worker {
     /// Closes the index, which cannot be used after an error, and frees the space of the staged files.
     fn close(&mut self) {
         if let Some(open) = self.open.take() {
-            // What stays takes up space until the next connection, which is no reason to fail.
-            let _ = open.staging.clear();
+            let id = open.key.id.clone();
+            drop(open);
+            // `open_sync` tries again what fails here.
+            let _ = self.root.records.empty_staging(&id);
         }
     }
 }

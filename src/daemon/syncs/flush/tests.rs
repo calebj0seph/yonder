@@ -4,7 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     pin::pin,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use tokio::time::{advance, timeout};
@@ -41,6 +41,7 @@ mod base;
 mod changes_meanwhile;
 mod convergence;
 mod convergence_with_changes_meanwhile;
+mod interrupted_server;
 use convergence::Locked;
 
 /// Ends a test that waits for something that never ends. A busy disk can make a flush take many seconds.

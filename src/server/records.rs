@@ -88,9 +88,38 @@ impl Records {
         })
     }
 
-    /// Deletes the files that earlier connections did not finish.
-    pub fn empty_staging(&self) -> io::Result<()> {
-        staging::remove_all(&self.private)
+    /// Empties the staging directories of all syncs, so that no file of an earlier connection takes up space.
+    pub fn empty_all_staging(&self) -> io::Result<()> {
+        for id in staging::syncs(&self.private)? {
+            // `open_sync` tries again what fails here, and the client can still delete the sync.
+            if let Err(IndexError::Lost(_)) = self.empty_staging(&id) {
+                // Without the records, the staged files are of no more use. A failure must not keep other syncs
+                // from being used.
+                let _ = staging::remove(&self.private, &id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes the staged files that an interruption or an error left. Nobody may have the sync open.
+    ///
+    /// Before that, the index gets back the earlier records of those that did not get to their places. The client
+    /// then sends them again. What is at a path plays no part, because someone else can have changed or deleted a
+    /// file after it got its place.
+    pub fn empty_staging(&self, id: &Id) -> Result<(), IndexError> {
+        let staging = Staging::open(&self.private, id)?;
+        let names = staging.names()?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let index = ServerIndex::open(&self.private, id)?;
+        let unplaced = index.unplaced()?.into_iter();
+        let unplaced = unplaced.filter(|unplaced| names.contains(&unplaced.staged));
+        let corrections: Vec<_> = unplaced
+            .map(|unplaced| (unplaced.path, unplaced.previous))
+            .collect();
+        index.set_all(&corrections)?;
+        Ok(staging.clear()?)
     }
 
     /// Whether the paths still lead to the directories that we opened. We would otherwise work in
@@ -246,9 +275,10 @@ impl Records {
         Ok(Deletion::Done { had_directory })
     }
 
-    /// Opens the index and the staging directory of a sync.
+    /// Opens the index and the staging directory of a sync, which is then empty.
     pub fn open_sync(&self, key: &SyncKey) -> Result<OpenSync, IndexError> {
         self.require(key)?;
+        self.empty_staging(&key.id)?;
         Ok(OpenSync {
             key: key.clone(),
             staging: Staging::open(&self.private, &key.id)?,

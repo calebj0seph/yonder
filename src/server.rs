@@ -419,7 +419,7 @@ async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoo
         if owner.is_some_and(|owner| owner != opened.client) {
             return Err(ServeError::OtherClient);
         }
-        opened.records.empty_staging()?;
+        opened.records.empty_all_staging()?;
         Ok(opened)
     });
     opened.await.expect("opening the data root does not panic")

@@ -40,6 +40,9 @@ const ENTRIES: TableDefinition<&str, &[u8]> = TableDefinition::new("entries");
 /// A path can also be here while the index has it. The index counts then.
 const FORGOTTEN: TableDefinition<&str, &[u8]> = TableDefinition::new("forgotten");
 
+/// The list of [`Unplaced`] files of the last change, encoded with `postcard`.
+const UNPLACED: TableDefinition<(), &[u8]> = TableDefinition::new("unplaced");
+
 /// The memory that an open index can take, however large the index is.
 const CACHE_SIZE: usize = 16 * 1024 * 1024;
 
@@ -82,6 +85,17 @@ impl From<&Status> for Seen {
     }
 }
 
+/// A new file or link that has a record, and that we then move into its place. While its staged file is there,
+/// this has not happened.
+#[derive(Serialize, Deserialize)]
+pub struct Unplaced {
+    /// The name of the staged file.
+    pub staged: String,
+    pub path: WirePath,
+    /// The record to go back to if the file does not get its place.
+    pub previous: Option<Record>,
+}
+
 /// An index that is open. Nobody else can open the file at the same time.
 ///
 /// After an error, `redb` refuses every other operation. Drop the index then, and open it again.
@@ -119,6 +133,7 @@ pub fn create(private: &Dir, id: &Id) -> io::Result<()> {
         let transaction = begin_write(&database)?;
         transaction.open_table(ENTRIES)?;
         transaction.open_table(FORGOTTEN)?;
+        transaction.open_table(UNPLACED)?;
         transaction.commit()?;
         Ok(database.close()?)
     };
@@ -203,6 +218,8 @@ impl ServerIndex {
 
     /// Makes several changes in one step, and returns when they would survive a power cut. When
     /// `change` fails, nothing changes.
+    ///
+    /// This forgets the [`Unplaced`] files of the change before, because their earlier records could undo this one.
     pub fn change<T>(
         &self,
         change: impl FnOnce(&mut Entries<'_>) -> Result<T, IndexError>,
@@ -218,7 +235,12 @@ impl ServerIndex {
                 place: &self.place,
                 table: open(ENTRIES)?,
                 forgotten: open(FORGOTTEN)?,
+                unplaced: transaction
+                    .open_table(UNPLACED)
+                    .map_err(|error| unusable(error.into()))?,
             };
+            let removed = entries.unplaced.remove(()).map(drop);
+            removed.map_err(|error| unusable(error.into()))?;
             change(&mut entries)?
         };
         transaction
@@ -227,8 +249,7 @@ impl ServerIndex {
         Ok(changed)
     }
 
-    /// Sets the records of several paths, which come in their order. A path with `None` loses its record
-    /// and those of everything below it.
+    /// Corrects the records of several paths, which come in their order.
     pub fn set_all(&self, records: &[(WirePath, Option<Record>)]) -> Result<(), IndexError> {
         if records.is_empty() {
             return Ok(());
@@ -236,10 +257,7 @@ impl ServerIndex {
         self.change(|entries| {
             // From the end, what is in a directory comes before the directory.
             for (path, record) in records.iter().rev() {
-                entries.set(path, record.as_ref())?;
-                if record.is_none() {
-                    entries.remove_all_in(path)?;
-                }
+                entries.correct(path, record.as_ref())?;
             }
             Ok(())
         })
@@ -269,6 +287,16 @@ impl ServerIndex {
         record
             .map(|record| decode(&self.place, &record))
             .transpose()
+    }
+
+    /// Returns what [`Entries::set_unplaced`] has stored.
+    pub fn unplaced(&self) -> Result<Vec<Unplaced>, IndexError> {
+        let read = || -> Result<_, redb::Error> {
+            let table = self.database.begin_read()?.open_table(UNPLACED)?;
+            Ok(table.get(())?.map(|unplaced| unplaced.value().to_vec()))
+        };
+        let unplaced = read().map_err(|error| unusable(&self.place, error))?;
+        unplaced.map_or(Ok(Vec::new()), |unplaced| decode(&self.place, &unplaced))
     }
 
     pub fn digest(&self) -> Result<Digest, IndexError> {
@@ -328,6 +356,7 @@ pub struct Entries<'a> {
     place: &'a str,
     table: Table<'a, &'static str, &'static [u8]>,
     forgotten: Table<'a, &'static str, &'static [u8]>,
+    unplaced: Table<'a, (), &'static [u8]>,
 }
 
 impl Entries<'_> {
@@ -362,6 +391,13 @@ impl Entries<'_> {
         set(self.place, &mut self.forgotten, path, record)
     }
 
+    /// Notes the files that get their places after this change.
+    pub fn set_unplaced(&mut self, unplaced: &[Unplaced]) -> Result<(), IndexError> {
+        let unplaced = postcard::to_stdvec(unplaced).expect("the value has a fixed shape");
+        let set = self.unplaced.insert((), unplaced.as_slice()).map(drop);
+        set.map_err(|error| unusable(self.place, error.into()))
+    }
+
     /// Whether a directory holds a path that has a record.
     pub fn has_any_in(&self, directory: &WirePath) -> Result<bool, IndexError> {
         let [start, end] = inside(directory);
@@ -375,8 +411,13 @@ impl Entries<'_> {
             .is_some())
     }
 
-    fn remove_all_in(&mut self, directory: &WirePath) -> Result<(), IndexError> {
-        let [start, end] = inside(directory);
+    /// Sets the record of a path. With `None`, the path loses its record and those of everything below it.
+    pub fn correct(&mut self, path: &WirePath, record: Option<&Record>) -> Result<(), IndexError> {
+        self.set(path, record)?;
+        if record.is_some() {
+            return Ok(());
+        }
+        let [start, end] = inside(path);
         self.table
             .retain_in(start.as_str()..end.as_str(), |_, _| false)
             .map_err(|error| unusable(self.place, error.into()))
@@ -409,8 +450,8 @@ fn inside(directory: &WirePath) -> [String; 2] {
     ["/", "0"].map(|next| format!("{}{next}", directory.as_str()))
 }
 
-fn decode(place: &str, record: &[u8]) -> Result<Record, IndexError> {
-    postcard::from_bytes(record).map_err(|error| damaged(place, &error))
+fn decode<'a, T: Deserialize<'a>>(place: &str, value: &'a [u8]) -> Result<T, IndexError> {
+    postcard::from_bytes(value).map_err(|error| damaged(place, &error))
 }
 
 /// Tells an index that is lost from one that cannot be used now, for example because the disk is full.

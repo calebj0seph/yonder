@@ -7,11 +7,12 @@
 //! 1. The new files are complete in the staging directory before [`apply`] starts.
 //! 2. We check whether each change is allowed.
 //! 3. We delete what has to go, and wait until that is on the disk. The index still has the paths
-//!    then, so an interruption never leaves one of our files without its record.
+//!    then, so an interruption never leaves one of our files without its record. We also create the new
+//!    directories, and change the modes of files that keep their content.
 //! 4. We write all changes to the index and wait until they are on the disk.
-//! 5. We move the new files into their places. An interruption leaves records without files, which
-//!    the next check of the files finds. When a file cannot be moved, its record has to go back to
-//!    what it was, which the caller does with [`Applied::corrections`].
+//! 5. We move the new files into their places. When a file cannot be moved, its record has to go back to
+//!    what it was, which the caller does with [`Applied::corrections`]. After an interruption, the files that are
+//!    still in the staging directory have no place, and `Records::open_sync` takes back their records.
 
 use std::{
     collections::HashSet,
@@ -22,7 +23,7 @@ use cap_std::fs::Dir;
 
 use super::{
     directory::{Obstacle, ObstacleKind, Place, Position, SyncDirectory},
-    index::{Entries, IndexError, Record, Seen, ServerIndex},
+    index::{Entries, IndexError, Record, Seen, ServerIndex, Unplaced},
     staging::{Staged, Staging},
     system::{self, Kind, Status, flush_directory, is_disk_full, with_executable},
 };
@@ -72,6 +73,9 @@ pub struct Applied {
     /// What the index must say about the paths where the last step failed. Until it does, it says that
     /// someone else's file is ours.
     pub corrections: Vec<Correction>,
+    /// The staged files of these paths. They show that the paths need the corrections, so nobody may delete
+    /// them before the index has those.
+    pub unused: Vec<Staged>,
 }
 
 /// A path with the record that it must have, or `None` when it must have none.
@@ -81,6 +85,25 @@ pub type Correction = (WirePath, Option<Record>);
 struct Planned {
     new: New,
     decision: Decision,
+}
+
+impl Planned {
+    /// What the index has to note until the staged file has its place, or `None` when nothing moves there.
+    fn unplaced(&self) -> Option<Unplaced> {
+        let Decision {
+            placement,
+            previous,
+            ..
+        } = self.decision;
+        if let Placement::Keep { .. } | Placement::Adopt = placement {
+            return None;
+        }
+        Some(Unplaced {
+            staged: self.new.staged.as_ref()?.name.clone(),
+            path: self.new.path.clone(),
+            previous,
+        })
+    }
 }
 
 struct Decision {
@@ -141,68 +164,102 @@ pub fn apply(
         drop(position);
 
         let mut planned: Vec<Planned> = Vec::new();
+        let mut unplaced = Vec::new();
         let mut position = directory.position();
         for new in new {
+            #[cfg(test)]
+            reach(directory, Moment::Uncommitted);
             if failures.cover(&new.path) {
                 discard(staging, new.staged.as_ref());
                 continue;
             }
-            match plan(
+            let decided = plan(
                 &mut position,
                 entries,
                 &new,
                 staging,
                 &mut deleted,
                 overwritten,
-            )? {
-                Ok(decision) => {
-                    let record = match (decision.placement, new.entry) {
-                        (Placement::Keep { seen, .. }, entry) => Record { entry, seen },
-                        (Placement::Adopt, Entry::File { content, .. }) => {
-                            Record::unread(Entry::file(content))
-                        }
-                        (_, entry) => Record::unread(entry),
-                    };
-                    entries.set(&new.path, Some(&record))?;
-                    planned.push(Planned { new, decision });
-                }
+            )?;
+            let decision = match decided {
+                Ok(decision) => decision,
                 Err(failure) => {
                     discard(staging, new.staged.as_ref());
+                    failures.add(failure);
+                    continue;
+                }
+            };
+            let record = match (decision.placement, new.entry) {
+                (Placement::Keep { seen, .. }, entry) => Record { entry, seen },
+                (Placement::Adopt, Entry::File { content, .. }) => {
+                    Record::unread(Entry::file(content))
+                }
+                (_, entry) => Record::unread(entry),
+            };
+            entries.set(&new.path, Some(&record))?;
+            let one = Planned { new, decision };
+            if let Some(note) = one.unplaced() {
+                unplaced.push(note);
+                planned.push(one);
+                continue;
+            }
+            // An interruption after this leaves a directory or a mode without its record, which the client then
+            // asks for again. Without a staged file, nothing would show that it did not happen.
+            match place(&mut position, staging, &one) {
+                Ok(()) => finish(one, &mut failures, overwritten),
+                Err(failure) => {
+                    entries.correct(&one.new.path, one.decision.previous.as_ref())?;
                     failures.add(failure);
                 }
             }
         }
         drop(position);
         flush_deletions(directory, &deleted)?;
+        if !unplaced.is_empty() {
+            entries.set_unplaced(&unplaced)?;
+        }
+        #[cfg(test)]
+        reach(directory, Moment::Uncommitted);
         Ok(planned)
     })?;
 
     let mut corrections = Vec::new();
+    let mut unused = Vec::new();
     let mut position = directory.position();
     for one in planned {
         #[cfg(test)]
-        test_moments::reach(Path::new(directory.name.as_str()), Moment::Between);
-        if !failures.cover(&one.new.path) {
-            match place(&mut position, staging, &one) {
-                Ok(()) => {
-                    if let Placement::Adopt = one.decision.placement {
-                        failures.add(needs_new_file(&one.new.path));
-                    }
-                    if one.decision.is_undoing {
-                        overwritten.push(one.new.path);
-                    }
-                    continue;
-                }
-                Err(failure) => failures.add(failure),
+        reach(directory, Moment::Between);
+        match place(&mut position, staging, &one) {
+            Ok(()) => finish(one, &mut failures, overwritten),
+            Err(failure) => {
+                failures.add(failure);
+                corrections.push((one.new.path, one.decision.previous));
+                unused.extend(one.new.staged);
             }
         }
-        discard(staging, one.new.staged.as_ref());
-        corrections.push((one.new.path, one.decision.previous));
     }
+    #[cfg(test)]
+    reach(directory, Moment::Between);
     Ok(Applied {
         failed: failures.failed,
         corrections,
+        unused,
     })
+}
+
+#[cfg(test)]
+pub fn reach(directory: &SyncDirectory, moment: Moment) {
+    test_moments::reach(Path::new(directory.name.as_str()), moment);
+}
+
+/// Notes what else there is to say about a change that is in place.
+fn finish(one: Planned, failures: &mut Failures, overwritten: &mut Vec<WirePath>) {
+    if let Placement::Adopt = one.decision.placement {
+        failures.add(needs_new_file(&one.new.path));
+    }
+    if one.decision.is_undoing {
+        overwritten.push(one.new.path);
+    }
 }
 
 #[derive(Default)]
@@ -380,7 +437,6 @@ fn plan(
     };
     let place = match position.find(path) {
         Ok(place) => place,
-        // The last step makes the directory first. If it does not, it fails for this path too.
         Err(Obstacle {
             kind: ObstacleKind::Missing,
             ..

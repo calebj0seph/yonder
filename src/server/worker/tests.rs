@@ -8,7 +8,10 @@ use crate::{
         message::{MAX_ALL_UNANSWERED, MAX_UNANSWERED, Transfer},
         recipe::{Chunk, MAX_CHUNKS},
     },
-    server::{index::Record, open_root},
+    server::{
+        index::{Record, Unplaced},
+        open_root,
+    },
     sync::{
         id::Id,
         index::{ContentId, Entry, Index},
@@ -519,6 +522,54 @@ async fn a_correction_that_failed_comes_before_the_next_request() {
     let compare = compare(&key);
     assert_eq!(worker.answer(compare, &|_| true), Reply::IndexEqual);
     assert!(worker.corrections.is_empty());
+}
+
+/// They would say that files are there which the new directory does not have.
+#[tokio::test]
+async fn corrections_of_an_old_index_never_get_into_a_new_one() {
+    let (root, directory) = root().await;
+    let key = key();
+    root.records.create(&root.client, &key).unwrap().unwrap();
+    let path: WirePath = "file".to_owned().try_into().unwrap();
+    let record = Some(Record::unread(Entry::Directory));
+    let mut worker = Worker::new(root);
+    let create = Request::CreateSync(key.clone());
+
+    worker.corrections = vec![(path.clone(), record)];
+    std::fs::remove_dir(directory.path().join("my-project")).unwrap();
+    assert_eq!(worker.answer(create, &|_| true), Reply::SyncCreated);
+    let index = &worker.open(&key).unwrap().index;
+    assert_eq!(index.get(&path).unwrap(), None);
+}
+
+/// A failed commit can still have reached the disk.
+#[tokio::test]
+async fn after_an_error_a_file_without_its_place_has_no_record() {
+    let (root, directory) = root().await;
+    let key = key();
+    root.records.create(&root.client, &key).unwrap().unwrap();
+    let path: WirePath = "file".to_owned().try_into().unwrap();
+    let entry = Entry::file(ContentId::of(b"new"));
+    let mut worker = Worker::new(Arc::clone(&root));
+    let open = worker.open(&key).unwrap();
+    let unplaced = Unplaced {
+        staged: open.staging.add(&entry, b"new").unwrap().name,
+        path: path.clone(),
+        previous: None,
+    };
+    let changed = open.index.change(|entries| {
+        entries.set(&path, Some(&Record::unread(entry)))?;
+        entries.set_unplaced(&[unplaced])
+    });
+    changed.unwrap();
+    worker.close();
+    let staging = directory
+        .path()
+        .join(".yonder/staging")
+        .join(key.id.as_str());
+    assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    let index = root.records.open_sync(&key).unwrap().index;
+    assert_eq!(index.get(&path).unwrap(), None);
 }
 
 /// A client that connects again waits only for the lock, and nobody else can open the index before it is

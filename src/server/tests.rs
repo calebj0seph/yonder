@@ -186,7 +186,7 @@ mod end {
             content::Compressed,
         },
         sync::index::{ContentId, Entry},
-        test_moments,
+        test_moments::{self, Moment},
     };
 
     /// A server that a test holds up at a certain moment.
@@ -231,7 +231,10 @@ mod end {
             let gate = Arc::new(Mutex::new(()));
             let halt = Arc::clone(&gate).lock_owned().await;
             let (reaches, reached) = mpsc::unbounded_channel();
-            let wait = move |_| {
+            let wait = move |moment| {
+                if moment == Moment::Uncommitted {
+                    return;
+                }
                 let _ = reaches.send(());
                 drop(gate.blocking_lock());
             };

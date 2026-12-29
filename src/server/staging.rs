@@ -4,6 +4,7 @@
 //! therefore sees the old file or the new one, and never a part of one.
 
 use std::{
+    collections::HashSet,
     fs::File,
     io::{self, Read, Write},
 };
@@ -13,12 +14,18 @@ use cap_std::fs::Dir;
 use super::{
     directory::Counted,
     system::{self, Status},
+    tree,
 };
 use crate::sync::{
     id::Id,
     index::{ContentId, Entry},
     path::WirePath,
 };
+
+#[cfg(test)]
+use crate::test_moments::{self, Moment};
+#[cfg(test)]
+use std::path::Path;
 
 #[cfg(test)]
 mod tests;
@@ -53,10 +60,15 @@ const COPY_BUFFER: u64 = 256 * 1024;
 /// The staged files of one sync.
 pub struct Staging {
     pub directory: Dir,
-    /// The number of files so far, which gives each one a name of its own.
+    /// Together with `count`, this gives each file a name that no other file has had. The index can still note
+    /// the names of an earlier message.
+    prefix: String,
     count: u64,
     #[cfg(test)]
     private: Dir,
+    /// By which [`test_moments`] knows a moment.
+    #[cfg(test)]
+    pub id: String,
 }
 
 /// A file or a link in the staging directory.
@@ -67,7 +79,7 @@ pub struct Staged {
 }
 
 impl Staging {
-    /// Opens the staging directory of a sync, which is empty.
+    /// Opens the staging directory of a sync.
     pub fn open(private: &Dir, id: &Id) -> io::Result<Self> {
         private.create_dir_all(DIRECTORY)?;
         let all = private.open_dir(DIRECTORY)?;
@@ -77,16 +89,28 @@ impl Staging {
         let directory = system::open_directory(&all, id.as_str())?;
         Ok(Self {
             directory,
+            prefix: Id::random().as_str()[..16].to_owned(),
             count: 0,
             #[cfg(test)]
             private: private.try_clone()?,
+            #[cfg(test)]
+            id: id.as_str().to_owned(),
         })
     }
 
-    /// Deletes every staged file.
+    pub fn names(&self) -> io::Result<HashSet<String>> {
+        let files = self.directory.entries()?;
+        files
+            .map(|file| Ok(file?.file_name().to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// Deletes everything that is staged.
     pub fn clear(&self) -> io::Result<()> {
         for file in self.directory.entries()? {
-            self.directory.remove_file(file?.file_name())?;
+            tree::remove(&self.directory, file?.file_name().as_ref())?;
+            #[cfg(test)]
+            test_moments::reach(Path::new(&self.id), Moment::Between);
         }
         Ok(())
     }
@@ -212,7 +236,7 @@ impl Staging {
 
     fn next_name(&mut self) -> String {
         self.count += 1;
-        self.count.to_string()
+        format!("{}-{}", self.prefix, self.count)
     }
 }
 
@@ -256,18 +280,23 @@ impl Incoming {
     }
 }
 
-/// Deletes what earlier connections left in the staging directories of all syncs.
-pub fn remove_all(private: &Dir) -> io::Result<()> {
-    remove_directory(private, DIRECTORY)
+/// Returns the syncs that have a staging directory.
+pub fn syncs(private: &Dir) -> io::Result<Vec<Id>> {
+    let all = match private.read_dir(DIRECTORY) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        all => all?,
+    };
+    let mut syncs = Vec::new();
+    for entry in all {
+        let name = entry?.file_name().into_string();
+        syncs.extend(name.ok().and_then(|name| Id::try_from(name).ok()));
+    }
+    Ok(syncs)
 }
 
 /// Deletes the staging directory of a sync.
 pub fn remove(private: &Dir, id: &Id) -> io::Result<()> {
-    remove_directory(private, &format!("{DIRECTORY}/{}", id.as_str()))
-}
-
-fn remove_directory(private: &Dir, path: &str) -> io::Result<()> {
-    match private.remove_dir_all(path) {
+    match private.remove_dir_all(format!("{DIRECTORY}/{}", id.as_str())) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed,
     }
