@@ -195,8 +195,7 @@ impl Failure {
         }
         let hint = reported.hint.unwrap_or_default();
         reported.hint = Some(format!(
-            "{hint} Then run `yonder server check {name}`, because Yonder does not log in \
-             by itself before that succeeds."
+            "{hint} Then run `yonder server check {name}`, which lets Yonder log in again."
         ));
         Self::LoginRefused(reported)
     }

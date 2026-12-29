@@ -90,17 +90,19 @@ Error codes:
 /// The help of `yonder sync`, because every command for a sync goes by the file.
 pub const IGNORE_FILE_HELP: &str = "\
 The .yonderignore file:
-  Yonder copies everything, also `.git`, except what this file leaves out. Put it
-  at the root of the directory. It has the syntax of `.gitignore`, which Yonder
-  does not read. For example:
+  Yonder copies everything, also `.git`, except what this file lists. Put it at
+  the root of the directory. It has the syntax of `.gitignore`, which Yonder
+  does not read:
 
     .git
     output/
     *.log
 
-  Upper and lower case differ, and both Unicode forms of an accent are the same.
-  `[...]` takes only ASCII. If the file goes away, nothing is copied until it is
-  back, or until you run `yonder flush <NAME> --without-ignore-file`.";
+  List what is built or installed on the server. If it exists here too, a flush
+  puts back the files from here.
+  Case counts, and both Unicode forms of an accent are the same. `[...]` takes
+  only ASCII. If the file goes away, nothing is copied until it is back or you
+  run `yonder flush <NAME> --without-ignore-file`.";
 
 const LIST_HELP: &str = "\
 States in which you do not have to do anything:
@@ -263,7 +265,7 @@ pub enum SyncCommand {
     /// do not answer, and says which ones and why.
     #[command(verbatim_doc_comment, after_long_help = LIST_HELP)]
     List,
-    /// Show what differs between a directory and its copies on the servers
+    /// Show what differs between a directory and its copies
     ///
     /// The command names some of the paths, and all of them with --json. It changes
     /// nothing.
@@ -288,7 +290,7 @@ pub enum SyncCommand {
         after_long_help = STOP_HELP
     )]
     Stop(NameArgument),
-    /// Start a sync that was stopped, or change whether it is watched
+    /// Start a stopped sync, or change whether it is watched
     ///
     /// Yonder watches the directory, and copies what has changed and every later
     /// change. If a server does not answer, the command warns and succeeds, and Yonder

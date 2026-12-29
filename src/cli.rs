@@ -137,9 +137,7 @@ enum Command {
     #[command(subcommand, after_help = CONFIGURATION_HELP)]
     Server(ServerCommand),
     /// Create, compare, list, stop, start and delete syncs
-    ///
-    /// A sync is a directory on this machine, and its copies on one or more servers.
-    #[command(subcommand, verbatim_doc_comment, after_long_help = IGNORE_FILE_HELP)]
+    #[command(subcommand, after_long_help = IGNORE_FILE_HELP)]
     Sync(SyncCommand),
     /// Copy every change to the servers, and wait for it
     ///
@@ -154,7 +152,7 @@ enum Command {
     /// finds a change that kept both. It changes no file.
     #[command(verbatim_doc_comment)]
     Verify(VerifyArguments),
-    /// Copy every change to a server, and run a command there in the sync's directory
+    /// Copy every change to a server, and run a command there
     Exec(ExecArguments),
     /// Print a sync's directory on a server
     Path(PathArguments),

@@ -37,10 +37,8 @@ warning: Yonder runs without a sandbox on this server, because a command there p
 const ADD_EXAMPLES: &str = "\
 Examples:
   yonder server add devbox user@devbox.example.com
-  yonder server add devbox devbox --root /srv/yonder
-  yonder server add devbox devbox --remote-command \"~/bin/yonder\"
-
-Quote a path that starts with `~`, so that your shell does not expand it.";
+  yonder server add devbox devbox --root \"~/yonder-laptop\"
+  yonder server add devbox devbox --remote-command \"~/bin/yonder\"";
 
 const CHECK_EXAMPLES: &str = "\
 Examples:
@@ -73,12 +71,15 @@ Examples:
 pub enum ServerCommand {
     /// Check a server, and add it to the configuration
     ///
-    /// The server needs Linux on x86-64 or ARM64, or macOS on Apple silicon. Its
-    /// sandbox needs Linux 6.2 or later. Install the same build of `yonder` there, in
-    /// the PATH or at --remote-command.
+    /// The server needs Linux 6.2 or later on x86-64 or ARM64, or macOS on Apple
+    /// silicon. An older Linux is refused, and `yonder serve --help` there explains
+    /// --no-sandbox. Install the same build of `yonder` there, in the PATH or at
+    /// --remote-command.
     ///
-    /// Yonder logs in with your `ssh` program and its configuration. In a terminal, it
-    /// asks about an unknown host key. When the check fails, nothing is added.
+    /// Two machines cannot share a data root. On the second one, use another --root.
+    ///
+    /// Yonder uses your `ssh` program and its configuration. In a terminal, it asks
+    /// about an unknown host key. When the check fails, nothing is added.
     #[command(verbatim_doc_comment, help_template = HELP_TEMPLATE, before_help = ADD_EXAMPLES)]
     Add(AddArguments),
     /// Connect to a server, and report its version and data root
@@ -112,11 +113,11 @@ pub enum ServerCommand {
 
 #[derive(Debug, Args)]
 pub struct AddArguments {
-    /// Your name for it, with a-z, 0-9, `.`, `_` and `-`
+    /// A name, with a-z, 0-9, `.`, `_` and `-`
     #[arg(value_parser = parse::<ServerName>)]
     name: ServerName,
-    /// `user@host`, `ssh://user@host:port`, or a host from
-    /// your SSH configuration
+    /// `user@host`, `ssh://user@host:port`, or an SSH host
+    /// alias
     #[arg(verbatim_doc_comment, value_parser = parse::<Destination>)]
     destination: Destination,
     /// The directory on the server for all syncs, the
@@ -127,8 +128,8 @@ pub struct AddArguments {
     /// The `yonder` command on the server
     #[arg(long, value_name = "COMMAND", default_value = "yonder", value_parser = parse::<RemoteCommand>)]
     remote_command: RemoteCommand,
-    /// Another `ssh` program on this machine, as an
-    /// absolute path or a name in the PATH
+    /// Another `ssh` program, as an absolute path or a
+    /// name in the PATH
     #[arg(long, verbatim_doc_comment, value_name = "PROGRAM", value_parser = parse::<SshProgram>)]
     ssh: Option<SshProgram>,
 }

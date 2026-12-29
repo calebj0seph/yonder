@@ -99,8 +99,8 @@ impl ConnectError {
                     .to_owned()
             }
             Self::LoginFailed(_) => format!(
-                "Before you try again, make `ssh {destination}` log in without asking for \
-                 anything, for example by loading the key into an SSH agent, because more \
+                "Make `ssh {destination}` log in without asking for anything, for example by \
+                 loading the key into an SSH agent. Do not try again before that, because more \
                  failed logins can block your address."
             ),
             Self::UnknownHostKey(_) => format!(
@@ -113,9 +113,9 @@ impl ConnectError {
                  `ssh-keygen -R <host>` and run `ssh {destination}` to accept the new one."
             ),
             Self::BinaryMissing(_) => {
-                "Install Yonder on the server in the PATH that SSH commands get, or name its \
-                 path with `remote_command` in the configuration file, or with \
-                 `--remote-command \"~/path/to/yonder\"` when you add the server."
+                "Install Yonder on the server. If it is there already, name its path with \
+                 `remote_command` in the configuration file, or with `--remote-command \
+                 \"~/path/to/yonder\"` when you add the server."
                     .to_owned()
             }
             Self::NoHelper => {

@@ -184,19 +184,19 @@ impl Primary {
                         "another connection keeps the data root locked{}",
                         process.unwrap_or_default()
                     ),
-                    "Stop the other client, or give this one a data root of its own, with `root` \
-                     in the configuration file. If two servers in that file lead to the same data \
-                     root, use only one of them."
+                    "Stop the other Yonder, or give this machine another data root, with `root` in \
+                     the configuration file, which `yonder server --help` names. If two servers in \
+                     that file lead to the same data root, use only one of them."
                         .to_owned(),
                 ))
             }
             Reply::RootOfOtherClient => Err(CliError::new(
                 "server-root-of-other-client",
                 4,
-                format!("the data root `{}` belongs to another client", self.root),
-                "Give this client a data root of its own, with `root` in the configuration \
-                 file. Delete `.yonder/client` in the data root only if the other client is \
-                 gone for good, or is this machine before it lost its list of syncs."
+                format!("the data root `{}` belongs to Yonder on another machine, or of another user", self.root),
+                "Give this machine another data root, with `root` in the configuration file, which \
+                 `yonder server --help` names. Delete `.yonder/client` in the data root only if that \
+                 Yonder is gone for good, or was on this machine before it lost its list of syncs."
                     .to_owned(),
             )),
             reply => Err(unexpected(&reply)),

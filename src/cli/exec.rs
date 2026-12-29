@@ -18,7 +18,7 @@ use tokio::{
     sync::{Notify, Semaphore},
 };
 
-use super::{SCHEMA, parse, print_error, sync::connect};
+use super::{HELP_TEMPLATE, SCHEMA, parse, print_error, sync::connect};
 use crate::{
     config::ServerName,
     error::CliError,
@@ -44,36 +44,50 @@ const EXEC_USAGE: &str = "\
 yonder exec [OPTIONS] --server <SERVER> <NAME> [COMMAND]
        yonder exec [OPTIONS] --server <SERVER> <NAME> -- <PROGRAM> [ARGUMENT]...";
 
-const EXEC_HELP: &str = "\
+const EXEC_EXAMPLES: &str = "\
 Examples:
   yonder exec my-project --server devbox \"make test 2>&1 | tail -20\"
   yonder exec my-project --server devbox -- make test
   yonder exec my-project --server devbox < steps.sh
   yonder exec my-project --server devbox --stdin \"sort -u\" < names.txt
 
+WARNING: This undoes changes to copied files on the server
+  Yonder flushes first, and so puts back every copied file that something else
+  changed or deleted there, also an earlier command. Nothing that a command
+  changes comes back to this machine.";
+
+const EXEC_HELP: &str = "\
 The command:
-  It runs in the sync's directory, in a login shell without a terminal. The shell reads its startup
-  files for a login, which set the PATH, and not those for a terminal.
-  It can have several lines, also with Windows line endings.
-  Options of Yonder go before it. Several arguments are a program and its arguments, as after `--`.
-  Put text that you did not write after `--`, where no shell reads it.
-  Its input is empty without --stdin. $YONDER_DIRECTORY has the path of the sync's directory.
+  It runs in the sync's directory, in your login shell, without a terminal. The
+  shell reads its startup files for a login, which set the PATH, and not those
+  for a terminal.
+  Options of Yonder go before it. Several arguments are a program and its
+  arguments, as after `--`. The shell starts the program and changes nothing in
+  its arguments, so put text that you did not write after `--`.
+  $YONDER_DIRECTORY has the path of the sync's directory.
 
 While it runs:
-  Yonder goes on to copy changes of a watched sync.
-  `yonder exec` returns when the command has ended and nobody has its output open, so redirect the
-  output of background programs.
-  Ending `yonder exec` ends everything that the command started, with SIGTERM and 5 seconds later
-  SIGKILL. Ctrl+C sends SIGINT, and a second Ctrl+C ends `yonder exec`.
+  Changes of a watched sync are still copied.
+  `yonder exec` returns when the command has ended and nobody has its output
+  open, so redirect that of background programs.
+  Ending `yonder exec` ends everything that the command started, with SIGTERM
+  and 5 seconds later SIGKILL. Ctrl+C sends SIGINT, after which a script can go
+  on with its next line. A second Ctrl+C ends `yonder exec`.
 
 Exit codes:
   The one of the command, or 128 plus the number of the signal that ended it.
-  255 if Yonder failed. After `exec-outcome-unknown` and `sync-deleted`, the command may have run, and
-  after any other error it has not.
-  130 after a second Ctrl+C, 141 if nobody reads the output, 2 for wrong arguments.";
+  255 if Yonder failed. After `exec-outcome-unknown` and `sync-deleted`, the
+  command may have run, and after any other error it has not.
+  130 after a second Ctrl+C, 141 if nobody reads the output, 2 for wrong
+  arguments.";
 
 #[derive(Debug, Args)]
-#[command(override_usage = EXEC_USAGE, after_help = EXEC_HELP)]
+#[command(
+    override_usage = EXEC_USAGE,
+    help_template = HELP_TEMPLATE,
+    before_help = EXEC_EXAMPLES,
+    after_long_help = EXEC_HELP
+)]
 pub struct ExecArguments {
     /// The name of the sync
     #[arg(value_name = "NAME", value_parser = parse::<SyncName>)]
@@ -81,18 +95,20 @@ pub struct ExecArguments {
     /// The server on which the command runs
     #[arg(long, value_parser = parse::<ServerName>)]
     server: ServerName,
-    /// Pass the standard input on to the command
-    #[arg(long)]
+    /// Pass the standard input on to the command, which
+    /// is otherwise empty
+    #[arg(long, verbatim_doc_comment)]
     stdin: bool,
     // This replaces the description of the option that every command has.
-    /// Print an error of Yonder as JSON, on the last line of standard error
-    #[arg(long)]
+    /// Print an error of Yonder as JSON, on the last line
+    /// of standard error
+    #[arg(long, verbatim_doc_comment)]
     json: bool,
-    /// One argument, which your login shell on the server reads. Without it, Yonder reads the command from
-    /// standard input
-    #[arg(num_args = 0.., allow_hyphen_values = true)]
+    /// One argument, which your login shell on the server
+    /// reads. Without it, standard input has the command
+    #[arg(verbatim_doc_comment, num_args = 0.., allow_hyphen_values = true)]
     command: Vec<OsString>,
-    /// A program and its arguments, which reach it exactly as they are
+    /// A program and its arguments, which stay as they are
     #[arg(last = true, value_name = "PROGRAM")]
     program: Vec<OsString>,
 }
