@@ -888,8 +888,11 @@ impl World {
         }
         if states.len() == 1 && disturbed.is_empty() {
             let times = self.times(trees[1]);
+            // Another capitalisation is a new file for the server, and one from the base brings its old time.
+            let renamed = find_old_spellings(&exact_ours_before, &states);
             for (path, before) in times_before {
-                if trees[0].get(&path) != trees[1].get(&path)
+                if !renamed.contains_key(&path)
+                    && trees[0].get(&path) != trees[1].get(&path)
                     && let Some(now) = times.get(&path)
                 {
                     assert!(*now >= before, "{path:?} is another file, and looks older");
