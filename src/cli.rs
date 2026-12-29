@@ -250,7 +250,10 @@ fn succeeded(output: Output) -> (Output, Option<CliError>) {
 fn serve(arguments: &ServeArguments) -> Result<(), CliError> {
     let prepared = crate::server::prepare(&arguments.root, !arguments.no_sandbox);
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
-    Ok(block_on(crate::server::serve(stdin, stdout, prepared))?)
+    let signalled = crate::server::signalled();
+    Ok(block_on(crate::server::serve(
+        stdin, stdout, prepared, signalled,
+    ))?)
 }
 
 #[cfg(not(has_server))]

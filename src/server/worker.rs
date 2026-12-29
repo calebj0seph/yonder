@@ -300,9 +300,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 }
 
 struct Worker {
-    /// `None` before the first request that needs it, and after an error. It comes before `root`, because
-    /// Rust drops the fields in this order. The index has to be closed when the lock on the data root is
-    /// released, or the next connection cannot open it.
+    /// `None` before the first request that needs it, and after an error.
     open: Option<OpenSync>,
     root: Arc<OpenRoot>,
     /// What the index must say before we use it again, because writing that failed.
@@ -310,6 +308,21 @@ struct Worker {
     /// Paths that a request has overwritten before it failed. The next answer names them.
     overwritten: Vec<WirePath>,
     steps: Arc<Steps>,
+}
+
+impl Drop for Worker {
+    /// Closes the index on a thread of its own, because that writes to the disk and the event loop has to go on.
+    fn drop(&mut self) {
+        if let Some(open) = self.open.take() {
+            let root = Arc::clone(&self.root);
+            spawn_blocking(move || {
+                drop(open);
+                // This can release the lock on the data root. The next connection could not open the index before
+                // it is closed.
+                drop(root);
+            });
+        }
+    }
 }
 
 impl Worker {

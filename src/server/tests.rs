@@ -1,4 +1,4 @@
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{future::pending, path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, duplex, split},
@@ -31,12 +31,19 @@ pub fn server_details(root: &Path, boot_id: Option<&str>) -> ServerDetails {
     }
 }
 
+async fn stopped(stop: &Notify) -> ServeError {
+    stop.notified().await;
+    ServeError::Signal
+}
+
 /// A client that has finished the hello, and the server that serves it.
 struct Client {
     client: Id,
     link: Link<Request, Reply>,
     /// Freezes the client, which leaves the connection open.
     freeze: Arc<Notify>,
+    /// Ends the server, as a signal does.
+    stop: Arc<Notify>,
     served: JoinHandle<Result<(), ServeError>>,
 }
 
@@ -48,9 +55,11 @@ impl Client {
     async fn connect_as(root: &TestDirectory, client: Id) -> Self {
         let (stream, server) = duplex(1024);
         let (reader, writer) = split(server);
+        let stop = Arc::new(Notify::new());
         let served = tokio::spawn({
             let details = server_details(root.path(), Some("boot"));
-            async move { serve(reader, writer, Ok(details)).await }
+            let stop = Arc::clone(&stop);
+            async move { serve(reader, writer, Ok(details), stopped(&stop)).await }
         });
 
         let (reader, mut writer) = split(stream);
@@ -74,6 +83,7 @@ impl Client {
             client,
             link,
             freeze,
+            stop,
             served,
         }
     }
@@ -84,6 +94,12 @@ impl Client {
             message,
         };
         self.link.outgoing.send(request).await.unwrap();
+    }
+
+    /// Waits for the end of the server, which has a reason to end.
+    async fn end(&mut self) -> Result<(), ServeError> {
+        let ended = timeout(Duration::from_secs(10), &mut self.served).await;
+        ended.expect("the server goes on").unwrap()
     }
 
     async fn ask_for_root(&self) {
@@ -131,6 +147,7 @@ mod connection {
             reader,
             writer,
             Ok(server_details(root.path(), Some("boot"))),
+            pending(),
         )
         .await
         .unwrap_err();
@@ -145,11 +162,289 @@ mod connection {
         client.write_all(b"from the client").await.unwrap();
         let (mut reader, writer) = split(server);
         let refusal = Refusal::RootUnusable("reason".to_owned());
-        let error = serve(&mut reader, writer, Err(refusal)).await.unwrap_err();
+        let error = serve(&mut reader, writer, Err(refusal), pending())
+            .await
+            .unwrap_err();
         assert!(matches!(error, ServeError::Refused(_)));
         let mut unread = [0; 15];
         reader.read_exact(&mut unread).await.unwrap();
         assert_eq!(&unread, b"from the client");
+    }
+}
+
+mod end {
+    use tokio::{
+        sync::{Mutex, OwnedMutexGuard, mpsc},
+        task::yield_now,
+        time::{advance, pause},
+    };
+
+    use super::*;
+    use crate::{
+        protocol::{
+            change::{Changes, Put},
+            content::Compressed,
+        },
+        sync::index::{ContentId, Entry},
+        test_moments,
+    };
+
+    /// A server that a test holds up at a certain moment.
+    struct Halted {
+        root: TestDirectory,
+        client: Client,
+        key: SyncKey,
+        /// By which [`test_moments`] knows the moment.
+        place: PathBuf,
+        halt: Option<OwnedMutexGuard<()>>,
+        reached: mpsc::UnboundedReceiver<()>,
+    }
+
+    impl Halted {
+        /// The server has put the records of ten files into the index, and none of the files into place.
+        async fn before_placing() -> Self {
+            let mut server = Self::at(|key| key.name.as_str().into()).await;
+            server.client.send(put_files(&server.key, "first")).await;
+            server.wait().await;
+            server
+        }
+
+        /// The server has nothing to do, and will stop before it closes the index of its sync.
+        async fn before_closing() -> Self {
+            let mut server = Self::at(|key| index::path(&key.id).into()).await;
+            let put = put_files(&server.key, "first");
+            let changed = server.client.request(put).await;
+            assert!(matches!(changed, Reply::Changed { .. }), "{changed:?}");
+            server
+        }
+
+        async fn at(place: fn(&SyncKey) -> PathBuf) -> Self {
+            let root = data_root();
+            let mut client = Client::connect(&root).await;
+            client.open_root().await;
+            let id = Id::random();
+            // The moments go by this name, so each test needs its own.
+            let name = format!("sync-{}", id.as_str()).try_into().unwrap();
+            let key = SyncKey { name, id };
+            client.request(Request::CreateSync(key.clone())).await;
+
+            let gate = Arc::new(Mutex::new(()));
+            let halt = Arc::clone(&gate).lock_owned().await;
+            let (reaches, reached) = mpsc::unbounded_channel();
+            let wait = move |_| {
+                let _ = reaches.send(());
+                drop(gate.blocking_lock());
+            };
+            let place = place(&key);
+            test_moments::set(&place, Some(Arc::new(wait)));
+            Self {
+                root,
+                client,
+                key,
+                place,
+                halt: Some(halt),
+                reached,
+            }
+        }
+
+        async fn wait(&mut self) {
+            let reached = timeout(Duration::from_secs(10), self.reached.recv()).await;
+            reached.expect("the moment does not come").unwrap();
+        }
+
+        /// Lets the server go on, and returns how it ended.
+        async fn end(&mut self) -> Result<(), ServeError> {
+            self.halt = None;
+            self.client.end().await
+        }
+
+        fn file_count(&self, prefix: &str) -> usize {
+            let directory = self.root.path().join(self.key.name.as_str());
+            let files = std::fs::read_dir(directory).unwrap();
+            let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+            names.filter(|name| name.starts_with(prefix)).count()
+        }
+
+        #[track_caller]
+        fn expect_running(&self) {
+            assert!(!self.client.served.is_finished(), "the server has ended");
+        }
+    }
+
+    impl Drop for Halted {
+        fn drop(&mut self) {
+            test_moments::set(&self.place, None);
+        }
+    }
+
+    fn put_files(key: &SyncKey, prefix: &str) -> Request {
+        let entry = Entry::file(ContentId::of(b"x"));
+        let puts = (0..10).map(|number| Put {
+            path: format!("{prefix}-{number}").try_into().unwrap(),
+            entry,
+            length: Some(1),
+        });
+        Request::Apply {
+            key: key.clone(),
+            changes: Changes {
+                removals: Vec::new(),
+                puts: puts.collect(),
+                contents: Compressed::new(&[b'x'; 10]),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn puts_every_file_into_place_after_the_client_has_gone() {
+        let mut server = Halted::before_placing().await;
+        // The connection ends when nobody can send over it any more.
+        server.client.link.outgoing = mpsc::channel(1).0;
+        sleep(Duration::from_millis(50)).await;
+        server.expect_running();
+
+        server.end().await.unwrap();
+        assert_eq!(server.file_count("first"), 10);
+    }
+
+    #[tokio::test]
+    async fn puts_every_file_into_place_after_a_signal() {
+        let mut server = Halted::before_placing().await;
+        server.client.stop.notify_one();
+        sleep(Duration::from_millis(50)).await;
+        server.expect_running();
+
+        let error = server.end().await.unwrap_err();
+        assert!(matches!(error, ServeError::Signal), "{error}");
+        assert_eq!(server.file_count("first"), 10);
+        let client = server.client.client.clone();
+        let mut next = Client::connect_as(&server.root, client).await;
+        assert_eq!(next.open_root().await, Reply::RootOpened);
+    }
+
+    #[tokio::test]
+    async fn starts_no_request_that_waits() {
+        let mut server = Halted::before_placing().await;
+        server.client.send(put_files(&server.key, "second")).await;
+        sleep(Duration::from_millis(50)).await;
+        server.client.stop.notify_one();
+        sleep(Duration::from_millis(50)).await;
+
+        server.end().await.unwrap_err();
+        assert_eq!(
+            [server.file_count("first"), server.file_count("second")],
+            [10, 0]
+        );
+    }
+
+    /// The event loop has to go on meanwhile, or the limit would not apply.
+    #[tokio::test]
+    async fn keeps_the_lock_until_an_idle_index_is_closed() {
+        let mut server = Halted::before_closing().await;
+        server.client.stop.notify_one();
+        server.wait().await;
+        sleep(Duration::from_millis(50)).await;
+        server.expect_running();
+
+        server.end().await.unwrap_err();
+        let client = server.client.client.clone();
+        let mut next = Client::connect_as(&server.root, client).await;
+        assert_eq!(next.open_root().await, Reply::RootOpened);
+    }
+
+    /// Checks that the server ends exactly 3 seconds after a signal, although it is held up.
+    async fn expect_end_at_limit(client: &mut Client) {
+        // Lets every task do what it can at this time.
+        let settle = async || {
+            for _ in 0..100 {
+                yield_now().await;
+            }
+        };
+        // The clock now moves only here, because something still runs on another thread.
+        pause();
+        client.stop.notify_one();
+        settle().await;
+        advance(Duration::from_millis(2_998)).await;
+        settle().await;
+        assert!(!client.served.is_finished(), "the server has ended");
+        advance(Duration::from_millis(4)).await;
+        settle().await;
+        assert!(client.served.is_finished(), "the server goes on");
+        let error = (&mut client.served).await.unwrap().unwrap_err();
+        assert!(matches!(error, ServeError::Signal), "{error}");
+    }
+
+    #[tokio::test]
+    async fn does_not_wait_longer_for_a_request() {
+        let mut server = Halted::before_placing().await;
+        expect_end_at_limit(&mut server.client).await;
+        assert_eq!(server.file_count("first"), 0);
+    }
+
+    #[tokio::test]
+    async fn does_not_wait_longer_for_an_idle_index() {
+        let mut server = Halted::before_closing().await;
+        expect_end_at_limit(&mut server.client).await;
+    }
+
+    /// Nobody writes to a named pipe in the place of a file, so the server waits for its content.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn does_not_wait_longer_for_the_data_root_to_open() {
+        let root = data_root();
+        let private = root.path().join(".yonder");
+        std::fs::create_dir(&private).unwrap();
+        let pipe = private.join("client");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            // It comes in any case, because a server that waits on the event loop would block this test.
+            let _ = finished.recv_timeout(Duration::from_secs(2));
+            std::fs::File::options().write(true).open(pipe).unwrap();
+        });
+
+        let mut client = Client::connect(&root).await;
+        client.ask_for_root().await;
+        let lock = private.join("lock");
+        let is_locked = || {
+            let lock = std::fs::File::open(&lock);
+            lock.is_ok_and(|lock| lock.try_lock().is_err())
+        };
+        let wait = async {
+            while !is_locked() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let locked = timeout(Duration::from_secs(10), wait).await;
+        locked.expect("the server blocks its event loop, or takes no lock");
+        sleep(Duration::from_millis(50)).await;
+        expect_end_at_limit(&mut client).await;
+        assert!(is_locked(), "the lock is free, and the server still works");
+        drop(finish);
+        writer.join().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn comes_at_once_when_nothing_happens() {
+        let root = data_root();
+        let mut client = Client::connect(&root).await;
+        client.open_root().await;
+        let started = Instant::now();
+        client.stop.notify_one();
+        client.end().await.unwrap_err();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn comes_before_the_hello_too() {
+        let (_client, server) = duplex(1024);
+        let (reader, writer) = split(server);
+        let root = data_root();
+        let stop = Notify::new();
+        stop.notify_one();
+        let details = server_details(root.path(), None);
+        let served = serve(reader, writer, Ok(details), stopped(&stop)).await;
+        assert!(matches!(served, Err(ServeError::Signal)));
     }
 }
 

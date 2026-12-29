@@ -20,6 +20,11 @@ use crate::sync::{
 };
 
 #[cfg(test)]
+use crate::test_moments::{self, Moment};
+#[cfg(test)]
+use std::path::Path;
+
+#[cfg(test)]
 pub mod tests;
 
 /// The directory in `.yonder` with a file for each sync.
@@ -87,6 +92,14 @@ pub struct ServerIndex {
     database: Database,
 }
 
+#[cfg(test)]
+impl Drop for ServerIndex {
+    /// The database closes after this.
+    fn drop(&mut self) {
+        test_moments::reach(Path::new(&self.place), Moment::Between);
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
     #[error("{0}")]
@@ -127,7 +140,7 @@ pub fn remove(private: &Dir, id: &Id) -> io::Result<()> {
     }
 }
 
-fn path(id: &Id) -> String {
+pub(super) fn path(id: &Id) -> String {
     format!("{DIRECTORY}/{}.redb", id.as_str())
 }
 

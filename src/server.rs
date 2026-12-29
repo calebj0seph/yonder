@@ -1,18 +1,19 @@
 //! The server's end of a connection, which `yonder serve` runs.
 
+use std::{convert::Infallible, io, path::Path, sync::Arc, time::Duration};
 #[cfg(has_server)]
 use std::{
     fs::{self, File},
     path::PathBuf,
 };
-use std::{io, path::Path, sync::Arc};
 
 #[cfg(has_server)]
 use cap_std::fs::Dir;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::Semaphore,
+    sync::{Semaphore, mpsc},
     task::{JoinSet, spawn_blocking},
+    time::timeout,
 };
 use tokio_io_timeout::TimeoutReader;
 
@@ -32,10 +33,10 @@ use crate::{
     sync::id::Id,
     transport::{
         CONNECT_TIME_LIMIT,
-        link::{Link, LinkError, QUEUE_LENGTH, link},
+        link::{Link, LinkError, QUEUE_LENGTH, SILENCE_LIMIT, link},
     },
 };
-use lock::{LockError, RootLock};
+use lock::{LOCK_TIME_LIMIT, LockError, RootLock};
 #[cfg(has_server)]
 pub use program_lock::ProgramLock;
 use records::Records;
@@ -67,6 +68,14 @@ const MAX_RUNNING: usize = 16;
 /// can fill when it does not take its replies.
 const MAX_WORKERS: usize = 1000;
 
+/// The longest that the server works on after its end has begun. Putting the files of one message into place takes
+/// a fraction of a second. Reading and staging can take longer, and can stop anywhere.
+const END_TIME_LIMIT: Duration = Duration::from_secs(3);
+
+// The next connection waits for the lock while this server notices that its client has gone, and then ends.
+const _: () =
+    assert!(SILENCE_LIMIT.as_secs() + END_TIME_LIMIT.as_secs() < LOCK_TIME_LIMIT.as_secs());
+
 /// The reason that `yonder serve` stopped before the client closed the connection.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -88,7 +97,14 @@ pub enum ServeError {
     TooMuchUnanswered,
     #[error("could not use `.yonder` in the data root: {0}")]
     Records(#[from] io::Error),
+    #[error("a signal has ended Yonder on the server")]
+    Signal,
+    #[error("could not wait for signals: {0}")]
+    Signals(#[source] io::Error),
 }
+
+/// Whoever has one of these still works in the data root.
+type Working = mpsc::Sender<Infallible>;
 
 /// A data root that a client has opened. The lock is released when the last request has finished,
 /// even if the connection has ended before that.
@@ -98,6 +114,8 @@ struct OpenRoot {
     /// The room for the chunks of the recipes of all syncs, which take up memory.
     recipe_room: Arc<Semaphore>,
     _lock: RootLock,
+    /// It comes last, because Rust drops the fields in this order.
+    _working: Working,
 }
 
 /// Prepares the data root, and confines the process to it unless `is_sandboxed` is false.
@@ -199,11 +217,60 @@ pub fn share_program_lock(root: &DataRoot, id: &Id) -> io::Result<ProgramLock> {
 /// waits for files to change. A limit would not stop a client from holding processes, because its
 /// login can always open another connection.
 ///
-/// After a refusal it reads nothing from the client, because the process may have no sandbox.
+/// `stop` completes when the server has to end before that, and says why.
+///
+/// In either case, each sync first finishes the request that it is working on, for at most [`END_TIME_LIMIT`].
+/// The process has to end soon after this returns.
 pub async fn serve<R, W>(
+    reader: R,
+    writer: W,
+    prepared: Result<ServerDetails, Refusal>,
+    stop: impl Future<Output = ServeError>,
+) -> Result<(), ServeError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (working, mut finished) = mpsc::channel(1);
+    let served = tokio::select! {
+        served = serve_client(reader, writer, prepared, working) => served,
+        error = stop => Err(error),
+    };
+    // Nothing starts any more, because that future is gone. A request that has started runs on its own thread, and
+    // an open index closes on another. The index names new files before they are in place, so ending now would
+    // leave names without files.
+    let _ = timeout(END_TIME_LIMIT, finished.recv()).await;
+    served
+}
+
+/// Completes when a signal asks this process to end.
+#[cfg(has_server)]
+pub async fn signalled() -> ServeError {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let wait = async {
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+            _ = hangup.recv() => {}
+        }
+        Ok(())
+    };
+    match wait.await {
+        Ok(()) => ServeError::Signal,
+        Err(error) => ServeError::Signals(error),
+    }
+}
+
+/// After a refusal it reads nothing from the client, because the process may have no sandbox.
+async fn serve_client<R, W>(
     reader: R,
     mut writer: W,
     prepared: Result<ServerDetails, Refusal>,
+    working: Working,
 ) -> Result<(), ServeError>
 where
     R: AsyncRead + Unpin,
@@ -227,7 +294,7 @@ where
     let answered = tokio::select! {
         // Nobody waits for the replies of a client that has gone.
         ended = &mut carry => return Ok(ended?),
-        answered = answer(link, Path::new(&details.root)) => answered,
+        answered = answer(link, Path::new(&details.root), &working) => answered,
     };
     // Sends the replies that are still in the queue.
     carry.await?;
@@ -236,7 +303,11 @@ where
 
 /// Answers a client's requests. Those about different syncs run at the same time, because one can take
 /// long.
-async fn answer(mut link: Link<Reply, Request>, root: &Path) -> Result<(), ServeError> {
+async fn answer(
+    mut link: Link<Reply, Request>,
+    root: &Path,
+    working: &Working,
+) -> Result<(), ServeError> {
     let mut opened: Option<(Arc<OpenRoot>, Workers)> = None;
     let mut running = JoinSet::new();
     loop {
@@ -272,7 +343,7 @@ async fn answer(mut link: Link<Reply, Request>, root: &Path) -> Result<(), Serve
                 .await;
         };
         match (message, &mut opened) {
-            (Request::OpenRoot { client }, None) => match open_root(root, client).await {
+            (Request::OpenRoot { client }, None) => match open_root(root, client, working).await {
                 Ok(root) => {
                     let root = Arc::new(root);
                     let workers = Workers::new(Arc::clone(&root), link.outgoing.clone());
@@ -331,21 +402,27 @@ async fn answer(mut link: Link<Reply, Request>, root: &Path) -> Result<(), Serve
     }
 }
 
-async fn open_root(root: &Path, client: Id) -> Result<OpenRoot, ServeError> {
+async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoot, ServeError> {
     let lock = RootLock::take(root).await?;
-    let records = Records::open(root)?;
-    if records.client()?.is_some_and(|owner| owner != client) {
-        return Err(ServeError::OtherClient);
-    }
-    // Large files take a while, during which the client must still get its pings.
-    let emptied = spawn_blocking(move || records.empty_staging().map(|()| records)).await;
-    let records = emptied.expect("deleting files does not panic")?;
-    Ok(OpenRoot {
-        records,
-        client,
-        recipe_room: Arc::new(Semaphore::new(MAX_CHUNKS)),
-        _lock: lock,
-    })
+    let (root, working) = (root.to_owned(), working.clone());
+    // The disk can take a while, during which the client must still get its pings. The task keeps the lock when the
+    // connection ends meanwhile, or it could delete files of the next one.
+    let opened = spawn_blocking(move || {
+        let opened = OpenRoot {
+            records: Records::open(&root)?,
+            client,
+            recipe_room: Arc::new(Semaphore::new(MAX_CHUNKS)),
+            _lock: lock,
+            _working: working,
+        };
+        let owner = opened.records.client()?;
+        if owner.is_some_and(|owner| owner != opened.client) {
+            return Err(ServeError::OtherClient);
+        }
+        opened.records.empty_staging()?;
+        Ok(opened)
+    });
+    opened.await.expect("opening the data root does not panic")
 }
 
 impl OpenRoot {

@@ -15,7 +15,7 @@ use tokio::{
 /// The longest wait for another client's lock. A connection that dropped without notice keeps its
 /// lock until its server process has heard nothing for
 /// [`SILENCE_LIMIT`](crate::transport::link::SILENCE_LIMIT), so the wait must be longer than that.
-const LOCK_TIME_LIMIT: Duration = Duration::from_secs(20);
+pub const LOCK_TIME_LIMIT: Duration = Duration::from_secs(20);
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 

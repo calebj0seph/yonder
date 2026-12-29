@@ -387,7 +387,8 @@ impl Network {
                             serve_strangely(reader, writer, &details, answer, &has_panicked).await;
                             return Ok(());
                         }
-                        let mut served = pin!(server::serve(reader, writer, Ok(details)));
+                        let mut served =
+                            pin!(server::serve(reader, writer, Ok(details), pending()));
                         tokio::select! {
                             result = &mut served => result,
                             () = freeze.notified() => pending().await,

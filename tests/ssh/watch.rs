@@ -145,3 +145,89 @@ fn deletes_the_sync_with_its_directory_although_the_daemon_stops_at_once() {
     let left = client.on_server(&format!("ls ~/deleted-stop-{OS}/my-project"));
     assert_eq!(left, "");
 }
+
+/// Tests that end the server while it puts files into place. It writes their names into its index before that,
+/// and an automatic flush relies on the index. The tests on Linux run on the server.
+#[cfg(target_os = "linux")]
+mod interruption {
+    use super::*;
+
+    /// They take several messages.
+    const FILE_COUNT: usize = 5_000;
+
+    /// Interrupts the upload of many files several times, and checks that the automatic flushes then still
+    /// bring every file to the server.
+    fn expect_complete_copy_after(name: &str, interrupt: impl Fn(&Client)) {
+        let client = Client::with_data_root(name);
+        client.succeed(&["sync", "create", "my-project", "--server", "devbox"]);
+        let copy = format!("/home/tester/{name}-{OS}/my-project");
+        for round in 1..=5 {
+            let directory = client.directory.path().join("my-project");
+            // They all arrive in the directory at once.
+            let staged = client.directory.path().join("staged");
+            fs::create_dir(&staged).unwrap();
+            for number in 0..FILE_COUNT {
+                fs::write(staged.join(format!("{number:04}")), number.to_string()).unwrap();
+            }
+            fs::rename(&staged, directory.join(round.to_string())).unwrap();
+
+            // The server puts the files into place in this order.
+            let placed = format!("{copy}/{round}/{:04}", (round - 1) * 1_000);
+            let started = Instant::now();
+            while !Path::new(&placed).exists() {
+                assert!(started.elapsed() < LIMIT, "{placed} has not arrived");
+            }
+            interrupt(&client);
+
+            let expected = FILE_COUNT * round;
+            let count = format!("find {copy} -type f | wc -l");
+            let started = Instant::now();
+            loop {
+                // A new daemon connects only after a command has reached the server.
+                let list = client.succeed(&["sync", "list"]);
+                let count: usize = client.on_server(&count).trim().parse().unwrap();
+                if count == expected {
+                    break;
+                }
+                let is_late = started.elapsed() > LIMIT;
+                assert!(!is_late, "{count} of {expected} files arrived, {list:#}");
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+
+    fn kill(signal: &str, process_id: &str) {
+        let killed = Command::new("sh")
+            .args(["-c", "kill \"$0\" \"$1\"", signal, process_id])
+            .status();
+        assert!(killed.unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn leaves_no_name_without_a_file_when_the_daemon_is_killed() {
+        expect_complete_copy_after("killed", |client| {
+            let daemon = read(&client.directory.path().join("state/yonder/daemon.log"));
+            let id = daemon.split(" as process ").nth(1).unwrap();
+            kill("-9", id.lines().next().unwrap());
+        });
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn leaves_no_name_without_a_file_when_a_signal_ends_the_server() {
+        let name = "terminated";
+        expect_complete_copy_after(name, |_| {
+            let lock = format!("/home/tester/{name}-{OS}/.yonder/lock");
+            let server = read(Path::new(&lock));
+            kill("-TERM", &server);
+            let signalled = Instant::now();
+            while Path::new("/proc").join(&server).exists() {
+                // It has 3 seconds to end, and then needs a moment.
+                let is_late = signalled.elapsed() > Duration::from_secs(4);
+                assert!(!is_late, "the server goes on after the signal");
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+    }
+}

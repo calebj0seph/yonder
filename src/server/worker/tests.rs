@@ -19,7 +19,9 @@ use crate::{
 /// A data root with an opened connection, and the end of the queue that takes the replies.
 async fn root() -> (Arc<OpenRoot>, TestDirectory) {
     let directory = TestDirectory::new();
-    let root = open_root(directory.path(), Id::random()).await.unwrap();
+    let root = open_root(directory.path(), Id::random(), &mpsc::channel(1).0)
+        .await
+        .unwrap();
     (Arc::new(root), directory)
 }
 
@@ -509,10 +511,8 @@ async fn a_correction_that_failed_comes_before_the_next_request() {
     drop(sync);
 
     let path = "file".to_owned().try_into().unwrap();
-    let mut worker = Worker {
-        corrections: vec![(path, None)],
-        ..Worker::new(root)
-    };
+    let mut worker = Worker::new(root);
+    worker.corrections = vec![(path, None)];
     let compare = compare(&key);
     assert_eq!(worker.answer(compare, &|_| true), Reply::IndexEqual);
     assert!(worker.corrections.is_empty());
@@ -526,11 +526,13 @@ async fn an_index_is_closed_before_the_data_root_is_free() {
     let client = Id::random();
     let key = key();
     for _ in 0..20 {
-        let root = open_root(directory.path(), client.clone()).await.unwrap();
+        let root = open_root(directory.path(), client.clone(), &mpsc::channel(1).0)
+            .await
+            .unwrap();
         root.records.create(&client, &key).unwrap().unwrap();
         let mut worker = Worker::new(Arc::new(root));
         assert_eq!(worker.answer(compare(&key), &|_| true), Reply::IndexEqual);
-        let ending = std::thread::spawn(move || drop(worker));
+        drop(worker);
         let lock = std::fs::File::open(directory.path().join(".yonder/lock")).unwrap();
         while lock.try_lock().is_err() {}
         let private = directory.path().join(".yonder/indexes");
@@ -538,7 +540,6 @@ async fn an_index_is_closed_before_the_data_root_is_free() {
             redb::Database::open(index.unwrap().path()).unwrap();
         }
         drop(lock);
-        ending.join().unwrap();
     }
 }
 
@@ -549,10 +550,8 @@ async fn an_answer_names_what_a_failed_request_overwrote_before() {
     let key = key();
     root.records.create(&root.client, &key).unwrap().unwrap();
     let path = || "file".to_owned().try_into().unwrap();
-    let mut worker = Worker {
-        overwritten: vec![path()],
-        ..Worker::new(root)
-    };
+    let mut worker = Worker::new(root);
+    worker.overwritten = vec![path()];
     let fails = Request::FileData {
         key: key.clone(),
         content: content(),
@@ -582,10 +581,8 @@ async fn what_failed_requests_overwrote_has_a_limit() {
     let key = key();
     root.records.create(&root.client, &key).unwrap().unwrap();
     let paths = (0..100_000).map(|number| format!("file-{number}").try_into().unwrap());
-    let mut worker = Worker {
-        overwritten: paths.collect(),
-        ..Worker::new(root)
-    };
+    let mut worker = Worker::new(root);
+    worker.overwritten = paths.collect();
     let fails = Request::FileData {
         key: key.clone(),
         content: content(),
@@ -825,6 +822,8 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
             true
         });
         assert_eq!(answer, Reply::IndexEqual);
+        // The next round opens the index at once, and does not wait for the lock as a connection does.
+        worker.close();
         has_drifted.get()
     };
     assert!(!drifts(FileCheck::Changed));

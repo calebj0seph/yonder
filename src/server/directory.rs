@@ -42,6 +42,8 @@ pub struct SyncDirectory {
     pub steps: Arc<Steps>,
     /// The mount that holds the data root.
     mount: u64,
+    #[cfg(test)]
+    pub name: SyncName,
 }
 
 impl SyncDirectory {
@@ -75,6 +77,8 @@ impl SyncDirectory {
             directory,
             steps,
             mount,
+            #[cfg(test)]
+            name: name.clone(),
         })
     }
 

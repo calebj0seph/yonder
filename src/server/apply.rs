@@ -38,6 +38,11 @@ use crate::{
 };
 
 #[cfg(test)]
+use crate::test_moments::{self, Moment};
+#[cfg(test)]
+use std::path::Path;
+
+#[cfg(test)]
 pub mod tests;
 
 const FILE_IN_THE_WAY: &str = "something that Yonder did not put there is in the way. Move it away \
@@ -175,6 +180,8 @@ pub fn apply(
     let mut corrections = Vec::new();
     let mut position = directory.position();
     for one in planned {
+        #[cfg(test)]
+        test_moments::reach(Path::new(directory.name.as_str()), Moment::Between);
         if !failures.cover(&one.new.path) {
             match place(&mut position, staging, &one) {
                 Ok(()) => {
