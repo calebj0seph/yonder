@@ -45,3 +45,69 @@ mod access {
         }
     }
 }
+
+#[cfg(windows)]
+mod access {
+    use super::*;
+    use crate::{
+        test_directory::link_directory,
+        windows::security::tests::{self as security, icacls},
+    };
+
+    /// Gives all access to the group `Users`.
+    const OTHERS: &str = "*S-1-5-32-545:(OI)(CI)F";
+
+    /// Returns the access rules of the file that a path leads to.
+    fn rules(path: &Path) -> String {
+        // `icacls` finds a long path, and what a link leads to, only in this form.
+        security::rules(&fs::canonicalize(path).unwrap())
+    }
+
+    /// `P` says that the directory inherits nothing, and `OW` stands for the account that owns a file.
+    #[track_caller]
+    fn assert_private(directory: &Path) {
+        assert_eq!(rules(directory), "D:PAI(A;OICI;RC;;;OW)(A;OICI;FA;;;USER)");
+    }
+
+    /// Creates a directory that others can access, in another one that they can access.
+    fn open_to_others(name: &str) -> StateDirectory {
+        let parent = TestDirectory::new();
+        icacls(parent.path(), &["/grant", OTHERS]);
+        let directory = StateDirectory::at(parent.path().join(name)).unwrap();
+        icacls(
+            &fs::canonicalize(directory.path()).unwrap(),
+            &["/grant", OTHERS],
+        );
+        directory
+    }
+
+    #[test]
+    fn gives_access_to_the_current_user_only() {
+        let directory = open_to_others("yonder");
+        let files = ["older", "newer"].map(|file| directory.path().join(file));
+        fs::write(&files[0], "").unwrap();
+        directory.restrict().unwrap();
+        fs::write(&files[1], "").unwrap();
+        assert_private(directory.path());
+        for file in files {
+            assert_eq!(rules(&file), "D:AI(A;ID;RC;;;OW)(A;ID;FA;;;USER)");
+        }
+    }
+
+    #[test]
+    fn restricts_the_directory_that_a_link_leads_to() {
+        let directory = open_to_others("yonder");
+        let link = directory.path().with_file_name("link");
+        link_directory(directory.path(), &link);
+        StateDirectory::at(link).unwrap().restrict().unwrap();
+        assert_private(directory.path());
+    }
+
+    #[test]
+    fn restricts_a_directory_with_a_long_path_in_unicode() {
+        let name = "日本語".repeat(30);
+        let directory = open_to_others(&[&*name; 4].join("/"));
+        directory.restrict().unwrap();
+        assert_private(directory.path());
+    }
+}

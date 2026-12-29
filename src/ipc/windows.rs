@@ -2,7 +2,6 @@
 
 use std::{
     io,
-    num::NonZeroU8,
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -11,22 +10,22 @@ use std::{
 };
 
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use interprocess::os::windows::{
-    named_pipe::{PipeListenerOptions, pipe_mode::Bytes},
-    security_descriptor::SecurityDescriptor,
-};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
     sync::{Mutex, OwnedMutexGuard},
 };
-use widestring::U16CString;
 use winsafe::co;
 
-use crate::windows::current_user;
+use crate::windows::{
+    current_user,
+    security::{
+        convert_string_security_descriptor_to_security_descriptor, create_first_pipe_instance,
+    },
+};
 
 /// How many commands can be connected at the same time. Windows allows no higher limit.
-const INSTANCES: NonZeroU8 = NonZeroU8::new(254).unwrap();
+const INSTANCES: usize = 254;
 
 /// The most that one write passes on to an instance. Each instance keeps buffers as large as its largest
 /// writes, and the daemon keeps every instance.
@@ -81,25 +80,19 @@ impl Listener {
         // Gives all access to the current user and none to anyone else. The default would let every user
         // read from the pipe.
         let rules = format!("D:P(A;;GA;;;{})", current_user()?);
-        let rules = U16CString::from_str(rules).map_err(io::Error::other)?;
-        // Tokio can set the rules of a pipe only in unsafe code. The first instance sets the rules and the
-        // limit for all of them, so it comes from `interprocess`.
-        let first = PipeListenerOptions::new()
-            .path(address)
-            .instance_limit(Some(INSTANCES))
-            .security_descriptor(Some(SecurityDescriptor::deserialize(&rules)?))
-            .create_duplex::<Bytes>()?;
-        let create = || {
-            ServerOptions::new()
-                .max_instances(INSTANCES.get().into())
-                .create(address)
-        };
-        let mut instances = (1..INSTANCES.get())
-            .map(|_| create())
-            .collect::<io::Result<Vec<_>>>()?;
-        // The last instance takes the place of the first. If another program is quicker, this fails.
-        drop(first);
-        instances.push(create()?);
+        let rules = convert_string_security_descriptor_to_security_descriptor(&rules)?;
+        let mut options = ServerOptions::new();
+        options.max_instances(INSTANCES);
+        // The first instance sets the rules and the limit for all of them.
+        let mut instances = vec![create_first_pipe_instance(
+            options.clone(),
+            address,
+            &rules,
+        )?];
+        // If another program is quicker and creates one, the last of these fails.
+        for _ in 1..INSTANCES {
+            instances.push(options.create(address)?);
+        }
         let waiting = instances.into_iter().map(|instance| {
             let instance = Arc::new(Mutex::new(instance));
             async { wait_for_client(instance.lock_owned().await).await }.boxed()

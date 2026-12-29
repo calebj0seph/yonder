@@ -7,4 +7,12 @@ mod platform;
 #[path = "launch/windows.rs"]
 mod platform;
 
-pub use platform::{exit_code, launch};
+use std::{io, process::Child};
+
+pub use platform::launch;
+
+/// Returns the exit code of a process that has ended, or -1 when a signal ended it.
+pub fn exit_code(process: &mut Child) -> io::Result<Option<i32>> {
+    let status = process.try_wait()?;
+    Ok(status.map(|status| status.code().unwrap_or(-1)))
+}

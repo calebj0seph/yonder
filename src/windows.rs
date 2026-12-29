@@ -4,6 +4,8 @@ use std::io;
 
 use winsafe::{HACCESSTOKEN, TokenInfo, co};
 
+pub mod security;
+
 /// Returns the security identifier of the user who runs this process.
 pub fn current_user() -> io::Result<String> {
     let token = HACCESSTOKEN::GetCurrentProcessToken();

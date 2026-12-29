@@ -3,9 +3,10 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -124,6 +125,21 @@ mod start {
         let user = User::new();
         let id = user.start("start");
         assert_eq!(user.start("status"), id);
+    }
+
+    #[test]
+    fn ends_the_output_of_the_command() {
+        let user = User::new();
+        let mut command = user.command(&["start"]);
+        let mut command = command.stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = command.stdout.take().unwrap();
+        let (ended, end) = mpsc::channel();
+        thread::spawn(move || ended.send(io::copy(&mut output, &mut io::sink())));
+        // The daemon would hold the output open for as long as it runs.
+        let read = end.recv_timeout(Duration::from_secs(10));
+        assert!(read.expect("the output has not ended").unwrap() > 0);
+        assert!(command.wait().unwrap().success());
+        assert_eq!(user.run("status").1["running"], true);
     }
 
     /// The daemon would otherwise keep a pipe open whose reader waits for its end.

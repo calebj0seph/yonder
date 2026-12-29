@@ -42,9 +42,3 @@ fn cover_open_files() -> io::Result<Vec<FdMapping>> {
     }
     Ok(mappings)
 }
-
-/// Returns the exit code of a process that has ended, or -1 when a signal ended it.
-pub fn exit_code(process: &mut Child) -> io::Result<Option<i32>> {
-    let status = process.try_wait()?;
-    Ok(status.map(|status| status.code().unwrap_or(-1)))
-}

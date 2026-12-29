@@ -11,6 +11,11 @@ use etcetera::BaseStrategy;
 use tokio::time::sleep;
 
 use super::DaemonError;
+#[cfg(windows)]
+use crate::windows::security::{
+    convert_string_security_descriptor_to_security_descriptor, get_security_descriptor_dacl,
+    set_security_info,
+};
 
 #[cfg(test)]
 mod tests;
@@ -66,25 +71,12 @@ impl StateDirectory {
     /// other accounts read that.
     #[cfg(windows)]
     pub fn restrict(&self) -> io::Result<()> {
-        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        let program = Path::new(&windows).join(r"System32\icacls.exe");
-        let user = format!("*{}:(OI)(CI)F", crate::windows::current_user()?);
-        // `S-1-3-4` stands for the account that owns a file. Without this rule, that account could
-        // always change the file's rules.
-        let owner = "*S-1-3-4:(OI)(CI)(RC)";
-        // The second run keeps rules that name another account, so the first one removes them.
-        for arguments in [
-            &["/reset"][..],
-            &["/inheritance:r", "/grant:r", &user, owner],
-        ] {
-            let mut command = std::process::Command::new(&program);
-            let output = command.arg(&self.0).args(arguments).output()?;
-            if !output.status.success() {
-                let message = "`icacls` could not change who can access it";
-                return Err(io::Error::other(message));
-            }
-        }
-        Ok(())
+        let user = crate::windows::current_user()?;
+        // `OW` stands for the account that owns a file. Without its rule, that account could always change the
+        // file's rules.
+        let rules = format!("D:(A;OICI;RC;;;OW)(A;OICI;FA;;;{user})");
+        let descriptor = convert_string_security_descriptor_to_security_descriptor(&rules)?;
+        set_security_info(&self.0, &get_security_descriptor_dacl(&descriptor)?)
     }
 
     pub fn path(&self) -> &Path {

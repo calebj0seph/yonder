@@ -214,6 +214,7 @@ mod windows {
     use tokio::{io::AsyncWriteExt, net::windows::named_pipe::ServerOptions};
 
     use super::*;
+    use crate::windows::security::tests::rules;
 
     /// Windows lets another program give another limit than the daemon.
     #[tokio::test]
@@ -243,6 +244,21 @@ mod windows {
         let endpoint = Endpoint::new(directory.path()).unwrap();
         let _other = ServerOptions::new().create(&endpoint.address).unwrap();
         assert!(endpoint.listen().is_err());
+    }
+
+    #[tokio::test]
+    async fn every_instance_has_the_same_rules_and_buffers() {
+        let (_directory, endpoint, _listener) = listening();
+        let mut programs = Vec::new();
+        // `icacls` needs an instance as well.
+        for _ in 0..250 {
+            let program = endpoint.open().await.unwrap();
+            let pipe = program.0.get_ref().info().unwrap();
+            assert_eq!(pipe.max_instances, 254);
+            assert_eq!([pipe.in_buffer_size, pipe.out_buffer_size], [65536; 2]);
+            programs.push(program);
+        }
+        assert_eq!(rules(Path::new(&endpoint.address)), "D:P(A;;FA;;;USER)");
     }
 
     /// The buffers of the pipe's instances stay as large as the largest write.

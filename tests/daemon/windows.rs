@@ -1,8 +1,9 @@
 //! Tests of access rules and job objects, which only Windows has.
 
 use std::{
+    ffi::OsString,
     io::Write,
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    os::windows::{ffi::OsStringExt, io::AsRawHandle, process::CommandExt},
 };
 
 use win32job::{ExtendedLimitInfo, Job};
@@ -65,6 +66,19 @@ fn takes_access_from_another_account_that_had_it() {
     for path in files.iter().chain([&directory]) {
         assert_eq!(accounts(path), ["OW", us], "{}", path.display());
     }
+}
+
+#[test]
+fn starts_from_a_path_that_is_not_valid_unicode() {
+    let user = User::new();
+    // Half of a surrogate pair.
+    let directory = user.0.path().join(OsString::from_wide(&[0xD800]));
+    fs::create_dir(&directory).unwrap();
+    let program = directory.join("yonder.exe");
+    fs::copy(env!("CARGO_BIN_EXE_yonder"), &program).unwrap();
+    let mut start = user.command_of(&program);
+    let output = start.args(["daemon", "start", "--json"]).output().unwrap();
+    assert_eq!(process_id(&result(&output)), user.start("status"));
 }
 
 /// Tests in a job object, in which some programs run each command. A job can end every process in
