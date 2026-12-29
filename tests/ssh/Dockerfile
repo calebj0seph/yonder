@@ -1,7 +1,7 @@
 # An SSH server with Yonder, and the tests that connect to it. `run.sh` builds it.
 ARG BASE
 
-FROM rust:1.100-slim-trixie AS build
+FROM rust:1.101-slim-trixie AS build
 WORKDIR /yonder
 COPY . .
 RUN --mount=type=cache,id=yonder-ssh-test-target,target=/target \
