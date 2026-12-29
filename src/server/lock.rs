@@ -12,6 +12,9 @@ use tokio::{
     time::{Instant, sleep},
 };
 
+#[cfg(test)]
+mod tests;
+
 /// The longest wait for another client's lock. A connection that dropped without notice keeps its
 /// lock until its server process has heard nothing for
 /// [`SILENCE_LIMIT`](crate::transport::link::SILENCE_LIMIT), so the wait must be longer than that.
@@ -36,7 +39,15 @@ pub enum LockError {
 /// when the process ends in any way.
 #[derive(Debug)]
 pub struct RootLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough while another process has a copy of it, as one that this process is just
+        // starting has until its program runs.
+        let _ = self.file.unlock();
+    }
 }
 
 impl RootLock {
@@ -85,6 +96,6 @@ impl RootLock {
         }
         file.set_len(0).map_err(io_error)?;
         write!(file, "{}", std::process::id()).map_err(io_error)?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
     }
 }

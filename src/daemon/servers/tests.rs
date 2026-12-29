@@ -17,6 +17,14 @@ fn name() -> ServerName {
     "devbox".to_owned().try_into().unwrap()
 }
 
+/// Connects to a server that is there.
+async fn open(servers: &Servers) -> Arc<Primary> {
+    match servers.primary(&name(), Caller::Command).await {
+        Ok(primary) => primary,
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
 async fn connect(servers: &Servers) -> Result<Arc<Primary>, String> {
     let primary = servers.primary(&name(), Caller::Command).await;
     primary.map_err(|error| error.code.into_owned())
@@ -38,12 +46,12 @@ mod connection {
     #[tokio::test(start_paused = true)]
     async fn opens_again_after_it_ended() {
         let (network, servers) = devbox(Condition::Up);
-        let primary = connect(&servers).await.ok().unwrap();
+        let primary = open(&servers).await;
         network.cut("devbox").await;
         let lost = primary.list_syncs().await.unwrap_err();
         assert_eq!(lost.code, "server-connection-lost");
 
-        let primary = connect(&servers).await.ok().unwrap();
+        let primary = open(&servers).await;
         assert_eq!(primary.list_syncs().await.unwrap(), []);
         assert_eq!(network.login_count("devbox"), 2);
     }
@@ -51,9 +59,9 @@ mod connection {
     #[tokio::test(start_paused = true)]
     async fn is_replaced_after_a_change_in_the_configuration() {
         let (network, servers) = devbox(Condition::Up);
-        connect(&servers).await.ok().unwrap();
+        open(&servers).await;
         change_configuration(&network);
-        connect(&servers).await.ok().unwrap();
+        open(&servers).await;
         assert_eq!(network.login_count("devbox"), 2);
     }
 }
@@ -61,16 +69,13 @@ mod connection {
 #[tokio::test(start_paused = true)]
 async fn leave_the_data_root_after_the_user_removed_them() {
     let (network, servers) = devbox(Condition::Up);
-    connect(&servers).await.ok().unwrap();
+    open(&servers).await;
     network.configure(&[]);
     servers.config().await.unwrap();
     network.configure(&["devbox"]);
 
     let other = network.servers();
-    let primary = other.primary(&name(), Caller::Command).await;
-    if let Err(error) = primary {
-        panic!("{error:?}");
-    }
+    open(&other).await;
 }
 
 mod failure {
