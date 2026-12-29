@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use super::{Node, read_tree};
-use crate::sync::{index::Executable, path::WirePath};
+use crate::sync::{ignore::IGNORE_FILE, index::Executable, path::WirePath};
 
 fn files(root: &Path) -> Vec<WirePath> {
     let mut files = read_tree(root);
@@ -19,9 +19,11 @@ pub fn set(root: &Path, number: usize, is_executable: Option<bool>) {
     }
 }
 
-/// Returns the file with this number.
+/// Returns the file with this number. A flush fails when `.yonderignore` gets another mode during each attempt of
+/// a scan, because a program can also have changed the patterns and undone that.
 pub fn find(root: &Path, number: usize) -> Option<WirePath> {
-    let files = files(root);
+    let mut files = files(root);
+    files.retain(|file| file.as_str() != IGNORE_FILE);
     let number = number.checked_rem(files.len())?;
     Some(files[number].clone())
 }
