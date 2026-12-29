@@ -73,9 +73,6 @@ use crate::{
 mod processes;
 mod session;
 
-/// The length of an [`Id`] as text.
-const ID_LENGTH: usize = 32;
-
 /// What the guard answers when it has the lock.
 const LOCKED: [u8; 1] = [1];
 
@@ -111,7 +108,7 @@ pub fn guard(arguments: &[&str], root: &DataRoot) -> io::Result<()> {
 /// Waits until the helper names the sync that it has locked, and locks it too. The end of the socket tells
 /// the helper that this failed.
 fn share_lock_of_helper(mut socket: UnixStream, root: &DataRoot) -> io::Result<ProgramLock> {
-    let mut id = [0; ID_LENGTH];
+    let mut id = [0; Id::LENGTH];
     socket.read_exact(&mut id)?;
     let id = String::from_utf8_lossy(&id).into_owned();
     let id = Id::try_from(id).map_err(io::Error::other)?;

@@ -48,9 +48,9 @@ The program:
   Its input is empty without --stdin, and it has no terminal.
   It does not see files that Yonder cannot sync, such as symlinks from Windows. `yonder flush` names them.
 
-  Tools such as `cargo` and `nvm` add themselves to the PATH in a startup file that this environment can
-  lack. `-- bash -lc '...'` reads the files of a login shell. If that is not enough, `-- bash -ic '...'`
-  also reads all of `~/.bashrc`, and prints two warnings about the missing terminal.
+  Some programs are only in the PATH of a login shell, because a startup file adds them. `-- bash -lc '...'`
+  reads the files of a login shell. If that is not enough, `-- bash -ic '...'` also reads all of `~/.bashrc`,
+  and prints two warnings about the missing terminal.
 
 Changes while the program runs:
   Yonder goes on to copy every change of a sync that is watched, so files can change under the program. If
@@ -107,7 +107,7 @@ Exit codes:
 
 Examples:
   yonder exec my-project --server devbox -- make test
-  yonder exec my-project --server devbox -- sh -c 'cd web && npm test'
+  yonder exec my-project --server devbox -- sh -c 'cd web && make test'
   yonder exec my-project --server devbox --stdin -- psql my-database < query.sql
 
 Error codes after which the program may have run. Look at what it changed before you run it again:
@@ -313,17 +313,16 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
         let mut stdin = has_input.then(tokio::io::stdin);
         loop {
             let message = select! {
-                           () = interrupt.notified() => ToProgram::Interrupt,
-                           chunk = read_chunk(&mut stdin, &window) => match chunk {
-                               Ok(chunk) if chunk.is_empty() => {
-                                   stdin = None;
-                                   ToProgram::EndInput
-                               }
-                               Ok(chunk) => ToProgram::Input(chunk),
-                               Err(error) => {
-            return format!("could not read standard input ({error})"); }
-                           },
-                       };
+                () = interrupt.notified() => ToProgram::Interrupt,
+                chunk = read_chunk(&mut stdin, &window) => match chunk {
+                    Ok(chunk) if chunk.is_empty() => {
+                        stdin = None;
+                        ToProgram::EndInput
+                    }
+                    Ok(chunk) => ToProgram::Input(chunk),
+                    Err(error) => return format!("could not read standard input ({error})"),
+                },
+            };
             // This fails only when the daemon has gone, which `output` notices.
             let _ = outgoing.send(frame(message)).await;
         }

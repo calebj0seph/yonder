@@ -437,8 +437,19 @@ impl OpenRoot {
                 Ok(syncs) => Reply::Syncs(syncs),
                 Err(error) => Reply::Failed(Failure(format!("could not list the syncs: {error}"))),
             },
-            // The client has done this already.
-            _ => Reply::RootOpened,
+            // The client has done the first already, and the others are about a sync.
+            Request::OpenRoot { .. }
+            | Request::CreateSync(_)
+            | Request::ListPaths { .. }
+            | Request::CreateWithCopy { .. }
+            | Request::DeleteSync(_)
+            | Request::CompareIndex { .. }
+            | Request::Apply { .. }
+            | Request::StartFile { .. }
+            | Request::AddToRecipe { .. }
+            | Request::FileData { .. }
+            | Request::EndFile { .. }
+            | Request::GiveUpFile { .. } => Reply::RootOpened,
         }
     }
 }

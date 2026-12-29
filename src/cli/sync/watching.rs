@@ -5,7 +5,7 @@ use crate::{
     cli::paths::shorten,
     config::ServerName,
     daemon::LOGIN_REFUSED,
-    error::CliError,
+    error::{CliError, UNAVAILABLE},
     ipc::sync::{AutomaticFlushes, Creation, Reports, ServerReport, State, SyncReport, Watching},
     sync::name::SyncName,
     transport::escape_controls,
@@ -52,7 +52,7 @@ pub fn deletion_error<'a>(on: &'a ServerReport, reports: &Reports) -> Option<&'a
     let mut unavailable = reports.unavailable_servers.iter();
     let is_told = unavailable.any(|unavailable| unavailable.server == on.server);
     let error = on.deletion_error.as_ref();
-    error.filter(|error| !(error.exit_code == 4 && is_told))
+    error.filter(|error| !(error.exit_code == UNAVAILABLE && is_told))
 }
 
 /// Whether Yonder goes on with a deletion only after the user has made the login work.
@@ -82,7 +82,7 @@ pub fn warnings(reports: &Reports) -> Vec<(String, CliError)> {
         for on in &sync.servers {
             let error = on.automatic_flushes.as_ref();
             if let Some(error) = error.and_then(|flushes| flushes.error.as_ref())
-                && !(error.exit_code == 4 && unavailable.contains(&&on.server))
+                && !(error.exit_code == UNAVAILABLE && unavailable.contains(&&on.server))
             {
                 let what = format!(
                     "the last automatic flush of {} to {} failed",

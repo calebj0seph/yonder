@@ -1,8 +1,7 @@
 //! The registry, which holds every sync of this client.
 //!
-//! It is one small JSON file that we replace as a whole. The indexes of files will be databases of
-//! their own, which can be rebuilt. The registry cannot, so it stays readable for people and does
-//! not share a file with them.
+//! It is one small JSON file that we replace as a whole. The [cache](crate::sync::scan) of each sync can be
+//! rebuilt and has a file of its own. The registry cannot, so it stays readable for people.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

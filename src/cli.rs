@@ -306,7 +306,11 @@ fn report_usage(error: &clap::Error) -> ExitCode {
     }
     if is_json {
         let text = error.to_string();
-        let message = text.trim_start_matches("error: ").trim_end().to_owned();
+        let message = text
+            .strip_prefix("error: ")
+            .unwrap_or(&text)
+            .trim_end()
+            .to_owned();
         let error = CliError::usage(message);
         if is_exec {
             exec::print_json_line(&error);

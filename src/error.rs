@@ -18,6 +18,12 @@ Add the server again under this name, or change its name back in the configurati
 is gone for good, run `yonder sync delete <NAME> --skip-unreachable` for each sync that uses \
 it. That also deletes the sync on its other servers.";
 
+/// The code of the error for a server that the configuration does not have.
+pub const SERVER_NOT_FOUND: &str = "server-not-found";
+
+/// The exit code of every error of a server that cannot be reached.
+pub const UNAVAILABLE: u8 = 4;
+
 /// The code of the error for a configuration file that does not exist.
 pub const CONFIG_MISSING: &str = "config-missing";
 
@@ -97,7 +103,7 @@ impl From<ConfigError> for CliError {
                 format!("Choose another name, or run `yonder server remove {name}` first."),
             ),
             ConfigError::ServerNotFound(_) => (
-                "server-not-found",
+                SERVER_NOT_FOUND,
                 3,
                 "Run `yonder server list` to see the names.".to_owned(),
             ),

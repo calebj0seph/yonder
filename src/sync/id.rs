@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 pub struct Id(String);
 
 impl Id {
+    /// The number of digits.
+    pub const LENGTH: usize = 32;
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -26,7 +29,7 @@ impl TryFrom<String> for Id {
 
     fn try_from(id: String) -> Result<Self, InvalidId> {
         let is_digit = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-        if id.len() == 32 && id.bytes().all(is_digit) {
+        if id.len() == Self::LENGTH && id.bytes().all(is_digit) {
             Ok(Self(id))
         } else {
             Err(InvalidId)

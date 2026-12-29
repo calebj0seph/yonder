@@ -276,7 +276,7 @@ fn not_started(reason: NotStarted, request: &ExecRequest) -> CliError {
             &failure,
             "The program has to be in the PATH that SSH commands get, or be a path from the directory of \
              the sync, such as `./build.sh`. Startup files can add more to the PATH of a login shell, for \
-             example with `-- bash -lc 'cargo test'`.",
+             example with `-- bash -lc '<command>'`.",
         ),
     }
 }

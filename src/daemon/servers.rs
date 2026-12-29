@@ -296,19 +296,18 @@ impl Servers {
         };
 
         let budget = server.budget.clone();
-        let outcome = self
+        let connected = self
             .log_in(configured, ssh.clone(), name, caller, budget)
             .await;
-        let result = match &outcome {
-            Outcome::NotTried => unreachable!("this has just tried"),
-            Outcome::Connected(primary) => {
+        let (outcome, result) = match connected {
+            Ok(primary) => {
                 info!("connected to {name}");
-                Ok(Arc::clone(primary))
+                (Outcome::Connected(Arc::clone(&primary)), Ok(primary))
             }
-            Outcome::Failed(failure) => {
-                let error = failure.error();
+            Err(failure) => {
+                let error = failure.error().clone();
                 warn!("could not connect to {name}: {}", error.message);
-                Err(error.clone())
+                (Outcome::Failed(failure), Err(error))
             }
         };
         {
@@ -336,16 +335,16 @@ impl Servers {
         name: &ServerName,
         caller: Caller,
         budget: Budget,
-    ) -> Outcome {
+    ) -> Result<Arc<Primary>, Failure> {
         match (self.dial)(ssh, server.root.clone()).await {
             Ok(connection) => {
                 let primary = Primary::new(name.to_string(), connection, budget);
                 match primary.open_root(self.client.clone()).await {
-                    Ok(()) => Outcome::Connected(Arc::new(primary)),
-                    Err(error) => Outcome::Failed(Failure::other(name, error, caller)),
+                    Ok(()) => Ok(Arc::new(primary)),
+                    Err(error) => Err(Failure::other(name, error, caller)),
                 }
             }
-            Err(error) => Outcome::Failed(Failure::new(name, server, &error, caller)),
+            Err(error) => Err(Failure::new(name, server, &error, caller)),
         }
     }
 

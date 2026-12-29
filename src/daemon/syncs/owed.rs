@@ -19,7 +19,7 @@ use super::{
     Answer, Syncs,
     delete::delete_through,
     deleted_with_directory, join,
-    watch::{LAST_RETRY, UNAVAILABLE, next_retry},
+    watch::{LAST_RETRY, next_retry},
 };
 use crate::{
     config::ServerName,
@@ -28,7 +28,7 @@ use crate::{
         registry::{OwedDeletion, Registry},
         servers::{Caller, LOGIN_REFUSED, NOT_USED},
     },
-    error::CliError,
+    error::{CliError, UNAVAILABLE},
     protocol::message::SyncKey,
     sync::{id::Id, name::SyncName},
 };

@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     config::{Config, ConfigError, ServerName},
-    error::{CliError, MISSING_SERVER_ADVICE},
+    error::{CliError, MISSING_SERVER_ADVICE, SERVER_NOT_FOUND},
     ipc::{
         flush::FlushReport,
         sync::{Started, Stopped, SyncRequest, UnavailableServer},
@@ -254,13 +254,13 @@ impl Syncs {
     async fn path(&self, name: &SyncName, server: Option<ServerName>) -> Result<String, CliError> {
         let key = self.find(name).await?;
         let sync = self.sync(&key).await?;
-        let server = match server {
-            Some(server) => {
+        let server = match (server, sync.servers.first()) {
+            (Some(server), _) => {
                 refuse_other_server(name, &sync, &server)?;
                 server
             }
-            None if sync.servers.len() == 1 => sync.servers.iter().next().cloned().unwrap(),
-            None => {
+            (None, Some(only)) if sync.servers.len() == 1 => only.clone(),
+            (None, _) => {
                 let message = format!(
                     "`{name}` is on {}. Choose one with `--server`",
                     join(&sync.servers)
@@ -427,7 +427,7 @@ impl Syncs {
     async fn primary(&self, server: &ServerName, caller: Caller) -> Result<Arc<Primary>, CliError> {
         let primary = self.servers.primary(server, caller).await;
         primary.map_err(|error| match &*error.code {
-            "server-not-found" => missing_server(server),
+            SERVER_NOT_FOUND => missing_server(server),
             _ => error,
         })
     }

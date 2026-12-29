@@ -40,7 +40,6 @@ mod schedule;
 #[cfg(test)]
 mod tests;
 
-pub use copying::UNAVAILABLE;
 #[cfg(test)]
 pub use schedule::FIRST_RETRY;
 pub use schedule::{CHECK_INTERVAL, LAST_RETRY, next_retry};

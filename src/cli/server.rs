@@ -39,7 +39,7 @@ Examples:
   yonder server add devbox user@devbox.example.com
   yonder server add devbox ssh://user@devbox.example.com:2222
   yonder server add devbox devbox --root /srv/yonder
-  yonder server add devbox devbox --remote-command \"~/.cargo/bin/yonder\"
+  yonder server add devbox devbox --remote-command \"~/bin/yonder\"
 
 Quote a path that starts with `~`, so that your own shell does not expand it.";
 

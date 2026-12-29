@@ -27,17 +27,11 @@ use crate::{
             scan::IGNORE_FILE_GONE,
         },
     },
-    error::{CONFIG_MISSING, CliError},
+    error::{CONFIG_MISSING, CliError, SERVER_NOT_FOUND, UNAVAILABLE},
     ipc::{flush::CopyChanges, sync::Watching},
     protocol::message::SyncKey,
     sync::name::SyncName,
 };
-
-/// The exit code of every error of a server that cannot be reached.
-pub const UNAVAILABLE: u8 = 4;
-
-/// The code of the error for a server that the user has removed from the configuration.
-const NOT_CONFIGURED: &str = "server-not-found";
 
 /// Runs until the task is aborted or the daemon has gone.
 pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) {
@@ -134,7 +128,7 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) 
             Some(error) if error.code == INTERRUPTED => continue,
             Some(error)
                 if error.exit_code == UNAVAILABLE
-                    || [NOT_CONFIGURED, CONFIG_MISSING].contains(&&*error.code) =>
+                    || [SERVER_NOT_FOUND, CONFIG_MISSING].contains(&&*error.code) =>
             {
                 Ending::Unreachable
             }

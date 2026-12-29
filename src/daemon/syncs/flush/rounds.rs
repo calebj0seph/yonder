@@ -33,7 +33,8 @@ use crate::{
     daemon::{
         local::OpenDirectory,
         primary::{
-            ANSWER_TOO_LARGE, Answer, Compared, Pending, Primary, ServerIndex, index_lost,
+            ANSWER_TOO_LARGE, Answer, Compared, Pending, Primary, SERVER_FAILED, ServerIndex,
+            index_lost,
             requests::memory::{Counted, Reserved},
             unexpected,
         },
@@ -320,7 +321,7 @@ pub async fn run(
             }
             if progress.failed.is_empty() {
                 let message = "the server's list of files is not what this machine sent";
-                return Err(CliError::unexpected("server-failed", message.to_owned()));
+                return Err(CliError::unexpected(SERVER_FAILED, message.to_owned()));
             }
             break;
         } else {

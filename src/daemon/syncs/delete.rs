@@ -17,7 +17,7 @@ use crate::{
         registry::{OwedDeletion, Sync},
         servers::Caller,
     },
-    error::CliError,
+    error::{CliError, SERVER_NOT_FOUND},
     ipc::sync::{Deletion, RemoteDirectory},
     protocol::message::SyncKey,
     sync::{id::Id, name::SyncName},
@@ -61,7 +61,7 @@ impl Syncs {
         if !skips_unreachable && let Some(mut error) = failure(unreachable) {
             error.message = format!("{}\nNothing has been deleted", error.message);
             // The hint for a server that is not in the configuration says this already.
-            if error.code != "server-not-found" {
+            if error.code != SERVER_NOT_FOUND {
                 error.hint = Some(format!(
                     "{} If the server is gone for good, add `--skip-unreachable`.",
                     error.hint.unwrap_or_default()
@@ -364,7 +364,7 @@ fn unconfirmed<'a>(
         .into_iter()
         .map(|server| match config.server(server) {
             Ok(Server { root, .. }) => {
-                format!("  {server}: {}/{name}", root.as_str().trim_end_matches('/'))
+                format!("  {server}: {}", remote_path(root.as_str(), name))
             }
             Err(error) => format!("  {server}: {error}"),
         })

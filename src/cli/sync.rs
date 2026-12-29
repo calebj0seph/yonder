@@ -133,7 +133,7 @@ The .yonderignore file:
   lower case differ on every system. For example:
 
     .git
-    target/
+    output/
     *.log
 
   Yonder reads no other ignore file, neither `.gitignore` nor a `.yonderignore` further down. The
