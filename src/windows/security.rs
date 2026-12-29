@@ -1,6 +1,6 @@
 //! Safe wrappers of the Windows functions that set who can access a file or a pipe. Our crates have none.
 //!
-//! This is the only file of Yonder with unsafe code.
+//! This is the only module for Windows with unsafe code.
 
 #![warn(
     clippy::multiple_unsafe_ops_per_block,

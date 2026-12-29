@@ -13,6 +13,8 @@ use rustix::{
 };
 use tokio::io::{Interest, unix::AsyncFd};
 
+use crate::unix::session_of;
+
 /// A process, even after it has ended and another one has its ID.
 pub struct Process(AsyncFd<OwnedFd>);
 
@@ -40,12 +42,13 @@ impl Process {
 pub fn in_session(leader: Pid) -> Vec<Process> {
     let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
     let ids = entries.filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?));
-    let members = ids.filter(|id| *id != leader && is_in(*id, leader));
+    let members = ids.filter(|id| *id != leader && session_of(*id) == Some(leader));
     let open = members.filter_map(|id| {
         let handle = pidfd_open(id, PidfdFlags::empty()).ok()?;
         // Another process could have got the ID since we looked. From here on, the handle either stands for
         // the process that has the ID now, or for one that has ended.
-        (is_in(id, leader) && !has_ended(&handle)).then(|| Process::new(handle).ok())?
+        (session_of(id) == Some(leader) && !has_ended(&handle))
+            .then(|| Process::new(handle).ok())?
     });
     open.collect()
 }
@@ -56,17 +59,6 @@ pub fn in_session(leader: Pid) -> Vec<Process> {
 fn has_ended(handle: &OwnedFd) -> bool {
     let mut handle = [PollFd::new(handle, PollFlags::IN)];
     poll(&mut handle, Some(&Timespec::default())).is_ok_and(|count| count > 0)
-}
-
-/// Whether a process is in a session.
-fn is_in(id: Pid, leader: Pid) -> bool {
-    let status = fs::read(format!("/proc/{id}/stat")).unwrap_or_default();
-    // The name of the program comes first, in parentheses, and can have any characters. After it come the
-    // state, the parent, the process group and the session.
-    let end_of_name = status.iter().rposition(|byte| *byte == b')');
-    let rest = end_of_name.and_then(|end| str::from_utf8(&status[end + 1..]).ok());
-    let mut fields = rest.unwrap_or_default().split_ascii_whitespace();
-    fields.nth(3) == Some(leader.to_string().as_str())
 }
 
 /// Returns a path that leads to an open directory, wherever that is now. A child process can use it until

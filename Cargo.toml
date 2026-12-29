@@ -41,11 +41,10 @@ winx = "0.36.5"
 # `build.rs` has the same condition.
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 landlock = "0.4.8"
-libc = "0.2.192"
 seccompiler = "0.5.0"
 
 [target.'cfg(unix)'.dependencies]
-command-fds = "0.3.4"
+libc = "0.2.192"
 rustix = { version = "1.1.7", features = ["event", "fs", "process"] }
 
 [dev-dependencies]

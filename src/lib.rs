@@ -20,6 +20,8 @@ mod test_git;
 #[cfg(test)]
 mod test_moments;
 pub mod transport;
+#[cfg(unix)]
+mod unix;
 #[cfg(windows)]
 mod windows;
 

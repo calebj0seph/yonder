@@ -142,24 +142,41 @@ mod start {
         assert_eq!(user.run("status").1["running"], true);
     }
 
-    /// The daemon would otherwise keep a pipe open whose reader waits for its end.
+    /// Starts the daemon from a script that opens this number of files, and returns what the daemon has open.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn does_not_pass_on_open_files() {
+    fn open_files_after_inheriting(count: usize) -> Vec<PathBuf> {
         let user = User::new();
-        let file = user.0.path().join("inherited");
+        let script = r#"set -e; ulimit -n 1024; for ((i = 0; i < $2; i++)); do exec {number}>"$1"; done; exec "$0" daemon start --json"#;
         let output = user
-            .command_of("sh".as_ref())
-            .args(["-c", r#"exec "$0" daemon start --json 3>"$1""#])
-            .arg(env!("CARGO_BIN_EXE_yonder"))
-            .arg(&file)
+            .command_of("bash".as_ref())
+            .args(["-c", script, env!("CARGO_BIN_EXE_yonder")])
+            .arg(user.0.path().join("inherited"))
+            .arg(count.to_string())
             .output()
             .unwrap();
         let id = process_id(&result(&output));
         let open = fs::read_dir(format!("/proc/{id}/fd")).unwrap();
         // The daemon can close a file while we look, but not one that it has inherited.
-        let mut open = open.filter_map(|entry| fs::read_link(entry.unwrap().path()).ok());
-        assert!(!open.any(|target| target == file));
+        open.filter_map(|entry| fs::read_link(entry.unwrap().path()).ok())
+            .collect()
+    }
+
+    /// The daemon would otherwise keep a pipe open whose reader waits for its end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn does_not_pass_on_open_files() {
+        let open = open_files_after_inheriting(2);
+        assert!(!open.iter().any(|file| file.ends_with("inherited")));
+        let nothing = open.iter().filter(|file| *file == Path::new("/dev/null"));
+        assert_eq!(nothing.count(), 3, "standard streams: {open:?}");
+    }
+
+    /// The usual limit is 1,024.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn succeeds_with_almost_as_many_open_files_as_the_limit_allows() {
+        let open = open_files_after_inheriting(1000);
+        assert!(!open.iter().any(|file| file.ends_with("inherited")));
     }
 
     #[test]
