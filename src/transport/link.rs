@@ -30,8 +30,8 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// The silence after which a side treats the connection as dead.
 pub const SILENCE_LIMIT: Duration = Duration::from_secs(15);
 
-/// The number of frames that can wait in each direction.
-pub const QUEUE_LENGTH: usize = 16;
+/// The number of frames that can wait in each direction. A small change waits behind those of another sync's upload.
+pub const QUEUE_LENGTH: usize = 4;
 
 /// As [`QUEUE_LENGTH`], for the answers of a server. One of 1 MiB can take up more than 40 MiB when it holds many
 /// short paths, and the client never waits long before it takes the next one.

@@ -742,8 +742,9 @@ mod while_it_runs {
             result.unwrap();
             sent += 1;
         }
-        // Two queues of 16 messages, and those on their way between them.
-        assert!((32..40).contains(&sent), "{sent}");
+        // Those on their way between the two queues come on top.
+        let queued = 2 * QUEUE_LENGTH;
+        assert!((queued..queued + 8).contains(&sent), "{sent}");
 
         for _ in 0..sent {
             let answer = receive(&mut command).await;
