@@ -5,6 +5,9 @@ use cap_std::ambient_authority;
 use super::*;
 use crate::test_directory::TestDirectory;
 
+/// The levels of a deep tree. Each one takes up an open file, of which macOS often allows only 256.
+const DEPTH: usize = if cfg!(target_os = "macos") { 200 } else { 500 };
+
 /// A directory that holds `tree`, which the tests delete, beside `outside`, which must not change.
 struct Place {
     directory: TestDirectory,
@@ -57,7 +60,7 @@ fn removes_nested_directories() {
 #[test]
 fn removes_a_tree_hundreds_of_levels_deep() {
     let place = Place::new();
-    let deep = "root/tree".to_owned() + &"/d".repeat(500);
+    let deep = "root/tree".to_owned() + &"/d".repeat(DEPTH);
     fs::create_dir_all(place.path(&deep)).unwrap();
     place.expect_removed();
 }
@@ -109,8 +112,10 @@ mod on_a_server {
     fn removes_unusual_names() {
         let place = Place::new();
         let long = [b'x'; 255];
-        let names: [&[u8]; 8] = [b"-rf", b" ", b"\n", b"\\", b"a:b", b"*", b"\xff\xfe", &long];
-        for name in names {
+        let names: [&[u8]; 8] = [b"-rf", b" ", b"\n", b"\\", b"a:b", b"*", &long, b"\xff\xfe"];
+        // macOS has only names that are valid Unicode.
+        let count = if cfg!(target_os = "macos") { 7 } else { 8 };
+        for name in &names[..count] {
             let directory = place.path("root/tree").join(OsStr::from_bytes(name));
             fs::create_dir(&directory).unwrap();
             fs::write(directory.join(OsStr::from_bytes(name)), "").unwrap();

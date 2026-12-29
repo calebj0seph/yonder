@@ -7,15 +7,19 @@ use rustix::process::kill_process;
 
 use super::*;
 
+/// Starts a program in a new session. macOS has no `setsid`.
+const SETSID: &str = "perl -e 'use POSIX; POSIX::setsid(); exec @ARGV'";
+
 /// The leader of a new session, which stands for the helper.
 struct Leader(Child);
 
 impl Leader {
     /// Runs a script that prints the IDs of processes on one line, and returns them.
     fn start(script: &str) -> (Self, Vec<Pid>) {
-        let mut leader = Command::new("setsid")
-            // Only the processes of the script keep the pipe open.
-            .args(["sh", "-c", &format!("{script}\nexec sleep 1000 >/dev/null")])
+        // Only the processes of the script keep the pipe open.
+        let script = format!("{script}\nexec sleep 1000 >/dev/null");
+        let mut leader = Command::new("sh")
+            .args(["-c", &format!("exec {SETSID} sh -c \"$0\""), &script])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -44,6 +48,11 @@ impl Drop for Leader {
 /// Whether a thread of a process has not ended. A process that has ended can stay in the list of processes,
 /// because its parent, such as the first process of a container, may never wait for it.
 fn is_running(id: Pid) -> bool {
+    if cfg!(target_os = "macos") {
+        let script = format!("ps -o stat= -p {id} | grep -q '^[^Z]'");
+        let found = Command::new("sh").args(["-c", &script]).status();
+        return found.unwrap().success();
+    }
     let threads = std::fs::read_dir(format!("/proc/{id}/task"));
     threads.into_iter().flatten().flatten().any(|thread| {
         let status = std::fs::read_to_string(thread.path().join("stat"));
@@ -53,14 +62,15 @@ fn is_running(id: Pid) -> bool {
 
 #[tokio::test]
 async fn ends_processes_in_other_groups() {
-    // `timeout` leads a group of its own.
-    let (mut leader, ids) = Leader::start("timeout 1000 sleep 1000 & echo $!");
+    let script = "perl -e 'setpgrp; exec @ARGV' sleep 1000 & echo $!";
+    let (mut leader, ids) = Leader::start(script);
     end(leader.id()).await;
     assert!(!is_running(ids[0]));
     assert!(leader.0.try_wait().unwrap().is_none(), "the leader ended");
 }
 
 /// Linux shows such a process like one that has ended.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn ends_a_process_whose_main_thread_has_ended() {
     let directory = tempfile::tempdir().unwrap();
@@ -123,7 +133,7 @@ async fn ends_a_process_that_starts_during_the_end() {
 
 #[tokio::test]
 async fn leaves_a_process_that_started_its_own_session() {
-    let (leader, ids) = Leader::start("setsid sh -c 'echo $$; exec sleep 1000' &");
+    let (leader, ids) = Leader::start(&format!("{SETSID} sh -c 'echo $$; exec sleep 1000' &"));
     end(leader.id()).await;
     assert!(is_running(ids[0]));
     kill_process(ids[0], Signal::KILL).unwrap();

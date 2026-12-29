@@ -170,12 +170,13 @@ mod errors {
 
     #[cfg(not(has_server))]
     #[test]
-    fn reports_that_the_server_runs_only_on_linux() {
+    fn reports_that_no_server_runs_on_this_system() {
         let serve = ["serve", "--stdio", "--root", "~/yonder"];
         expect("", &serve, "serve-unsupported", 1);
     }
 
-    #[cfg(has_server)]
+    /// macOS has only names that are valid Unicode.
+    #[cfg(all(has_server, target_os = "linux"))]
     #[test]
     fn refuses_a_data_root_above_a_home_directory_that_is_not_unicode() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};

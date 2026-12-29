@@ -13,8 +13,14 @@ use rustix::io::Errno;
 #[cfg(test)]
 mod tests;
 
-/// The number of symlinks after which Linux also gives up on a path.
+/// The number of symlinks after which we give up on a path, which is the limit of Linux.
 const MAX_LINKS: u32 = 40;
+
+/// Opens a directory that its owner cannot read, so that we can report its mode.
+#[cfg(target_os = "linux")]
+const OPEN_FLAGS: i32 = libc::O_PATH;
+#[cfg(target_os = "macos")]
+const OPEN_FLAGS: i32 = libc::O_DIRECTORY;
 
 /// The reason that a directory cannot be the data root.
 #[derive(Debug, thiserror::Error)]
@@ -82,10 +88,9 @@ pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
             _ => {}
         }
     }
-    // `O_PATH` opens a directory that its owner cannot read, so that we can report its mode.
     let root = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_PATH)
+        .custom_flags(OPEN_FLAGS)
         .open(&real_path)
         .map_err(io_error)?;
     let metadata = root.metadata().map_err(io_error)?;

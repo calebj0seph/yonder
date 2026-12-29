@@ -4,7 +4,7 @@
 //! `LD_PRELOAD` puts the library from `tests/sandbox/probe.c` into the real `yonder`. When the
 //! process first reads its input, the library tries what an attacker would try there. Every
 //! attempt that the sandbox must deny is also made with `--no-sandbox`, where nothing may deny it.
-#![cfg(has_server)]
+#![cfg(all(has_server, target_os = "linux"))]
 
 use std::{
     collections::HashMap,

@@ -7,17 +7,21 @@ use std::io;
 
 use crate::sync::index::Executable;
 
-#[cfg(has_server)]
+#[cfg(all(has_server, target_os = "linux"))]
 mod linux;
+#[cfg(all(has_server, target_os = "macos"))]
+mod macos;
 #[cfg(not(has_server))]
 mod portable;
 #[cfg(test)]
 mod tests;
-
 #[cfg(has_server)]
-pub use linux::*;
+mod unix;
+
 #[cfg(not(has_server))]
 pub use portable::*;
+#[cfg(has_server)]
+pub use unix::*;
 
 /// What the file system says about a file without reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

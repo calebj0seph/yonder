@@ -83,7 +83,11 @@ impl Root {
         let directory = fs::metadata(self.path("my-project")).unwrap();
         let created = directory.created().unwrap().duration_since(UNIX_EPOCH);
         let created = created.unwrap();
-        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let boot_id = if cfg!(target_os = "macos") {
+            output_of("sysctl", &["-n", "kern.bootsessionuuid"])
+        } else {
+            fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap()
+        };
         Start {
             directory: FlushedDirectory {
                 boot_id: boot_id.trim_end().to_owned(),
@@ -236,9 +240,18 @@ impl Helper {
     }
 }
 
+fn output_of(program: &str, arguments: &[&str]) -> String {
+    let output = std::process::Command::new(program).args(arguments).output();
+    String::from_utf8(output.unwrap().stdout).unwrap()
+}
+
 /// Whether a process has not ended. One that has ended can stay in the list of processes, because its parent,
 /// such as the first process of a container, may never wait for it.
 fn is_running(id: Pid) -> bool {
+    if cfg!(target_os = "macos") {
+        let state = output_of("ps", &["-o", "stat=", "-p", &id.to_string()]);
+        return !state.is_empty() && !state.starts_with('Z');
+    }
     let status = fs::read_to_string(format!("/proc/{id}/stat"));
     status.is_ok_and(|status| !status.contains(") Z ") && !status.contains(") X "))
 }
@@ -289,7 +302,9 @@ mod start {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let mut helper = root.ask(root.start(&["./show.sh"])).await;
         helper.expect_start().await;
-        let directory = root.path("my-project").display().to_string();
+        // On macOS, a symlink leads to the directory for temporary files.
+        let directory = root.path("my-project").canonicalize().unwrap();
+        let directory = directory.display();
         let (output, _, _) = helper.finish().await;
         let output = String::from_utf8(output).unwrap();
         assert_eq!(output, format!("{directory}\n"));
@@ -710,11 +725,16 @@ mod early_end {
         {
             let root = Root::new();
             // Without this, the end of the session would hide the program most of the time.
-            let mut yonder = Command::new("env");
-            yonder.args(["--ignore-signal=TERM", env!("CARGO_BIN_EXE_yonder")]);
+            let mut yonder = Command::new("sh");
+            let script = r#"trap "" TERM; exec "$0" "$@""#;
+            yonder.args(["-c", script, env!("CARGO_BIN_EXE_yonder")]);
             let helper = root.connect(yonder).await;
             let guard = helper.guard.id().unwrap();
-            let child = fs::read_to_string(format!("/proc/{guard}/task/{guard}/children")).unwrap();
+            let child = if cfg!(target_os = "macos") {
+                output_of("pgrep", &["-P", &guard.to_string()])
+            } else {
+                fs::read_to_string(format!("/proc/{guard}/task/{guard}/children")).unwrap()
+            };
             let [guard, child] = [guard.cast_signed(), child.trim().parse().unwrap()]
                 .map(|id| Pid::from_raw(id).unwrap());
             kill_process(guard, Signal::STOP).unwrap();
@@ -752,8 +772,8 @@ mod early_end {
     #[tokio::test]
     async fn ends_everything_when_the_connection_closes() {
         let root = Root::new();
-        // `timeout` leads a group of its own, and the shell ignores `SIGTERM`.
-        let script = r#"trap "" TERM; (trap - TERM; exec timeout 1000 sleep 1000) & echo $$ $!; wait; sleep 1000"#;
+        // The first program leads a group of its own, and the shell ignores `SIGTERM`.
+        let script = r#"trap "" TERM; (trap - TERM; exec perl -e 'setpgrp; exec @ARGV' sleep 1000) & echo $$ $!; wait; sleep 1000"#;
         let (helper, ids) = root.run_script(script).await;
         expect_gone(&mut helper.disconnect(), &ids).await;
     }
@@ -797,7 +817,7 @@ mod early_end {
     #[tokio::test]
     async fn ends_everything_when_something_kills_the_helper() {
         let root = Root::new();
-        let script = "timeout 1000 sleep 1000 & echo $PPID $$ $!; wait";
+        let script = "perl -e 'setpgrp; exec @ARGV' sleep 1000 & echo $PPID $$ $!; wait";
         let (mut helper, ids) = root.run_script(script).await;
         kill_process(ids[0], Signal::KILL).unwrap();
         expect_gone(&mut helper.guard, &ids).await;

@@ -3,7 +3,7 @@
 //! They run the `yonder` command with its daemon. A script stands for `ssh` and starts the real
 //! `yonder serve` in its sandbox, under a tracer that acts just before one of the system calls that
 //! change a file. Each test tries every such call.
-#![cfg(has_server)]
+#![cfg(all(has_server, target_os = "linux"))]
 
 use std::{
     collections::BTreeMap,

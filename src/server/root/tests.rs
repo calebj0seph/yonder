@@ -1,10 +1,6 @@
-use std::{
-    os::unix::fs::{PermissionsExt, symlink},
-    thread,
-};
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
-use crate::sandbox;
 use crate::test_directory::TestDirectory;
 
 /// Returns a directory that holds the home directory `user/home`.
@@ -77,7 +73,9 @@ fn refuses_a_root_that_its_owner_cannot_use() {
     let (_directory, home) = directory_with_home();
     let root = home.join("yonder");
     prepare(&root, Some(&home)).unwrap();
-    for mode in [0o300, 0o500, 0o600] {
+    // macOS cannot open a directory without the right to read it, to find its mode.
+    let unreadable = cfg!(target_os = "linux").then_some(0o300);
+    for mode in unreadable.into_iter().chain([0o500, 0o600]) {
         set_mode(&root, mode);
         let message = prepare(&root, Some(&home)).unwrap_err().to_string();
         assert!(message.contains(&format!("mode {mode:04o}")), "{message}");
@@ -119,6 +117,8 @@ fn refuses_a_link_in_a_directory_that_other_users_can_change() {
     }
 }
 
+// The sandbox of macOS would cover the other tests too.
+#[cfg(target_os = "linux")]
 #[test]
 fn stays_with_the_checked_directory_when_another_takes_its_place() {
     let (_directory, home) = directory_with_home();
@@ -132,8 +132,8 @@ fn stays_with_the_checked_directory_when_another_takes_its_place() {
     fs::rename(&path, &moved).unwrap();
     symlink(&private, &path).unwrap();
     // The sandbox covers only the thread that asks for it.
-    thread::spawn(move || {
-        sandbox::confine(&root).unwrap();
+    std::thread::spawn(move || {
+        crate::sandbox::confine(&root).unwrap();
         fs::write(moved.join("file"), "content").unwrap();
         let error = fs::read(private.join("key")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);

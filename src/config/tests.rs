@@ -80,7 +80,7 @@ mod loading {
             ),
             (
                 "[servers.a]\ndestination = \"a\"\nroot = \"srv\"",
-                "must be a Linux path",
+                "must be a path that starts",
             ),
             (
                 "[servers.A]\ndestination = \"a\"\nroot = \"/srv\"",

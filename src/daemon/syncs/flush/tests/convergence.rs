@@ -358,7 +358,13 @@ impl Edit {
                 use rustix::fs::{CWD, FileType, Mode, mknodat};
 
                 let new = root.with_file_name("new-socket");
-                mknodat(CWD, &new, FileType::Socket, Mode::RWXU, 0).unwrap();
+                // Only `root` can make a socket like this on macOS.
+                let kind = if cfg!(target_os = "macos") {
+                    FileType::Fifo
+                } else {
+                    FileType::Socket
+                };
+                mknodat(CWD, &new, kind, Mode::RWXU, 0).unwrap();
                 fs::rename(&new, path).or_else(|_| fs::remove_file(new))
             }
             #[cfg(not(has_server))]

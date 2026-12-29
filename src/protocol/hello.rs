@@ -97,7 +97,7 @@ pub struct ServerDetails {
     /// is missing when the user has none, or when the path is not valid Unicode.
     pub home: Option<String>,
     pub is_sandboxed: bool,
-    /// The random ID that the machine's kernel got when it started. It is missing when the server hides it, as
+    /// The random ID of this start of the machine. It is missing when the server hides it, as
     /// a service with its own `/proc` can.
     pub boot_id: Option<String>,
 }

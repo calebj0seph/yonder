@@ -2,10 +2,7 @@
 
 use std::{convert::Infallible, io, path::Path, sync::Arc, time::Duration};
 #[cfg(has_server)]
-use std::{
-    fs::{self, File},
-    path::PathBuf,
-};
+use std::{fs::File, path::PathBuf};
 
 #[cfg(has_server)]
 use cap_std::fs::Dir;
@@ -153,17 +150,10 @@ fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
         home,
         is_sandboxed: false,
         // The sandbox hides it, so nobody can read it later.
-        boot_id: fs::read_to_string(BOOT_ID)
-            .ok()
-            .map(|id| id.trim_end().to_owned())
-            // A container can cover the file with an empty one.
-            .filter(|id| !id.is_empty()),
+        boot_id: system::boot_id(),
     };
     Ok((details, handle))
 }
-
-#[cfg(has_server)]
-const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 
 /// The directory of a sync in which a program can run.
 #[cfg(has_server)]
@@ -186,7 +176,8 @@ pub fn open_for_program(
     let (details, _) = prepare_root(root).map_err(io::Error::other)?;
     let boot_id = details.boot_id.ok_or_else(|| {
         io::Error::other(format!(
-            "Yonder cannot tell this machine from another one, because it cannot read `{BOOT_ID}`"
+            "Yonder cannot tell this machine from another one, because it cannot read `{}`",
+            system::BOOT_ID
         ))
     })?;
     // Another machine may not have the sync at all.

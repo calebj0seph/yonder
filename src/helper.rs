@@ -287,7 +287,7 @@ fn start_program(
         let is_path = program.as_bytes().contains(&b'/');
         match error.kind() {
             io::ErrorKind::PermissionDenied => NotStarted::ProgramForbidden(failure),
-            // Linux gives the same error for a program and for its interpreter.
+            // The system gives the same error for a program and for its interpreter.
             io::ErrorKind::NotFound
                 if is_path && processes::path_of(&directory).join(program).exists() =>
             {

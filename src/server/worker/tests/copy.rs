@@ -400,16 +400,10 @@ mod before_the_first_flush {
     }
 }
 
-/// Only Linux has permissions, links and a time of the last change.
+/// Windows has no permissions, links and time of the last change.
 #[cfg(has_server)]
 mod on_a_server {
-    use std::{
-        ffi::OsStr,
-        os::unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, PermissionsExt, symlink},
-        },
-    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     use rustix::fs::{CWD, FileType, Mode, mknodat};
 
@@ -547,9 +541,12 @@ mod on_a_server {
         }
     }
 
-    /// Both names have the same text, in which the invalid bytes are replaced.
+    /// Both names have the same text, in which the invalid bytes are replaced. macOS has no such names.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn leaves_out_names_that_are_not_valid_unicode() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
         let mut place = Place::new().await;
         place.put_into_base(&[("src", "directory")]);
         let long = [0xff; 200];
@@ -573,6 +570,8 @@ mod on_a_server {
         assert!(!place.path("new/unit").exists());
     }
 
+    /// One path has 3,500 bytes, and macOS allows 1,024.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn says_that_the_list_is_cut() {
         let names = vec!["x".repeat(250); 14];
@@ -603,10 +602,10 @@ mod on_a_server {
     async fn leaves_out_what_is_too_deep() {
         let mut place = Place::new().await;
         let path = |name: &str, depth: usize| vec![name; depth].join("/");
-        let ours: Vec<_> = (1..=900).map(|depth| path("a", depth)).collect();
+        let ours: Vec<_> = (1..=150).map(|depth| path("a", depth)).collect();
         let ours: Vec<_> = ours.iter().map(|path| (&**path, "directory")).collect();
         place.put_into_base(&ours);
-        fs::create_dir_all(place.path("base").join(path("b", 1500))).unwrap();
+        fs::create_dir_all(place.path("base").join(path("b", 150))).unwrap();
         let too_deep = |unit: String, name| {
             let cause = format!("`{}` is too deep", path(name, 101));
             (unit, cause)

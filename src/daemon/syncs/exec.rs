@@ -171,7 +171,7 @@ fn machine_unknown(server: &ServerName) -> CliError {
             "{server} hides its boot ID, without which Yonder cannot make sure that the program runs in the \
              directory to which it copied the files"
         ),
-        "Nothing has run. Let the login on the server read `/proc/sys/kernel/random/boot_id`, which a \
+        "Nothing has run. On Linux, let the login on the server read `/proc/sys/kernel/random/boot_id`, which a \
          `/proc` with `subset=pid` hides. Copying works without it."
             .to_owned(),
     )

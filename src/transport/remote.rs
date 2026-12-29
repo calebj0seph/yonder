@@ -66,7 +66,7 @@ pub enum InvalidRemotePath {
     #[error("it contains a control character")]
     ControlCharacter,
     #[error(
-        "it must be a Linux path that starts with `/` or `~/`. \
+        "it must be a path that starts with `/` or `~/`. \
          A local shell may have rewritten the path. Quote a path that starts with `~`, \
          and in Git Bash set MSYS_NO_PATHCONV=1 for a path that starts with `/`"
     )]

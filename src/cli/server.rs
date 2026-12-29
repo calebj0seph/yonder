@@ -53,7 +53,7 @@ Error codes (exit code 4):
   server-binary-missing       The server has no `yonder` command
   server-version-mismatch     The two sides run different versions or builds of Yonder
   server-output-corrupt       Something else, such as a startup file, printed text first
-  server-sandbox-unavailable  The server's kernel cannot provide the sandbox
+  server-sandbox-unavailable  The server's system cannot provide the sandbox
   server-root-unusable        The server cannot use the data root, or refuses to
   server-root-mismatch        The server uses another data root than the configured one
   server-unreachable          Any other failure, with the last lines that `ssh` printed";

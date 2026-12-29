@@ -8,10 +8,12 @@ use std::{
 };
 
 fn main() {
-    // The sandbox needs Linux, and names the system calls of these architectures.
+    // On Linux, the sandbox names the system calls of these architectures. Nobody tests the server on an Intel Mac.
     let target = ["OS", "ARCH"].map(|part| env::var(format!("CARGO_CFG_TARGET_{part}")).unwrap());
     println!("cargo::rustc-check-cfg=cfg(has_server)");
-    if let ["linux", "x86_64" | "aarch64"] = target.each_ref().map(String::as_str) {
+    if let ["linux", "x86_64" | "aarch64"] | ["macos", "aarch64"] =
+        target.each_ref().map(String::as_str)
+    {
         println!("cargo::rustc-cfg=has_server");
     }
 
