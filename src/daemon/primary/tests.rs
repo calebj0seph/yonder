@@ -5,7 +5,9 @@ use tokio::{sync::watch, time::timeout};
 
 use super::*;
 use crate::{
-    protocol::hello::ServerDetails, server::index::tests::many_files, transport::link::Link,
+    protocol::hello::ServerDetails,
+    server::index::tests::many_files,
+    transport::link::{Link, Probe},
 };
 
 /// A server that does only what a test makes it do.
@@ -31,6 +33,7 @@ impl Server {
                 outgoing,
                 incoming,
                 round_trip: watch::channel(None).1,
+                probe: Probe::new().0,
             },
             ended: tokio::spawn(std::future::pending()),
             ssh: None,

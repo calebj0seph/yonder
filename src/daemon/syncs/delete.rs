@@ -10,7 +10,7 @@ use super::{
     watch::next_retry,
 };
 use crate::{
-    config::{Config, Server, ServerName},
+    config::{Config, Route, Server, ServerName},
     daemon::{
         local::LocalDirectory,
         primary::Primary,
@@ -345,10 +345,10 @@ fn owed_by_all(config: &Config, key: SyncKey, sync: Sync) -> OwedDeletion {
 fn configured<'a>(
     config: &Config,
     servers: impl IntoIterator<Item = &'a ServerName>,
-) -> BTreeMap<ServerName, Server> {
+) -> BTreeMap<ServerName, Route> {
     let servers = servers.into_iter();
     servers
-        .filter_map(|server| Some((server.clone(), config.complete_server(server)?)))
+        .filter_map(|server| Some((server.clone(), config.route(server)?)))
         .collect()
 }
 

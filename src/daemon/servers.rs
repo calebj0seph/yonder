@@ -9,7 +9,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     time::{Instant, sleep_until, timeout_at},
 };
 use tracing::{info, warn};
@@ -32,15 +32,19 @@ use crate::{
     },
 };
 
+mod ready;
 #[cfg(test)]
 mod tests;
+
+use ready::Ready;
 
 /// The shortest time between a failed attempt to connect and the next one. An SSH server can block
 /// an address from which failures come quickly.
 const RETRY_DELAY: Duration = Duration::from_secs(15);
 
-/// The number of logins to one server that can be in progress for programs. With the one for the syncs,
-/// they stay below the number at which an SSH server starts to refuse some, which is 10 by default.
+/// The number of logins to one server that can be in progress for commands that run a program. With the one for
+/// the syncs and the one for a [ready connection](ready), they stay below the number at which an SSH server
+/// starts to refuse some, which is 10 by default.
 pub const MAX_HELPER_LOGINS: usize = 4;
 
 type Connecting = Pin<Box<dyn Future<Output = Result<Connection, ConnectError>> + Send>>;
@@ -87,8 +91,10 @@ pub struct Servers {
 struct Server {
     /// Held during a login, so that commands that need the same server share it.
     login: tokio::sync::Mutex<()>,
-    /// One for each login to the helper that can be in progress.
+    /// One for each login to the helper that can be in progress for a command.
     helper_logins: Semaphore,
+    /// Wakes a command that waits for a place, when a connection to the helper is ready.
+    became_ready: Notify,
     state: Mutex<State>,
     /// The memory of its answers, over all connections, because an index can outlast its connection.
     budget: Budget,
@@ -101,6 +107,7 @@ impl Default for Server {
         Self {
             login: Default::default(),
             helper_logins: Semaphore::new(MAX_HELPER_LOGINS),
+            became_ready: Notify::new(),
             state: Default::default(),
             budget: Budget::default(),
             reached: Default::default(),
@@ -118,6 +125,7 @@ struct State {
     /// a key, so no automatic flush may start the first one.
     is_used: bool,
     outcome: Outcome,
+    ready: Ready,
     /// The last login to the helper that failed. The connection in `outcome` can stay open meanwhile.
     helper_failure: Option<Failure>,
     /// The syncs for which an earlier connection ended before the server answered to every change. The
@@ -134,7 +142,7 @@ pub enum Caller {
     Command,
     /// A command that promises to change no file, so nothing is copied because of it.
     Viewer,
-    /// An automatic flush after a change.
+    /// An automatic flush after a change, or a login for a later command.
     Watcher,
     /// The regular check, which never logs in.
     Checker,
@@ -341,21 +349,23 @@ impl Servers {
         }
     }
 
-    /// Connects to the helper on a server. The rules after a failure are those of
-    /// [`primary`](Self::primary), whose own connection can stay open all the time.
-    pub async fn helper(&self, name: &ServerName) -> Result<HelperConnection, CliError> {
+    /// Opens a connection to the helper on a server, and returns it with the `ssh` of [`State`]. The rules after
+    /// a failure are those of [`primary`](Self::primary), whose own connection can stay open all the time.
+    async fn log_in_to_helper(
+        &self,
+        name: &ServerName,
+        caller: Caller,
+    ) -> Result<(SshCommand, HelperConnection), CliError> {
         let server = self.server(name);
-        let _place = server
-            .helper_logins
-            .acquire()
-            .await
-            .expect("nothing closes it");
         let config = self.existing_config().await?;
         let configured = config.server(name)?;
         let ssh = config.serve_command(configured);
         {
             let mut state = server.state.lock().unwrap();
             if state.ssh.as_ref() != Some(&ssh) {
+                if caller.is_automatic() {
+                    return Err(not_used(name));
+                }
                 state.reset(Some(ssh.clone()));
                 state.is_used = true;
             }
@@ -369,8 +379,8 @@ impl Servers {
             }
         }
         let connected = (self.dial_helper)(config.helper_command(configured)).await;
-        connected.map_err(|error| {
-            let failure = Failure::new(name, configured, &error, Caller::Command);
+        let failed = |error| {
+            let failure = Failure::new(name, configured, &error, caller);
             let error = failure.error().clone();
             warn!(
                 "could not connect to the helper on {name}: {}",
@@ -380,20 +390,30 @@ impl Servers {
             if state.ssh.as_ref() != Some(&ssh) {
                 return error;
             }
+            // Nobody saw this attempt, so its error would be a surprise for a command.
+            if caller.is_automatic() && !matches!(failure, Failure::LoginRefused(_)) {
+                return error;
+            }
             // Another login at the same time can have been refused, which counts for longer.
             if let Some(Failure::LoginRefused(refused)) = &state.helper_failure {
                 return refused.clone();
             }
             state.helper_failure = Some(failure);
             error
-        })
+        };
+        match connected {
+            Ok(helper) => Ok((ssh, helper)),
+            Err(error) => Err(failed(error)),
+        }
     }
 
     /// Makes the next command open a new connection if this is still the current one, because the server's name
-    /// can lead to another machine now. Flushes that run keep the old one until they end.
+    /// can lead to another machine now. Flushes that run keep the old one until they end. The ready connections
+    /// can lead to the other machine too.
     pub fn disconnect(&self, name: &ServerName, old: &Weak<Primary>) {
         let server = self.server(name);
         let mut state = server.state.lock().unwrap();
+        state.ready = Ready::default();
         if let Outcome::Connected(primary) = &state.outcome
             && std::ptr::eq(old.as_ptr(), Arc::as_ptr(primary))
         {
@@ -467,7 +487,7 @@ impl Servers {
     }
 
     /// Lets the next command and the next automatic flush connect at once, because the user has just
-    /// reached the server.
+    /// reached the server. The ready connections close, so that later programs get what the login gives now.
     pub async fn forget_failure(&self, name: &ServerName) -> Result<(), CliError> {
         let server = self.server(name);
         let _login = server.login.lock().await;
@@ -485,6 +505,7 @@ impl Servers {
                 state.outcome = Outcome::NotTried;
             }
             state.helper_failure = None;
+            state.ready = Ready::default();
             state.is_used = true;
         }
         server.reached.send_replace(());
@@ -494,7 +515,7 @@ impl Servers {
     /// Reads the configuration. This closes the connections to servers that the user has removed from it,
     /// because each one keeps a data root locked. A server also owes no deletion any more when its name does
     /// not lead to it now, even if the name leads there again later. A change that is undone before the next
-    /// call has no effect.
+    /// call has no effect. This also closes the ready connections that the file does not ask for any more.
     pub async fn config(&self) -> Result<Config, CliError> {
         // A program that saves the file can leave a moment without it, so this says nothing about the servers.
         Ok(self.find_config().await?.unwrap_or_default())
@@ -512,8 +533,10 @@ impl Servers {
             return Ok(None);
         };
         for (name, server) in &*self.servers.lock().unwrap() {
-            if !config.servers.contains_key(name) {
-                server.state.lock().unwrap().reset(None);
+            let mut state = server.state.lock().unwrap();
+            match config.servers.get(name) {
+                None => state.reset(None),
+                Some(configured) => state.ready.keep_at_most(configured.exec_ready),
             }
         }
         self.end_deletions(&config).await?;
@@ -522,15 +545,12 @@ impl Servers {
 
     /// Strikes the owed deletions on servers to which the configuration does not lead.
     async fn end_deletions(&self, config: &Config) -> Result<(), CliError> {
-        let is_led_to = |name: &ServerName, server: &config::Server| {
-            config.complete_server(name).as_ref() == Some(server)
-        };
         let mut registry = Arc::clone(&self.registry).lock_owned().await;
         let mut kept = registry.owed_deletions().to_vec();
         for owed in &mut kept {
             let name = &owed.key.name;
-            owed.servers.retain(|server, configured| {
-                let is_kept = is_led_to(server, configured);
+            owed.servers.retain(|server, route| {
+                let is_kept = config.route(server).as_ref() == Some(route);
                 if !is_kept {
                     info!("{name} stays on {server}, which has left the configuration or changed there");
                 }
@@ -558,6 +578,7 @@ impl State {
         self.disconnect();
         self.ssh = ssh;
         self.is_used = false;
+        self.ready = Ready::default();
         self.helper_failure = None;
     }
 

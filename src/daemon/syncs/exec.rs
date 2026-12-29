@@ -78,8 +78,13 @@ impl Syncs {
             // The server has every file, so this is only about executable bits.
             Ok((copy.error, directory, primary))
         };
-        let ((warning, directory, primary), helper) =
+        let ((warning, directory, primary), mut helper) =
             tokio::try_join!(flush, self.servers.helper(server))?;
+        // The server can end a connection during a long flush. It has not got the request yet, so nothing runs
+        // twice.
+        if helper.ended.is_finished() {
+            helper = self.servers.helper(server).await?;
+        }
         Ok(Prepared {
             warning,
             helper,

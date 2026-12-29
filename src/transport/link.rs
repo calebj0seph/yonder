@@ -11,7 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
     time::{Instant, MissedTickBehavior, interval},
 };
 use tokio_io_timeout::{TimeoutReader, TimeoutWriter};
@@ -48,6 +48,44 @@ pub struct Link<Ours, Theirs> {
     pub incoming: mpsc::Receiver<Frame<Theirs>>,
     /// The time that the last answered ping took, or `None` before the first answer.
     pub round_trip: watch::Receiver<Option<Duration>>,
+    pub probe: Probe,
+}
+
+/// Finds out whether the other side still answers, long before [`SILENCE_LIMIT`] shows it.
+pub struct Probe {
+    /// The time to which the IDs of the pings refer.
+    started: Instant,
+    asked: Arc<Notify>,
+    /// The ID of the last answered ping.
+    answered: watch::Receiver<Option<u64>>,
+}
+
+impl Probe {
+    /// Returns a probe with what the connection needs for it.
+    pub fn new() -> (Self, Arc<Notify>, watch::Sender<Option<u64>>) {
+        let (answers, answered) = watch::channel(None);
+        let asked = Arc::<Notify>::default();
+        let probe = Self {
+            started: Instant::now(),
+            asked: Arc::clone(&asked),
+            answered,
+        };
+        (probe, asked, answers)
+    }
+
+    /// Sends a ping at once. Returns whether the answer to it came before the connection ended.
+    pub async fn is_answered(&mut self) -> bool {
+        // An answer to an earlier ping can have waited here while the daemon was suspended.
+        let now = ping_id(self.started);
+        self.asked.notify_one();
+        let is_answer = |id: &Option<u64>| id.is_some_and(|id| id >= now);
+        self.answered.wait_for(is_answer).await.is_ok()
+    }
+}
+
+/// Returns the ID of a ping that is sent now. It is the time, so that the answer says when we sent the ping.
+fn ping_id(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// The reason that a connection ended before either side closed it.
@@ -93,7 +131,8 @@ where
     // Holds only the last ping. With a queue, two sides that both wait for space to send could
     // block each other for ever.
     let (pinged, mut unanswered) = watch::channel(0);
-    let started = Instant::now();
+    let (probe, asked, answers) = Probe::new();
+    let started = probe.started;
     // The time since which the reader has waited for space in `received`.
     let deaf_since = Arc::new(Mutex::new(None::<Instant>));
     let reader_deaf_since = Arc::clone(&deaf_since);
@@ -113,9 +152,12 @@ where
                 Message::Ping => {
                     pinged.send_replace(request_id);
                 }
+                // The other side can only answer a ping that we have sent, and no ping has a later time as its ID.
+                Message::Pong if request_id > ping_id(started) => {}
                 Message::Pong => {
                     let sent = Duration::from_micros(request_id);
                     measured.send_replace(Some(started.elapsed().saturating_sub(sent)));
+                    answers.send_replace(Some(request_id));
                 }
                 Message::Content(message) => {
                     let frame = Frame {
@@ -145,11 +187,8 @@ where
                     None => return Ok(()),
                 },
                 Ok(()) = unanswered.changed() => (*unanswered.borrow_and_update(), Message::Pong),
-                // The ID is the time, so that the answer says when we sent the ping.
-                _ = pings.tick() => {
-                    let sent = u64::try_from(started.elapsed().as_micros());
-                    (sent.unwrap_or(u64::MAX), Message::Ping)
-                }
+                _ = pings.tick() => (ping_id(started), Message::Ping),
+                () = asked.notified() => (ping_id(started), Message::Ping),
             };
             let frame = Frame {
                 request_id,
@@ -174,6 +213,7 @@ where
         outgoing,
         incoming,
         round_trip,
+        probe,
     };
     let carry = async move {
         tokio::pin!(read);

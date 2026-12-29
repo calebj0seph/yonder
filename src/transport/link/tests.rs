@@ -140,6 +140,49 @@ mod heartbeat {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn asks_at_once_for_a_sign_of_life() {
+        let (near, far) = duplex(1024);
+        let ((mut link, carry), mut peer) = (start(near), Peer::new(far));
+        tokio::spawn(carry);
+        // The first ping comes by itself. Its answer arrives late, and says nothing about now.
+        let first = peer.receive().await;
+        sleep(Duration::from_secs(1)).await;
+        let asked = Instant::now();
+        let answer = tokio::spawn(async move { link.probe.is_answered().await });
+        let second = peer.receive().await;
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+        let pong = |ping: &Frame<_>| frame(ping.request_id, Message::Pong);
+        peer.writer.send(pong(&first)).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        assert!(!answer.is_finished());
+        peer.writer.send(pong(&second)).await.unwrap();
+        assert!(answer.await.unwrap());
+    }
+
+    /// The other side can send it in advance.
+    #[tokio::test(start_paused = true)]
+    async fn ignores_an_answer_to_a_ping_that_was_never_sent() {
+        let (near, far) = duplex(1024);
+        let ((mut link, carry), mut peer) = (start(near), Peer::new(far));
+        tokio::spawn(carry);
+        let early = frame(u64::MAX, Message::Pong);
+        peer.writer.send(early).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        let answer = timeout(Duration::from_secs(2), link.probe.is_answered()).await;
+        assert!(answer.is_err(), "it counts");
+        assert_eq!(*link.round_trip.borrow(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn has_no_sign_of_life_after_its_end() {
+        let (near, far) = duplex(1024);
+        let (mut link, carry) = start(near);
+        tokio::spawn(carry);
+        drop(far);
+        assert!(!link.probe.is_answered().await);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn measures_the_round_trip() {
         const DELAY: Duration = Duration::from_millis(200);
         let (near, far) = duplex(1024);

@@ -40,6 +40,7 @@ fn server() -> Server {
         root: DataRoot::try_from("~/yonder".to_owned()).unwrap(),
         remote_command: RemoteCommand::default(),
         ssh: None,
+        exec_ready: ReadyCount::default(),
     }
 }
 
@@ -69,6 +70,10 @@ mod loading {
     #[test]
     fn rejects_values_that_are_not_valid() {
         for (text, problem) in [
+            (
+                "[servers.a]\ndestination = \"a\"\nroot = \"/srv\"\nexec_ready = 9",
+                "from 0 to 8",
+            ),
             (
                 "[servers.a]\ndestination = \"-V\"\nroot = \"/srv\"",
                 "starts with `-`",

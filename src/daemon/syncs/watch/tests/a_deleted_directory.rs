@@ -631,6 +631,20 @@ mod is_not_owed_any_more {
         }
     }
 
+    /// Otherwise the copy would stay on the server.
+    #[tokio::test(start_paused = true)]
+    async fn but_still_is_after_a_change_that_leads_to_the_same_place() {
+        let world = with_owed_deletion().await;
+        let path = world.network.config_path();
+        let config = fs::read_to_string(&path).unwrap();
+        let config = config.replace("/srv/yonder\"", "/srv/yonder\"\nexec_ready = 1");
+        fs::write(path, config).unwrap();
+        world.network.set("devbox", Condition::Up);
+        world.syncs.server_changed(&server("devbox")).await.unwrap();
+        sleep(HOUR).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn when_the_server_was_removed_during_the_login() {
         for keeps_file in [true, false] {

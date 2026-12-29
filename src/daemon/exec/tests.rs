@@ -29,6 +29,8 @@ use crate::{
     },
 };
 
+mod ready_connections;
+
 /// Ends a test that waits for something that never comes.
 const TIME_LIMIT: Duration = Duration::from_secs(10);
 

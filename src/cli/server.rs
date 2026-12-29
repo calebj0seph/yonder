@@ -92,6 +92,10 @@ pub enum ServerCommand {
     ///
     /// The command waits at most 15 seconds for the server. On Windows it can try twice, which
     /// takes at most 30 seconds.
+    ///
+    /// If the daemon runs, the command tells it about the check, so that it closes its ready connections and
+    /// tries the server again after a failure. When the daemon does not confirm that, the command fails with
+    /// exit code 7, although the server has answered.
     #[command(after_help = CHECK_EXAMPLES)]
     Check(NameArgument),
     /// List the servers in the configuration, without connecting to them
@@ -152,6 +156,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
                 root,
                 remote_command,
                 ssh,
+                exec_ready: Default::default(),
             };
             let can_ask = !is_json && io::stdin().is_terminal();
             let check = match check(&config, &server).await {
@@ -163,7 +168,8 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
             }
             .map_err(|error| CliError::connect(&error, &server.destination))?;
             config::add_server(&path, &name, &server)?;
-            server_changed(&name).await;
+            // The server is added, whether the daemon hears of it or not.
+            let _ = server_changed(&name).await;
             Ok(Output {
                 text: format!("Added {name}\n{}", check.text(&server)),
                 json: check.json(&name, &server),
@@ -174,7 +180,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
             let check = check(&config, server)
                 .await
                 .map_err(|error| CliError::connect(&error, &server.destination))?;
-            server_changed(&name).await;
+            server_changed(&name).await?;
             Ok(Output {
                 text: format!("{name} answered\n{}", check.text(server)),
                 json: check.json(&name, server),
@@ -183,7 +189,8 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
         ServerCommand::List => Ok(list(&config)),
         ServerCommand::Remove(NameArgument { name }) => {
             config::remove_server(&path, &name)?;
-            let syncs = server_changed(&name).await;
+            // The server is removed, whether the daemon hears of it or not.
+            let syncs = server_changed(&name).await.ok().flatten();
             let mut text = format!("Removed {name}. Nothing changed on the server itself.");
             if let Some(syncs) = &syncs
                 && !syncs.is_empty()
@@ -266,15 +273,15 @@ fn milliseconds(duration: Duration) -> f64 {
 
 /// Tells the daemon that a server answers or was removed, and returns the syncs that use the server.
 /// The daemon does not repeat a refused login by itself, and keeps the data root of a server locked
-/// while it is connected. The command has succeeded even if this returns `None`, for example because
-/// no daemon runs.
-async fn server_changed(name: &ServerName) -> Option<Vec<SyncName>> {
-    let daemon = daemon::connect(&StateDirectory::prepare().ok()?)
-        .await
-        .ok()??;
+/// while it is connected. Returns `None` when no daemon runs.
+async fn server_changed(name: &ServerName) -> Result<Option<Vec<SyncName>>, CliError> {
+    let Some(daemon) = daemon::connect(&StateDirectory::prepare()?).await? else {
+        return Ok(None);
+    };
     let server = name.clone();
-    let mut daemon = daemon.require_our_build().ok()?;
-    daemon.ask(SyncRequest::ServerChanged { server }).await.ok()
+    let mut daemon = daemon.require_our_build()?;
+    let syncs = daemon.ask(SyncRequest::ServerChanged { server }).await?;
+    Ok(Some(syncs))
 }
 
 /// Lets `ssh` ask the user to approve the host key. `ssh` asks on the terminal, whatever its

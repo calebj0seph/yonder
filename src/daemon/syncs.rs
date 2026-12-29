@@ -59,7 +59,7 @@ pub struct Syncs {
     /// The directory with a [cache](crate::sync::scan) for each sync.
     caches: PathBuf,
     registry: Arc<tokio::sync::Mutex<Registry>>,
-    pub(super) servers: Servers,
+    pub(super) servers: Arc<Servers>,
     turns: Turns,
     start_watcher: Arc<StartWatcher>,
     watches: Mutex<BTreeMap<Id, watch::Tasks>>,
@@ -115,7 +115,7 @@ impl Syncs {
                 .collect(),
             caches,
             registry: Arc::clone(servers.registry()),
-            servers,
+            servers: Arc::new(servers),
             check_interval,
             turns: Turns::default(),
             start_watcher: Arc::new(start_watcher),

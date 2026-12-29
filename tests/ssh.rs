@@ -755,6 +755,28 @@ mod failure {
         assert_eq!(client.connection_count(), 1);
     }
 
+    /// The daemon would otherwise go on with connections that the check should have closed.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn reports_a_daemon_that_does_not_hear_of_the_check() {
+        let client = Client::new();
+        client.add("tester@devbox", &[]);
+        let started = client.run(&["daemon", "start", "--json"]);
+        let started: Value = serde_json::from_slice(&started.stdout).unwrap();
+        let signal = |name: &str| {
+            let id = started["process_id"].to_string();
+            let status = Command::new("kill").args(["-s", name, &id]).status();
+            assert!(status.unwrap().success());
+        };
+        signal("STOP");
+        let output = client.run(&["server", "check", "devbox", "--json"]);
+        signal("CONT");
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["error"]["code"], "daemon-not-answering");
+        assert_eq!(output.status.code(), Some(7));
+    }
+
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn stops_waiting_for_a_server_that_never_answers() {

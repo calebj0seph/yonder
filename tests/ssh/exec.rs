@@ -565,6 +565,111 @@ mod early_end {
     }
 }
 
+mod ready_connections {
+    use super::*;
+
+    /// Returns a client that keeps connections ready.
+    fn client_with(name: &str, exec_ready: usize) -> Client {
+        let client = client(name);
+        let path = client.directory.path().join("yonder/config.toml");
+        let mut config = fs::read_to_string(&path).unwrap();
+        config += &format!("exec_ready = {exec_ready}\n");
+        fs::write(path, config).unwrap();
+        client
+    }
+
+    /// Waits for this number of ready connections, and returns the IDs of their processes on the server, which
+    /// are two for each.
+    fn waiting(client: &Client, name: &str, count: usize) -> Vec<String> {
+        let script = format!(
+            "for process in /proc/[0-9]*; do tr '\\0' ' ' < $process/cmdline 2>/dev/null | \
+             grep -q '^[^ ]*yonder [e]xec-helper .*/{name}-{OS} ' && echo ${{process#/proc/}}; done; true"
+        );
+        for _ in 0..200 {
+            let found = client.on_server(&script);
+            let ids: Vec<_> = found.lines().map(str::to_owned).collect();
+            if ids.len() == 2 * count {
+                return ids;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("there are not {count} ready connections");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn run_the_next_program_without_another_login() {
+        let client = client_with("exec-ready", 2);
+        assert_eq!(client.exec(&["true"]).status.code(), Some(0));
+        let ready = waiting(&client, "exec-ready", 2);
+        // One for the check of the server, one for the sync, and three for programs.
+        assert_eq!(client.connection_count(), 5);
+
+        let output = client.exec(&["sh", "-c", "echo $PPID; cat file; exit 3"]);
+        assert_eq!(output.status.code(), Some(3));
+        let output = String::from_utf8(output.stdout).unwrap();
+        let helper = output.lines().next().unwrap().to_owned();
+        assert!(ready.contains(&helper), "{helper} in {ready:?}");
+
+        let left = waiting(&client, "exec-ready", 2);
+        assert!(!left.contains(&helper));
+        assert_eq!(client.connection_count(), 6);
+    }
+
+    /// An `ssh` that nobody has waited for stays in the table of processes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn leave_no_process_when_the_server_ends_them() {
+        let client = client_with("exec-ready-ended", 2);
+        assert_eq!(client.exec(&["true"]).status.code(), Some(0));
+        let ready = waiting(&client, "exec-ready-ended", 2);
+        let config = client.ssh_config();
+        let is_ours = |id: &String| {
+            let command = fs::read(format!("/proc/{id}/cmdline")).unwrap_or_default();
+            String::from_utf8_lossy(&command).contains(config.to_str().unwrap())
+        };
+        let processes = fs::read_dir("/proc").unwrap().flatten();
+        let processes = processes.map(|process| process.file_name().into_string().unwrap());
+        // One for the sync, and the two that wait.
+        let ours: Vec<_> = processes.filter(is_ours).collect();
+        assert_eq!(ours.len(), 3);
+
+        client.on_server(&format!("kill -9 {}", ready.join(" ")));
+        for _ in 0..100 {
+            let is_left = |id: &&String| fs::exists(format!("/proc/{id}")).unwrap();
+            if ours.iter().filter(is_left).count() == 1 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("an `ssh` is left");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn end_with_the_daemon() {
+        let client = client_with("exec-ready-end", 2);
+        assert_eq!(client.exec(&["true"]).status.code(), Some(0));
+        let ready = waiting(&client, "exec-ready-end", 2);
+        let started = std::time::Instant::now();
+        client.succeed(&["daemon", "stop"]);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        client.expect_gone(&ready.join(" "), 2);
+        // The path of the configuration belongs to this test alone.
+        #[cfg(unix)]
+        {
+            let is_ours = |process: fs::DirEntry| {
+                let command = fs::read(process.path().join("cmdline")).unwrap_or_default();
+                let config = client.ssh_config();
+                String::from_utf8_lossy(&command).contains(config.to_str().unwrap())
+            };
+            let processes = fs::read_dir("/proc").unwrap();
+            assert!(!processes.flatten().any(is_ours), "an `ssh` is left");
+        }
+    }
+}
+
 /// Windows can send Ctrl+C only to every program in a console.
 #[cfg(unix)]
 mod interrupt {

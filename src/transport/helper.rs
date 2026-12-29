@@ -18,6 +18,9 @@ use crate::protocol::{
 
 /// A connection to a helper that waits for a program to start. Dropping it ends `ssh`, and the helper then
 /// ends the program.
+///
+/// The login is over, so whoever has this can start one program on the server, as the user of the login. The
+/// helper has opened nothing there before that.
 pub struct HelperConnection {
     pub link: Link<ToHelper, FromHelper>,
     /// Ends with the connection, and then says why.

@@ -9,6 +9,12 @@
 //! the helper starts the program in that session. When the client goes away, the helper ends the session.
 //! When something kills the helper, the guard does.
 //!
+//! A helper can wait for its request as long as the client answers its pings, because a client can keep
+//! connections ready. Until the request comes, both processes have only the standard streams from `ssh` open, and
+//! the socket between them. They have not opened the data root, hold no lock, and keep the user, the directory
+//! and the environment that the login gave them. The first request can start any program as that user, without
+//! another login, so whoever controls such a connection can do what the login can do.
+//!
 //! Both hold the [lock](ProgramLock) on the sync before the program starts, so that the server cannot delete
 //! the sync until the last of them has ended.
 

@@ -58,6 +58,21 @@ Changes while the program runs:
   before the program starts. Yonder never touches files that only the program makes. If it changes a file
   that is synced, such as a test snapshot, a later flush puts the one from this machine back.
 
+Starting sooner:
+  Each command logs in to the server first. To keep connections ready for the next commands, add a line to
+  the server in the configuration file, which `yonder --help` names:
+    [servers.devbox]
+    exec_ready = 2
+  The first command still logs in. As soon as a command has its connection, Yonder logs in until this number
+  of connections is ready again, at most 8. It closes each one 10 minutes after its login if no command has
+  used it. Yonder can then log in six times at once, which a server with a `MaxStartups` below 10 can refuse.
+  A ready connection has already logged in, so every program that can use Yonder can run commands on the
+  server without another login. Leave this out if a key asks for a touch at each login, because programs
+  would start without one.
+  A program gets the account and the environment of its login. After a change of the SSH configuration, such
+  as another user for a host, or of a startup file on the server, a program can still run with the former ones
+  for up to 10 minutes. A successful `yonder server check` closes the ready connections at once.
+
 Executable files:
   If git's index cannot be read on this machine, Yonder does not know which files are executable, and each
   file on the server has the executable bit that Yonder copied last. The program starts all the same, after

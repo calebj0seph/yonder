@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::local::LocalDirectory;
 use crate::{
-    config::{Server, ServerName},
+    config::{Route, ServerName},
     protocol::message::SyncKey,
     replace::replace,
     sync::{id::Id, name::SyncName},
@@ -69,9 +69,9 @@ pub struct Sync {
 pub struct OwedDeletion {
     pub key: SyncKey,
     pub directory: LocalDirectory,
-    /// The servers that have not confirmed the deletion, as they were configured when the client deleted the
-    /// sync. A name can lead to another machine later, which owes nothing.
-    pub servers: BTreeMap<ServerName, Server>,
+    /// The servers that have not confirmed the deletion, with how the configuration led to them when the client
+    /// deleted the sync. A name can lead to another machine later, which owes nothing.
+    pub servers: BTreeMap<ServerName, Route>,
 }
 
 /// The copies on servers that are no orphans.

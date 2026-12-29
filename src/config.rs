@@ -45,6 +45,54 @@ pub struct Server {
     /// The `ssh` program for this server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshProgram>,
+    /// How many connections the daemon keeps ready for the next `yonder exec` on this server.
+    ///
+    /// Each one has already logged in, so whoever can use the daemon starts a program there without another
+    /// login, and without a touch of a key that asks for one.
+    #[serde(default, skip_serializing_if = "ReadyCount::is_zero")]
+    pub exec_ready: ReadyCount,
+}
+
+/// What decides which copy of a sync a server name leads to, and how. Two are equal only when both lead to the
+/// same data root in the same way.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Route {
+    destination: Destination,
+    root: DataRoot,
+    remote_command: RemoteCommand,
+    /// The program that connects, whether the server names its own or not.
+    ssh: SshProgram,
+}
+
+/// The number of connections that wait for a program, up to [`MAX_READY`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "i64")]
+pub struct ReadyCount(u8);
+
+/// Each connection costs a process of `ssh` here and two processes on the server.
+const MAX_READY: u8 = 8;
+
+#[derive(Debug, thiserror::Error)]
+#[error("`exec_ready` has to be a number from 0 to {MAX_READY}")]
+pub struct InvalidReadyCount;
+
+impl TryFrom<i64> for ReadyCount {
+    type Error = InvalidReadyCount;
+
+    fn try_from(count: i64) -> Result<Self, InvalidReadyCount> {
+        let count = u8::try_from(count).ok().filter(|count| *count <= MAX_READY);
+        count.map(Self).ok_or(InvalidReadyCount)
+    }
+}
+
+impl ReadyCount {
+    pub fn get(self) -> usize {
+        self.0.into()
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
 }
 
 /// The name that the user gives a server. It has only lower-case letters, digits, `.`, `_` and
@@ -140,13 +188,22 @@ impl Config {
         configured.cloned().unwrap_or_default()
     }
 
-    /// Returns a server with everything that leads to it, so that two are equal only when both lead to the
-    /// same data root in the same way.
-    pub fn complete_server(&self, name: &ServerName) -> Option<Server> {
+    /// Returns how a name leads to a server.
+    pub fn route(&self, name: &ServerName) -> Option<Route> {
         let server = self.servers.get(name)?;
-        Some(Server {
-            ssh: Some(self.ssh_program(server)),
-            ..server.clone()
+        // This names every field, so whoever adds a setting has to decide whether it leads elsewhere.
+        let Server {
+            destination,
+            root,
+            remote_command,
+            ssh: _,
+            exec_ready: _,
+        } = server.clone();
+        Some(Route {
+            destination,
+            root,
+            remote_command,
+            ssh: self.ssh_program(server),
         })
     }
 
