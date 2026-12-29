@@ -25,12 +25,13 @@ trap clean_up EXIT
 can_mount=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined)
 
 # Starts a container, and waits until its SSH server answers.
-start() { # <distribution> <container> [option...]
-  docker run -d --name "yonder-ssh-$2-$$" -p 127.0.0.1::22 "${@:3}" "yonder-ssh-test-$1" &&
+start() { # <image> <container> [option...]
+  docker run -d --name "yonder-ssh-$2-$$" -p 127.0.0.1::22 "${@:3}" "$1" &&
     docker exec "yonder-ssh-$2-$$" bash -c \
       'until ssh-keyscan 127.0.0.1 2>/dev/null | grep -q .; do sleep 0.1; done'
 }
 
+# Prints the ID of the image, because another run of this script can give the name to its own image.
 build() { # <distribution> <base image>
   git ls-files -z --cached --others --exclude-standard |
     tar --null --files-from - --create |
@@ -43,8 +44,9 @@ run_tests() { # <container> <test argument>...
 }
 
 start_ubuntu() {
-  build ubuntu ubuntu:26.04 && start ubuntu ubuntu "${can_mount[@]}" &&
-    start ubuntu no-landlock --security-opt seccomp=tests/ssh/without-landlock.json
+  local image
+  image=$(build ubuntu ubuntu:26.04) && start "$image" ubuntu "${can_mount[@]}" &&
+    start "$image" no-landlock --security-opt seccomp=tests/ssh/without-landlock.json
 }
 
 test_on_ubuntu() {
@@ -56,7 +58,9 @@ test_without_landlock() {
 }
 
 test_on_fedora() {
-  build fedora fedora:45 && start fedora fedora "${can_mount[@]}" && run_tests fedora --skip without_landlock
+  local image
+  image=$(build fedora fedora:45) && start "$image" fedora "${can_mount[@]}" &&
+    run_tests fedora --skip without_landlock
 }
 
 test_on_windows() {
