@@ -379,8 +379,21 @@ mod create {
             .await
             .unwrap();
         fs::remove_file(network.path("client/syncs.json")).unwrap();
-        let created = create(&network, &network.syncs(), "my-project", &["devbox"]).await;
+        let syncs = network.syncs();
+        let created = create(&network, &syncs, "my-project", &["devbox"]).await;
         expect_error(created, "server-root-of-other-client");
+
+        // The hint says to do this, and it works at once.
+        fs::remove_file(network.path("devbox/.yonder/client")).unwrap();
+        syncs
+            .servers
+            .forget_failure(&server("devbox"))
+            .await
+            .unwrap();
+        let reports = syncs.list().await.unwrap();
+        assert_eq!(reports.syncs[0].servers[0].state, State::Orphan);
+        let created = create(&network, &syncs, "my-project", &["devbox"]).await;
+        expect_error(created, "server-name-taken");
     }
 }
 

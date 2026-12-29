@@ -401,8 +401,9 @@ fn refused(
             2,
             format!("the server already has another sync called `{name}`"),
             format!(
-                "If `yonder sync list` shows the other sync as an orphan that nobody needs, delete \
-                 it with `yonder sync delete {name} --orphan {server}`. {next_step}"
+                "If `yonder sync list` shows the other sync as an orphan, its directory can have the \
+                 only copy of some files. Copy those that you need from the server, and then delete the \
+                 orphan with `yonder sync delete {name} --orphan {server}`. {next_step}"
             ),
         ),
     }

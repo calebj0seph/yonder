@@ -194,12 +194,15 @@ impl Primary {
                 "server-root-of-other-client",
                 4,
                 format!("the data root `{}` belongs to another client", self.root),
-                "This machine counts as another client if it lost its list of syncs, for example \
-                 when it was set up again. In that case, or if the other client is gone for good, \
-                 delete `.yonder/client` in the data root. The syncs there then appear as orphans. \
-                 Otherwise give this client a data root of its own, with `root` in the \
-                 configuration file."
-                    .to_owned(),
+                format!(
+                    "This machine counts as another client if it lost its list of syncs, for example \
+                     when it was set up again. In that case, or if the other client is gone for good, \
+                     first delete `.yonder/client` in the data root. Then run `yonder server check {}`, \
+                     and after that `yonder sync list`, which shows the syncs there as orphans. \
+                     Otherwise give this client a data root of its own, with `root` in the \
+                     configuration file.",
+                    self.requests.server
+                ),
             )),
             reply => Err(unexpected(&reply)),
         }

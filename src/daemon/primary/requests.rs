@@ -86,7 +86,7 @@ pub type Answered = Result<(Reply, Answer), CliError>;
 
 pub struct Requests {
     /// The name of the server.
-    server: String,
+    pub server: String,
     /// The absolute path of the data root on the server.
     root: String,
     state: Mutex<State>,
