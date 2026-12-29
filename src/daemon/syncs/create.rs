@@ -316,6 +316,7 @@ impl Syncs {
                 servers,
                 direction: Direction::ClientToServer,
                 state,
+                unseen: Default::default(),
             };
             let key = sync.key(&name);
             registry

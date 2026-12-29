@@ -14,16 +14,14 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
-use super::{
-    Syncs, blocking, not_created, refuse_other_server, scan::scan_failed, turns::ServerCopy,
-};
+use super::{Syncs, blocking, not_created, refuse_other_server, scan::scan_failed};
 use crate::{
     advice::how_to_start,
     config::ServerName,
     daemon::{
         local::OpenDirectory,
         primary::{CONNECTION_LOST, Primary, ROOT_REPLACED, SERVER_FAILED},
-        registry::{Sync, SyncState},
+        registry::{Registry, Sync, SyncState},
         servers::{Caller, NOT_USED},
     },
     error::CliError,
@@ -150,15 +148,25 @@ impl Syncs {
 
     /// Forgets the restored paths in a report that a command has. Without this, the next flush names them
     /// again.
-    pub fn confirm(&self, report: &FlushReport) {
+    pub async fn confirm(&self, report: &FlushReport) {
         for sync in &report.syncs {
             for shown in &sync.servers {
-                if let Some(changes) = &shown.changes
-                    && let Some(turns) = self.turns.find(&sync.id)
-                {
-                    let copy = turns.copy(&shown.server);
-                    copy.unseen.lock().unwrap().remove(&changes.restored);
+                let Some(CopyChanges { restored, .. }) = &shown.changes else {
+                    continue;
+                };
+                if restored.count == 0 {
+                    continue;
                 }
+                let (id, server, restored) =
+                    (sync.id.clone(), shown.server.clone(), restored.clone());
+                let forget = self.change(move |content| {
+                    let sync = content.syncs.values_mut().find(|sync| sync.id == id);
+                    if let Some(unseen) = sync.and_then(|sync| sync.unseen.get_mut(&server)) {
+                        unseen.remove(&restored);
+                    }
+                });
+                // After an error, the next flush only names them again.
+                let _ = forget.await;
             }
         }
     }
@@ -465,8 +473,8 @@ impl Syncs {
             error,
         };
         let sent = std::mem::take(&mut progress.sent);
-        let server_copy = Arc::clone(&server_copy);
-        let copy = blocking(move || finish(copy, progress, &server_copy)).await;
+        let (registry, key) = (Arc::clone(&self.registry), key.clone());
+        let copy = blocking(move || finish(copy, progress, &key, &registry)).await;
         (copy, sent, flushed)
     }
 
@@ -503,7 +511,12 @@ impl Syncs {
 }
 
 /// Adds what the flush did to the result.
-fn finish(copy: FlushedCopy, mut progress: Progress, server_copy: &ServerCopy) -> FlushedCopy {
+fn finish(
+    copy: FlushedCopy,
+    mut progress: Progress,
+    key: &SyncKey,
+    registry: &tokio::sync::Mutex<Registry>,
+) -> FlushedCopy {
     let empty = Arc::default();
     let index = progress.last.as_ref().or(progress.first.as_ref());
     let index = index.unwrap_or(&empty);
@@ -520,11 +533,10 @@ fn finish(copy: FlushedCopy, mut progress: Progress, server_copy: &ServerCopy) -
         .chain(sent_again)
         .cloned()
         .collect();
-    let restored = {
-        let mut unseen = server_copy.unseen.lock().unwrap();
-        unseen.add(texts(restored, index));
-        unseen.list()
-    };
+    let restored = texts(restored, index);
+    let restored = registry
+        .blocking_lock()
+        .add_unseen(key, &copy.server, restored);
     let changes = progress.first.as_ref().zip(progress.last.as_ref());
     let left_out = progress.left_out.iter();
     progress.failed.truncate(failure::MAX_FAILED);

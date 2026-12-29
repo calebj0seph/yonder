@@ -127,19 +127,3 @@ async fn an_index_is_known_only_from_the_same_connection() {
         assert_eq!(known.from(primary).is_some(), is_known);
     }
 }
-
-/// Nobody may ever look at the result of a flush.
-#[test]
-fn unseen_paths_have_a_limit() {
-    let paths = |range: std::ops::Range<usize>| range.map(|number| format!("{number:06}"));
-    let mut unseen = Unseen::default();
-    unseen.add(paths(0..MAX_UNSEEN + 5));
-    unseen.add(paths(0..1));
-    let list = unseen.list();
-    assert_eq!((list.paths.len(), list.count), (MAX_UNSEEN, MAX_UNSEEN + 5));
-
-    // Another flush restores something after the command got its list.
-    unseen.add(paths(MAX_UNSEEN + 5..MAX_UNSEEN + 6));
-    unseen.remove(&list);
-    assert_eq!(unseen.list().count, 1);
-}

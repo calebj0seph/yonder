@@ -30,6 +30,7 @@ fn add_sync_called(registry: &mut Registry, name: &str) -> io::Result<SyncKey> {
         state: SyncState::Started,
         has_seen_ignore_file: false,
         base: None,
+        unseen: BTreeMap::new(),
     };
     registry.change(|content| drop(content.syncs.insert(key.name.clone(), sync)))?;
     Ok(key)
@@ -113,4 +114,20 @@ fn stays_in_its_place_when_the_daemon_dies_during_a_change() {
         let reopened = Registry::open(registry.path.clone()).unwrap();
         assert_eq!(reopened.client(), registry.client());
     }
+}
+
+/// Nobody may ever look at the result of a flush.
+#[test]
+fn unseen_paths_have_a_limit() {
+    let paths = |range: std::ops::Range<usize>| range.map(|number| format!("{number:06}"));
+    let mut unseen = Unseen::default();
+    unseen.add(paths(0..MAX_UNSEEN + 5));
+    unseen.add(paths(0..1));
+    let list = unseen.list();
+    assert_eq!((list.paths.len(), list.count), (MAX_UNSEEN, MAX_UNSEEN + 5));
+
+    // Another flush restores something after the command got its list.
+    unseen.add(paths(MAX_UNSEEN + 5..MAX_UNSEEN + 6));
+    unseen.remove(&list);
+    assert_eq!(unseen.list().count, 1);
 }

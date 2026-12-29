@@ -70,7 +70,7 @@ async fn with_sync(servers: &[&str]) -> (Network, Arc<Syncs>) {
 async fn flush_all(syncs: &Arc<Syncs>) -> Vec<FlushedCopy> {
     let flushed = syncs.flush(named(&["my-project"]), BTreeSet::new(), None);
     let mut flushed = flushed.await.unwrap();
-    syncs.confirm(&flushed);
+    syncs.confirm(&flushed).await;
     flushed.syncs.remove(0).servers
 }
 
@@ -1497,19 +1497,6 @@ mod failure {
         assert!(!network.path("devbox/my-project/file").exists());
     }
 
-    /// The daemon would otherwise keep something for each sync that it has ever had.
-    #[tokio::test]
-    async fn leaves_nothing_behind_for_a_sync_that_is_deleted_before_it_is_confirmed() {
-        let (_network, syncs) = with_sync(&["devbox"]).await;
-        let sync = key(&syncs, "my-project").await.unwrap();
-        let flushed = syncs.flush(named(&["my-project"]), BTreeSet::new(), None);
-        let flushed = flushed.await.unwrap();
-        let deleted = syncs.delete(sync.name.clone(), false, true).await;
-        deleted.unwrap();
-        syncs.confirm(&flushed);
-        assert!(syncs.turns.find(&sync.id).is_none());
-    }
-
     /// Every file would otherwise look deleted.
     #[tokio::test]
     async fn deletes_nothing_when_the_local_directory_is_gone() {
@@ -2313,6 +2300,93 @@ mod memory_of_an_index {
     }
 }
 
+mod restored_paths {
+    use super::*;
+
+    /// Someone edits a file of `my-project` on the server, and the next automatic flush sends the user's edit.
+    async fn restore(network: &Network, syncs: &Arc<Syncs>, file: &str) {
+        let theirs = network.path("devbox/my-project").join(file);
+        fs::write(&theirs, "their edit").unwrap();
+        fs::write(network.path("my-project").join(file), "our edit").unwrap();
+        let (key, server) = (key(syncs, "my-project").await.unwrap(), server("devbox"));
+        let token = CancellationToken::new();
+        let flushed = syncs.flush_copy(&key, &server, Caller::Watcher, &token);
+        expect_success(&flushed.await.0);
+        assert_eq!(fs::read_to_string(theirs).unwrap(), "our edit");
+    }
+
+    async fn synced() -> (Network, Arc<Syncs>) {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        fs::write(network.path("my-project/other"), "content").unwrap();
+        expect_success(&flush(&syncs).await);
+        (network, syncs)
+    }
+
+    #[tokio::test]
+    async fn are_named_once_after_a_restart_of_the_daemon() {
+        let (network, syncs) = synced().await;
+        restore(&network, &syncs, "file").await;
+        drop(syncs);
+        for expected in [&["file"][..], &[]] {
+            // The confirmation has to outlast the daemon too.
+            let syncs = network.syncs();
+            let copy = flush(&syncs).await;
+            assert_eq!(expect_success(&copy).restored.paths, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn stay_when_a_command_confirms_what_it_got_before() {
+        let (network, syncs) = synced().await;
+        restore(&network, &syncs, "file").await;
+        let shown = syncs.flush(named(&["my-project"]), BTreeSet::new(), None);
+        let shown = shown.await.unwrap();
+        restore(&network, &syncs, "other").await;
+        syncs.confirm(&shown).await;
+        assert_eq!(
+            expect_success(&flush(&syncs).await).restored.paths,
+            ["other"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stay_when_a_command_confirms_those_of_an_older_sync_with_the_name() {
+        let (network, syncs) = synced().await;
+        restore(&network, &syncs, "file").await;
+        let shown = syncs.flush(named(&["my-project"]), BTreeSet::new(), None);
+        let shown = shown.await.unwrap();
+        assert_eq!(
+            expect_success(&shown.syncs[0].servers[0]).restored.paths,
+            ["file"]
+        );
+        syncs.delete(name("my-project"), false, true).await.unwrap();
+        create(&network, &syncs, "my-project", &["devbox"])
+            .await
+            .unwrap();
+        fs::write(network.path("my-project/file"), "content").unwrap();
+        expect_success(&flush(&syncs).await);
+        restore(&network, &syncs, "file").await;
+        syncs.confirm(&shown).await;
+        assert_eq!(
+            expect_success(&flush(&syncs).await).restored.paths,
+            ["file"]
+        );
+    }
+
+    /// Every flush would otherwise wait for the disk.
+    #[tokio::test]
+    async fn are_the_only_reason_for_a_flush_to_write_the_registry() {
+        let (network, syncs) = synced().await;
+        let registry = network.path("client/syncs.json");
+        fs::remove_file(&registry).unwrap();
+        fs::write(network.path("my-project/file"), "new").unwrap();
+        expect_success(&flush(&syncs).await);
+        assert!(!registry.exists());
+        restore(&network, &syncs, "file").await;
+        assert!(registry.exists());
+    }
+}
+
 /// The server has made the changes all the same, and nobody else knows what they replaced.
 mod restored_paths_after_an_answer_without_room {
     use super::*;
@@ -2380,11 +2454,9 @@ mod restored_paths_after_an_answer_without_room {
     }
 
     async fn expect_kept(syncs: &Syncs) {
-        let copy = syncs
-            .turns
-            .of(&key(syncs, "my-project").await.unwrap().id)
-            .copy(&server("devbox"));
-        assert_eq!(copy.unseen.lock().unwrap().list().paths, ["e"]);
+        let key = key(syncs, "my-project").await.unwrap();
+        let unseen = syncs.sync(&key).await.unwrap().unseen;
+        assert_eq!(unseen[&server("devbox")].list().paths, ["e"]);
     }
 
     #[tokio::test]

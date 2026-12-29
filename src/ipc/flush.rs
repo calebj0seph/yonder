@@ -62,7 +62,7 @@ pub struct CopyChanges {
     pub kept: PathList,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathList {
     pub count: usize,
     pub paths: Vec<String>,

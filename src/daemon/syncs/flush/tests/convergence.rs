@@ -710,11 +710,11 @@ impl World {
     }
 
     /// Returns the paths that flushes have overwritten on the server, and that no command has named yet.
-    fn unseen(&self) -> Vec<String> {
-        let server = "devbox".to_owned().try_into().unwrap();
-        let copy = self.syncs.turns.of(&self.key.id).copy(&server);
-        let unseen = copy.unseen.lock().unwrap();
-        unseen.list().paths
+    async fn unseen(&self) -> Vec<String> {
+        let server: ServerName = "devbox".to_owned().try_into().unwrap();
+        let sync = self.syncs.registered(&self.key).await.unwrap();
+        let unseen = sync.unseen.get(&server);
+        unseen.map_or_else(Vec::new, |unseen| unseen.list().paths)
     }
 
     fn directory(&self) -> PathBuf {
@@ -749,7 +749,7 @@ impl World {
         let names = FlushedSyncs::Named([self.key.name.clone()].into());
         let flushed = self.syncs.flush(names, Default::default(), None).await;
         let mut flushed = flushed.unwrap();
-        self.syncs.confirm(&flushed);
+        self.syncs.confirm(&flushed).await;
         flushed.syncs.remove(0).servers.remove(0)
     }
 
@@ -889,7 +889,7 @@ impl World {
             let undisturbed = exact_ours_before
                 .iter()
                 .filter(|(path, _)| !is_disturbed(path));
-            let unseen = self.unseen();
+            let unseen = self.unseen().await;
             check_restored(&results, &unseen, undisturbed, trees, &states[0], &patterns);
         }
         if states.len() == 1 && disturbed.is_empty() {

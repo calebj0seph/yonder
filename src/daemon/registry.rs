@@ -11,10 +11,12 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use super::local::LocalDirectory;
 use crate::{
     config::{Route, ServerName},
+    ipc::flush::PathList,
     protocol::message::SyncKey,
     replace::replace,
     sync::{id::Id, name::SyncName},
@@ -62,6 +64,48 @@ pub struct Sync {
     /// copied until it is back or `yonder flush --without-ignore-file` clears this.
     pub has_seen_ignore_file: bool,
     pub base: Option<Base>,
+    /// The paths that flushes to each server restored and that no command has shown yet.
+    #[serde(default)]
+    pub unseen: BTreeMap<ServerName, Unseen>,
+}
+
+/// The number of paths that a copy can have in [`Unseen`].
+pub const MAX_UNSEEN: usize = 10_000;
+
+/// Paths that a user still has to learn about.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unseen {
+    paths: BTreeSet<String>,
+    /// The number of paths for which there was no space.
+    more_count: usize,
+}
+
+impl Unseen {
+    pub fn add(&mut self, paths: impl IntoIterator<Item = String>) {
+        for path in paths {
+            if self.paths.len() < MAX_UNSEEN {
+                self.paths.insert(path);
+            } else if !self.paths.contains(&path) {
+                self.more_count += 1;
+            }
+        }
+    }
+
+    pub fn list(&self) -> PathList {
+        PathList {
+            count: self.paths.len() + self.more_count,
+            paths: self.paths.iter().cloned().collect(),
+        }
+    }
+
+    /// Forgets what a list had.
+    pub fn remove(&mut self, seen: &PathList) {
+        for path in &seen.paths {
+            self.paths.remove(path);
+        }
+        let more_count = seen.count.saturating_sub(seen.paths.len());
+        self.more_count = self.more_count.saturating_sub(more_count);
+    }
 }
 
 /// Another sync, from whose copies on the servers a new one takes the files that both have.
@@ -236,6 +280,32 @@ impl Registry {
             return Ok(());
         }
         self.change(|_| ())
+    }
+
+    /// Notes the paths that a flush has restored, and returns all that no command has shown yet. When this
+    /// cannot store the new ones, only the returned list has them.
+    pub fn add_unseen(
+        &mut self,
+        key: &SyncKey,
+        server: &ServerName,
+        restored: Vec<String>,
+    ) -> PathList {
+        let stored = self.sync(key).and_then(|sync| sync.unseen.get(server));
+        let mut unseen = stored.cloned().unwrap_or_default();
+        if restored.is_empty() {
+            return unseen.list();
+        }
+        unseen.add(restored);
+        let list = unseen.list();
+        let changed = self.change(|content| {
+            if let Some(sync) = content.sync_mut(key) {
+                sync.unseen.insert(server.clone(), unseen);
+            }
+        });
+        if let Err(error) = changed {
+            warn!("could not store what a flush restored: {error}");
+        }
+        list
     }
 
     /// Changes the content, and returns when the change is on the disk. After an error the content is the

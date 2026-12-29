@@ -198,7 +198,7 @@ async fn answer(
             }
             Request::Received => {
                 if let Some(flushed) = flushed.take() {
-                    syncs.confirm(&flushed);
+                    syncs.confirm(&flushed).await;
                 }
                 connection.send(&()).await?;
             }

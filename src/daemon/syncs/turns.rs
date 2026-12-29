@@ -8,7 +8,7 @@
 //! by the next automatic flush.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -32,7 +32,7 @@ use crate::{
         local::{LocalDirectory, OpenDirectory},
         primary::{Primary, ServerIndex},
     },
-    ipc::{flush::PathList, sync::Watching},
+    ipc::sync::Watching,
     sync::{id::Id, scan::ScanError},
 };
 
@@ -77,8 +77,6 @@ pub struct LoneTurn {
 pub struct ServerCopy {
     /// What we know of the server's index. A flush holds the lock until it ends.
     pub known: tokio::sync::Mutex<Option<KnownIndex>>,
-    /// The paths that flushes restored and that no command has got yet.
-    pub unseen: Mutex<Unseen>,
     /// The number of flushes that run or wait for their turn.
     flush_count: AtomicUsize,
     /// Those among them that a command asked for.
@@ -97,45 +95,6 @@ struct Copied {
     change_count: u64,
     primary: Weak<Primary>,
     at: Instant,
-}
-
-/// The number of paths that a copy can have in [`Unseen`].
-pub const MAX_UNSEEN: usize = 10_000;
-
-/// Paths that a user still has to learn about.
-#[derive(Clone, Default)]
-pub struct Unseen {
-    paths: BTreeSet<String>,
-    /// The number of paths for which there was no space.
-    more_count: usize,
-}
-
-impl Unseen {
-    pub fn add(&mut self, paths: impl IntoIterator<Item = String>) {
-        for path in paths {
-            if self.paths.len() < MAX_UNSEEN {
-                self.paths.insert(path);
-            } else if !self.paths.contains(&path) {
-                self.more_count += 1;
-            }
-        }
-    }
-
-    pub fn list(&self) -> PathList {
-        PathList {
-            count: self.paths.len() + self.more_count,
-            paths: self.paths.iter().cloned().collect(),
-        }
-    }
-
-    /// Forgets what a list had.
-    pub fn remove(&mut self, seen: &PathList) {
-        for path in &seen.paths {
-            self.paths.remove(path);
-        }
-        let more_count = seen.count.saturating_sub(seen.paths.len());
-        self.more_count = self.more_count.saturating_sub(more_count);
-    }
 }
 
 /// The server's index as its last answer to a comparison said. Only this client changes it, over one
