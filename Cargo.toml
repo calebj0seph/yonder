@@ -43,6 +43,9 @@ winx = "0.36.5"
 landlock = "0.4.8"
 seccompiler = "0.5.0"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+notify = { version = "9.0.1", default-features = false, features = ["macos_fsevent"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.192"
 rustix = { version = "1.1.7", features = ["event", "fs", "process"] }

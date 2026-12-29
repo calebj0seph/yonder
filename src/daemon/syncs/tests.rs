@@ -205,6 +205,30 @@ mod create {
         expect_error(missing, "directory-unusable");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn does_not_call_a_directory_missing_that_it_may_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            // `root` can read everything.
+            return;
+        }
+        let network = network(&["devbox"]);
+        let outer = network.path("outer");
+        fs::create_dir_all(outer.join("inner")).unwrap();
+        let set_mode = |mode| fs::set_permissions(&outer, fs::Permissions::from_mode(mode));
+        set_mode(0o000).unwrap();
+        let servers = BTreeSet::from([server("devbox")]);
+        let created = network
+            .syncs()
+            .create(name("inner"), outer.join("inner"), servers, false, None)
+            .await;
+        set_mode(0o700).unwrap();
+        let error = expect_error(created, "directory-unusable");
+        assert!(!error.hint.unwrap().contains("exists"));
+    }
+
     #[tokio::test]
     async fn changes_nothing_when_a_server_is_unreachable() {
         let network = network(&["buildbox", "devbox"]);
@@ -571,6 +595,34 @@ mod start {
         replace_directory(&network);
         let started = syncs.start(&name("my-project"), false).await;
         expect_error(started, "local-root-missing");
+    }
+
+    /// The directory can be gone, and an automatic flush would then delete its copy.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changes_nothing_when_it_may_not_look_for_the_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::ipc::sync::Watching;
+
+        if rustix::process::geteuid().is_root() {
+            // `root` can read everything.
+            return;
+        }
+        let network = network(&["devbox"]);
+        let outer = network.path("outer");
+        fs::create_dir_all(outer.join("inner")).unwrap();
+        let syncs = network.syncs();
+        let servers = BTreeSet::from([server("devbox")]);
+        let created = syncs.create(name("inner"), outer.join("inner"), servers, false, None);
+        created.await.unwrap();
+        let set_mode = |mode| fs::set_permissions(&outer, fs::Permissions::from_mode(mode));
+        set_mode(0o000).unwrap();
+        let started = syncs.start(&name("inner"), true).await;
+        set_mode(0o700).unwrap();
+        expect_error(started, "local-root-missing");
+        let report = syncs.list().await.unwrap().syncs.remove(0);
+        assert_eq!(report.watching, Some(Watching::Off));
     }
 }
 

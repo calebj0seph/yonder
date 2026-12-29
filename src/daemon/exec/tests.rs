@@ -471,7 +471,7 @@ mod before_the_start {
             panic!("it asks for something else");
         };
         assert_eq!(start.directory.boot_id, "devbox");
-        #[cfg(unix)]
+        #[cfg(has_server)]
         {
             use std::os::unix::fs::MetadataExt;
             let copy = fs::metadata(daemon.network.path("devbox/my-project")).unwrap();

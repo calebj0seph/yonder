@@ -13,6 +13,9 @@ use notify::{
 
 use super::{Change, ChangeKind, Notice, OnNotice, StartWatcher, Watch, WatchError, Watcher};
 
+#[cfg(test)]
+mod tests;
+
 /// Returns the function that watches a real directory.
 pub fn watch_with_notify() -> StartWatcher {
     Box::new(|root, on_notice| {
@@ -39,7 +42,7 @@ fn start(root: &Path, on_notice: OnNotice) -> Result<Watcher, WatchError> {
     let on_event = {
         let root = root.to_owned();
         move |event| {
-            for notice in notices(&root, event) {
+            for notice in notices(&root, event, cfg!(target_os = "macos")) {
                 on_notice(notice);
             }
         }
@@ -87,7 +90,11 @@ impl Drop for Watching {
 }
 
 /// Translates what `notify` reports about the directory `root`.
-fn notices(root: &Path, event: notify::Result<Event>) -> Vec<Notice> {
+///
+/// `are_combined` says whether the system combines several changes of a path into one report without their
+/// order, as macOS does. `notify` then makes an event of each of them, so a file that is gone can still seem to
+/// have appeared. We therefore look whether something is at the path.
+fn notices(root: &Path, event: notify::Result<Event>, are_combined: bool) -> Vec<Notice> {
     let event = match event {
         Ok(event) => event,
         Err(error) => {
@@ -117,6 +124,7 @@ fn notices(root: &Path, event: notify::Result<Event>) -> Vec<Notice> {
             return is_gone.then_some(Notice::Ended(WatchError::RootGone));
         }
         let kind = match kind {
+            _ if are_combined && is_missing(place) => ChangeKind::Removed,
             EventKind::Create(CreateKind::Folder) => ChangeKind::NewDirectory,
             EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
                 ChangeKind::Removed
@@ -137,6 +145,11 @@ fn notices(root: &Path, event: notify::Result<Event>) -> Vec<Notice> {
         Some(Notice::Change(Change { path, kind }))
     });
     notices.collect()
+}
+
+fn is_missing(place: &Path) -> bool {
+    let found = place.symlink_metadata();
+    found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 fn is_directory(place: &Path) -> bool {
@@ -195,7 +208,15 @@ pub(super) fn is_on_network(root: &Path) -> bool {
     rustix::fs::statfs(root).is_ok_and(|found| SHARED.contains(&(found.f_type as u32)))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Whether a directory is on a volume that is not on a disk of this machine.
+#[cfg(target_os = "macos")]
+pub(super) fn is_on_network(root: &Path) -> bool {
+    /// `MNT_LOCAL` from `statfs(2)`.
+    const LOCAL: u32 = 0x1000;
+    rustix::fs::statfs(root).is_ok_and(|found| found.f_flags & LOCAL == 0)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(super) fn is_on_network(_root: &Path) -> bool {
     false
 }

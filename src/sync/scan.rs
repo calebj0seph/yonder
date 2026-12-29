@@ -151,8 +151,8 @@ impl Root<'_> {
 pub enum ScanError {
     #[error(transparent)]
     IgnoreFile(#[from] IgnoreFileError),
-    #[error("{0}")]
-    Root(String),
+    #[error(transparent)]
+    Root(io::Error),
     /// There was a `.yonderignore`, and nobody has said that the sync goes on without it.
     #[error("`.yonderignore` is gone")]
     IgnoreFileGone,
@@ -174,7 +174,7 @@ enum Found {
     Directory(WirePath),
     LeftOut(LeftOut),
     /// The root itself could not be read.
-    Failed(String),
+    Failed(io::Error),
 }
 
 impl Scan {
@@ -640,7 +640,8 @@ fn describe_error(root: &Path, error: &ignore::Error) -> Option<Found> {
     // The text of the error itself repeats the path.
     let message = io_error.map_or_else(|| error.to_string(), io::Error::to_string);
     let Some(path) = place(error).filter(|path| *path != root) else {
-        return Some(Found::Failed(message));
+        let kind = io_error.map_or(io::ErrorKind::Other, io::Error::kind);
+        return Some(Found::Failed(io::Error::new(kind, message)));
     };
     let is_gone = io_error.is_some_and(|error| error.kind() == io::ErrorKind::NotFound);
     (!is_gone).then(|| {

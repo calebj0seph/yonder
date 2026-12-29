@@ -202,10 +202,11 @@ impl State {
     }
 }
 
-/// Whether a path is that of `.yonderignore`. Windows ignores the capitalisation.
+/// Whether a path is that of `.yonderignore`. Windows and macOS ignore the capitalisation.
 fn is_ignore_file(path: &Path) -> bool {
     let name = path.as_os_str();
-    name == IGNORE_FILE || cfg!(windows) && name.eq_ignore_ascii_case(IGNORE_FILE)
+    let ignores_case = cfg!(any(windows, target_os = "macos"));
+    name == IGNORE_FILE || ignores_case && name.eq_ignore_ascii_case(IGNORE_FILE)
 }
 
 /// Whether a path at the root can lead to `.yonderignore`. Linux has file systems too that ignore the

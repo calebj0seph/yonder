@@ -214,7 +214,7 @@ impl SyncTurns {
         directory: &LocalDirectory,
     ) -> Result<Option<OpenDirectory>, ScanError> {
         let root = directory.open();
-        let root = root.map_err(|error| ScanError::Root(error.to_string()))?;
+        let root = root.map_err(ScanError::Root)?;
         if root.is_none() {
             self.changes.report_missing_root();
         }

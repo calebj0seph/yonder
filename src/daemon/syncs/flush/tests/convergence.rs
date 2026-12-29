@@ -447,19 +447,26 @@ fn next_number() -> u64 {
     COUNT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Whether the volume of the test directories finds a file under every capitalisation of its name.
+static IGNORES_CASE: LazyLock<bool> = LazyLock::new(|| {
+    let directory = TestDirectory::new();
+    fs::write(directory.path().join("a"), "").unwrap();
+    directory.path().join("A").exists()
+});
+
 /// Returns the name of what is at a path as the directory has it, which can be spelled differently.
 fn spelling(path: &Path) -> Option<String> {
     let wanted = path.file_name()?.to_str()?;
     let names = fs::read_dir(path.parent()?).ok()?;
     let mut names = names.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
-    names.find(|name| name == wanted || cfg!(windows) && name.eq_ignore_ascii_case(wanted))
+    names.find(|name| name == wanted || *IGNORES_CASE && name.eq_ignore_ascii_case(wanted))
 }
 
-/// Writes the paths of a tree in the way in which the system compares them. The server of these tests runs
-/// on the same system, and there it can keep the old spelling of a directory.
+/// Writes the paths of a tree in the way in which the volume compares them. The server of these tests uses
+/// the same volume, and there it can keep the old spelling of a directory.
 fn folded<T>(tree: impl IntoIterator<Item = (WirePath, T)>) -> BTreeMap<WirePath, T> {
     let paths = tree.into_iter().map(|(path, found)| {
-        let path = if cfg!(windows) {
+        let path = if *IGNORES_CASE {
             path.as_str().to_lowercase().try_into().unwrap()
         } else {
             path
@@ -484,7 +491,7 @@ fn has_link_above(root: &Path, path: &Path) -> bool {
 /// Something in a directory that cannot be read until this is dropped.
 pub struct Locked {
     path: WirePath,
-    #[cfg(has_server)]
+    #[cfg(unix)]
     place: (PathBuf, fs::Permissions),
     #[cfg(windows)]
     _file: fs::File,
@@ -492,7 +499,7 @@ pub struct Locked {
 
 impl Locked {
     /// Locks a file or a directory. Returns `None` where nothing can be locked.
-    #[cfg(has_server)]
+    #[cfg(unix)]
     pub fn new(root: &Path, path: &Path) -> Option<Self> {
         use std::os::unix::fs::PermissionsExt;
 
@@ -525,14 +532,9 @@ impl Locked {
             _file,
         })
     }
-
-    #[cfg(not(any(has_server, windows)))]
-    pub fn new(_root: &Path, _path: &Path) -> Option<Self> {
-        None
-    }
 }
 
-#[cfg(has_server)]
+#[cfg(unix)]
 impl Drop for Locked {
     fn drop(&mut self) {
         fs::set_permissions(&self.place.0, self.place.1.clone()).unwrap();

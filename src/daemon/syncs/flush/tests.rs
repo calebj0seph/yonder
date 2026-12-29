@@ -361,6 +361,7 @@ mod changes {
 
 /// The bytes that cross the line for a new version of a file with 4 MiB that does not compress. The largest
 /// chunk has 256 KiB.
+#[cfg(any(windows, has_server))]
 mod executable_bits {
     use super::*;
 

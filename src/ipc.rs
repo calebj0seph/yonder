@@ -58,6 +58,8 @@ pub mod sync;
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
+pub use platform::address;
 pub use platform::{ClientStream, Listener, ServerStream};
 
 /// Bounds the memory that a program which only pretends to be the daemon can make a command use, and

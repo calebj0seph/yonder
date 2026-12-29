@@ -24,6 +24,7 @@ mod a_missing_ignore_file;
 mod a_replaced_sync;
 mod connection;
 mod convergence;
+#[cfg(any(windows, has_server))]
 mod executable_bits;
 mod large_files;
 mod the_regular_check;
@@ -152,6 +153,33 @@ mod changes {
         assert_eq!(created.sync.watching, Some(Watching::On));
         assert_eq!(world.on("devbox", "file"), None);
         sleep(SOON).await;
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn in_a_directory_that_may_not_be_read_give_a_hint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            // `root` can read everything.
+            return;
+        }
+        let world = World::watched(&["devbox"]).await;
+        let directory = world.network.path("my-project");
+        let set_mode = |mode| fs::set_permissions(&directory, fs::Permissions::from_mode(mode));
+        set_mode(0o000).unwrap();
+        world
+            .network
+            .watchers
+            .report_change("file", ChangeKind::Appeared);
+        sleep(SOON).await;
+        let automatic = world.automatic().await.unwrap();
+        set_mode(0o700).unwrap();
+        let error = automatic.error.unwrap();
+        assert_eq!(error.code, "local-root-unreadable");
+        let hint = error.hint.unwrap();
+        assert!(hint.contains("you may read the directory"), "{hint}");
         assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
     }
 
@@ -688,7 +716,12 @@ mod watch {
         };
         assert_eq!(error.code, "watch-limit");
         let hint = error.hint.unwrap();
-        assert!(hint.contains("fs.inotify.max_user_watches"), "{hint}");
+        let limit = if cfg!(target_os = "macos") {
+            "ulimit -n"
+        } else {
+            "fs.inotify.max_user_watches"
+        };
+        assert!(hint.contains(limit), "{hint}");
         sleep(schedule::FIRST_RETRY / 2).await;
         assert_eq!(world.on("devbox", "file"), None);
 
@@ -833,6 +866,13 @@ async fn an_automatic_flush_does_not_cause_the_next_one() {
     fs::create_dir(root.join("directory")).unwrap();
     fs::write(root.join("directory/file"), "content").unwrap();
     fs::write(root.join(".yonderignore"), "ignored\n").unwrap();
+    // macOS can report a change from before the watch, and one of the flush after that of a later change.
+    let late_reports = async || {
+        if cfg!(target_os = "macos") {
+            sleep(Duration::from_secs(2)).await;
+        }
+    };
+    late_reports().await;
     // Tells the test what was reported, after the daemon has seen it.
     let (report, mut reported) = mpsc::unbounded_channel();
     let start_watcher = watch_with_notify();
@@ -849,16 +889,24 @@ async fn an_automatic_flush_does_not_cause_the_next_one() {
         start_watcher(root, Box::new(on_notice))
     }));
     let world = World { network, syncs };
-    world.create(&["devbox"], true).await.unwrap();
-    while world.automatic().await.is_none() {
-        sleep(Duration::from_millis(10)).await;
-    }
+    let created = world.create(&["devbox"], true).await.unwrap();
+    assert_eq!(created.sync.watching, Some(Watching::On));
+    let flushed = async {
+        while world.automatic().await.is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let flushed = tokio::time::timeout(Duration::from_secs(20), flushed).await;
+    flushed.expect("no automatic flush has ended");
     let file = world.on("devbox", "directory/file");
     assert_eq!(file.as_deref(), Some("content"));
 
     // Everything that the flush caused is reported before this.
     fs::write(root.join("ignored"), "").unwrap();
-    while reported.recv().await.unwrap().as_os_str() != "ignored" {}
+    let last = async { while reported.recv().await.unwrap().as_os_str() != "ignored" {} };
+    let last = tokio::time::timeout(Duration::from_secs(20), last).await;
+    last.expect("nobody reported the last change");
+    late_reports().await;
     let turns = world.syncs.turns.of(&world.id().await);
     assert_eq!(*turns.changes.subscribe().borrow(), 1);
 }

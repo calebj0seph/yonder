@@ -110,15 +110,57 @@ fn kill(process_id: u64) {
     } else {
         let mut command = Command::new("sh");
         // The daemon is not our child, so we wait until the process has gone.
-        let script = "kill -9 $0; while grep -q '^State:[^Z]*$' /proc/$0/status; do :; done";
+        let script = if cfg!(target_os = "macos") {
+            "kill -9 $0; while kill -0 $0; do :; done"
+        } else {
+            "kill -9 $0; while grep -q '^State:[^Z]*$' /proc/$0/status; do :; done"
+        };
         command.args(["-c", script, &id]).stderr(Stdio::null());
         command
     };
     command.output().unwrap();
 }
 
+/// Returns a link to the user's directory whose path is too long for a socket.
+#[cfg(unix)]
+fn long_link(user: &User) -> PathBuf {
+    let link = user.0.path().join("x".repeat(100));
+    std::os::unix::fs::symlink(user.0.path(), &link).unwrap();
+    link
+}
+
 mod start {
     use super::*;
+
+    /// The process of the daemon could not make its socket, and would only end.
+    #[cfg(unix)]
+    #[test]
+    fn says_that_a_path_is_too_long_for_a_socket() {
+        let user = User::new();
+        let mut command = user.command(&["start", "--json"]);
+        command.env("XDG_STATE_HOME", long_link(&user));
+        let (_, document) = result(&command.output().unwrap());
+        assert_eq!(document["error"]["code"], "daemon-start-failed");
+        let message = document["error"]["message"].as_str().unwrap();
+        assert!(message.contains("xxx"), "{message}");
+        assert!(message.contains("XDG_STATE_HOME"), "{message}");
+    }
+
+    /// The daemon has its socket at the short path.
+    #[cfg(unix)]
+    #[test]
+    fn leaves_a_daemon_that_is_found_through_a_long_path_too() {
+        let user = User::new();
+        let id = user.start("start");
+        let link = long_link(&user);
+        let run = |argument: &str| {
+            let mut command = user.command(&[argument, "--json"]);
+            result(&command.env("XDG_STATE_HOME", &link).output().unwrap())
+        };
+        assert_eq!(process_id(&run("status")), id);
+        assert_eq!(process_id(&run("start")), id);
+        assert_eq!(run("stop").0, 0);
+    }
 
     #[test]
     fn leaves_a_daemon_running() {
@@ -280,6 +322,13 @@ mod restart {
         let path = directory.join(format!("other{}", std::env::consts::EXE_SUFFIX));
         fs::copy(env!("CARGO_BIN_EXE_yonder"), &path).unwrap();
         fs::write(&path, program).unwrap();
+        // A Mac with Apple silicon starts no program whose signature is wrong.
+        #[cfg(target_os = "macos")]
+        {
+            let mut codesign = Command::new("codesign");
+            let signed = codesign.args(["--force", "--sign", "-"]).arg(&path);
+            assert!(signed.status().unwrap().success());
+        }
         path
     }
 }

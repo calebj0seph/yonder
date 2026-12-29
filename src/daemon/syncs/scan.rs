@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Syncs, blocking, registry_unavailable};
 use crate::{
     daemon::{
-        local::{LocalDirectory, OpenDirectory},
+        local::{ACCESS_HINT, LocalDirectory, OpenDirectory},
         registry::{Registry, Sync},
     },
     error::CliError,
@@ -212,7 +212,7 @@ impl Seen {
     pub fn look(&self, root: &OpenDirectory) -> Result<bool, ScanError> {
         match root.handle().symlink_metadata(IGNORE_FILE) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(ScanError::Root(error.to_string())),
+            Err(error) => Err(ScanError::Root(error)),
             Ok(_) => self.note().map(|()| true),
         }
     }
@@ -306,7 +306,11 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
             "local-root-unreadable",
             6,
             format!("could not read the directory `{directory}` of `{name}`: {error}"),
-            "Check that you can list the directory, and try again.".to_owned(),
+            match error.kind() {
+                io::ErrorKind::PermissionDenied => ACCESS_HINT,
+                _ => "Check that you can list the directory, and try again.",
+            }
+            .to_owned(),
         ),
         ScanError::IgnoreFileGone => CliError::new(
             IGNORE_FILE_GONE,

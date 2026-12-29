@@ -141,6 +141,17 @@ async fn stays_accepted_when_its_last_report_is_stored_later() {
     assert!(world.on("devbox", "secret").is_some());
 }
 
+/// On macOS, a report can come long after the change.
+#[tokio::test(start_paused = true)]
+async fn stays_accepted_when_its_removal_is_reported_later() {
+    let world = world().await;
+    world.go_on_without_ignore_file().await.unwrap();
+    report_removal(&world);
+    world.edit("file", "new");
+    sleep(SOON).await;
+    assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
+}
+
 /// The option would otherwise have an effect later, when nobody expects that.
 #[tokio::test(start_paused = true)]
 async fn cannot_be_accepted_while_something_has_its_name() {
@@ -258,13 +269,13 @@ async fn is_missed_when_it_went_away_during_a_flush() {
     );
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test(start_paused = true)]
 async fn is_missed_under_another_capitalisation() {
     let world = World::watched(&["devbox"]).await;
     world.edit(".YonderIgnore", "secret\n");
     world.edit("secret", "secret");
-    sleep(SOON).await;
+    // No scan can find it, so only the report counts.
     fs::remove_file(world.network.path("my-project/.YonderIgnore")).unwrap();
     report_removal(&world);
     sleep(HOUR).await;

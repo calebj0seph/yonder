@@ -69,6 +69,10 @@ mod system {
     }
 
     pub fn on_server(root: &Path) -> BTreeMap<WirePath, bool> {
+        if !cfg!(has_server) {
+            // Only a real server sets the bits.
+            return BTreeMap::new();
+        }
         let files = files(root).into_iter();
         files
             .map(|path| (path.clone(), is_executable(root, &path)))

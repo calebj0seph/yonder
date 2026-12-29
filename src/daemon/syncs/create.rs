@@ -1,6 +1,6 @@
 //! Creating a sync.
 
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use std::{collections::BTreeSet, io, path::PathBuf, sync::Arc};
 
 use super::{
     Answer, Syncs, blocking, combine, join, local_root_missing, scan::reserved, turns::LoneTurn,
@@ -9,7 +9,7 @@ use crate::{
     advice::start_command,
     config::ServerName,
     daemon::{
-        local::LocalDirectory,
+        local::{ACCESS_HINT, LocalDirectory},
         registry::{Base, Direction, OwedDeletion, Sync, SyncState},
         servers::Caller,
     },
@@ -232,7 +232,11 @@ impl Syncs {
                 "directory-unusable",
                 2,
                 format!("could not use the directory `{shown_path}`: {error}"),
-                "Name a directory that exists.".to_owned(),
+                match error.kind() {
+                    io::ErrorKind::PermissionDenied => ACCESS_HINT,
+                    _ => "Name a directory that exists.",
+                }
+                .to_owned(),
             )
         })?;
 

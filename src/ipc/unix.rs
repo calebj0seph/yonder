@@ -1,6 +1,6 @@
 //! The control socket as a Unix socket.
 
-use std::{fs, io, path::Path};
+use std::{fs, io, os::unix::net::SocketAddr, path::Path};
 
 use tokio::net::{UnixListener, UnixStream};
 
@@ -22,9 +22,18 @@ impl Listener {
     }
 }
 
+/// Returns the path of the socket, unless the system has no room for such a long one.
 pub fn address(state_directory: &Path) -> io::Result<String> {
-    let path = state_directory.join("daemon.sock").into_os_string();
-    path.into_string()
+    let path = state_directory.join("daemon.sock");
+    SocketAddr::from_pathname(&path).map_err(|_| {
+        io::Error::other(format!(
+            "the state directory `{}` has a path that is too long for a socket. Set `XDG_STATE_HOME` to a \
+             shorter one",
+            state_directory.display()
+        ))
+    })?;
+    path.into_os_string()
+        .into_string()
         .map_err(|_| io::Error::other("the path of the state directory is not valid Unicode"))
 }
 

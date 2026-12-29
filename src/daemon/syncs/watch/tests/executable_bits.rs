@@ -3,7 +3,7 @@
 use super::*;
 
 /// On Linux, the file system has the bits.
-#[cfg(unix)]
+#[cfg(has_server)]
 mod from_the_file_system {
     use std::os::unix::fs::PermissionsExt;
 

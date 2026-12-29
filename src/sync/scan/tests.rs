@@ -405,21 +405,28 @@ mod left_out {
         assert_eq!(absence(&scan, "locked/file"), Absence::Unread);
     }
 
-    #[cfg(unix)]
+    /// macOS has no such names.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn has_names_and_files_that_cannot_be_synced() {
+    fn has_names_that_cannot_be_synced() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
         let place = Place::new(&["file"]);
         fs::create_dir(place.root().join(OsStr::from_bytes(b"\xff"))).unwrap();
+        let scan = place.scan();
+        assert_eq!(files(&scan), ["file"]);
+        let expected = [("\u{fffd}", Reason::UnsupportedName)];
+        assert_eq!(left_out(&scan), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_files_that_cannot_be_synced() {
+        let place = Place::new(&["file"]);
         let _socket = std::os::unix::net::UnixListener::bind(place.root().join("socket")).unwrap();
         let scan = place.scan();
         assert_eq!(files(&scan), ["file"]);
-        let expected = [
-            ("socket", Reason::SpecialFile),
-            ("\u{fffd}", Reason::UnsupportedName),
-        ];
-        assert_eq!(left_out(&scan), expected);
+        assert_eq!(left_out(&scan), [("socket", Reason::SpecialFile)]);
         assert_eq!(absence(&scan, "socket"), Absence::Gone);
     }
 

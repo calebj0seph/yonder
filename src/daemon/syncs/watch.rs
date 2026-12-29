@@ -304,6 +304,21 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
                 .to_owned(),
             format!("Run `yonder flush {name}` after your changes, which copies them."),
         ),
+        // Both come from the limit of open files.
+        WatchError::TooManyDirectories | WatchError::TooManyWatchers
+            if cfg!(target_os = "macos") =>
+        {
+            (
+                "watch-limit",
+                "this system does not let Yonder watch more directories at the same time"
+                    .to_owned(),
+                format!(
+                    "Stop a sync that nobody needs now, because the limit of open files (`ulimit \
+                     -n`) allows no more. {again} Until then, `yonder flush {name}` copies the \
+                     changes."
+                ),
+            )
+        }
         WatchError::TooManyDirectories => (
             "watch-limit",
             "this system does not let you watch more directories, and ignored ones count too"

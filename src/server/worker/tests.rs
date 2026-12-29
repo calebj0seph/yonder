@@ -614,15 +614,19 @@ async fn an_index_that_someone_moves_or_replaces_is_lost_at_once() {
 
     std::fs::rename(moved, &index).unwrap();
     assert_eq!(worker.answer(compare.clone(), &|_| true), Reply::IndexEqual);
-    let other = directory.path().join("other");
-    std::fs::write(&other, "").unwrap();
-    std::fs::rename(other, index).unwrap();
-    let answer = worker.answer(compare, &|_| true);
-    assert!(matches!(answer, Reply::IndexLost(_)), "{answer:?}");
+    // Only a real server can tell the files apart.
+    #[cfg(has_server)]
+    {
+        let other = directory.path().join("other");
+        std::fs::write(&other, "").unwrap();
+        std::fs::rename(other, index).unwrap();
+        let answer = worker.answer(compare, &|_| true);
+        assert!(matches!(answer, Reply::IndexLost(_)), "{answer:?}");
+    }
 }
 
 /// The next change needs the index as it is, without the modes.
-#[cfg(unix)]
+#[cfg(has_server)]
 #[tokio::test]
 async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them() {
     use crate::sync::{
@@ -684,7 +688,7 @@ async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them
     }
 }
 
-#[cfg(unix)]
+#[cfg(has_server)]
 #[tokio::test]
 async fn only_a_check_of_all_files_tells_other_modes_from_other_content() {
     use crate::sync::index::Executable;

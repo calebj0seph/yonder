@@ -1,6 +1,13 @@
-//! Tests with real directories. Each one ends with a last change, so it waits for that and not for a time.
+//! Tests with real directories. Each one ends with a last change, so it waits for that and not for
+//! a time. Only on macOS, a report can still come after that one.
 
-use std::{cell::Cell, fs, sync::mpsc, time::Duration};
+use std::{
+    cell::Cell,
+    fs,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use tokio_util::sync::CancellationToken;
 
@@ -80,20 +87,42 @@ impl Place {
     /// Checks that something was reported at each of these paths.
     #[track_caller]
     fn expect_changes(&self, paths: &[&str]) {
-        let changes = self.changes();
-        for path in paths {
-            assert!(changes.iter().any(|one| one == path), "{path}: {changes:?}");
+        let started = Instant::now();
+        let mut changes = self.changes();
+        let has = |changes: &[String], path: &str| changes.iter().any(|one| one == path);
+        // The reports of macOS come in no order, so the last change says nothing about the ones before.
+        while cfg!(target_os = "macos")
+            && !paths.iter().all(|path| has(&changes, path))
+            && started.elapsed() < LIMIT
+        {
+            changes.extend(self.changes());
         }
+        for path in paths {
+            assert!(has(&changes, path), "{path}: {changes:?}");
+        }
+    }
+
+    /// Checks that nothing was reported.
+    #[track_caller]
+    fn expect_no_changes(&self) {
+        let mut changes = self.changes();
+        if cfg!(target_os = "macos") {
+            // A report can still come after that of the last change.
+            thread::sleep(Duration::from_secs(2));
+            changes.extend(self.changes());
+        }
+        assert_eq!(changes, [""; 0]);
     }
 
     /// Checks that changes in a directory are reported that has just come to its place. Linux watches it a
     /// moment later, so the first ones can be missing.
     #[track_caller]
     fn expect_watched(&self, directory: &str) {
+        let files = format!("{directory}/later-");
         let is_reported = (0..1000).any(|number| {
-            let file = format!("{directory}/later-{number}");
-            fs::write(self.root().join(&file), "new").unwrap();
-            self.changes().contains(&file)
+            fs::write(self.root().join(format!("{files}{number}")), "new").unwrap();
+            // On macOS, the report of an earlier one can come only now.
+            self.changes().iter().any(|path| path.starts_with(&files))
         });
         assert!(is_reported, "{directory} is not watched");
     }
@@ -172,11 +201,18 @@ mod reports {
         let place = Place::new();
         fs::remove_file(place.root().join("file")).unwrap();
         fs::create_dir(place.root().join("file")).unwrap();
-        let removed = place.notices.iter().find_map(|notice| match notice {
-            Notice::Change(change) if change.path.as_os_str() == "file" => Some(change.kind),
-            _ => None,
-        });
-        assert_eq!(removed, Some(ChangeKind::Removed));
+        let first = loop {
+            match place.notices.recv_timeout(LIMIT).unwrap() {
+                Notice::Change(change) if change.path.as_os_str() == "file" => {
+                    // macOS combines both changes, and `notify` puts the removal last.
+                    if change.kind == ChangeKind::Removed || !cfg!(target_os = "macos") {
+                        break change.kind;
+                    }
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(first, ChangeKind::Removed);
     }
 
     #[cfg(unix)]
@@ -194,7 +230,7 @@ mod reports {
     fn nothing_behind_a_link() {
         let place = Place::new();
         fs::write(place.directory.path().join("outside/file"), "new").unwrap();
-        assert_eq!(place.changes(), [""; 0]);
+        place.expect_no_changes();
     }
 
     /// Every flush would otherwise cause the next one.
@@ -206,7 +242,7 @@ mod reports {
             let stop = CancellationToken::new();
             scan_directory(&place.root(), &cache, Reads::All, threads, &stop).unwrap();
         }
-        assert_eq!(place.changes(), [""; 0]);
+        place.expect_no_changes();
     }
 
     #[test]

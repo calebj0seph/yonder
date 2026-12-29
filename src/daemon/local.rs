@@ -17,6 +17,16 @@ use crate::transport::escape_controls;
 #[cfg(test)]
 mod tests;
 
+/// The hint for a directory that the system does not let us read.
+// TODO: Compare the names of the settings with those on a Mac.
+pub const ACCESS_HINT: &str = if cfg!(target_os = "macos") {
+    "Check that you may read the directory. For Documents, Desktop, Downloads and other volumes, macOS also \
+     has to allow it for your terminal in the System Settings, under Privacy & Security, before you run \
+     `yonder daemon restart`."
+} else {
+    "Check that you may read the directory, and try again."
+};
+
 /// A directory that stays the same one however its path is spelled, and that differs from any
 /// directory that replaces it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
