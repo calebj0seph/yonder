@@ -50,12 +50,15 @@ impl StateDirectory {
         builder.recursive(true).mode(0o700).create(&self.0)?;
         let metadata = fs::metadata(&self.0)?;
         let user = rustix::process::geteuid().as_raw();
-        if metadata.uid() == user && metadata.mode() & 0o077 == 0 {
-            Ok(())
-        } else {
+        if metadata.uid() != user || metadata.mode() & 0o077 != 0 {
             let message = "it belongs to another user, or other users can access it";
-            Err(io::Error::other(message))
+            return Err(io::Error::other(message));
         }
+        // The mode does not limit such a list, which a directory above can pass on. Without one here, nobody else
+        // gets to an older file with a list of its own either.
+        #[cfg(target_os = "macos")]
+        crate::unix::remove_access_list(&File::open(&self.0)?)?;
+        Ok(())
     }
 
     /// Creates the directory, which [`Self::restrict`] makes private.

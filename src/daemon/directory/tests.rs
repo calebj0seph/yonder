@@ -44,6 +44,35 @@ mod access {
             );
         }
     }
+
+    /// A directory can pass its list on to everything that is made in it, and the mode does not limit the list.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn removes_the_access_list_that_the_directory_has_inherited() {
+        let run = |program: &str, arguments: &[&str], path: &Path| {
+            let mut command = std::process::Command::new(program);
+            let output = command.args(arguments).arg(path).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let parent = TestDirectory::new();
+        let rule = "everyone allow list,search,file_inherit,directory_inherit";
+        run("chmod", &["+a", rule], parent.path());
+        for is_there in [false, true] {
+            let path = parent.path().join(format!("yonder-{is_there}"));
+            if is_there {
+                fs::create_dir(&path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let directory = StateDirectory::at(path).unwrap();
+            fs::write(directory.endpoint(), "key").unwrap();
+            for path in [directory.path(), &directory.endpoint()] {
+                // Each rule of a list has a line of its own.
+                let shown = run("ls", &["-lde"], path);
+                assert_eq!(shown.lines().count(), 1, "{shown}");
+            }
+        }
+    }
 }
 
 #[cfg(windows)]

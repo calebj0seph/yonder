@@ -77,6 +77,35 @@ pub fn is_gone(file: &fs::File) -> io::Result<bool> {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code)]
+unsafe extern "C" {
+    fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+    fn acl_set_fd(file: libc::c_int, list: *mut libc::c_void) -> libc::c_int;
+    fn acl_free(list: *mut libc::c_void) -> libc::c_int;
+}
+
+/// Removes the access control list of an open file or directory.
+#[cfg(target_os = "macos")]
+pub fn remove_access_list(file: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: The declarations are those of Apple's `sys/acl.h`, where a list is a pointer. `acl_set_fd` gets the
+    // list that `acl_init` has made, which is not null, and a file that is open. `acl_free` gets the list once, and
+    // nothing uses it afterwards.
+    #[expect(unsafe_code)]
+    unsafe {
+        let empty = acl_init(0);
+        if empty.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let is_set = acl_set_fd(file.as_raw_fd(), empty) == 0;
+        let error = io::Error::last_os_error();
+        acl_free(empty);
+        if is_set { Ok(()) } else { Err(error) }
+    }
+}
+
 /// Returns the leader of the session in which a process is, or `None` when the system does not say, as for a
 /// process that has gone or a leader that has no ID in our namespace.
 ///
