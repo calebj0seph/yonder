@@ -722,7 +722,13 @@ mod large_files {
 
     #[test]
     fn are_blocked_before_they_are_sent() {
-        let mut place = Place::with(&[("ours", File("old"))]);
+        let mut place = Place::with(&["emptied", "filled", "ours"].map(|path| (path, File("old"))));
+        // A program on the server put directories in the place of our files.
+        for name in ["emptied", "filled"] {
+            fs::remove_file(place.path(name)).unwrap();
+            fs::create_dir(place.path(name)).unwrap();
+        }
+        place.write("filled/file", "someone's");
         place.write("same-size", "someone's");
         place.write("other-size", "file");
         fs::create_dir(place.path("directory")).unwrap();
@@ -741,9 +747,42 @@ mod large_files {
 
         assert!(is_blocked("other-size", &mut place));
         assert!(is_blocked("directory", &mut place));
+        assert!(is_blocked("filled", &mut place));
+        assert!(!is_blocked("emptied", &mut place));
         assert!(!is_blocked("same-size", &mut place));
         assert!(!is_blocked("new", &mut place));
         assert!(!is_blocked("ours", &mut place));
+    }
+
+    /// `root` can list every directory.
+    #[cfg(unix)]
+    #[test]
+    fn replace_an_empty_directory_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut place = Place::with(&[("file", File("old"))]);
+        fs::remove_file(place.path("file")).unwrap();
+        fs::create_dir(place.path("file")).unwrap();
+        fs::set_permissions(place.path("file"), fs::Permissions::from_mode(0o111)).unwrap();
+
+        let directory = place.directory();
+        let started = place
+            .sync
+            .start_file(&directory, path("file"), 3, Whole, &place.recipe_room)
+            .unwrap();
+        assert_eq!(started.failed, []);
+
+        place
+            .sync
+            .add_to_file(&directory, &Compressed::new(b"new"))
+            .unwrap();
+        let entry = Entry::file(ContentId::of(b"new"));
+        let ended = place
+            .sync
+            .end_file(&directory, entry, &mut Vec::new())
+            .unwrap();
+        assert_eq!(ended.failed, []);
+        assert_eq!(place.read("file"), "new");
     }
 
     /// The client can have sent `FileData` and `EndFile` before learning that `StartFile` was blocked.

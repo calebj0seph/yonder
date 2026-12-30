@@ -895,10 +895,10 @@ pub fn find_blocked(
     let is_ours = index.get(path)?.is_some();
     let forgotten = index.get_forgotten(path)?;
 
-    let is_empty = |parent| {
+    let has_entries = |parent| {
         let directory = system::open_directory(parent, path.name());
         let names = directory.and_then(|directory| directory.entries());
-        names.is_ok_and(|mut names| names.next().is_none())
+        names.is_ok_and(|mut names| matches!(names.next(), Some(Ok(_))))
     };
 
     Ok(match directory.position().find(path) {
@@ -911,9 +911,13 @@ pub fn find_blocked(
             found: Some(found),
             parent,
             ..
-        }) if !is_ours && found.kind == Kind::Directory => {
-            let was_ours = forgotten.is_some_and(|record| record.entry == Entry::Directory);
-            (!was_ours || !is_empty(parent)).then(|| blocked(path, DIRECTORY_IN_THE_WAY))
+        }) if found.kind == Kind::Directory => {
+            // An empty directory gives way if the path is ours, even as a file, or if we have a forgotten
+            // record of a directory there. If we cannot list the directory, removing it later shows whether it
+            // is empty.
+            let can_replace_empty =
+                is_ours || forgotten.is_some_and(|record| record.entry == Entry::Directory);
+            (!can_replace_empty || has_entries(parent)).then(|| blocked(path, DIRECTORY_IN_THE_WAY))
         }
 
         Ok(
