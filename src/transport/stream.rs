@@ -33,7 +33,7 @@ mod incoming;
 mod outgoing;
 pub mod record;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Maximum number of connections in one stream.
 pub const MAX_CONNECTIONS: usize = 16;
@@ -105,6 +105,7 @@ pub fn stream(first: Connection) -> (Stream, impl Future<Output = ()>) {
             next_id: FIRST,
             last_arrival: Instant::now(),
             end: None,
+            dropped: CancellationToken::new(),
         }),
     });
     let connections = Connections {
@@ -125,10 +126,17 @@ pub fn stream(first: Connection) -> (Stream, impl Future<Output = ()>) {
         },
         connections,
     };
-    (stream, carry(shared, additions))
+    // When the future is dropped, all connections close.
+    let dropped = shared.lock().dropped.clone().drop_guard();
+    let carry = async move {
+        let _dropped = dropped;
+        carry(shared, additions).await;
+    };
+    (stream, carry)
 }
 
 /// Adds connections to a stream and closes them.
+#[derive(Clone)]
 pub struct Connections {
     shared: Arc<Shared>,
     added: mpsc::UnboundedSender<Added>,
@@ -147,11 +155,7 @@ impl Connections {
     }
 
     fn insert(&self, connection: Connection, is_confirmed: bool) -> ConnectionId {
-        let signals = Signals {
-            wake: Arc::<Notify>::default(),
-            closed: CancellationToken::new(),
-        };
-        let id = self.shared.lock().add(is_confirmed, &signals);
+        let (id, signals) = self.shared.lock().add(is_confirmed);
 
         // This fails only after the stream has ended.
         let _ = self.added.send(Added {
@@ -166,6 +170,26 @@ impl Connections {
     /// others. Closing the first connection ends the stream.
     pub fn close(&self, id: ConnectionId) {
         self.shared.lock().end_connection(id, Ok(()));
+    }
+
+    /// Closes the newest connections until at most `count` are left.
+    pub fn keep_at_most(&self, count: usize) {
+        let mut state = self.shared.lock();
+        while state.open.len() > count
+            && let Some((&newest, _)) = state.open.last_key_value()
+        {
+            state.end_connection(newest, Ok(()));
+        }
+    }
+
+    /// Waits until a connection is closed, which also happens when the stream ends or its future is dropped.
+    pub fn closed(&self, id: ConnectionId) -> impl Future<Output = ()> + Send + use<> {
+        let closed = self.shared.lock().open.get(&id).cloned();
+        async move {
+            if let Some(closed) = closed {
+                closed.cancelled().await;
+            }
+        }
     }
 
     pub fn progress(&self) -> Progress {
@@ -186,11 +210,15 @@ struct State {
     open: BTreeMap<ConnectionId, CancellationToken>,
     next_id: ConnectionId,
 
-    /// When bytes last arrived over any connection, even if they are only a part of a record.
+    /// When bytes last arrived over any connection, even if they are only a part of a record, or when a
+    /// connection was last added.
     last_arrival: Instant,
 
     /// How the stream ended. The reader replaces an error with `Ok` when it returns it.
     end: Option<io::Result<()>>,
+
+    /// Cancelled when the future of the stream finishes or is dropped. The tokens in `open` are its children.
+    dropped: CancellationToken,
 }
 
 impl Shared {
@@ -200,7 +228,11 @@ impl Shared {
 }
 
 impl State {
-    fn add(&mut self, is_confirmed: bool, signals: &Signals) -> ConnectionId {
+    fn add(&mut self, is_confirmed: bool) -> (ConnectionId, Signals) {
+        let signals = Signals {
+            wake: Arc::<Notify>::default(),
+            closed: self.dropped.child_token(),
+        };
         let id = self.next_id;
         self.next_id = ConnectionId(id.0 + 1);
 
@@ -208,7 +240,7 @@ impl State {
             .add(id, is_confirmed, Arc::clone(&signals.wake));
         self.incoming.add(id, Arc::clone(&signals.wake));
         self.open.insert(id, signals.closed.clone());
-        id
+        (id, signals)
     }
 
     /// Whether a connection is part of the stream. Its task can still have a record of a connection that was

@@ -18,6 +18,7 @@ use crate::{
         destination::Destination,
         program::SshProgram,
         remote::{DataRoot, RemoteCommand, SshCommand},
+        stream::MAX_CONNECTIONS,
     },
 };
 
@@ -31,7 +32,43 @@ pub struct Config {
     /// Default `ssh` program for servers that do not configure their own.
     pub ssh: Option<SshProgram>,
     #[serde(default)]
+    pub max_connections: MaxConnections,
+    #[serde(default)]
     pub servers: BTreeMap<ServerName, Server>,
+}
+
+/// Maximum number of SSH connections to one server that carry its syncs together, from 1 to
+/// [`MAX_CONNECTIONS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "i64")]
+pub struct MaxConnections(u8);
+
+#[derive(Debug, thiserror::Error)]
+#[error("`max_connections` must be a number from 1 to {MAX_CONNECTIONS}")]
+pub struct InvalidMaxConnections;
+
+impl TryFrom<i64> for MaxConnections {
+    type Error = InvalidMaxConnections;
+
+    fn try_from(count: i64) -> Result<Self, InvalidMaxConnections> {
+        u8::try_from(count)
+            .ok()
+            .filter(|count| (1..=MAX_CONNECTIONS).contains(&usize::from(*count)))
+            .map(Self)
+            .ok_or(InvalidMaxConnections)
+    }
+}
+
+impl MaxConnections {
+    pub fn get(self) -> usize {
+        self.0.into()
+    }
+}
+
+impl Default for MaxConnections {
+    fn default() -> Self {
+        Self(1)
+    }
 }
 
 /// How to reach one server and where it keeps its syncs.

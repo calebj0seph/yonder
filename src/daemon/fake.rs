@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs,
     future::pending,
+    io,
     panic::{catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     pin::pin,
@@ -17,7 +18,7 @@ use std::{
 
 use tokio::{
     io::{AsyncReadExt, duplex, split},
-    sync::{Notify, mpsc, watch},
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::{Instant, sleep, sleep_until},
 };
@@ -25,7 +26,7 @@ use tokio_util::io::{InspectReader, InspectWriter};
 
 use super::{
     registry::Registry,
-    servers::{Dial, DialHelper, Servers},
+    servers::{Dial, DialExtra, DialHelper, Dials, Servers},
     syncs::Syncs,
     watcher::{Change, ChangeKind, Notice, OnNotice, StartWatcher, Watch, WatchError},
 };
@@ -37,20 +38,23 @@ use crate::{
         hello::{ClientDetails, Role, ServerDetails, greet_client, greet_server},
         message::{Reply, Request},
     },
-    server::{self, ServeError, staging::ROOM, tests::server_details},
+    server::{self, OpenRelay, ServeError, staging::ROOM, tests::server_details},
+    sync::id::Id,
     test_directory::TestDirectory,
     transport::{
-        CONNECT_TIME_LIMIT, Connection,
+        CONNECT_TIME_LIMIT, Connection, ExtraConnection,
         error::ConnectError,
         link::{ANSWER_QUEUE_LENGTH, Link, QUEUE_LENGTH, link_over_stream},
         process::{Reader, Writer},
+        remote::SshCommand,
+        stream,
     },
 };
 
 /// Test harness holding a client's state, configuration and reachable fake servers.
 ///
-/// Dropping this fails the test if a [`Condition::Answers`] handler panicked. Otherwise only that server task
-/// would abort, which looks like a lost connection.
+/// Dropping this fails the test if a server panicked in a [`Condition::Answers`] handler or in [`open_relay`].
+/// Otherwise only that server task would abort, which looks like a lost connection.
 pub struct Network {
     directory: TestDirectory,
     hosts: Arc<Mutex<BTreeMap<String, Host>>>,
@@ -63,7 +67,7 @@ impl Drop for Network {
         let has_panicked = self.has_panicked.load(Ordering::Relaxed);
         assert!(
             !has_panicked || thread::panicking(),
-            "the answer of a server has panicked"
+            "a server has panicked"
         );
     }
 }
@@ -99,7 +103,9 @@ struct Host {
     ignores_case: bool,
     login_count: usize,
     served: Option<JoinHandle<Result<(), ServeError>>>,
-    freeze: Arc<Notify>,
+    /// Whether the current server task stands still.
+    is_frozen: watch::Sender<bool>,
+    extra: Extra,
     /// Byte limits from the client after which successive connections are cut.
     cuts: VecDeque<u64>,
     /// One-shot hook to run before a matching request leaves the client.
@@ -115,6 +121,39 @@ struct Host {
     change_count: Arc<AtomicUsize>,
     /// Total bytes transferred in both directions across all connections.
     transferred: Arc<AtomicU64>,
+}
+
+/// Extra connections of a host.
+#[derive(Default)]
+struct Extra {
+    condition: ExtraCondition,
+    login_count: usize,
+    /// Each extra connection that is open or logging in on the client holds a clone, so the clones count
+    /// them.
+    open: Arc<()>,
+    /// Bytes that the client has sent over extra connections.
+    received: Arc<AtomicU64>,
+    /// Server ends of the connections that have logged in and wait to be added, by the name of their pipes.
+    relays: WaitingRelays,
+    /// Connections that join the next primary connection at once, whatever the configuration says. Each is
+    /// cut after the client has sent this number of bytes over it.
+    joining: Vec<u64>,
+}
+
+type WaitingRelays = Arc<Mutex<BTreeMap<String, stream::Connection>>>;
+
+/// What happens to each extra connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ExtraCondition {
+    #[default]
+    Joins,
+    LoginHangs,
+    /// The server refuses every login after this many.
+    RefusedAfter(usize),
+    HasNoPipes,
+    /// The server never answers the request to add it.
+    AddingHangs,
+    AddingFails,
 }
 
 #[derive(Clone, Copy)]
@@ -150,7 +189,8 @@ impl Network {
                 ignores_case: false,
                 login_count: 0,
                 served: None,
-                freeze: Arc::default(),
+                is_frozen: watch::Sender::default(),
+                extra: Extra::default(),
                 cuts: VecDeque::new(),
                 before: None,
                 forbidden: None,
@@ -231,8 +271,7 @@ impl Network {
             registry,
             self.config_path(),
             self.path("client/indexes"),
-            self.dial(),
-            dial_helper,
+            self.dials(dial_helper),
             start_watcher,
             check_interval,
         ))
@@ -241,7 +280,7 @@ impl Network {
     /// Returns a [`Servers`] instance with a separate client registry, simulating a second client.
     pub fn servers(&self) -> Servers {
         let registry = Registry::open(self.path("client/other-syncs.json")).unwrap();
-        Servers::new(registry, self.config_path(), self.dial(), no_helper())
+        Servers::new(registry, self.config_path(), self.dials(no_helper()))
     }
 
     pub fn set(&self, name: &str, condition: Condition) {
@@ -365,16 +404,100 @@ impl Network {
 
     /// Freezes the current server task for `name` so it stops answering, simulating a dropped network.
     pub fn freeze(&self, name: &str) {
-        self.hosts.lock().unwrap()[name].freeze.notify_one();
+        self.hosts.lock().unwrap()[name]
+            .is_frozen
+            .send_replace(true);
     }
 
-    pub fn dial(&self) -> Dial {
+    pub fn unfreeze(&self, name: &str) {
+        self.hosts.lock().unwrap()[name]
+            .is_frozen
+            .send_replace(false);
+    }
+
+    /// Sets `max_connections` in the configuration file.
+    pub fn set_max_connections(&self, count: usize) {
+        let config = fs::read_to_string(self.config_path()).unwrap();
+        let servers = &config[config.find('[').unwrap()..];
+        let config = format!("max_connections = {count}\n{servers}");
+        fs::write(self.config_path(), config).unwrap();
+    }
+
+    pub fn set_extra(&self, name: &str, condition: ExtraCondition) {
+        let mut hosts = self.hosts.lock().unwrap();
+        hosts.get_mut(name).unwrap().extra.condition = condition;
+    }
+
+    pub fn extra_login_count(&self, name: &str) -> usize {
+        self.hosts.lock().unwrap()[name].extra.login_count
+    }
+
+    /// Returns how many bytes `name` has received over extra connections.
+    pub fn received_over_extra(&self, name: &str) -> u64 {
+        let hosts = self.hosts.lock().unwrap();
+        hosts[name].extra.received.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many extra connections to `name` are open or logging in on the client.
+    pub fn extra_count(&self, name: &str) -> usize {
+        Arc::strong_count(&self.hosts.lock().unwrap()[name].extra.open) - 1
+    }
+
+    /// Adds an extra connection for each of `cuts` to the next primary connection to `name`, as soon as the
+    /// data root is open. Each is cut after the client has sent the corresponding number of bytes over it.
+    pub fn join_at_once(&self, name: &str, cuts: &[u64]) {
+        let mut hosts = self.hosts.lock().unwrap();
+        hosts.get_mut(name).unwrap().extra.joining = cuts.to_vec();
+    }
+
+    fn dials(&self, helper: DialHelper) -> Dials {
+        Dials {
+            primary: self.dial(),
+            extra: self.dial_extra(),
+            helper,
+        }
+    }
+
+    fn dial_extra(&self) -> DialExtra {
+        let hosts = Arc::clone(&self.hosts);
+        Arc::new(move |ssh| {
+            let name = destination(&ssh);
+            let hosts = Arc::clone(&hosts);
+            Box::pin(async move {
+                let (condition, login_count, open) = {
+                    let mut hosts = hosts.lock().unwrap();
+                    let extra = &mut hosts.get_mut(&name).unwrap().extra;
+                    extra.login_count += 1;
+                    (extra.condition, extra.login_count, Arc::clone(&extra.open))
+                };
+                match condition {
+                    ExtraCondition::LoginHangs => return pending().await,
+                    ExtraCondition::RefusedAfter(count) if login_count > count => {
+                        return Err(ConnectError::LoginFailed(Default::default()));
+                    }
+                    _ => {}
+                }
+
+                let (connection, relay_name) = {
+                    let hosts = hosts.lock().unwrap();
+                    extra_connection(&hosts[&name], open, u64::MAX)
+                };
+                let has_pipes = condition != ExtraCondition::HasNoPipes;
+                Ok(ExtraConnection {
+                    connection,
+                    relay_name: has_pipes.then_some(relay_name),
+                    ssh: None,
+                })
+            })
+        })
+    }
+
+    fn dial(&self) -> Dial {
         let hosts = Arc::clone(&self.hosts);
         let has_panicked = Arc::clone(&self.has_panicked);
 
         Box::new(move |ssh, _| {
-            // The destination comes before the remote command.
-            let name = ssh.arguments[ssh.arguments.len() - 2].clone();
+            let name = destination(&ssh);
             let hosts = Arc::clone(&hosts);
             let has_panicked = Arc::clone(&has_panicked);
 
@@ -418,7 +541,10 @@ impl Network {
                     );
                     let writer = InspectWriter::new(writer, count_into(&host.transferred));
 
-                    let freeze = Arc::clone(&host.freeze);
+                    // An earlier server task that is frozen stays so.
+                    host.is_frozen = watch::Sender::default();
+                    let mut is_frozen = host.is_frozen.subscribe();
+                    let open_relay = open_relay(&host.extra, &has_panicked);
                     let condition = host.condition;
                     host.served = Some(tokio::spawn(async move {
                         if let Condition::Answers(answer) = condition {
@@ -433,11 +559,17 @@ impl Network {
                             return Ok(());
                         }
 
-                        let mut served =
-                            pin!(server::serve(reader, writer, Ok(details), pending()));
-                        tokio::select! {
-                            result = &mut served => result,
-                            () = freeze.notified() => pending().await,
+                        let served =
+                            server::serve(reader, writer, Ok(details), open_relay, pending());
+                        let mut served = pin!(served);
+                        loop {
+                            tokio::select! {
+                                result = &mut served => return result,
+                                Ok(_) = is_frozen.wait_for(|is_frozen| *is_frozen) => {}
+                            }
+                            if is_frozen.wait_for(|is_frozen| !is_frozen).await.is_err() {
+                                pending::<()>().await;
+                            }
                         }
                     }));
                 }
@@ -451,16 +583,32 @@ impl Network {
                     .await
                     .map_err(|_| ConnectError::Closed(Default::default()))?;
 
-                let (mut link, carry) =
+                let (mut link, connections, carry) =
                     link_over_stream(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
                 let (outgoing, requests) = mpsc::channel::<Frame<Request>>(1);
                 let to_server = std::mem::replace(&mut link.outgoing, outgoing);
+
+                let mut relay_names = Vec::new();
+                {
+                    let mut hosts = hosts.lock().unwrap();
+                    let host = hosts.get_mut(&name).unwrap();
+                    for cut in std::mem::take(&mut host.extra.joining) {
+                        let (connection, relay_name) = extra_connection(host, Arc::default(), cut);
+                        connections.add(connection);
+                        relay_names.push(relay_name);
+                    }
+                }
 
                 let change_count = Arc::clone(&hosts.lock().unwrap()[&name].change_count);
                 let (depart, on_the_way) = mpsc::unbounded_channel::<(_, Frame<Request>)>();
                 let holds_deletions = hosts.lock().unwrap()[&name].holds_deletions.subscribe();
 
-                tokio::spawn(send_when_due(on_the_way, holds_deletions, to_server));
+                tokio::spawn(send_when_due(
+                    on_the_way,
+                    holds_deletions,
+                    to_server,
+                    relay_names,
+                ));
                 tokio::spawn(process_requests(
                     requests,
                     change_count,
@@ -474,6 +622,7 @@ impl Network {
                     server: greeting.details,
                     round_trip: Default::default(),
                     link,
+                    connections,
                     ended: tokio::spawn(carry),
                     ssh: None,
                 })
@@ -482,12 +631,65 @@ impl Network {
     }
 }
 
+/// Returns the destination of the command, which comes before the remote command.
+fn destination(ssh: &SshCommand) -> String {
+    ssh.arguments[ssh.arguments.len() - 2].clone()
+}
+
+/// Returns the client's side of a new extra connection and the name under which the server finds the other
+/// side. The connection is cut after the client has sent `bytes_until_cut`. The client's side holds `open`.
+fn extra_connection(host: &Host, open: Arc<()>, bytes_until_cut: u64) -> (stream::Connection, Id) {
+    let (client, server) = duplex(1024);
+
+    let (reader, writer) = split(server);
+    let counts = [&host.transferred, &host.extra.received].map(Arc::clone);
+    let reader = InspectReader::new(reader.take(bytes_until_cut), move |bytes: &[u8]| {
+        for count in &counts {
+            count.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+    });
+    let name = Id::random();
+    let mut relays = host.extra.relays.lock().unwrap();
+    relays.insert(
+        name.as_str().to_owned(),
+        stream::Connection::new(Box::new(reader), Box::new(writer)),
+    );
+
+    let (reader, writer) = split(client);
+    // The reader lives as long as the client's side, so it holds `open`.
+    let reader = InspectReader::new(reader, move |_: &[u8]| {
+        let _ = &open;
+    });
+    let connection = stream::Connection::new(Box::new(reader), Box::new(writer));
+    (connection, name)
+}
+
+/// Returns the function with which the server takes the connections in [`Extra::relays`].
+fn open_relay(extra: &Extra, has_panicked: &Arc<AtomicBool>) -> OpenRelay {
+    let has_panicked = Arc::clone(has_panicked);
+    let condition = extra.condition;
+    let relays = Arc::clone(&extra.relays);
+    Arc::new(move |_, name, place| {
+        if condition == ExtraCondition::AddingFails {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+
+        let Some(connection) = relays.lock().unwrap().remove(name.as_str()) else {
+            has_panicked.store(true, Ordering::Relaxed);
+            panic!("no relay waits under this name");
+        };
+        Ok((connection, place))
+    })
+}
+
 /// Sends each request to the server once its time has come. Requests to delete a sync wait in a task of their
-/// own while `holds_deletions` is `true`.
+/// own while `holds_deletions` is `true`. The relays in `relay_names` are added right after the data root is
+/// opened, and the client ignores the replies, because it knows no request with such an ID.
 async fn send_when_due(
     mut on_the_way: mpsc::UnboundedReceiver<(Instant, Frame<Request>)>,
     holds_deletions: watch::Receiver<bool>,
     to_server: mpsc::Sender<Frame<Request>>,
+    mut relay_names: Vec<Id>,
 ) {
     while let Some((due, request)) = on_the_way.recv().await {
         sleep_until(due).await;
@@ -501,7 +703,18 @@ async fn send_when_due(
             continue;
         }
 
+        let opens_root = matches!(request.message, Request::OpenRoot { .. });
         let _ = to_server.send(request).await;
+        if opens_root {
+            for (request_id, name) in (u64::MAX / 2..).zip(std::mem::take(&mut relay_names)) {
+                let message = Request::AddRelay { name };
+                let request = Frame {
+                    request_id,
+                    message,
+                };
+                let _ = to_server.send(request).await;
+            }
+        }
     }
 }
 
@@ -517,6 +730,11 @@ async fn process_requests(
     while let Some(request) = requests.recv().await {
         if let Request::Apply { .. } | Request::StartFile { .. } = request.message {
             change_count.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Request::AddRelay { .. } = request.message
+            && hosts.lock().unwrap()[&name].extra.condition == ExtraCondition::AddingHangs
+        {
+            continue;
         }
 
         let (delay, action) = {
@@ -670,7 +888,7 @@ async fn serve_strangely(
     has_panicked: &AtomicBool,
 ) {
     let greeting = greet_client(reader, &mut writer, details).await.unwrap();
-    let (mut link, carry): (Link<Reply, Request>, _) =
+    let (mut link, _, carry): (Link<Reply, Request>, _, _) =
         link_over_stream(greeting.frames, writer, QUEUE_LENGTH);
 
     let answering = async {

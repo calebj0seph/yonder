@@ -26,7 +26,6 @@ use tempfile::TempDir;
 use yonder::{
     protocol::{
         frame::Frame,
-        hello::{ClientDetails, Role},
         message::{FileCheck, Reply, Request, SyncKey},
     },
     sync::{
@@ -510,12 +509,9 @@ async fn one_connection_can_use_hundreds_of_syncs() {
         arguments: arguments.map(str::to_owned).to_vec(),
     };
 
-    let details = ClientDetails {
-        role: Role::Primary,
-    };
     let root = DataRoot::try_from(root).unwrap();
     // Dropping `connection` closes stdin and terminates the server.
-    let mut connection = transport::connect(&command, &root, &details).await.unwrap();
+    let mut connection = transport::connect(&command, &root).await.unwrap();
 
     let link = &mut connection.link;
     let mut request = async |message| {

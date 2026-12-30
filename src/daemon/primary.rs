@@ -3,13 +3,9 @@
 use std::{
     collections::BTreeSet,
     sync::{Arc, atomic::AtomicU64},
-    time::Duration,
 };
 
-use tokio::{
-    sync::{Semaphore, SemaphorePermit, mpsc},
-    time::timeout,
-};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tracing::info;
 
 use crate::{
@@ -28,7 +24,7 @@ use crate::{
         path::WirePath,
         scan::LeftOut,
     },
-    transport::Connection,
+    transport::{Connection, end_ssh},
 };
 pub use requests::{
     ANSWER_TOO_LARGE, Answer, CONNECTION_LOST, Pending, RESPONSE_LIMIT, ROOT_REPLACED,
@@ -123,12 +119,7 @@ impl Primary {
                 info!("the connection to {name} ended: {reason}");
                 requests.end(&reason);
 
-                if let Some(mut ssh) = ssh {
-                    // Wait briefly for `ssh` to finish closing the session. Otherwise the login can linger
-                    // on the server for hours, because the reset Windows sends for a killed process can
-                    // arrive too early to count.
-                    let _ = timeout(Duration::from_secs(1), ssh.wait()).await;
-                }
+                end_ssh(ssh).await;
             }
         });
 

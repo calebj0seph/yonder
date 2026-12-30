@@ -94,8 +94,7 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
         registry,
         config::default_path()?,
         directory.caches(),
-        servers::dial_with_ssh(),
-        servers::dial_helper_with_ssh(),
+        servers::Dials::with_ssh(),
         watcher::watch_with_notify(),
         syncs::watch::CHECK_INTERVAL,
     ));

@@ -19,7 +19,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 
 use super::{
     process::{Reader, Writer},
-    stream::{self, Stream, record::RecordDecoder, stream},
+    stream::{self, Connections, Stream, stream},
 };
 use crate::protocol::{
     frame::{Frame, FrameCodec, FrameError},
@@ -128,18 +128,20 @@ pub fn link_over_stream<Ours, Theirs>(
     incoming_length: usize,
 ) -> (
     Link<Ours, Theirs>,
+    Connections,
     impl Future<Output = Result<(), LinkError>>,
 )
 where
     Ours: Serialize,
     Theirs: DeserializeOwned,
 {
-    // Records follow the hello, so keep the bytes that were read with it and replace only the decoder.
-    let first = stream::Connection {
-        reader: frames.map_decoder(|_| RecordDecoder),
+    let first = stream::Connection::after_hello(frames, writer);
+    let (stream, carry_stream) = stream(first);
+    let Stream {
+        reader,
         writer,
-    };
-    let (Stream { reader, writer, .. }, carry_stream) = stream(first);
+        connections,
+    } = stream;
 
     let reader = Box::pin(TimeoutReader::new(reader));
     let frames = FramedRead::new(reader, FrameCodec::new());
@@ -154,7 +156,7 @@ where
         }
     };
 
-    (link, carry)
+    (link, connections, carry)
 }
 
 /// Builds the [`Link`] channels and the driver future that moves frames between those channels and the

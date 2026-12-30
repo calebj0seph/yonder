@@ -16,10 +16,15 @@ use crate::{
     transport::{
         link::{Link, LinkError, Probe, QUEUE_LENGTH, link_over_stream},
         process::Reader,
+        stream::{Connections, tests::no_connections},
     },
 };
 
-fn connection(link: Link<Request, Reply>, ended: JoinHandle<Result<(), LinkError>>) -> Connection {
+fn connection(
+    link: Link<Request, Reply>,
+    connections: Connections,
+    ended: JoinHandle<Result<(), LinkError>>,
+) -> Connection {
     Connection {
         software_version: String::new(),
         server: ServerDetails {
@@ -32,6 +37,7 @@ fn connection(link: Link<Request, Reply>, ended: JoinHandle<Result<(), LinkError
         },
         round_trip: Default::default(),
         link,
+        connections,
         ended,
         ssh: None,
     }
@@ -54,7 +60,7 @@ impl Server {
             round_trip: watch::channel(None).1,
             probe: Probe::new().0,
         };
-        let connection = connection(link, tokio::spawn(std::future::pending()));
+        let connection = connection(link, no_connections(), tokio::spawn(std::future::pending()));
 
         let primary = Primary::new("devbox".to_owned(), connection, Budget::default());
         (primary, Self { requests, replies })
@@ -144,12 +150,12 @@ async fn a_request_that_waits_fails_when_the_connection_is_cut() {
     let (near, mut far) = duplex(1024);
     let (reader, writer) = split(near);
     let reader: Reader = Box::new(reader);
-    let (link, carry) = link_over_stream(
+    let (link, connections, carry) = link_over_stream(
         FramedRead::new(reader, FrameCodec::new()),
         Box::new(writer),
         QUEUE_LENGTH,
     );
-    let connection = connection(link, tokio::spawn(carry));
+    let connection = connection(link, connections, tokio::spawn(carry));
     let primary = Primary::new("devbox".to_owned(), connection, Budget::default());
 
     let cut = async {

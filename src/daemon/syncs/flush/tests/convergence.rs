@@ -157,6 +157,9 @@ struct Phase {
     /// Byte counts sent by the client after which each successive connection breaks.
     cuts: Vec<u64>,
 
+    /// Extra connections that carry the flush too, with the byte count after which each of them breaks.
+    extra: Vec<u64>,
+
     /// Whether the daemon restarts before the flush.
     restarts: bool,
 
@@ -294,6 +297,7 @@ fn phase() -> impl Strategy<Value = Phase> {
             1 => vec(0_u64..3000, 1..5),
             1 => vec(0_u64..60_000, 1..5),
         ],
+        vec(prop_oneof![Just(u64::MAX), 0_u64..3000], 0..4),
         any::<bool>(),
         vec(quiet_edit(), 0..12),
     )
@@ -306,6 +310,7 @@ fn phase() -> impl Strategy<Value = Phase> {
                 wait,
                 flush,
                 cuts,
+                extra,
                 restarts,
                 base,
             )| Phase {
@@ -318,6 +323,7 @@ fn phase() -> impl Strategy<Value = Phase> {
                 wait,
                 flush,
                 cuts,
+                extra,
                 restarts,
                 base,
             },
@@ -908,7 +914,12 @@ impl World {
 
     /// Runs `flush` and checks the invariants that must hold whether it succeeds or fails. Returns the first
     /// flush result, or `None` when only automatic flushes ran.
-    async fn flush_and_check(&mut self, flush: &Flush, cuts: &[u64]) -> Option<FlushedCopy> {
+    async fn flush_and_check(
+        &mut self,
+        flush: &Flush,
+        cuts: &[u64],
+        extra: &[u64],
+    ) -> Option<FlushedCopy> {
         // Hold the sync's turn so no automatic flush runs while we snapshot both sides.
         let turn = self.syncs.turn(&self.key.id).await;
         let patterns = patterns(&self.directory());
@@ -918,10 +929,12 @@ impl World {
         let bits_before = bits::on_server(&self.copy());
         let times_before = self.times(&before);
 
-        if !cuts.is_empty() {
-            // Drop the current connection so the next flush opens a fresh one that hits `cuts`.
+        if !cuts.is_empty() || !extra.is_empty() {
+            // Drop the current connection so the next flush opens a fresh one that hits `cuts` and has the
+            // `extra` ones.
             self.network.cut("devbox").await;
             self.network.cut_after("devbox", cuts);
+            self.network.join_at_once("devbox", extra);
         }
 
         // Every expected state of the client's directory since the flush started (always at least one).
@@ -1545,7 +1558,8 @@ impl World {
             paths.extend(edited.map(Path::to_owned));
         }
 
-        self.flush_and_check(&flush, &phase.cuts).await;
+        self.flush_and_check(&flush, &phase.cuts, &phase.extra)
+            .await;
         assert_eq!(read_tree(&self.base()), base, "the base has changed");
 
         if !phase.cuts.is_empty() {
@@ -1566,7 +1580,7 @@ impl World {
                 is_known: false,
             };
 
-            let result = self.flush_and_check(&quiet, &[]).await.unwrap();
+            let result = self.flush_and_check(&quiet, &[], &[]).await.unwrap();
             if result.up_to_date {
                 break;
             }
@@ -1764,6 +1778,7 @@ fn phase_with(client: Vec<Edit>, server: Vec<Edit>) -> Phase {
         wait: Duration::ZERO,
         flush: Flush::Twice,
         cuts: Vec::new(),
+        extra: Vec::new(),
         restarts: false,
         base: Vec::new(),
     }
@@ -1855,7 +1870,7 @@ mod disturbed {
         }
 
         let flush = Flush::Disturbed(vec![Disturbance::Patch]);
-        let result = world.flush_and_check(&flush, &[8000; 10]).await;
+        let result = world.flush_and_check(&flush, &[8000; 10], &[]).await;
         assert!(!result.unwrap().up_to_date);
         assert!(!world.copy().join("a").exists());
 

@@ -11,10 +11,8 @@ use tokio::{
     sync::{mpsc, watch},
     time::sleep_until,
 };
-use tokio_util::codec::FramedRead;
 
 use super::*;
-use crate::transport::stream::record::RecordDecoder;
 
 /// Chunks on their way at most, which together are the 2 MiB that OpenSSH allows.
 const CHUNKS_ON_THE_WAY: usize = 64;
@@ -72,10 +70,7 @@ pub fn connect(condition: Condition) -> (Connection, Connection, Wire) {
 }
 
 pub fn connection(reader: DuplexStream, writer: DuplexStream) -> Connection {
-    Connection {
-        reader: FramedRead::new(Box::new(reader), RecordDecoder),
-        writer: Box::new(writer),
-    }
+    Connection::new(Box::new(reader), Box::new(writer))
 }
 
 fn one_way(wire: &Wire) -> (DuplexStream, DuplexStream) {

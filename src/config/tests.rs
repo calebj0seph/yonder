@@ -91,6 +91,8 @@ mod loading {
                 "unknown field `port`",
             ),
             ("ssh = './client'", "an absolute path"),
+            ("max_connections = 0", "from 1 to 16"),
+            ("max_connections = 17", "from 1 to 16"),
             (
                 "[servers.a]\ndestination = \"a\"\nroot = \"/srv\"\nssh = 'tools/client'",
                 "an absolute path",

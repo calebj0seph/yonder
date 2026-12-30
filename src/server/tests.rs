@@ -15,7 +15,7 @@ use crate::{
         message::{SyncKey, Transfer},
     },
     test_directory::TestDirectory,
-    transport::link::SILENCE_LIMIT,
+    transport::{link::SILENCE_LIMIT, stream::tests::no_connections},
 };
 
 fn data_root() -> TestDirectory {
@@ -32,6 +32,15 @@ pub fn server_details(root: &Path, boot_id: Option<&str>) -> ServerDetails {
         ignores_case: cfg!(any(windows, target_os = "macos")),
         pipes: None,
     }
+}
+
+fn no_relays() -> OpenRelay {
+    Arc::new(|_, _, _| Err(io::ErrorKind::NotFound.into()))
+}
+
+/// Relays for a data root that no connection serves.
+pub(super) fn relays() -> Arc<Relays> {
+    Arc::new(Relays::new(no_connections(), no_relays()))
 }
 
 async fn stopped(stop: &Notify) -> ServeError {
@@ -62,7 +71,7 @@ impl Client {
         let served = tokio::spawn({
             let details = server_details(root.path(), Some("boot"));
             let stop = Arc::clone(&stop);
-            async move { serve(reader, writer, Ok(details), stopped(&stop)).await }
+            async move { serve(reader, writer, Ok(details), no_relays(), stopped(&stop)).await }
         });
 
         let (reader, writer) = split(client_stream);
@@ -71,7 +80,7 @@ impl Client {
             role: Role::Primary,
         };
         let greeting = greet_server(reader, &mut writer, &details).await.unwrap();
-        let (link, carry) = link_over_stream(greeting.frames, writer, QUEUE_LENGTH);
+        let (link, _, carry) = link_over_stream(greeting.frames, writer, QUEUE_LENGTH);
 
         let freeze = Arc::new(Notify::new());
         let frozen = Arc::clone(&freeze);
@@ -155,6 +164,7 @@ mod connection {
             reader,
             writer,
             Ok(server_details(root.path(), Some("boot"))),
+            no_relays(),
             pending(),
         )
         .await
@@ -175,7 +185,7 @@ mod connection {
         let (reader, writer) = split(server);
         let served = tokio::spawn({
             let details = server_details(root.path(), Some("boot"));
-            async move { serve(reader, writer, Ok(details), pending()).await }
+            async move { serve(reader, writer, Ok(details), no_relays(), pending()).await }
         });
 
         let (reader, mut writer) = split(client);
@@ -197,7 +207,7 @@ mod connection {
         let reader = InspectReader::new(reader, |_| panic!("the server reads"));
         let refusal = Refusal::RootUnusable("reason".to_owned());
 
-        let error = serve(reader, writer, Err(refusal), pending())
+        let error = serve(reader, writer, Err(refusal), no_relays(), pending())
             .await
             .unwrap_err();
         assert!(matches!(error, ServeError::Refused(_)));
@@ -566,7 +576,7 @@ mod end {
         stop.notify_one();
         let details = server_details(root.path(), None);
 
-        let served = serve(reader, writer, Ok(details), stopped(&stop)).await;
+        let served = serve(reader, writer, Ok(details), no_relays(), stopped(&stop)).await;
         assert!(matches!(served, Err(ServeError::Signal)));
     }
 }

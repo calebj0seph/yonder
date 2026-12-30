@@ -413,11 +413,9 @@ mod over_a_stream {
     ) {
         let (reader, writer) = split(connection);
         let reader: Reader = Box::new(reader);
-        link_over_stream(
-            FramedRead::new(reader, FrameCodec::new()),
-            Box::new(writer),
-            QUEUE_LENGTH,
-        )
+        let frames = FramedRead::new(reader, FrameCodec::new());
+        let (link, _, carry) = link_over_stream(frames, Box::new(writer), QUEUE_LENGTH);
+        (link, carry)
     }
 
     /// Sends a record every 10 seconds, which carries no bytes and confirms none.

@@ -92,6 +92,14 @@ To use a different `ssh` program for all servers without an `ssh` of their own,
 add this at the top:
   ssh = '/path/to/ssh'
 
+On a fast network with high latency, a single SSH connection often can't use the
+full bandwidth. To let Yonder use up to 16 connections for each server, add this
+at the top (1 by default):
+  max_connections = 4
+Yonder opens the others when the first one has been too slow for a few seconds,
+and normally keeps them until it disconnects from the server. Leave this unset
+if your SSH key requires a touch on each login.
+
 To make `yonder exec` start faster, keep up to 8 SSH connections open and ready
 for a server (off by default):
   [servers.devbox]
@@ -326,7 +334,11 @@ fn serve(arguments: &ServeArguments) -> Result<(), CliError> {
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
     let signalled = crate::server::signalled();
     Ok(block_on(crate::server::serve(
-        stdin, stdout, prepared, signalled,
+        stdin,
+        stdout,
+        prepared,
+        crate::server::open_relay_pipes(),
+        signalled,
     ))?)
 }
 

@@ -189,6 +189,17 @@ impl SshCommand {
         )
     }
 
+    /// Returns the command with a TCP connection of its own. Otherwise, `ssh` can run it over the connection
+    /// of another process if the user's SSH configuration sets `ControlPath`.
+    pub fn without_sharing(&self) -> Self {
+        let mut arguments = vec!["-o".to_owned(), "ControlPath=none".to_owned()];
+        arguments.extend_from_slice(&self.arguments);
+        Self {
+            program: self.program.clone(),
+            arguments,
+        }
+    }
+
     fn new(
         program: &SshProgram,
         options: &[&str],

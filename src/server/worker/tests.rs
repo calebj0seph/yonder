@@ -11,6 +11,7 @@ use crate::{
     server::{
         index::{Record, Unplaced},
         open_root,
+        tests::relays,
     },
     sync::{
         id::Id,
@@ -25,9 +26,14 @@ mod copy;
 /// Opens a temporary data root for worker tests.
 async fn root() -> (Arc<OpenRoot>, TestDirectory) {
     let directory = TestDirectory::new();
-    let root = open_root(directory.path(), Id::random(), &mpsc::channel(1).0)
-        .await
-        .unwrap();
+    let root = open_root(
+        directory.path(),
+        Id::random(),
+        &relays(),
+        &mpsc::channel(1).0,
+    )
+    .await
+    .unwrap();
     (Arc::new(root), directory)
 }
 
@@ -624,9 +630,14 @@ async fn an_index_is_closed_before_the_data_root_is_free() {
     let key = key();
 
     for _ in 0..20 {
-        let root = open_root(directory.path(), client.clone(), &mpsc::channel(1).0)
-            .await
-            .unwrap();
+        let root = open_root(
+            directory.path(),
+            client.clone(),
+            &relays(),
+            &mpsc::channel(1).0,
+        )
+        .await
+        .unwrap();
         root.records.create(&client, &key, None).unwrap().unwrap();
 
         let mut worker = Worker::new(Arc::new(root));

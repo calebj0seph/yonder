@@ -24,6 +24,21 @@ mod arguments {
         assert_eq!(remote, r"yonder serve --stdio --root ~/my\ projects");
     }
 
+    /// `ssh` uses the first value of an option.
+    #[test]
+    fn begin_with_the_option_against_a_shared_connection() {
+        let ssh = SshCommand {
+            program: "ssh".into(),
+            arguments: ["-o", "ControlPath=shared", "devbox"]
+                .map(str::to_owned)
+                .to_vec(),
+        };
+        assert_eq!(
+            ssh.without_sharing().arguments.join(" "),
+            "-o ControlPath=none -o ControlPath=shared devbox"
+        );
+    }
+
     #[test]
     fn starts_the_helper_with_nothing_but_the_data_root() {
         let ssh = SshCommand::exec_helper(

@@ -29,7 +29,10 @@ use tokio::{
 };
 
 use super::system;
-use crate::{sync::id::Id, transport::CONNECT_TIME_LIMIT};
+use crate::{
+    sync::id::Id,
+    transport::{CONNECT_TIME_LIMIT, stream::Connection},
+};
 
 #[cfg(test)]
 mod tests;
@@ -55,6 +58,13 @@ const COPY_LENGTH: usize = 256 * 1024;
 pub struct Ends {
     pub reader: File,
     pub writer: File,
+}
+
+impl Ends {
+    pub fn into_connection(self) -> Connection {
+        let [reader, writer] = [self.reader, self.writer].map(tokio::fs::File::from_std);
+        Connection::new(Box::new(reader), Box::new(writer))
+    }
 }
 
 /// Creates the pipes that this process needs if it becomes a relay, and returns their name. Call it before

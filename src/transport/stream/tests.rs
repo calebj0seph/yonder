@@ -1,7 +1,9 @@
+use std::path::Path;
+
 use futures_util::{FutureExt, future};
 use proptest::prelude::*;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex, split},
     task::{JoinHandle, yield_now},
     time::{sleep, timeout},
 };
@@ -13,6 +15,11 @@ use super::{
         encode_piece,
     },
     *,
+};
+use crate::{
+    protocol::hello::{ClientDetails, Role, greet_client, greet_server},
+    server::tests::server_details,
+    transport::process::{Reader, Writer},
 };
 use wire::{Condition, Wire, connect, connection, delayed};
 
@@ -26,6 +33,12 @@ struct Pair {
     near: Stream,
     far: Stream,
     wires: Vec<Wire>,
+}
+
+/// Returns the connections of a stream that carries nothing.
+pub fn no_connections() -> Connections {
+    let (near, _, _) = connect(delayed(0));
+    stream(near).0.connections
 }
 
 /// Starts a stream with one connection for each condition.
@@ -587,6 +600,38 @@ mod changes {
         }
     }
 
+    /// The other side can send records before this side adds the connection.
+    #[tokio::test(start_paused = true)]
+    async fn keep_what_arrived_together_with_the_hello() {
+        let details = ClientDetails { role: Role::Extra };
+        let mut raw = Raw::start(1);
+        let (near, mut far) = duplex(MIB);
+
+        // The hello of the client. The server is not there to answer it.
+        let mut hello = Vec::new();
+        let unanswered = greet_server::<_, _, ()>(&[][..], &mut hello, &details).await;
+        assert!(unanswered.is_err());
+
+        let server = server_details(Path::new("/srv/yonder"), None);
+        greet_client::<_, _, ()>(&hello[..], &mut far, &server)
+            .await
+            .unwrap();
+        let mut record = BytesMut::new();
+        encode_piece(0, b"early", &mut record);
+        far.write_all(&record).await.unwrap();
+
+        let (reader, writer) = split(near);
+        let (reader, mut writer): (Reader, Writer) = (Box::new(reader), Box::new(writer));
+        let greeting = greet_server::<_, _, ()>(reader, &mut writer, &details)
+            .await
+            .unwrap();
+        assert_eq!(greeting.frames.read_buffer().len(), record.len());
+
+        let connection = Connection::after_hello(greeting.frames, writer);
+        raw.stream.connections.add(connection);
+        expect(&mut raw.stream.reader, b"early").await;
+    }
+
     /// The other side adds the connection only when a message in the stream asks for it, so pieces given to
     /// the connection before that would hold up the message.
     #[tokio::test(start_paused = true)]
@@ -606,6 +651,20 @@ mod changes {
 
 mod ending {
     use super::*;
+
+    /// Whoever owns the `ssh` of a connection waits for its end.
+    #[tokio::test(start_paused = true)]
+    async fn is_noticed_when_the_future_is_dropped() {
+        let raw = Raw::start(2);
+        let closed = raw.stream.connections.closed(ConnectionId(1));
+        raw.ended.abort();
+        timeout(DELAY, closed).await.expect("nobody is told");
+
+        let (_peer, late) = Peer::new();
+        let id = raw.stream.connections.add(late);
+        let closed = raw.stream.connections.closed(id);
+        timeout(DELAY, closed).await.expect("nobody is told");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn with_the_first_connection_ends_both_sides() {
@@ -773,6 +832,23 @@ mod silence {
             sleep(Duration::from_secs(10)).await;
         }
         expect(&mut raw.stream.reader, b"slow").await;
+    }
+
+    /// The task of the closed connection can still read. `select!` picks randomly, so repeat this.
+    #[tokio::test(start_paused = true)]
+    async fn is_not_broken_by_a_closed_connection() {
+        for _ in 0..32 {
+            let mut raw = Raw::start(2);
+            sleep(Duration::from_secs(10)).await;
+            raw.peers[1].piece(0, b"too late").await;
+            raw.stream.connections.close(ConnectionId(1));
+
+            sleep(SILENCE_LIMIT - Duration::from_secs(9)).await;
+            assert!(
+                raw.ended.is_finished(),
+                "the piece counts as a sign of life"
+            );
+        }
     }
 
     /// `select!` picks a random branch when several are ready, so repeat this to catch a wrong end.

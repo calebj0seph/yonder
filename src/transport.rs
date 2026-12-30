@@ -8,16 +8,20 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
-use crate::protocol::{
-    frame::FrameError,
-    hello::{ClientDetails, HelloError, ServerDetails, greet_server},
-    message::{Reply, Request},
+use crate::{
+    protocol::{
+        frame::FrameError,
+        hello::{ClientDetails, Greeting, HelloError, Role, ServerDetails, greet_server},
+        message::{Message, Reply, Request},
+    },
+    sync::id::Id,
 };
 use error::{ConnectError, Ending, diagnose};
 use link::{ANSWER_QUEUE_LENGTH, Link, LinkError, link_over_stream};
 use output::OutputReader;
-use process::{Pipes, SshProcess};
+use process::{Pipes, Reader, SshProcess, Writer};
 use remote::{DataRoot, SshCommand};
+use stream::Connections;
 
 pub mod destination;
 pub mod error;
@@ -45,6 +49,8 @@ pub struct Connection {
     /// Round-trip time of the first ping.
     pub round_trip: Duration,
     pub link: Link<Request, Reply>,
+    /// Connections that carry the link, of which this is the first.
+    pub connections: Connections,
     /// Task handle that finishes when the connection ends and returns why.
     pub ended: JoinHandle<Result<(), LinkError>>,
     /// Underlying `ssh` child process, or `None` in tests that connect both sides in memory.
@@ -53,15 +59,8 @@ pub struct Connection {
 
 /// Starts `ssh`, exchanges hellos with the server, verifies that the server uses `root`, and waits for a
 /// ping reply.
-///
-/// On Windows, a failure that overlapped pipes could have caused triggers one retry using ordinary pipes,
-/// which are about ten times slower for uploads but work with every `ssh` build.
-pub async fn connect(
-    ssh: &SshCommand,
-    root: &DataRoot,
-    details: &ClientDetails,
-) -> Result<Connection, ConnectError> {
-    let connection = open(ssh, details).await?;
+pub async fn connect(ssh: &SshCommand, root: &DataRoot) -> Result<Connection, ConnectError> {
+    let connection = with_fitting_pipes(|pipes| attempt(ssh, pipes)).await?;
     if root.matches(&connection.server) {
         Ok(connection)
     } else {
@@ -72,38 +71,32 @@ pub async fn connect(
     }
 }
 
-async fn open(ssh: &SshCommand, details: &ClientDetails) -> Result<Connection, ConnectError> {
+/// Runs an attempt to connect. On Windows, a failure that overlapped pipes could have caused triggers one
+/// retry using ordinary pipes, which are about ten times slower for uploads but work with every `ssh` build.
+async fn with_fitting_pipes<C, F>(attempt: impl Fn(Pipes) -> F) -> Result<C, ConnectError>
+where
+    F: Future<Output = Result<C, ConnectError>>,
+{
     #[cfg(windows)]
-    match attempt(ssh, Pipes::Overlapped, details).await {
+    match attempt(Pipes::Overlapped).await {
         Err(error) if error.could_be_caused_by_pipes() => {}
         result => return result,
     }
 
-    attempt(ssh, Pipes::Ordinary, details).await
+    attempt(Pipes::Ordinary).await
 }
 
-async fn attempt(
-    ssh: &SshCommand,
-    pipes: Pipes,
-    details: &ClientDetails,
-) -> Result<Connection, ConnectError> {
-    let SshProcess {
-        child,
-        stdin: mut writer,
-        stdout,
-        stderr,
-    } = start(ssh, pipes).await?;
-
-    let deadline = Instant::now() + CONNECT_TIME_LIMIT;
-    let (greeting, mut child, stderr) = greeted(
-        child,
+async fn attempt(ssh: &SshCommand, pipes: Pipes) -> Result<Connection, ConnectError> {
+    let Login {
+        greeting,
+        writer,
+        mut child,
         stderr,
         deadline,
-        greet_server(stdout, &mut writer, details),
-    )
-    .await?;
+    } = log_in(ssh, pipes, Role::Primary).await?;
 
-    let (mut link, carry) = link_over_stream(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
+    let (mut link, connections, carry) =
+        link_over_stream(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
     let carried = tokio::spawn(carry);
 
     // The server sends its hello without waiting for ours, so only a ping reply proves our write path works.
@@ -116,6 +109,7 @@ async fn attempt(
             server: greeting.details,
             round_trip,
             link,
+            connections,
             ended: carried,
             ssh: Some(child),
         }),
@@ -134,12 +128,85 @@ async fn attempt(
     }
 }
 
+/// Extra connection to a server, which carries nothing until both sides have added it to the stream of the
+/// primary connection. Dropping it kills `ssh`.
+pub struct ExtraConnection {
+    pub connection: stream::Connection,
+    /// Name of the pipes that lead from the server process of the primary connection to this one, or `None`
+    /// if the server could not create them.
+    pub relay_name: Option<Id>,
+    /// Underlying `ssh` child process, or `None` in tests that connect both sides in memory.
+    pub ssh: Option<Child>,
+}
+
+/// Opens an extra connection to the server.
+pub async fn connect_extra(ssh: &SshCommand) -> Result<ExtraConnection, ConnectError> {
+    let ssh = ssh.without_sharing();
+    with_fitting_pipes(|pipes| attempt_extra(&ssh, pipes)).await
+}
+
+async fn attempt_extra(ssh: &SshCommand, pipes: Pipes) -> Result<ExtraConnection, ConnectError> {
+    let Login {
+        greeting,
+        writer,
+        child,
+        ..
+    } = log_in(ssh, pipes, Role::Extra).await?;
+
+    Ok(ExtraConnection {
+        connection: stream::Connection::after_hello(greeting.frames, writer),
+        relay_name: greeting.details.pipes,
+        ssh: Some(child),
+    })
+}
+
+/// Running `ssh` process whose server has sent its hello.
+struct Login {
+    greeting: Greeting<ServerDetails, Reader, Message<Reply>>,
+    writer: Writer,
+    child: Child,
+    stderr: OutputReader,
+    /// When [`CONNECT_TIME_LIMIT`] is over.
+    deadline: Instant,
+}
+
+/// Starts `ssh` and exchanges hellos with the server.
+async fn log_in(ssh: &SshCommand, pipes: Pipes, role: Role) -> Result<Login, ConnectError> {
+    let SshProcess {
+        child,
+        stdin: mut writer,
+        stdout,
+        stderr,
+    } = start(ssh, pipes).await?;
+
+    let deadline = Instant::now() + CONNECT_TIME_LIMIT;
+    let details = ClientDetails { role };
+    let greeting = greet_server(stdout, &mut writer, &details);
+    let (greeting, child, stderr) = greeted(child, stderr, deadline, greeting).await?;
+    Ok(Login {
+        greeting,
+        writer,
+        child,
+        stderr,
+        deadline,
+    })
+}
+
 async fn start(ssh: &SshCommand, pipes: Pipes) -> Result<SshProcess, ConnectError> {
     let started = SshProcess::start(ssh, pipes).await;
     started.map_err(|source| ConnectError::Start {
         program: ssh.program.clone(),
         source,
     })
+}
+
+/// Waits briefly for `ssh` to finish closing the session, and then kills it. Without the wait, the login can
+/// linger on the server for hours, because the reset Windows sends for a killed process can arrive too early
+/// to count.
+pub async fn end_ssh(ssh: Option<Child>) {
+    if let Some(mut ssh) = ssh {
+        let _ = timeout(Duration::from_secs(1), ssh.wait()).await;
+    }
 }
 
 /// Waits for the hello or banner from the remote command started by `ssh`, or diagnoses why none arrived.

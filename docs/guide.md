@@ -235,6 +235,8 @@ yonder sync delete old-project --orphan devbox --yes
 
 For files of 1 MiB or more, Yonder sends only the parts that changed, while smaller files are sent whole. To cut down on copying, run `yonder sync status my-project` to see which files Yonder sends most often, and add any that the server doesn't need to `.yonderignore`.
 
+On a fast network with high latency, a single SSH connection often can't use the full bandwidth. You can set `max_connections` to let Yonder open more connections to a server when a large transfer keeps the first one busy. Run `yonder server --help` to see how to set it.
+
 Each `yonder exec` call opens a new SSH connection, and opening that connection can take longer than the command itself. You can set `exec_ready` to keep some connections open and ready, though any program running as your user can then execute commands on the server without a new login. Run `yonder server --help` to see how to set it.
 
 ## Use Yonder in scripts

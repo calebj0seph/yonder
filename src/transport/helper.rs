@@ -10,7 +10,7 @@ use super::{
     link::{Link, LinkError, QUEUE_LENGTH, SILENCE_LIMIT, link},
     process::{Pipes, SshProcess},
     remote::SshCommand,
-    start,
+    start, with_fitting_pipes,
 };
 use crate::protocol::{
     exec::{FromHelper, ToHelper},
@@ -32,17 +32,10 @@ pub struct HelperConnection {
 
 /// Starts `ssh` and waits for the helper's banner.
 ///
-/// On Windows, a failure that overlapped pipes could have caused triggers one retry using ordinary pipes, as
-/// in [`connect`](super::connect). Unlike [`connect`](super::connect), this does not wait for a ping,
-/// because doing so would delay starting the program by a round trip.
+/// Unlike [`connect`](super::connect), this does not wait for a ping, because doing so would delay starting
+/// the program by a round trip.
 pub async fn connect(ssh: &SshCommand) -> Result<HelperConnection, ConnectError> {
-    #[cfg(windows)]
-    match attempt(ssh, Pipes::Overlapped).await {
-        Err(error) if error.could_be_caused_by_pipes() => {}
-        result => return result,
-    }
-
-    attempt(ssh, Pipes::Ordinary).await
+    with_fitting_pipes(|pipes| attempt(ssh, pipes)).await
 }
 
 async fn attempt(ssh: &SshCommand, pipes: Pipes) -> Result<HelperConnection, ConnectError> {

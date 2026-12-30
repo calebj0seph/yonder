@@ -1,16 +1,13 @@
 //! Server side of a connection, run by `yonder serve`.
 
+#[cfg(has_server)]
+use std::fs::File;
 use std::{convert::Infallible, io, path::Path, sync::Arc, time::Duration};
-#[cfg(has_server)]
-use std::{fs::File, sync::Mutex};
 
-#[cfg(has_server)]
 use cap_std::fs::Dir;
-#[cfg(has_server)]
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::{JoinSet, spawn_blocking},
     time::timeout,
 };
@@ -19,7 +16,7 @@ use tokio::{
 use crate::{
     protocol::{exec::FlushedDirectory, hello::Role, message::SyncKey},
     sandbox,
-    transport::{remote::DataRoot, stream::MAX_CONNECTIONS},
+    transport::remote::DataRoot,
 };
 use crate::{
     protocol::{
@@ -33,6 +30,7 @@ use crate::{
         CONNECT_TIME_LIMIT,
         link::{Link, LinkError, QUEUE_LENGTH, SILENCE_LIMIT, link_over_stream},
         process::{Reader, Writer},
+        stream::{self, Connections, MAX_CONNECTIONS},
     },
 };
 use lock::{LOCK_TIME_LIMIT, LockError, RootLock};
@@ -119,15 +117,66 @@ struct OpenRoot {
     client: Id,
     /// Shared permit budget for recipe chunks across all syncs, limiting the memory they use.
     recipe_room: Arc<Semaphore>,
-    /// Places for the relays of the client's extra connections.
-    #[cfg(has_server)]
-    relay_places: Arc<Semaphore>,
-    /// Pipes to the relays, each with its place.
-    #[cfg(has_server)]
-    relays: Mutex<Vec<(relay::Ends, OwnedSemaphorePermit)>>,
+    relays: Arc<Relays>,
     _lock: RootLock,
     /// Must stay last so Rust drops `_lock` and the other fields before `_working` signals completion.
     _working: Working,
+}
+
+/// Opens the connection that a relay carries, by the name of its pipes in the `.yonder` directory. Tests wire
+/// this to connections in memory.
+///
+/// The permit is the relay's place among the connections of the client. It comes back with the connection,
+/// and whatever still waits for the relay after a failure keeps it.
+pub type OpenRelay = Arc<
+    dyn Fn(
+            &Dir,
+            &Id,
+            OwnedSemaphorePermit,
+        ) -> io::Result<(stream::Connection, OwnedSemaphorePermit)>
+        + Send
+        + Sync,
+>;
+
+/// Returns the function that opens the pipes to a relay.
+#[cfg(has_server)]
+pub fn open_relay_pipes() -> OpenRelay {
+    Arc::new(|private, name, place| {
+        let (ends, place) = relay::open_first_ends(private, name, place, relay::OPEN_TIME_LIMIT)?;
+        Ok((ends.into_connection(), place))
+    })
+}
+
+/// Adds the relays of the client's extra connections to its stream.
+struct Relays {
+    connections: Connections,
+    places: Arc<Semaphore>,
+    open: OpenRelay,
+}
+
+impl Relays {
+    fn new(connections: Connections, open: OpenRelay) -> Self {
+        Self {
+            connections,
+            // The connection that serves the client counts too.
+            places: Arc::new(Semaphore::new(MAX_CONNECTIONS - 1)),
+            open,
+        }
+    }
+
+    fn add(&self, private: &Dir, name: &Id) -> io::Result<()> {
+        let place = Arc::clone(&self.places).try_acquire_owned();
+        let place = place.map_err(|_| io::Error::other("the client has too many connections"))?;
+        let (connection, place) = (self.open)(private, name, place)?;
+
+        let id = self.connections.add(connection);
+        let closed = self.connections.closed(id);
+        tokio::spawn(async move {
+            closed.await;
+            drop(place);
+        });
+        Ok(())
+    }
 }
 
 /// Prepares the data root and confines the process to it unless `is_sandboxed` is false.
@@ -261,6 +310,7 @@ pub async fn serve<R, W>(
     reader: R,
     writer: W,
     prepared: Result<ServerDetails, Refusal>,
+    open_relay: OpenRelay,
     stop: impl Future<Output = ServeError>,
 ) -> Result<(), ServeError>
 where
@@ -268,8 +318,15 @@ where
     W: AsyncWrite + Send + Unpin + 'static,
 {
     let (working, mut finished) = mpsc::channel(1);
+    let serving = serve_client(
+        Box::new(reader),
+        Box::new(writer),
+        prepared,
+        open_relay,
+        working,
+    );
     let served = tokio::select! {
-        served = serve_client(Box::new(reader), Box::new(writer), prepared, working) => served,
+        served = serving => served,
         error = stop => Err(error),
     };
 
@@ -312,6 +369,7 @@ async fn serve_client(
     reader: Reader,
     mut writer: Writer,
     prepared: Result<ServerDetails, Refusal>,
+    open_relay: OpenRelay,
     working: Working,
 ) -> Result<(), ServeError> {
     let details = match prepared {
@@ -341,13 +399,14 @@ async fn serve_client(
             .map_err(ServeError::Relay);
     }
 
-    let (link, carry) = link_over_stream(greeting.frames, writer, QUEUE_LENGTH);
+    let (link, connections, carry) = link_over_stream(greeting.frames, writer, QUEUE_LENGTH);
+    let relays = Arc::new(Relays::new(connections, open_relay));
     tokio::pin!(carry);
 
     let answered = tokio::select! {
         // Once the connection closes, stop answering because no client is left to read the replies.
         ended = &mut carry => return Ok(ended?),
-        answered = answer(link, Path::new(&details.root), &working) => answered,
+        answered = answer(link, &relays, Path::new(&details.root), &working) => answered,
     };
 
     // Flush any replies still queued for the client.
@@ -359,6 +418,7 @@ async fn serve_client(
 /// a long time.
 async fn answer(
     mut link: Link<Reply, Request>,
+    relays: &Arc<Relays>,
     root: &Path,
     working: &Working,
 ) -> Result<(), ServeError> {
@@ -401,18 +461,20 @@ async fn answer(
         };
 
         match (message, &mut opened) {
-            (Request::OpenRoot { client }, None) => match open_root(root, client, working).await {
-                Ok(root) => {
-                    let root = Arc::new(root);
-                    let workers = Workers::new(Arc::clone(&root), link.outgoing.clone());
-                    opened = Some((root, workers));
-                    reply(Reply::RootOpened).await;
+            (Request::OpenRoot { client }, None) => {
+                match open_root(root, client, relays, working).await {
+                    Ok(root) => {
+                        let root = Arc::new(root);
+                        let workers = Workers::new(Arc::clone(&root), link.outgoing.clone());
+                        opened = Some((root, workers));
+                        reply(Reply::RootOpened).await;
+                    }
+                    Err(error) => {
+                        reply(root_not_opened(&error)).await;
+                        return Err(error);
+                    }
                 }
-                Err(error) => {
-                    reply(root_not_opened(&error)).await;
-                    return Err(error);
-                }
-            },
+            }
 
             (request, Some((root, workers))) => match request.key() {
                 Some(key) => {
@@ -470,9 +532,14 @@ fn root_not_opened(error: &ServeError) -> Reply {
     }
 }
 
-async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoot, ServeError> {
+async fn open_root(
+    root: &Path,
+    client: Id,
+    relays: &Arc<Relays>,
+    working: &Working,
+) -> Result<OpenRoot, ServeError> {
     let lock = RootLock::take(root).await?;
-    let (root, working) = (root.to_owned(), working.clone());
+    let (root, relays, working) = (root.to_owned(), Arc::clone(relays), working.clone());
 
     // Disk work here can be slow, so run it off the async runtime to keep answering pings. The task holds
     // `_lock` until it finishes so that if the connection ends in the meantime, clearing staging cannot
@@ -482,11 +549,7 @@ async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoo
             records: Records::open(&root)?,
             client,
             recipe_room: Arc::new(Semaphore::new(MAX_CHUNKS)),
-            // The connection that serves the client counts too.
-            #[cfg(has_server)]
-            relay_places: Arc::new(Semaphore::new(MAX_CONNECTIONS - 1)),
-            #[cfg(has_server)]
-            relays: Mutex::default(),
+            relays,
             _lock: lock,
             _working: working,
         };
@@ -516,15 +579,10 @@ impl OpenRoot {
                 Err(error) => Reply::Failed(Failure(format!("could not list the syncs: {error}"))),
             },
 
-            #[cfg(has_server)]
-            Request::AddRelay { name } => match self.add_relay(name) {
+            Request::AddRelay { name } => match self.relays.add(&self.records.private, name) {
                 Ok(()) => Reply::RelayAdded,
                 Err(error) => Reply::Failed(Failure(format!("could not add a relay: {error}"))),
             },
-            #[cfg(not(has_server))]
-            Request::AddRelay { .. } => {
-                Reply::Failed(Failure("this system has no relays".to_owned()))
-            }
 
             // `OpenRoot` is idempotent once opened, and the other variants target a sync so `answer`
             // routes them to workers.
@@ -541,14 +599,5 @@ impl OpenRoot {
             | Request::EndFile { .. }
             | Request::GiveUpFile { .. } => Reply::RootOpened,
         }
-    }
-
-    #[cfg(has_server)]
-    fn add_relay(&self, name: &Id) -> io::Result<()> {
-        let place = Arc::clone(&self.relay_places).try_acquire_owned();
-        let place = place.map_err(|_| io::Error::other("the client has too many connections"))?;
-        let relay = self.records.open_relay(name, place)?;
-        self.relays.lock().unwrap().push(relay);
-        Ok(())
     }
 }

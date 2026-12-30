@@ -32,6 +32,24 @@ pub struct Connection {
     pub writer: Writer,
 }
 
+impl Connection {
+    pub fn new(reader: Reader, writer: Writer) -> Self {
+        Self {
+            reader: FramedRead::new(reader, RecordDecoder),
+            writer,
+        }
+    }
+
+    /// Returns a connection that has carried the hello. Records can already have been read together with the
+    /// hello, so this keeps the bytes in `frames` and replaces only the decoder.
+    pub fn after_hello<D>(frames: FramedRead<Reader, D>, writer: Writer) -> Self {
+        Self {
+            reader: frames.map_decoder(|_| RecordDecoder),
+            writer,
+        }
+    }
+}
+
 pub struct Signals {
     /// Notified when there may be something to write.
     pub wake: Arc<Notify>,
@@ -82,10 +100,12 @@ async fn read(
     loop {
         {
             let mut state = shared.lock();
+            if !state.is_open(id) {
+                return Ok(());
+            }
+            state.last_arrival = Instant::now();
+
             while let Some(record) = RecordDecoder.decode(&mut buffer)? {
-                if !state.is_open(id) {
-                    return Ok(());
-                }
                 state.outgoing.confirm(id);
 
                 match record {
@@ -103,7 +123,6 @@ async fn read(
             // whoever reads the stream has to notice missing bytes.
             return Ok(());
         }
-        shared.lock().last_arrival = Instant::now();
     }
 }
 

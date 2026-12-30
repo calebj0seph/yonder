@@ -16,7 +16,7 @@ use crate::{
     daemon::{self, directory::StateDirectory},
     error::{CliError, MISSING_SERVER_ADVICE},
     ipc::sync::SyncRequest,
-    protocol::hello::{ClientDetails, PROTOCOL_VERSION, Role, ServerDetails},
+    protocol::hello::{PROTOCOL_VERSION, ServerDetails},
     sync::name::SyncName,
     transport::{
         self,
@@ -286,13 +286,9 @@ struct Check {
 }
 
 async fn check(config: &Config, server: &Server) -> Result<Check, ConnectError> {
-    let details = ClientDetails {
-        role: Role::Primary,
-    };
-
     let start = Instant::now();
     let ssh = config.serve_command(server);
-    let connection = transport::connect(&ssh, &server.root, &details).await?;
+    let connection = transport::connect(&ssh, &server.root).await?;
 
     Ok(Check {
         connect_time: start.elapsed(),

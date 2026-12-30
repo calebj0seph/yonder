@@ -3,11 +3,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    pin::Pin,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
+use futures_util::future::BoxFuture;
 use tokio::{
     sync::{Notify, Semaphore, watch},
     time::{Instant, sleep_until, timeout_at},
@@ -20,25 +20,24 @@ use super::{
     syncs::{blocking, registry_unavailable},
 };
 use crate::{
-    config::{self, Config, ConfigError, ServerName},
+    config::{self, Config, ConfigError, MaxConnections, ServerName},
     error::{CliError, UNAVAILABLE},
-    protocol::{
-        hello::{ClientDetails, Role},
-        message::SyncKey,
-    },
+    protocol::message::SyncKey,
     sync::id::Id,
     transport::{
-        self, Connection,
+        self, Connection, ExtraConnection,
         error::ConnectError,
         helper::{self, HelperConnection},
         remote::{DataRoot, SshCommand},
     },
 };
 
+pub mod extra;
 mod ready;
 #[cfg(test)]
 mod tests;
 
+use extra::ExtraConnections;
 use ready::Ready;
 
 /// Minimum wait between a failed connection attempt and the next retry, because an SSH server can block an
@@ -46,36 +45,39 @@ use ready::Ready;
 const RETRY_DELAY: Duration = Duration::from_secs(15);
 
 /// Maximum concurrent helper logins to one server for `yonder exec` commands. Together with one login for
-/// syncs and one for a [ready connection](ready), this stays below the default threshold of 10 at which an
-/// SSH server starts refusing some logins.
+/// syncs, one for a [ready connection](ready) and [`MAX_EXTRA_LOGINS`](extra::MAX_EXTRA_LOGINS), this stays
+/// below the default threshold of 10 at which an SSH server starts refusing some logins.
 pub const MAX_HELPER_LOGINS: usize = 4;
 
-type Connecting = Pin<Box<dyn Future<Output = Result<Connection, ConnectError>> + Send>>;
+type Connecting<C> = BoxFuture<'static, Result<C, ConnectError>>;
 
 /// Factory for server connections. Tests wire this to an in-process fake server.
-pub type Dial = Box<dyn Fn(SshCommand, DataRoot) -> Connecting + Send + Sync>;
+pub type Dial = Box<dyn Fn(SshCommand, DataRoot) -> Connecting<Connection> + Send + Sync>;
 
-type ConnectingToHelper =
-    Pin<Box<dyn Future<Output = Result<HelperConnection, ConnectError>> + Send>>;
+/// Factory for extra connections.
+pub type DialExtra = Arc<dyn Fn(SshCommand) -> Connecting<ExtraConnection> + Send + Sync>;
 
 /// Factory for `yonder exec` helper connections. Tests implement the helper end directly.
-pub type DialHelper = Box<dyn Fn(SshCommand) -> ConnectingToHelper + Send + Sync>;
+pub type DialHelper = Box<dyn Fn(SshCommand) -> Connecting<HelperConnection> + Send + Sync>;
 
-/// Returns the function that connects to a helper with the system's `ssh`.
-pub fn dial_helper_with_ssh() -> DialHelper {
-    Box::new(|ssh| Box::pin(async move { helper::connect(&ssh).await }))
+/// The functions that open each kind of connection.
+pub struct Dials {
+    pub primary: Dial,
+    pub extra: DialExtra,
+    pub helper: DialHelper,
 }
 
-/// Returns the function that connects with the system's `ssh`.
-pub fn dial_with_ssh() -> Dial {
-    Box::new(|ssh, root| {
-        Box::pin(async move {
-            let details = ClientDetails {
-                role: Role::Primary,
-            };
-            transport::connect(&ssh, &root, &details).await
-        })
-    })
+impl Dials {
+    /// Connects with the system's `ssh`.
+    pub fn with_ssh() -> Self {
+        Self {
+            primary: Box::new(|ssh, root| {
+                Box::pin(async move { transport::connect(&ssh, &root).await })
+            }),
+            extra: Arc::new(|ssh| Box::pin(async move { transport::connect_extra(&ssh).await })),
+            helper: Box::new(|ssh| Box::pin(async move { helper::connect(&ssh).await })),
+        }
+    }
 }
 
 pub struct Servers {
@@ -86,9 +88,11 @@ pub struct Servers {
     config: PathBuf,
 
     registry: Arc<tokio::sync::Mutex<Registry>>,
-    dial: Dial,
-    dial_helper: DialHelper,
+    dials: Dials,
     servers: Mutex<BTreeMap<ServerName, Arc<Server>>>,
+
+    /// `max_connections` when the configuration was last read.
+    max_connections: watch::Sender<MaxConnections>,
 }
 
 /// Per-server connection state and coordination.
@@ -244,14 +248,14 @@ impl Failure {
 }
 
 impl Servers {
-    pub fn new(registry: Registry, config: PathBuf, dial: Dial, dial_helper: DialHelper) -> Self {
+    pub fn new(registry: Registry, config: PathBuf, dials: Dials) -> Self {
         Self {
             client: registry.client().clone(),
             config,
             registry: Arc::new(tokio::sync::Mutex::new(registry)),
-            dial,
-            dial_helper,
+            dials,
             servers: Mutex::default(),
+            max_connections: Default::default(),
         }
     }
 
@@ -318,9 +322,8 @@ impl Servers {
             is_first_command
         };
 
-        let budget = server.budget.clone();
         let connected = self
-            .log_in(configured, ssh.clone(), name, caller, budget)
+            .log_in(&server, configured, ssh.clone(), name, caller)
             .await;
 
         let (outcome, result) = match connected {
@@ -358,23 +361,35 @@ impl Servers {
 
     async fn log_in(
         &self,
-        server: &config::Server,
+        server: &Server,
+        configured: &config::Server,
         ssh: SshCommand,
         name: &ServerName,
         caller: Caller,
-        budget: Budget,
     ) -> Result<Arc<Primary>, Failure> {
-        let connection = (self.dial)(ssh, server.root.clone())
+        let connection = (self.dials.primary)(ssh.clone(), configured.root.clone())
             .await
-            .map_err(|error| Failure::new(name, server, &error, caller))?;
+            .map_err(|error| Failure::new(name, configured, &error, caller))?;
 
-        let primary = Primary::new(name.to_string(), connection, budget);
+        let connections = connection.connections.clone();
+        let primary = Primary::new(name.to_string(), connection, server.budget.clone());
 
         primary
             .open_root(self.client.clone())
             .await
             .map_err(|error| Failure::other(name, error, caller))?;
-        Ok(Arc::new(primary))
+
+        let primary = Arc::new(primary);
+        let extra = ExtraConnections {
+            name: name.clone(),
+            primary: Arc::downgrade(&primary),
+            connections,
+            ssh,
+            dial: Arc::clone(&self.dials.extra),
+            maximum: self.max_connections.subscribe(),
+        };
+        tokio::spawn(extra.manage_until(primary.ended()));
+        Ok(primary)
     }
 
     /// Opens a helper connection to `name` and returns it alongside the server's configured [`SshCommand`].
@@ -411,7 +426,7 @@ impl Servers {
             }
         }
 
-        let connect_error = match (self.dial_helper)(config.helper_command(configured)).await {
+        let connect_error = match (self.dials.helper)(config.helper_command(configured)).await {
             Ok(helper) => return Ok((ssh, helper)),
             Err(error) => error,
         };
@@ -587,6 +602,7 @@ impl Servers {
             return Ok(None);
         };
 
+        self.max_connections.send_replace(config.max_connections);
         for (name, server) in &*self.servers.lock().unwrap() {
             let mut state = server.state.lock().unwrap();
             match config.servers.get(name) {

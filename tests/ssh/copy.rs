@@ -1,6 +1,6 @@
 //! Tests that copy files with `yonder flush` to a server in its sandbox.
 
-use std::{collections::BTreeMap, env::consts::OS, process::Child};
+use std::{collections::BTreeMap, env::consts::OS, process::Child, time::Instant};
 
 use super::*;
 
@@ -20,7 +20,10 @@ impl Copy {
     }
 
     fn with_remote_command(name: &str, command: &str) -> Self {
-        let client = Client::with_remote_command(name, command);
+        Self::with_client(name, Client::with_remote_command(name, command))
+    }
+
+    fn with_client(name: &str, client: Client) -> Self {
         let (exit_code, document) = client.create();
         assert_eq!(exit_code, 0, "{document:#}");
 
@@ -1136,5 +1139,71 @@ mod mounts {
             let directory = Path::new(&root).join(".yonder").join(left);
             assert_eq!(fs::read_dir(directory).unwrap().count(), 0, "{left}");
         }
+    }
+}
+
+/// The server's process stands still at first, so that Yonder has more to send than the line takes. The user
+/// shares SSH connections, which would leave the extra ones without a TCP connection of their own.
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn copies_over_several_connections_and_closes_all_of_them() {
+    let mut client = Client::with_data_root("several");
+    // Windows' `ssh.exe` can't share connections.
+    if cfg!(unix) {
+        let shared = client.directory.path().join("shared");
+        let settings = format!("ControlMaster auto\nControlPath {}\n", shared.display());
+        client = client.with_settings(settings);
+    }
+    let copy = Copy::with_client("several", client);
+    let config = copy.client.directory.path().join("yonder/config.toml");
+    let servers = read(&config);
+    fs::write(&config, format!("max_connections = 4\n{servers}")).unwrap();
+    copy.write("small", b"content");
+    copy.expect_success();
+
+    let mut content = vec![0; 40 * 1024 * 1024];
+    getrandom::fill(&mut content).unwrap();
+    copy.write("large", &content);
+
+    let first = copy
+        .client
+        .on_server(&format!("cat {}/.yonder/lock", copy.root));
+    copy.client.on_server(&format!("kill -STOP {first}"));
+    let login_count = copy.client.connection_count();
+    let flush = ["flush", "my-project"];
+    let flushing = copy.client.command(&flush).spawn().unwrap();
+    thread::sleep(Duration::from_secs(5));
+    copy.client.on_server(&format!("kill -CONT {first}"));
+
+    let output = flushing.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    copy.expect_equal(&[]);
+    assert_eq!(copy.client.connection_count(), login_count + 3);
+
+    let servers = format!("'^yonder serve --stdio.*several-{OS}'");
+    let tcp_connections = copy.client.on_server(&format!(
+        "for process in $(pgrep -f {servers}); do
+           tr '\\0' '\\n' < /proc/$process/environ | grep ^SSH_CONNECTION=
+         done | sort -u | wc -l"
+    ));
+    assert_eq!(tcp_connections, "4\n");
+
+    // The newest process belongs to an extra connection. The others carry on without it.
+    copy.client
+        .on_server(&format!("pkill -KILL --newest -f {servers}"));
+    copy.write("small", b"new content");
+    copy.expect_success();
+    copy.expect_equal(&[]);
+
+    copy.client.run(&["daemon", "stop"]);
+    let started = Instant::now();
+    // On Linux, this finds the `ssh` processes of the client too.
+    let any = format!("pgrep -fc '[s]erve --stdio.*several-{OS}'; true");
+    while copy.client.on_server(&any) != "0\n" {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a login is left"
+        );
+        thread::sleep(Duration::from_millis(100));
     }
 }

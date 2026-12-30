@@ -482,17 +482,11 @@ mod connection {
 
     use super::*;
 
-    fn details() -> ClientDetails {
-        ClientDetails {
-            role: Role::Primary,
-        }
-    }
-
     /// Connects to a server with the data root `~/locked`, and asks for the lock on it.
     async fn ask_for_root(client: &Client) -> Connection {
         let ssh = client.ssh("yonder serve --stdio --root ~/locked");
         let root = DataRoot::try_from("~/locked".to_owned()).unwrap();
-        let connection = transport::connect(&ssh, &root, &details()).await.unwrap();
+        let connection = transport::connect(&ssh, &root).await.unwrap();
         assert!(connection.server.is_sandboxed);
 
         let request = Frame {
@@ -535,7 +529,9 @@ mod connection {
         let client = Client::new();
         let ssh = client.ssh("yonder serve --stdio --root ~/frozen");
         let mut process = SshProcess::start(&ssh, Pipes::Ordinary).await.unwrap();
-        let details = details();
+        let details = ClientDetails {
+            role: Role::Primary,
+        };
         let greeting = greet_server(process.stdout, &mut process.stdin, &details)
             .await
             .unwrap();

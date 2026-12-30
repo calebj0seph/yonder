@@ -20,7 +20,7 @@ use super::{
     local::LocalDirectory,
     primary::{Primary, RESPONSE_LIMIT, ROOT_REPLACED, not_responding},
     registry::{self, LocalKey, Registry, Sync, SyncState},
-    servers::{Caller, Dial, DialHelper, Servers},
+    servers::{Caller, Dials, Servers},
     watcher::StartWatcher,
 };
 use crate::{
@@ -90,12 +90,11 @@ impl Syncs {
         registry: Registry,
         config: PathBuf,
         caches: PathBuf,
-        dial: Dial,
-        dial_helper: DialHelper,
+        dials: Dials,
         start_watcher: StartWatcher,
         check_interval: Duration,
     ) -> Self {
-        let servers = Servers::new(registry, config.clone(), dial, dial_helper);
+        let servers = Servers::new(registry, config.clone(), dials);
 
         Self {
             // Both `config` and `caches` sit inside their own Yonder directory, so taking their parents
