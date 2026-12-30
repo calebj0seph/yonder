@@ -22,6 +22,13 @@ use crate::sync::{
     path::WirePath,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Callback run by tests after the next read of a file in a sync's directory.
+    pub static DURING_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Counts progress steps while working in a directory. As long as this counter increases, a slow request is
 /// making progress rather than stuck, for example on an unresponsive disk.
 #[derive(Default)]
@@ -243,6 +250,13 @@ impl Counted<'_> {
 impl Read for Counted<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.steps.add();
-        self.file.read(buffer)
+        let read = self.file.read(buffer);
+
+        #[cfg(test)]
+        if let Some(action) = DURING_READ.take() {
+            action();
+        }
+
+        read
     }
 }

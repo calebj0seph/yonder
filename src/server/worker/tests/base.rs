@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf, time::SystemTime};
 use super::*;
 use crate::{
     protocol::change::{ContentSource, Put},
-    server::staging::{DURING_COPY, ROOM},
+    server::{directory::DURING_READ, staging::ROOM},
     sync::index::Executable,
 };
 
@@ -170,7 +170,7 @@ async fn a_large_file_that_changes_during_the_copy_is_not_there_afterwards() {
 
     let path = place.path("base/file");
     let changed = content[..599_999].to_owned() + "b";
-    DURING_COPY.set(Some(Box::new(move || fs::write(path, changed).unwrap())));
+    DURING_READ.set(Some(Box::new(move || fs::write(path, changed).unwrap())));
 
     place.expect(&content, false);
 }

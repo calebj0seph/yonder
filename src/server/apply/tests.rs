@@ -14,6 +14,7 @@ use crate::{
     },
     server::{
         check::{Learned, check},
+        directory::DURING_READ,
         open_sync::{LargeFile, OpenSync},
         records::Records,
     },
@@ -284,6 +285,25 @@ mod our_paths {
         };
         assert!(reason.0.contains("modified on the server"), "{reason:?}");
         assert_eq!(place.read("file"), "someone's");
+    }
+
+    /// A program can append to a log after we have read what the record describes. The log can also lack only
+    /// its last newline, which the program then adds first.
+    #[test]
+    fn are_someones_when_they_grow_while_we_read_them() {
+        for start in ["log\n", "log"] {
+            let mut place = Place::with(&[("file", File("log\n"))]);
+            assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+            place.write("file", start);
+
+            let file = place.path("file");
+            let grown = start.to_owned() + "\nmore";
+            let expected = grown.clone();
+            DURING_READ.set(Some(Box::new(move || fs::write(file, grown).unwrap())));
+
+            place.expect_blocked(&[], &[("file", File("new"))], "file");
+            assert_eq!(place.read("file"), expected);
+        }
     }
 
     #[test]

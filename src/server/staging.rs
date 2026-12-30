@@ -46,13 +46,6 @@ const RESERVE: u64 = 16 * 1024 * 1024;
 #[cfg(test)]
 pub const ROOM: &str = "test-room";
 
-#[cfg(test)]
-thread_local! {
-    /// Callback run by tests after the first read of the next [`Staging::copy`].
-    pub static DURING_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 /// Failure reason when a staged file's hash does not match its announced entry.
 pub const OTHER_CONTENT: &str = "the content does not match what the client announced";
 
@@ -222,11 +215,6 @@ impl Staging {
 
             hasher.update(&buffer[..length]);
             self.write(file, &buffer[..length])?;
-
-            #[cfg(test)]
-            if let Some(action) = DURING_COPY.take() {
-                action();
-            }
         }
 
         Ok(Some(ContentId(hasher.finalize().into())))
