@@ -11,7 +11,7 @@ use crate::sync::{
 };
 use crate::test_directory::TestDirectory;
 
-/// Adds files to the index of a sync, without the files. `private` is the path of `.yonder`.
+/// Writes `files` into the sync's index in `.yonder` (`private`) without creating the files on disk.
 pub fn write(private: &std::path::Path, id: &Id, files: &Index) {
     let private = Dir::open_ambient_dir(private, ambient_authority()).unwrap();
     let index = ServerIndex::open(&private, id).unwrap();
@@ -24,7 +24,7 @@ fn records(files: &Index) -> Vec<(WirePath, Option<Record>)> {
     records.collect()
 }
 
-/// Returns an index with this number of files, whose paths are 1,000 bytes long.
+/// Returns an [`Index`] with `count` entries, each having a 1,000-byte path.
 pub fn many_files(count: usize) -> Index {
     let long = "directory/".repeat(99);
     let files = (0..count).map(|number| {
@@ -69,7 +69,7 @@ impl Private {
         ServerIndex::open(&self.handle, &self.id)
     }
 
-    /// Checks that the index is lost, and returns the reason.
+    /// Asserts that opening the index fails with [`IndexError::Lost`] and returns the reason.
     #[track_caller]
     fn expect_lost(&self) -> String {
         match self.open() {
@@ -143,7 +143,7 @@ mod loss {
         let private = Private::new();
         let directory = TestDirectory::new();
         let file = fs::File::create(directory.path().join("file")).unwrap();
-        // A client keeps nothing about a file that is new.
+        // Backdate mtime so the client scan writes the file into its cache.
         file.set_modified(std::time::UNIX_EPOCH).unwrap();
         fs::remove_file(private.file()).unwrap();
         scan_directory(
@@ -164,7 +164,8 @@ mod loss {
         assert!(private.expect_lost().contains("damaged"));
     }
 
-    /// `redb` keeps an older state, to which it can go back. That state has fewer files.
+    /// `redb` retains an older commit slot it could otherwise roll back to, which would silently drop newer
+    /// files.
     #[test]
     fn is_noticed_when_any_part_of_the_file_is_damaged() {
         let files = many_files(20);
@@ -178,7 +179,7 @@ mod loss {
             }
             fs::write(private.file(), damaged).unwrap();
             match private.open().and_then(|index| index.digest()) {
-                // The part was not in use.
+                // Unused pages in the database file do not affect reading the index.
                 Ok(digest) => assert_eq!(digest, Digest::of(&files), "{start}"),
                 Err(IndexError::Lost(_)) => lost_count += 1,
                 Err(error) => panic!("{start}: {error:?}"),
@@ -212,7 +213,8 @@ fn creation_replaces_what_an_interrupted_one_left() {
 mod after_a_crash {
     use super::*;
 
-    /// Makes the changes one after the other. A copy of the file while it is open is what a crash leaves.
+    /// Applies `changes` sequentially, then snapshots the open database file to simulate what a crash leaves
+    /// on disk.
     fn crash_after(changes: &[Index]) -> Private {
         let private = Private::new();
         let index = private.open().unwrap();
@@ -238,8 +240,7 @@ mod after_a_crash {
         assert_eq!(digest, Digest::of(&files));
     }
 
-    /// `redb` could take the damage for a change that the crash interrupted, and go back to an older
-    /// state.
+    /// `redb` could mistake corruption for an interrupted commit and roll back to an older state.
     #[test]
     fn a_damaged_index_does_not_go_back_to_an_older_state() {
         let files = many_files(40);
@@ -259,7 +260,7 @@ mod after_a_crash {
             }
             fs::write(private.file(), damaged).unwrap();
             match private.open().and_then(|index| index.digest()) {
-                // The part was not in use.
+                // Unused pages in the database file do not affect reading the index.
                 Ok(digest) => assert_eq!(digest, Digest::of(&files), "{start}"),
                 Err(IndexError::Lost(_)) => lost_count += 1,
                 Err(error) => panic!("{start}: {error:?}"),

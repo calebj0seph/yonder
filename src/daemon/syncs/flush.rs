@@ -1,5 +1,5 @@
-//! Flushes, which make the copies on the servers equal to the directory on the client. `yonder flush` asks
-//! for them, and the daemon runs them by itself for a sync that it watches.
+//! Flushes, which bring each server's copy up to date with the local directory, either for a command or
+//! automatically for a watched sync.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -53,31 +53,32 @@ mod rounds;
 mod tests;
 mod unfinished;
 
-/// The code of the error for an automatic flush that gave way to a command. Nobody gets to see it.
+/// Error code for a flush that yielded to a command or whose watch ended. No caller is waiting to see it.
 pub const INTERRUPTED: &str = "flush-interrupted";
 
-/// How long an automatic flush can wait for the last answers when it gives way to a command.
+/// Maximum time a yielding flush can wait for pending replies, and that `stop` or `start` waits for
+/// in-flight server changes.
 pub const INTERRUPTION_LIMIT: Duration = Duration::from_secs(60);
 
-/// How often a flush connects again when nothing changes on the server in between.
+/// Maximum number of reconnections a flush makes without applying any changes on the server.
 const MAX_RECONNECTIONS: usize = 2;
 
-/// What a flush did, what it sent, and where every file is now.
+/// Result of flushing one copy: the report for the caller, what was sent, and the flushed state.
 type CopyResult = (FlushedCopy, SentContent, Result<Flushed, CliError>);
 
-/// Where a sync has every file now.
+/// Server location confirmed to hold the flushed files.
 pub struct Flushed {
-    /// `None` after an automatic flush, which does not look at the files there, and on a server that hides its
-    /// boot ID.
+    /// Directory identity confirmed by the flush, or `None` after an automatic flush (which does not check
+    /// files on disk) or when the server hides its boot ID.
     pub directory: Option<FlushedDirectory>,
-    /// The connection over which the flush has ended.
+    /// Primary connection on which the flush finished.
     pub primary: Weak<Primary>,
 }
 
 impl Syncs {
-    /// Flushes syncs to several servers at the same time. A server that is not up to date afterwards has
-    /// an error in the report. After `time_limit`, the flush goes on without the caller, until a command needs
-    /// the sync alone.
+    /// Flushes the selected syncs to their servers concurrently, recording an error in the report for any
+    /// server not left up to date. After `time_limit`, the flush continues in the background without the
+    /// caller until an exclusive command needs the sync.
     pub(super) async fn flush(
         self: &Arc<Self>,
         syncs: FlushedSyncs,
@@ -124,8 +125,8 @@ impl Syncs {
         })
     }
 
-    /// Starts a flush for a command. It goes on after the result is dropped, and then gives way to a command
-    /// that needs the sync alone.
+    /// Starts a command flush in a background task. If the returned future is dropped, the flush continues
+    /// until an exclusive command needs the sync.
     pub(super) fn start_flush(
         self: &Arc<Self>,
         key: &LocalKey,
@@ -146,8 +147,8 @@ impl Syncs {
         }
     }
 
-    /// Forgets the restored paths in a report that a command has. Without this, the next flush names them
-    /// again.
+    /// Clears the restored paths in `report` from the registry's unseen list once the command has received
+    /// them. Otherwise the next flush reports them again.
     pub async fn confirm(&self, report: &FlushReport) {
         for sync in &report.syncs {
             for shown in &sync.servers {
@@ -165,13 +166,13 @@ impl Syncs {
                         unseen.remove(&restored);
                     }
                 });
-                // After an error, the next flush only names them again.
+                // If saving fails, the next flush will report the restored paths again.
                 let _ = forget.await;
             }
         }
     }
 
-    /// Returns the syncs to flush, and those that a flush of all leaves out.
+    /// Returns the syncs to flush and the names of stopped syncs skipped by a flush of all syncs.
     async fn select(
         &self,
         wanted: FlushedSyncs,
@@ -197,8 +198,9 @@ impl Syncs {
                     CliError::new(
                         "sync-not-found",
                         3,
-                        format!("no sync has the current directory `{shown}`"),
-                        "Name a sync, or change to its directory first. `yonder sync list` shows both."
+                        format!("the current directory `{shown}` does not belong to any sync"),
+                        "Pass a sync name, or change into a synced directory first. Run `yonder \
+                         sync list` to see your syncs and their directories."
                             .to_owned(),
                     )
                 })?;
@@ -228,7 +230,8 @@ impl Syncs {
                 refuse_other_server(&key.name, &sync, server)?;
             }
             if goes_without_ignore_file {
-                // The choice would otherwise have an effect when the sync starts again.
+                // Reject stopped syncs before clearing `has_seen_ignore_file`, or `--without-ignore-file`
+                // would still take effect when the sync is started later.
                 if sync.state == SyncState::Stopped {
                     return Err(stopped(&key.name));
                 }
@@ -247,8 +250,9 @@ impl Syncs {
         Ok(())
     }
 
-    /// Opens the directory of a sync, and says whether there is a `.yonderignore`. This also notes the file,
-    /// because it can be gone before a server answers and the flush scans.
+    /// Opens a sync's local directory and reports whether `.yonderignore` exists there. Records a sighting
+    /// in the registry immediately, because `.yonderignore` can be deleted before a server replies and the
+    /// flush scans.
     async fn open_root(
         &self,
         name: &SyncName,
@@ -269,7 +273,8 @@ impl Syncs {
         opened.ok_or_else(|| self.root_missing(name, sync))
     }
 
-    /// Notes that the user wants to have the files copied that a missing `.yonderignore` left out.
+    /// Clears `has_seen_ignore_file` so flushes can copy files previously excluded by a now-missing
+    /// `.yonderignore`.
     pub(super) async fn accept_missing_ignore_file(
         &self,
         key: &LocalKey,
@@ -281,12 +286,13 @@ impl Syncs {
                 "ignore-file-exists",
                 2,
                 format!(
-                    "`.yonderignore` is there in `{}`, so `--without-ignore-file` has nothing to do",
+                    "`.yonderignore` exists in `{}`, so `--without-ignore-file` does not apply",
                     sync.directory
                 ),
                 format!(
-                    "Run `yonder flush {}`, which leaves out what the file says. If nobody needs the file \
-                     any more, delete it before you use the option.",
+                    "To flush without what `.yonderignore` lists, run the same command without \
+                     `--without-ignore-file`. If `{}` no longer needs `.yonderignore`, delete the file \
+                     first.",
                     key.name
                 ),
             ));
@@ -298,16 +304,16 @@ impl Syncs {
             }
         });
         accept.await?;
-        // The command can leave out a server or fail, and nothing else wakes the automatic flushes.
+        // Wake automatic flushes, because this command may target only some servers or fail before flushing.
         self.turns.of(&key.id).changes.add();
         Ok(())
     }
 
-    /// Flushes one sync to one server after the flushes before. An automatic flush does not look at the
-    /// files on the server, and ends early when a command needs the sync. The second value has what was sent.
-    /// The third one is where every file is now.
+    /// Flushes one sync to one server, waiting for earlier flushes to that copy first. An automatic flush
+    /// skips checking files on disk on the server and yields when a command needs the sync.
     ///
-    /// `abandoned` is cancelled when the command that waited for the flush or the watch that caused it has gone.
+    /// `abandoned` is cancelled when the waiting command stops waiting or the watch that started this flush
+    /// ends.
     pub(super) async fn flush_copy(
         &self,
         key: &LocalKey,
@@ -331,10 +337,11 @@ impl Syncs {
         }
         let has_tried_all = progress.postponed.is_empty();
         let flush = async {
-            // Another command can have changed it while this one waited.
+            // Another command may have changed the sync while this flush waited for its turn.
             let sync = self.sync(key).await?;
             refuse_other_server(name, &sync, server)?;
-            // The user can have started the sync again already, and edited files in between.
+            // Check `end.is_stopped()` too, because the user may have stopped, edited files and restarted
+            // the sync while this flush waited.
             if sync.state == SyncState::Stopped || end.is_stopped() {
                 return Err(stopped(name));
             }
@@ -364,7 +371,8 @@ impl Syncs {
                 let index = known.take().and_then(|known| known.from(&primary));
                 let change_count = progress.change_count;
                 let result = {
-                    // It comes after the turns of the sync, and nothing that has a place waits for a turn.
+                    // Lock order: acquire a flush place only after holding the sync's turn, and never wait
+                    // for a sync turn while holding a flush place.
                     let place = select! {
                         place = primary.place_for_flush(caller.is_automatic()) => place,
                         () = source.gives_way_early() => return Err(interruption()),
@@ -383,13 +391,14 @@ impl Syncs {
                 let error = match result {
                     Ok(()) => {
                         let root = Arc::clone(&root);
-                        // Otherwise the directory that is there now has something else.
+                        // Confirm the path still leads to the directory we flushed before reporting the copy
+                        // as up to date.
                         if !blocking(move || root.is_in_place()).await {
                             turns.changes.report_missing_root();
                             return Err(self.root_missing(name, &sync));
                         }
-                        // Programs can run from now on. If they have made something from a file, a later version
-                        // of that file must not come with the old time of the base.
+                        // Programs can run from now on. If they build output from a file, a later flush
+                        // must not copy a replacement from the base with the base's older modification time.
                         if progress.failed.is_empty() && sync.base.contains_key(server) {
                             self.finish_base(key, server).await?;
                         }
@@ -409,7 +418,7 @@ impl Syncs {
                     return Err(error);
                 }
                 info!(
-                    "connecting to {server} again to flush {name}: {}",
+                    "reconnecting to {server} to flush {name}: {}",
                     error.message
                 );
                 reconnections += 1;
@@ -431,7 +440,8 @@ impl Syncs {
         }
         let flushed = result.and_then(|primary| {
             let error = failure::error(name, server, &progress.failed, progress.more_failed);
-            // Another automatic flush could not do more until something changes.
+            // Record progress even when `EXECUTABLE_BIT_NOT_SET` remains, because another automatic flush
+            // cannot do more until something changes.
             if error
                 .as_ref()
                 .is_none_or(|error| error.code == EXECUTABLE_BIT_NOT_SET)
@@ -452,16 +462,16 @@ impl Syncs {
         if error.is_none() && caller == Caller::Command {
             server_copy.automatic.lock().unwrap().forget_failure();
         }
-        // The server has every file then. Another automatic flush could not do more until something changes, so
-        // only a command says it.
+        // Only report unclear executable bits to a command. The server already has every file, and another
+        // automatic flush could not do more until something changes.
         let error = error.or_else(|| {
             let problem = progress.executable_problem.as_ref();
             failure::executable_bits(name, server, problem.filter(|_| !caller.is_automatic()))
         });
         match &error {
-            // A build can cause many of these, and each one would take space in the log.
+            // A build can trigger many no-op automatic flushes, which would otherwise fill the log.
             None if caller.is_automatic() && progress.change_count == 0 => {
-                debug!("nothing of {name} was new for {server}");
+                debug!("{name} has no new changes for {server}");
             }
             None => info!("flushed {name} to {server} in {:?}", started.elapsed()),
             Some(error) if [INTERRUPTED, NOT_USED].contains(&&*error.code) => {}
@@ -482,7 +492,8 @@ impl Syncs {
         (copy, sent, flushed)
     }
 
-    /// Notes that a flush to a server has succeeded, so that it takes nothing from the base any more.
+    /// Removes `server` from the sync's base map after a flush succeeds, so later flushes stop copying
+    /// files from the base.
     async fn finish_base(&self, key: &LocalKey, server: &ServerName) -> Result<(), CliError> {
         let (key, server) = (key.clone(), server.clone());
         let finish = self.change(move |content| {
@@ -493,7 +504,8 @@ impl Syncs {
         finish.await
     }
 
-    /// Finds out whether a server failed because it does not have the sync any more.
+    /// Checks whether a server failure happened because the server no longer has the sync, returning
+    /// `not_created` if so.
     async fn explain(&self, server: &ServerName, source: &Source<'_>, error: CliError) -> CliError {
         let primary = self.primary(server, source.caller).await;
         let Ok(primary) = primary else {
@@ -510,7 +522,7 @@ impl Syncs {
     }
 }
 
-/// Adds what the flush did to the result.
+/// Populates `copy` with the flush's changes, left-out paths and failures, and records unseen restorations.
 fn finish(
     copy: FlushedCopy,
     mut progress: Progress,
@@ -552,7 +564,7 @@ fn finish(
     }
 }
 
-/// Works out what a flush did from the server's index before and after it.
+/// Computes the user-visible changes of a flush from the server's index before and after it.
 fn changes_between(
     first: &Index,
     last: &Index,
@@ -566,8 +578,9 @@ fn changes_between(
             Absence::Gone
         }
     });
-    // The server has made a file without the bit when nobody knew it. If someone has set it meanwhile, the path
-    // is in `restored`.
+    // A file created with an unspecified executable bit starts non-executable on the server, so recording
+    // `Executable::No` does not change it unless someone set the bit on the server (in which case it is in
+    // `restored`).
     differences.change.retain(|path| {
         !first[path].looks_like(&last[path]) || last[path].executable() == Executable::Yes
     });
@@ -580,7 +593,7 @@ fn changes_between(
     }
 }
 
-/// Writes paths for the user. Those of directories in the index end with `/`.
+/// Formats paths for display, appending `/` to directories present in `index`.
 pub(super) fn texts(paths: impl IntoIterator<Item = WirePath>, index: &Index) -> Vec<String> {
     let texts = paths.into_iter().map(|path| match index.get(&path) {
         Some(Entry::Directory) => format!("{}/", path.as_str()),
@@ -620,13 +633,14 @@ fn timed_out(name: &SyncName, server: &ServerName, limit: Duration) -> CliError 
         "flush-timed-out",
         5,
         format!(
-            "the flush of `{name}` to {server} has not finished within {} seconds. It goes on in the \
-             background",
+            "the flush of `{name}` to {server} did not finish within {} seconds, and continues in \
+             the background",
             limit.as_secs()
         ),
-        "Run the same command again to wait for it. If it never ends, run `yonder \
-         daemon restart`, which ends every flush, and every program that `yonder \
-         exec` runs."
+        "Run the same command again to keep waiting, and to copy later changes too. If the flush never \
+         finishes, run \
+         `yonder daemon restart`, which stops every running flush and every program started by \
+         `yonder exec`."
             .to_owned(),
     )
 }

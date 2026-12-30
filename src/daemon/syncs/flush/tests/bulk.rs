@@ -1,4 +1,4 @@
-//! Tests of large files that go over more connections than the primary one.
+//! Tests of large files sent over bulk connections beside the primary connection.
 
 use super::*;
 use crate::{server::staging::ROOM, sync::chunks::tests::noise};
@@ -7,8 +7,8 @@ fn is_part(request: &Request) -> bool {
     matches!(request, Request::StorePart(_))
 }
 
-/// Copies the sync `my-project` to a server with three connections for large files. After that, it has a new large
-/// file, some chunks of which come twice. Returns the file as well.
+/// Creates the sync `my-project` on a server configured with three bulk connections, writes a large file
+/// with repeated chunks to the local directory, and returns the path to that file.
 async fn with_large_file() -> (Network, Arc<Syncs>, PathBuf) {
     let network = network(&["devbox"]);
     network.allow_connections(3);
@@ -33,7 +33,7 @@ fn expect_copy(network: &Network, large: &Path) {
     assert_eq!(count.sum::<usize>(), 0);
 }
 
-/// Notes whether a part of a large file goes over the primary connection.
+/// Records whether any part of a large file is sent over the primary connection.
 fn watch_primary(network: &Network) -> Arc<AtomicBool> {
     let is_meant = |request: &Request| matches!(request, Request::FileData { .. });
     let is_seen = Arc::new(AtomicBool::new(false));
@@ -45,12 +45,12 @@ fn watch_primary(network: &Network) -> Arc<AtomicBool> {
 }
 
 #[tokio::test]
-async fn nothing_of_them_goes_over_the_primary_connection() {
+async fn no_file_parts_go_over_the_primary_connection() {
     let (network, syncs, large) = with_large_file().await;
     let is_seen = watch_primary(&network);
     expect_success(&flush(&syncs).await);
     expect_copy(&network, &large);
-    // The server has all chunks but two of the next version, which are far apart.
+    // The server already has all but two chunks of the next version, and those two are far apart.
     let before = network.transferred("devbox");
     let mut content = fs::read(&large).unwrap();
     content[1_000_000] ^= 1;
@@ -63,9 +63,9 @@ async fn nothing_of_them_goes_over_the_primary_connection() {
     assert_eq!(network.login_count("devbox"), 1 + 3);
 }
 
-/// Nobody takes the next part then, and the flush must not wait for that.
+/// Once the bulk connections close, no connection takes the next part, so the flush must not hang.
 #[tokio::test]
-async fn they_go_over_the_primary_connection_when_the_others_end() {
+async fn file_parts_go_over_the_primary_connection_when_bulk_connections_end() {
     for cuts in [&[400_000][..], &[400_000; 3]] {
         let (network, syncs, large) = with_large_file().await;
         network.cut_after("devbox", cuts);
@@ -114,7 +114,7 @@ async fn a_file_that_changes_meanwhile_arrives_as_it_is_then() {
     expect_copy(&network, &large);
 }
 
-/// The sender has started the first file, and then finds that it cannot read its directory any more.
+/// The sender has already started sending the first file when the file's directory becomes unreadable.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_file_that_cannot_be_read_holds_up_no_other_one() {
@@ -128,7 +128,7 @@ async fn a_file_that_cannot_be_read_holds_up_no_other_one() {
     let directory = network.path("my-project/a");
     fs::create_dir(&directory).unwrap();
     fs::rename(large, directory.join("large")).unwrap();
-    // It is too small for other connections.
+    // `b` is too small for bulk connections.
     fs::write(network.path("my-project/b"), noise(5, 80_000)).unwrap();
     let locked = directory.clone();
     let set_mode = |path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
@@ -138,22 +138,22 @@ async fn a_file_that_cannot_be_read_holds_up_no_other_one() {
     let copy = flush(&syncs).await;
     set_mode(directory, 0o755).unwrap();
     expect_failure(&copy, "file-unreadable", 6, "");
-    // The directory, and one start for each file.
+    // One `Apply` for the directory and one `StartFile` for each file.
     assert_eq!(network.change_count("devbox") - before, 3);
     let copy = fs::read(network.path("devbox/my-project/b")).unwrap();
     assert!(copy == noise(5, 80_000));
 }
 
-/// Each one is a login and a process on both sides.
+/// Each bulk connection is a login and a process on both sides.
 #[tokio::test]
-async fn they_end_with_the_primary_connection() {
+async fn connections_end_with_the_primary_connection() {
     let (network, syncs, _) = with_large_file().await;
     expect_success(&flush(&syncs).await);
     let primary = command_connection(&syncs).await;
     let bulk = primary.bulk.as_ref().unwrap();
     network.cut("devbox").await;
     let ended = async {
-        // Each connection has it as well.
+        // Each bulk connection holds a clone of `bulk` until it exits.
         while Arc::strong_count(bulk) > 1 {
             sleep(Duration::from_millis(10)).await;
         }

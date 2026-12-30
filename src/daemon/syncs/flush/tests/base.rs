@@ -17,8 +17,8 @@ use crate::{
 const COUNT: usize = 40;
 const SIZE: usize = 10_000;
 
-/// The sync `my-project`, which has been flushed, and the directory `my-feature` with the same files. One of
-/// them is large, and they do not compress.
+/// A flushed `my-project` sync alongside a `my-feature` directory with the same incompressible files,
+/// including one large file.
 struct Place {
     network: Network,
     syncs: Arc<Syncs>,
@@ -66,7 +66,7 @@ impl Place {
         created.unwrap();
     }
 
-    /// Flushes `my-feature`, and returns how many bytes that sent.
+    /// Flushes `my-feature` to `devbox`, checks the copy matches, and returns the bytes transferred.
     async fn send(&self) -> u64 {
         let before = self.network.transferred("devbox");
         expect_success(&flush_named(&self.syncs, "my-feature").await);
@@ -92,7 +92,8 @@ impl Place {
     }
 }
 
-/// The messages about all files take less than this, and the content of one more file goes beyond it.
+/// Upper bound on protocol overhead alone: messages describing all files stay below this, while sending even
+/// one file's content exceeds it.
 const FEW: u64 = SIZE as u64;
 
 #[tokio::test]
@@ -104,11 +105,11 @@ async fn sends_only_the_files_that_differ() {
     place.create_feature().await;
     let sent = place.send().await;
     assert!((150_000..150_000 + FEW).contains(&sent), "{sent}");
-    // The next flush does not ask for the files of the base again.
+    // The next flush does not ask the server for files from the base again.
     assert!(!place.has_base("my-feature"));
 }
 
-/// The fourth round is the last one that a flush without a base would not have.
+/// The base round does not count towards the three-round limit, so the flush runs a fourth round.
 #[tokio::test]
 async fn does_not_count_as_one_of_the_attempts() {
     static ROUNDS: AtomicUsize = AtomicUsize::new(0);
@@ -159,13 +160,13 @@ async fn goes_on_with_the_base_after_a_lost_connection_and_a_restart() {
     assert!(sent < FEW, "{sent}");
 }
 
-/// A command interrupts it, and the next flush must not send what the base has.
+/// A command interrupts the automatic flush, and the next flush must not send files the base already has.
 #[tokio::test(start_paused = true)]
 async fn goes_on_with_the_base_after_an_interruption() {
     let place = Place::new(&["devbox"]).await;
     let before = place.network.transferred("devbox");
     let syncs = Arc::clone(&place.syncs);
-    // The files are not on their way yet.
+    // Interrupt at the initial comparison, before any files are sent.
     let is_meant = |request: &Request| matches!(request, Request::CompareIndex { .. });
     let (stop, stopped) = tokio::sync::oneshot::channel();
     place.network.set_delay("devbox", Duration::from_secs(1));
@@ -197,7 +198,7 @@ async fn sends_every_file_when_the_base_was_deleted_after_the_creation() {
     assert!(!place.has_base("my-feature"));
 }
 
-/// The files that did not fit come from the base when there is space again.
+/// The files that did not fit are copied from the base once disk space is available again.
 #[tokio::test]
 async fn goes_on_with_the_base_after_a_full_disk() {
     let place = Place::new(&["devbox"]).await;
@@ -210,8 +211,8 @@ async fn goes_on_with_the_base_after_a_full_disk() {
     assert!(sent < FEW, "{sent}");
 }
 
-/// An automatic flush leaves out for a while what the server refused. The files that the base lacks are no
-/// such files, and go in the same flush.
+/// An automatic flush postpones files the server refused, but files missing from the base are not treated as
+/// refused and are sent in the same flush.
 #[tokio::test(start_paused = true)]
 async fn sends_what_the_base_lacks_in_the_same_automatic_flush() {
     let place = Place::new(&["devbox"]).await;
@@ -231,7 +232,7 @@ async fn sends_what_the_base_lacks_in_the_same_automatic_flush() {
     assert!(copy.postponed.lock().unwrap().until().is_none());
 }
 
-/// Another program can keep a file for itself for a while.
+/// Another program can lock a file temporarily so Yonder cannot read it.
 #[tokio::test]
 async fn goes_on_with_the_base_after_a_file_could_not_be_read() {
     let place = Place::new(&["devbox"]).await;
@@ -242,7 +243,7 @@ async fn goes_on_with_the_base_after_a_file_could_not_be_read() {
     };
     let copy = flush_named(&place.syncs, "my-feature").await;
     drop(locked);
-    expect_failure(&copy, "file-unreadable", 6, "Close the program");
+    expect_failure(&copy, "file-unreadable", 6, "Close any program");
     let sent = place.send().await;
     assert!(sent < FEW, "{sent}");
     assert!(!place.has_base("my-feature"));
@@ -255,15 +256,15 @@ async fn goes_on_with_the_base_after_something_was_in_the_way() {
     let in_the_way = place.network.path("devbox/my-feature/large");
     fs::write(&in_the_way, "someone's").unwrap();
     let copy = flush_named(&place.syncs, "my-feature").await;
-    expect_failure(&copy, "path-blocked", 6, "Move what is in the way");
+    expect_failure(&copy, "path-blocked", 6, "Move whatever is in the way");
     fs::remove_file(in_the_way).unwrap();
     let sent = place.send().await;
     assert!(sent < FEW, "{sent}");
     assert!(!place.has_base("my-feature"));
 }
 
-/// Only a command undoes an edit, for example one of a build. The base still counts, because the first flush could
-/// not put `large` into its place.
+/// Only a command undoes a server-side edit, such as one from a build. The base is still active here because
+/// the first flush could not place `large`.
 #[tokio::test(start_paused = true)]
 async fn an_automatic_flush_leaves_edits_on_the_server_alone() {
     for restarts in [false, true] {
@@ -292,7 +293,7 @@ async fn an_automatic_flush_leaves_edits_on_the_server_alone() {
     }
 }
 
-/// Yonder never copies a socket, and `yonder exec` runs programs all the same.
+/// Yonder never copies a socket, and `yonder exec` still runs programs.
 #[cfg(unix)]
 #[tokio::test]
 async fn ends_the_base_although_the_scan_leaves_something_out() {
@@ -304,7 +305,7 @@ async fn ends_the_base_although_the_scan_leaves_something_out() {
     assert!(!place.has_base("my-feature"));
 }
 
-/// The server has every file then, and `yonder exec` runs programs.
+/// The server already has every file, and `yonder exec` runs programs.
 #[cfg(windows)]
 #[tokio::test]
 async fn ends_the_base_although_executable_bits_are_unclear() {
@@ -320,7 +321,8 @@ async fn ends_the_base_although_executable_bits_are_unclear() {
     assert!(!place.has_base("my-feature"));
 }
 
-/// They wait a while before the next automatic flush tries them, which must not send them either.
+/// Files that did not fit are postponed before the next automatic flush retries them, and that retry must
+/// still copy them from the base rather than sending them.
 #[tokio::test(start_paused = true)]
 async fn automatic_flushes_go_on_with_the_base_after_a_full_disk() {
     let place = Place::new(&["devbox"]).await;
@@ -337,7 +339,7 @@ async fn automatic_flushes_go_on_with_the_base_after_a_full_disk() {
     assert!(sent < 2 * FEW, "{sent}");
 }
 
-/// The base has forgotten the file, and still has it.
+/// The base has forgotten `large`, yet still has the file on disk.
 #[tokio::test]
 async fn patterns_of_each_side_count_only_there() {
     let place = Place::new(&["devbox"]).await;
@@ -365,7 +367,7 @@ async fn uses_the_base_on_each_server_until_that_has_every_file() {
     expect_success(&flushed.unwrap().syncs[0].servers[0]);
     assert!(place.has_base("my-feature"));
 
-    // A file from the base would have its time.
+    // A file copied from the base inherits the base file's modification time.
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
     for root in ["buildbox", "devbox"] {
         let path = place.network.path(root).join("my-project/late");
@@ -404,8 +406,8 @@ mod creation {
         assert_eq!(registry.syncs().len(), 1);
     }
 
-    /// It is on the way out before Yonder notices that, before the servers know it and after a restart. A
-    /// creation that went on would depend on the moment.
+    /// The base is already being removed before Yonder notices, before the servers know and after a restart,
+    /// so allowing creation to proceed would depend on timing.
     #[tokio::test(start_paused = true)]
     async fn refuses_a_base_whose_directory_was_deleted() {
         let mut place = Place::new(&["devbox"]).await;
@@ -446,7 +448,7 @@ mod creation {
         assert!(place.send().await > (COUNT * SIZE) as u64);
     }
 
-    /// The registry has the base on both servers, although one of them has refused it.
+    /// The registry lists the base on both servers even though one server refused to create it.
     #[tokio::test]
     async fn refuses_a_base_that_a_server_never_created() {
         let network = network(&["buildbox", "devbox"]);
@@ -466,7 +468,7 @@ mod creation {
         assert_eq!(place.syncs.registry.lock().await.syncs().len(), 1);
     }
 
-    /// The sync keeps the base that it has, so another one that is missing is no reason to fail.
+    /// Repeating `create` keeps the sync's existing base, so a different, missing base does not fail.
     #[tokio::test]
     async fn does_not_look_at_another_base_when_it_is_repeated() {
         let place = Place::new(&["devbox"]).await;
@@ -476,7 +478,8 @@ mod creation {
         assert!(place.has_base("my-feature"));
     }
 
-    /// Programs can have made something from the files since then, and files from the base have an old time.
+    /// Programs may have created something from the files since the first flush, and files copied from the
+    /// base carry old modification times.
     #[tokio::test]
     async fn does_not_bring_the_base_back_when_it_is_repeated() {
         let place = Place::new(&["devbox"]).await;

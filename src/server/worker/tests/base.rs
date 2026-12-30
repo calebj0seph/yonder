@@ -1,4 +1,4 @@
-//! Tests of files that a new sync takes from its base.
+//! Tests of copying synced files from a base sync on the server.
 
 use std::{fs, path::PathBuf, time::SystemTime};
 
@@ -35,7 +35,7 @@ impl Place {
         }
     }
 
-    /// Returns a place whose base has `content` in the file `file`.
+    /// Creates a `Place` with `base/file` containing `content`.
     async fn with_file(content: &str) -> Self {
         let place = Self::new().await;
         fs::write(place.path("base/file"), content).unwrap();
@@ -46,7 +46,7 @@ impl Place {
         self.directory.path().join(path)
     }
 
-    /// Asks for these files from the base, each with its content, and returns the answer.
+    /// Requests `files` from `base` using [`ContentSource::Base`] and returns the worker's reply.
     fn take(&mut self, files: &[(&str, &str)], executable: Executable) -> Reply {
         let puts = files.iter().map(|(path, content)| Put {
             path: (*path).to_owned().try_into().unwrap(),
@@ -68,7 +68,8 @@ impl Place {
         self.worker.answer(apply, &|_| true)
     }
 
-    /// Asks for `file`, and checks that the server says of no failure and has the file or not.
+    /// Requests `file` from `base` and asserts no error, checking that `new/file` and its index entry exist
+    /// only when `is_taken` is true.
     #[track_caller]
     fn expect(&mut self, content: &str, is_taken: bool) {
         let answer = self.take(&[("file", content)], Executable::No);
@@ -89,7 +90,7 @@ fn nothing_failed() -> Reply {
     }
 }
 
-/// A build would otherwise take every file for a new one.
+/// Otherwise a build system would treat every copied file as newly modified.
 #[tokio::test]
 async fn a_file_is_copied_with_its_time() {
     let mut place = Place::with_file("content").await;
@@ -106,7 +107,7 @@ async fn a_file_is_copied_with_its_time() {
     assert_eq!(base.unwrap(), "content");
 }
 
-/// A build has to notice that the content is another one now.
+/// A build system must see a newer mtime when the file's content actually changed.
 #[tokio::test]
 async fn a_file_that_replaces_another_one_is_new() {
     let mut place = Place::with_file("before").await;
@@ -123,7 +124,7 @@ async fn a_file_that_replaces_another_one_is_new() {
 
 #[tokio::test]
 async fn a_file_without_the_right_content_is_not_there_afterwards() {
-    // The size is right, so only the hash shows it.
+    // Same size as expected, so only hashing detects the mismatch.
     let mut place = Place::with_file("CONTENT").await;
     place.expect("content", false);
     fs::remove_file(place.path("base/file")).unwrap();
@@ -144,7 +145,7 @@ async fn a_base_that_is_gone_has_no_files() {
     place.expect("content", false);
 }
 
-/// The size stays the same, and the part that was read first was still right.
+/// The file keeps its size while its tail changes mid-copy after the start has already been read.
 #[tokio::test]
 async fn a_large_file_that_changes_during_the_copy_is_not_there_afterwards() {
     let content = "a".repeat(600_000);
@@ -155,7 +156,8 @@ async fn a_large_file_that_changes_during_the_copy_is_not_there_afterwards() {
     place.expect(&content, false);
 }
 
-/// The base can have a large one at the path of a small one, for which the disk has space.
+/// The base can have a larger file at the path of a smaller one, and checking size first avoids copying it
+/// onto a nearly full disk.
 #[tokio::test]
 async fn a_file_of_another_size_takes_up_no_space() {
     let mut place = Place::with_file("much longer").await;
@@ -163,7 +165,7 @@ async fn a_file_of_another_size_takes_up_no_space() {
     place.expect("content", false);
 }
 
-/// The other files of the message can still have a place.
+/// Smaller files in the same `Apply` message can still fit on the disk.
 #[tokio::test]
 async fn a_file_without_space_fails_alone() {
     let mut place = Place::with_file("content").await;
@@ -253,7 +255,7 @@ mod on_a_server {
         }
     }
 
-    /// Another file with the same content says nothing about the new one.
+    /// An unrelated file with the same content does not determine the permissions of a newly sent file.
     #[tokio::test]
     async fn a_copy_within_a_sync_has_the_mode_of_a_file_that_is_sent() {
         for mode in [0o755, 0o444] {

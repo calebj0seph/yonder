@@ -1,10 +1,10 @@
-//! The deletions that servers still owe, after the client has deleted a sync.
+//! Deletions that servers still owe after the client deletes a sync or removes a server from one.
 //!
-//! The list in the registry decides what is still owed. Whoever needs a deletion on a server calls
-//! [`Syncs::delete_owed`], which reads the configuration and looks at the list right before it asks the server.
-//! A server therefore gets a deletion only as it is configured at that moment. Removing it for a moment does
-//! not always cancel the deletion, because the request can be on its way already, or nobody may read the
-//! configuration in between.
+//! The registry's list of owed deletions is the source of truth. Every deletion attempt goes through
+//! [`Syncs::delete_owed`], which reloads the configuration and re-checks the list right before contacting
+//! the server, so a server receives a deletion only as it is configured at that moment. Temporarily removing
+//! a server from the configuration does not always cancel its deletion, because the request can already be
+//! in flight or nothing may reload the configuration in the meantime.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -36,24 +36,24 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// What we know of the attempts to delete each copy, until the server has done it. By the ID of the copy.
+/// In-memory tracking of deletion attempts per copy ID until each server completes or no longer owes it.
 #[derive(Default)]
 pub struct Attempts(Mutex<BTreeMap<Id, Arc<Attempt>>>);
 
 #[derive(Default)]
 struct Attempt {
-    /// What became of the deletion, for those who waited. Held during an attempt, so that nobody asks the
-    /// server twice.
+    /// Outcome of the deletion once settled, shared with waiting callers. The lock is held throughout an
+    /// attempt so two tasks do not ask the server to delete the same copy concurrently.
     settled: tokio::sync::Mutex<Option<Settled>>,
     last_error: Mutex<Option<CliError>>,
 }
 
-/// What became of a deletion that a server owed.
+/// Final outcome of an owed deletion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settled {
-    /// The server has done it, and this deleted the directory at the path, if there was one.
+    /// The server completed the deletion. Holds the deleted remote path if a directory existed.
     Deleted(Option<String>),
-    /// The server owes it no more, because its configuration has changed.
+    /// The server no longer owes the deletion because its configuration changed.
     NotOwed,
 }
 
@@ -63,14 +63,14 @@ impl Attempts {
         Arc::clone(attempts.entry(copy.clone()).or_default())
     }
 
-    /// Returns the reason that the last attempt failed.
+    /// Returns the error from the last failed deletion attempt for `copy`, if any.
     pub fn last_error(&self, copy: &Id) -> Option<CliError> {
         let attempts = self.0.lock().unwrap();
         let attempt = attempts.get(copy)?;
         attempt.last_error.lock().unwrap().clone()
     }
 
-    /// Notes how the last attempt ended.
+    /// Records the error from the latest deletion attempt for `copy`, or clears it on `None`.
     pub fn note(&self, copy: &Id, error: Option<&CliError>) {
         let error = error.map(|error| with_next_step(error.clone()));
         *self.of(copy).last_error.lock().unwrap() = error;
@@ -82,8 +82,8 @@ impl Attempts {
 }
 
 impl Syncs {
-    /// Returns what deletes the copies that servers owe. Everyone who deletes one after this shares the result
-    /// with it.
+    /// Creates background deletion tasks for `owed` and registers their [`Attempt`] entries so any later
+    /// caller deleting the same copy shares the result.
     pub(super) fn prepare_deletion(&self, owed: &[OwedDeletion]) -> Vec<KeepDeleting> {
         let deletions = owed.iter().map(|owed| KeepDeleting {
             key: owed.key.clone(),
@@ -93,8 +93,8 @@ impl Syncs {
         deletions.collect()
     }
 
-    /// Deletes a sync on the servers that still owe that, and tries again until each one has done it. Returns
-    /// what gets the result of the first attempt on each server.
+    /// Spawns background tasks that retry each owed deletion until it settles, returning a receiver for the
+    /// result of each server's first attempt.
     pub(super) fn start_deletion(
         self: &Arc<Self>,
         on_servers: Vec<KeepDeleting>,
@@ -110,7 +110,7 @@ impl Syncs {
         first_attempts.collect()
     }
 
-    /// Deletes the older syncs with this name that these servers still owe.
+    /// Runs pending deletions for any older sync named `name` on `servers`.
     pub(super) async fn delete_older(
         &self,
         name: &SyncName,
@@ -130,7 +130,8 @@ impl Syncs {
         join_all(deletions).await
     }
 
-    /// Deletes a sync on a server if the server still owes that, after an attempt that runs already.
+    /// Deletes a sync copy on `server` if still owed, waiting for any in-flight attempt on the same copy to
+    /// finish first.
     async fn delete_owed(
         &self,
         attempt: &Attempt,
@@ -143,9 +144,9 @@ impl Syncs {
             return Ok(settled.clone());
         }
         let delete = async |primary: Arc<Primary>| {
-            // The configuration can have changed during the login, which strikes the deletion from the list. An
-            // attempt before this one can have done the same.
-            // While the file is missing, nobody can tell, so this fails.
+            // The configuration may have changed during login, cancelling the deletion, or an earlier
+            // attempt may have already finished it. Fail if the configuration file is missing, because we
+            // cannot verify whether the deletion is still owed.
             self.servers.existing_config().await?;
             if !self.is_owed(key).await {
                 return Ok(Settled::NotOwed);
@@ -168,7 +169,7 @@ impl Syncs {
             }
         }
         self.attempts.forget(&key.id);
-        // An error does not matter when the server owes nothing any more.
+        // Ignore any error if the deletion is no longer owed.
         let deleted = deleted.unwrap_or(Settled::NotOwed);
         *settled = Some(deleted.clone());
         Ok(deleted)
@@ -180,7 +181,7 @@ impl Syncs {
         owed.any(|owed| owed.key == *key)
     }
 
-    /// Notes that a server has deleted a copy.
+    /// Removes a completed deletion from the registry's owed list.
     async fn strike(&self, key: &SyncKey) -> Result<(), CliError> {
         let key = key.clone();
         self.change(move |content| {
@@ -189,7 +190,7 @@ impl Syncs {
         .await
     }
 
-    /// Returns the error for a name that no sync has, which says what happened to the last one.
+    /// Returns a not-found error for `name`, including any known reason why the previous sync is gone.
     pub(super) fn not_found(&self, name: &SyncName, registry: &Registry) -> CliError {
         let owed = registry.owed_deletions().iter();
         let owed: Vec<_> = owed
@@ -203,17 +204,17 @@ impl Syncs {
                 "sync-not-found",
                 3,
                 format!("there is no sync called `{name}`"),
-                "Run `yonder sync list` to see the names.".to_owned(),
+                "Run `yonder sync list` to see your syncs.".to_owned(),
             ),
             None => CliError::new(
                 "sync-not-found",
                 3,
                 format!(
-                    "there is no sync called `{name}` any more. Yonder still deletes it on {}",
+                    "`{name}` no longer exists, and Yonder is still deleting it on {}",
                     join(owed.iter().map(|(server, _)| *server))
                 ),
-                "Yonder goes on when a command has reached the server, such as `yonder sync list`, which \
-                 also shows what is left."
+                "Yonder continues deleting once a command such as `yonder sync list` reaches the \
+                 server, and `yonder sync list` also shows which servers still have a copy."
                     .to_owned(),
             ),
         };
@@ -221,7 +222,7 @@ impl Syncs {
         error
     }
 
-    /// Adds to an error why servers have not deleted a sync yet.
+    /// Replaces `error`'s hint with the latest deletion failure for each copy in `copies`, if any.
     pub(super) fn add_last_errors<'a>(
         &self,
         error: &mut CliError,
@@ -235,7 +236,8 @@ impl Syncs {
         let errors: Vec<_> = errors.collect();
         if !errors.is_empty() {
             error.hint = Some(format!(
-                "The last attempt failed. `yonder sync list` shows where the sync is left.\n{}",
+                "The last attempt failed. Run `yonder sync list` to see where a deletion is still \
+                 pending.\n{}",
                 errors.join("\n")
             ));
         }
@@ -250,8 +252,8 @@ pub(super) struct KeepDeleting {
 }
 
 impl KeepDeleting {
-    /// Tries until the server owes nothing any more, and sends the result of the first attempt. This connects
-    /// as an automatic flush does, so it can wait for a command that reaches the server.
+    /// Retries the deletion until it settles, sending the first attempt's outcome on `first`. Connects with
+    /// [`Caller::Watcher`] like an automatic flush, so it can wait until a command reaches the server.
     async fn run(self, syncs: Weak<Syncs>, first: oneshot::Sender<Result<Settled, CliError>>) {
         let Self {
             key,
@@ -275,7 +277,7 @@ impl KeepDeleting {
             drop(syncs);
             let error = settled.as_ref().err().cloned();
             if let Some(first) = first.take() {
-                // A command can wait for this.
+                // A command may be waiting for the first attempt's result.
                 let _ = first.send(settled);
             }
             let Some(error) = error else { return };
@@ -296,15 +298,15 @@ impl KeepDeleting {
     }
 }
 
-/// Replaces the advice of an error. Repeating a command would not help, and by then another sync can have the
-/// name.
+/// Replaces an error's hint with automatic-retry advice, because repeating the delete command would not help
+/// and another sync can take the same name in the meantime.
 fn with_next_step(error: CliError) -> CliError {
-    // Nothing goes on before the user has done what this says.
+    // Keep the login-refused hint, because automatic retries will not proceed until the user resolves it.
     if error.code == LOGIN_REFUSED {
         return error;
     }
     let hint = format!(
-        "Yonder goes on by itself within {} minutes after nothing stands in the way any more.",
+        "Yonder retries the deletion automatically within {} minutes once the problem is resolved.",
         LAST_RETRY.as_secs() / 60
     );
     CliError {

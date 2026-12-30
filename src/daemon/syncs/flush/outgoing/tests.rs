@@ -17,13 +17,13 @@ use crate::sync::{
 };
 use crate::test_directory::{TestDirectory, link_directory};
 
-/// A synced directory, and the messages that were sent from it.
+/// Temporary synced directory and shared server-refusal state for sender tests.
 pub struct Place {
     directory: TestDirectory,
     refused: Arc<AtomicU64>,
 }
 
-/// The other ends of the queues of a [`Sender`].
+/// Receiver for outgoing requests and sender for missing-chunk replies paired with a [`Sender`].
 pub struct Queues {
     pub outgoing: mpsc::Receiver<Outgoing>,
     pub missing: mpsc::Sender<Counted<ChunkSet>>,
@@ -47,13 +47,14 @@ impl Place {
         fs::write(self.root().join(path), content).unwrap();
     }
 
-    /// Makes the server refuse the large file with this number.
+    /// Marks the large file with `number` as refused by the server.
     pub fn refuse(&self, number: u64) {
         self.refused.store(number, Ordering::Relaxed);
     }
 
-    /// Returns what sends paths at which the scan has seen `entry`, or a large file. `are_known` says whether the server has
-    /// older versions of them. The queue holds at most `capacity` messages.
+    /// Builds a [`Sender`], a [`Plan`] for `paths` (assuming `entry` unless a file is large), and their
+    /// [`Queues`] with outgoing capacity `capacity`. `are_known` marks whether the server already has each
+    /// path.
     pub fn sender(
         &self,
         entry: Entry,
@@ -89,7 +90,7 @@ impl Place {
             awaited,
         );
         let puts = paths.iter().map(|one| {
-            // The scan has seen a large file as it is now.
+            // Treat any large file on disk as having been scanned with its current content and metadata.
             let content = fs::read(self.root().join(one)).unwrap_or_default();
             let seen = (content.len() as u64 > MAX_SMALL_FILE).then(|| {
                 let metadata = fs::metadata(self.root().join(one)).unwrap();
@@ -111,8 +112,8 @@ impl Place {
         (sender, plan, Queues { outgoing, missing })
     }
 
-    /// Sends files of which the scan has seen another content. The server has all of them. `change`
-    /// happens after the scan.
+    /// Sends `files` as existing server files whose content differed at scan time, running `change` before
+    /// sending.
     fn send(
         &self,
         files: &[&str],
@@ -121,7 +122,8 @@ impl Place {
         self.send_as(CHANGED, files, change)
     }
 
-    /// Does the same for paths at which the scan has seen `entry`.
+    /// Sends `paths` as existing server entries that matched `entry` at scan time, running `change` before
+    /// sending.
     fn send_as(
         &self,
         entry: Entry,
@@ -140,7 +142,7 @@ impl Place {
     }
 }
 
-/// An entry that is not the one of any file in these tests.
+/// File entry whose content hash does not match any real file in these tests.
 pub const CHANGED: Entry = Entry::file(ContentId([0; 32]));
 
 fn send_all(
@@ -157,7 +159,7 @@ pub fn path(path: &str) -> WirePath {
     path.to_owned().try_into().unwrap()
 }
 
-/// Returns the changes in the messages.
+/// Extracts the [`Changes`] payload from each `Request::Apply` message.
 fn changes(messages: Vec<Outgoing>) -> Vec<Changes> {
     let changes = messages.into_iter().map(|one| match one.request {
         Request::Apply { changes, .. } => changes,
@@ -166,7 +168,7 @@ fn changes(messages: Vec<Outgoing>) -> Vec<Changes> {
     changes.collect()
 }
 
-/// The server would otherwise refuse the file, or have a content that it does not know.
+/// Otherwise the server would reject the hash mismatch, or store content that does not match its index.
 #[test]
 fn a_file_that_changed_after_the_scan_is_sent_as_it_is_now() {
     let place = Place::new();
@@ -203,7 +205,7 @@ fn a_small_file_that_only_grows_is_sent_as_it_was_at_the_start() {
     assert_eq!(changes.contents.decompress().unwrap(), b"start");
 }
 
-/// Windows has no bit in its file system, so the one of the scan counts.
+/// Windows filesystems have no executable bit, so the scanned executable flag is preserved.
 #[test]
 fn a_file_is_sent_with_its_executable_bit() {
     let place = Place::new();
@@ -227,7 +229,7 @@ fn a_file_is_sent_with_its_executable_bit() {
         if let Entry::File { executable, .. } = &mut plan.puts[0].entry {
             *executable = scanned.executable();
         }
-        // The server needs no chunk of the file that is compared.
+        // Tell the sender that the server needs no chunks when comparing a large file.
         queues.missing.try_send(ChunkSet::default().into()).unwrap();
         let (sent, messages) = send_all(sender, plan, queues);
         assert_eq!(sent.unwrap().unread, []);
@@ -275,7 +277,7 @@ fn a_directory_that_is_gone_is_not_sent() {
     assert!(sent.iter().all(|changes| changes.puts.is_empty()));
 }
 
-/// An unmounted drive looks like this.
+/// An unmounted drive looks like a missing sync directory.
 #[test]
 fn nothing_is_removed_when_the_whole_directory_is_gone() {
     let place = Place::new();
@@ -284,7 +286,7 @@ fn nothing_is_removed_when_the_whole_directory_is_gone() {
     assert!(messages.is_empty());
 }
 
-/// Its old content was there all the time, so the server must not lose it.
+/// The path was replaced rather than deleted, so the server must keep its existing copy until the next scan.
 #[test]
 fn a_file_with_something_else_in_its_place_is_not_removed() {
     let place = Place::new();
@@ -305,7 +307,7 @@ fn a_link_in_the_place_of_a_file_is_not_followed() {
     assert!(messages.is_empty());
 }
 
-/// Windows refuses to rename a directory while one inside it is open.
+/// Windows refuses to rename a directory while a subdirectory inside it is held open.
 #[cfg(windows)]
 #[test]
 fn a_directory_can_be_renamed_while_a_message_waits() {
@@ -315,7 +317,7 @@ fn a_directory_can_be_renamed_while_a_message_waits() {
     place.write("directory/nested/a", b"");
     let rename = || fs::rename(&directory, place.root().join("renamed"));
     let (mut sender, _, queues) = place.sender(CHANGED, &[], true, 1);
-    // Nobody receives this one, so the next has to wait.
+    // Fill the single-slot queue so the next `queue` call blocks.
     sender.queue(Request::ListSyncs, Step::Change).unwrap();
     sender.opener.open(&path("directory/nested/a")).unwrap();
     rename().unwrap_err();
@@ -326,12 +328,12 @@ fn a_directory_can_be_renamed_while_a_message_waits() {
             assert!(started.elapsed() < Duration::from_secs(30), "{error}");
             thread::yield_now();
         }
-        // Without a receiver, the message stops waiting.
+        // Drop the receiver so the blocked `queue` call unblocks and exits.
         drop(queues);
     });
 }
 
-/// The directory is still open from the file before.
+/// The parent directory handle is still cached open from sending `d/1`.
 #[cfg(unix)]
 #[test]
 fn a_file_in_a_directory_that_was_moved_is_not_sent() {
@@ -344,7 +346,7 @@ fn a_file_in_a_directory_that_was_moved_is_not_sent() {
     let known = LocalDirectory::find(&root).unwrap().path().to_owned();
     let count = std::sync::atomic::AtomicUsize::new(0);
     let move_away = move |moment| {
-        // The first moment is before the first file, and the second one before the other.
+        // Move the directory after reading `d/1` and before opening `d/2`.
         if moment == Moment::Between && count.fetch_add(1, Ordering::Relaxed) == 1 {
             fs::rename(root.join("d"), root.join("hidden")).unwrap();
             fs::write(root.join("hidden/2"), "secret").unwrap();
@@ -367,8 +369,8 @@ fn a_file_in_a_directory_that_was_moved_is_not_sent() {
 mod a_directory_that_a_link_replaces {
     use super::*;
 
-    /// Sends `directory/a` after a link to `target` has taken the place of `directory`. Expects that
-    /// nothing is sent and that the flush looks again.
+    /// Sends `directory/a` after replacing `directory` with a link to `target`, asserting nothing is sent
+    /// and the path is marked changing.
     fn expect_unread(place: &Place, entry: Entry, target: &Path) {
         let directory = place.root().join("directory");
         let (sent, messages) = place.send_as(entry, &["directory/a"], || {
@@ -380,7 +382,7 @@ mod a_directory_that_a_link_replaces {
         assert!(messages.is_empty());
     }
 
-    /// Creates `directory` in the synced directory, and `secret`, which it also returns.
+    /// Creates `directory` inside the sync and a `secret` directory at the path returned by `secret`.
     fn place(secret: fn(&Place) -> PathBuf) -> (Place, PathBuf) {
         let place = Place::new();
         let secret = secret(&place);
@@ -393,7 +395,7 @@ mod a_directory_that_a_link_replaces {
         place.directory.path().join("secret")
     }
 
-    /// The program that made the link may not be allowed to read the file itself.
+    /// The program that created the link may not have permission to read the target file itself.
     #[test]
     fn gives_away_no_file_outside() {
         let (place, secret) = place(outside);
@@ -401,7 +403,7 @@ mod a_directory_that_a_link_replaces {
         expect_unread(&place, Entry::file(ContentId::of(b"")), &secret);
     }
 
-    /// `.yonderignore` can leave out the directory to which the link leads.
+    /// `.yonderignore` can exclude the directory that the link points to.
     #[test]
     fn gives_away_no_file_inside() {
         let (place, secret) = place(|place| place.root().join("secret"));
@@ -460,7 +462,7 @@ mod large_file {
         );
     }
 
-    /// The whole file would otherwise cross the line for nothing.
+    /// Otherwise the client would send the whole file over the connection for nothing.
     #[test]
     fn stops_when_the_server_has_refused_it() {
         let place = Place::new();
@@ -472,7 +474,7 @@ mod large_file {
     }
 }
 
-/// The server then does not have to copy a file of another size.
+/// Sending the expected size lets the server skip copying a base file of a different size.
 #[test]
 fn a_file_from_the_base_is_sent_as_its_size() {
     let place = Place::new();
@@ -489,7 +491,8 @@ fn a_file_from_the_base_is_sent_as_its_size() {
     assert!(puts.eq([(CHANGED, ContentSource::Base(7))]));
 }
 
-/// The server compares the content that the scan saw, which the base can have.
+/// The server checks the base file against the content hash from the scan, which can still match even if the
+/// local file grew afterwards.
 #[test]
 fn a_large_file_from_the_base_that_has_grown_is_sent_as_the_scan_saw_it() {
     let place = Place::new();
@@ -504,7 +507,7 @@ fn a_large_file_from_the_base_that_has_grown_is_sent_as_the_scan_saw_it() {
     assert_eq!(*source, ContentSource::Base(size as u64));
 }
 
-/// A moved directory would otherwise need its whole space twice.
+/// Otherwise moving a directory would temporarily need twice its disk space on the server.
 #[test]
 fn the_last_copy_of_a_file_that_goes_deletes_it_in_the_same_message() {
     let place = Place::new();

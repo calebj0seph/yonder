@@ -1,7 +1,7 @@
-//! Putting a large file together from the version that the server has and the chunks that this lacks.
+//! Reassembling a large file from the server's existing version and the chunks it is missing.
 //!
-//! The new file grows in the staging directory. The old one is only read, so whatever happens to either of
-//! them, the old one stays as it is until the new one is complete.
+//! The new file is written in the staging directory while the old file is only read, so whatever happens to
+//! either file, the old file stays untouched until the new one is complete.
 
 use std::{
     collections::HashMap,
@@ -25,22 +25,22 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The recipe of a file that arrives in parts.
+/// Chunk recipe for a large file arriving in parts.
 pub struct Recipe {
     pub path: WirePath,
-    /// The size of the file, as the client announced it.
+    /// Expected file size announced by the client.
     size: u64,
-    /// The name of the new file for other connections, if they send the chunks.
+    /// Staged filename shared with other connections when they send the chunks.
     name: Option<Id>,
-    /// The length of all chunks so far.
+    /// Total byte length of the chunks added to the recipe so far.
     length: u64,
     chunk_count: usize,
     places: HashMap<Chunk, Places>,
-    /// The room for the chunks that the client announced.
+    /// Permit reservation covering the chunk count the client announced.
     room: OwnedSemaphorePermit,
 }
 
-/// Where a chunk comes in a file. A file can repeat one chunk very often.
+/// Positions where a chunk appears in the file. A single chunk can repeat many times.
 struct Places {
     first_position: usize,
     offsets: Vec<u64>,
@@ -75,7 +75,7 @@ impl Recipe {
             self.length += u64::from(chunk.length);
         }
         if self.length > self.size {
-            let message = "the chunks are longer than the size that the client announced";
+            let message = "the chunks exceed the file size announced by the client";
             return Err(io::Error::other(message));
         }
         Ok(())
@@ -86,19 +86,20 @@ impl Recipe {
     }
 }
 
-/// A new version of a file, some chunks of which are still missing.
+/// A staged file being assembled, with some chunks still missing.
 pub struct Assembly {
     pub path: WirePath,
     file: File,
     staged: Staged,
-    /// In the order in which they first come in the file.
+    /// Missing chunks in the order they first appear in the file.
     missing: vec::IntoIter<(Chunk, Places)>,
     _room: OwnedSemaphorePermit,
 }
 
 impl Assembly {
-    /// Starts a file with the chunks that `old` also has, and returns it with those that are missing. An
-    /// `old` that changes meanwhile, or that cannot be read to its end, only has fewer of them.
+    /// Creates the staged file populated with matching chunks from `old`, returning the assembly and the set
+    /// of missing chunks. If `old` changes concurrently or cannot be read to the end, fewer chunks are
+    /// reused.
     pub fn start(
         recipe: Recipe,
         old: Option<impl Read>,
@@ -146,21 +147,23 @@ impl Assembly {
         Ok((assembly, set))
     }
 
-    /// Adds the next of the missing chunks.
+    /// Writes the next missing chunks from `content` into the staged file.
     pub fn add(&mut self, mut content: &[u8], staging: &Staging, steps: &Steps) -> io::Result<()> {
         while !content.is_empty() {
             let Some((chunk, places)) = self.missing.next() else {
-                return Err(io::Error::other("the client sent more than was missing"));
+                return Err(io::Error::other(
+                    "the client sent more data than the missing chunks require",
+                ));
             };
             let Some(content) = content.split_off(..chunk.length as usize) else {
-                return Err(io::Error::other("the client sent only a part of a chunk"));
+                return Err(io::Error::other("the client sent an incomplete chunk"));
             };
             write(&mut self.file, content, &places, staging, steps)?;
         }
         Ok(())
     }
 
-    /// Reads the whole file, and checks that it has the content that `entry` says.
+    /// Verifies that the assembled file has the announced size and the content hash in `entry`.
     pub fn check(
         &self,
         entry: &Entry,
@@ -168,7 +171,7 @@ impl Assembly {
         steps: &Steps,
     ) -> io::Result<Result<(), &'static str>> {
         let file = system::open_file(&staging.directory, &self.staged.name)?;
-        // Another connection can have written far behind the end, and reading that would take very long.
+        // Another connection could have written far past the end, and hashing all of it would take too long.
         if file.metadata()?.len() != self.staged.size {
             return Ok(Err(OTHER_CONTENT));
         }
@@ -176,19 +179,20 @@ impl Assembly {
         if !entry.has_content_of(&Entry::file(content)) {
             return Ok(Err(OTHER_CONTENT));
         }
-        // After a power cut, the file could otherwise have its full size and miss parts in the middle, which only
-        // `yonder verify` would find.
+        // Otherwise, a power cut could leave the file with its full size but without some parts in the
+        // middle, which only `yonder verify` would find.
         self.file.sync_data()?;
         Ok(Ok(()))
     }
 
-    /// Closes the file.
+    /// Closes the open file handle and returns the path and [`Staged`] entry.
     pub fn into_staged(self) -> (WirePath, Staged) {
         (self.path, self.staged)
     }
 }
 
-/// Writes a chunk to all of its places. Each one counts as a step, because there can be a million.
+/// Writes a chunk to all of its offsets in `file`. Each write counts as a step because there can be a million
+/// of them.
 fn write(
     file: &mut File,
     content: &[u8],

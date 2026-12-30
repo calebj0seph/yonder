@@ -20,7 +20,7 @@ mod sync;
 #[path = "daemon/windows.rs"]
 mod windows;
 
-/// A user with an own state directory and configuration.
+/// Isolated user environment with its own state directory and configuration.
 struct User(TempDir);
 
 impl User {
@@ -68,7 +68,7 @@ impl Drop for User {
     fn drop(&mut self) {
         let output = self.command(&["stop"]).output();
         if output.is_ok_and(|output| output.status.success()) {
-            // On Windows, the process that is ending can keep its directory open for a moment.
+            // On Windows, an exiting process can briefly hold its state directory open.
             for _ in 0..200 {
                 if fs::remove_dir_all(self.0.path()).is_ok() {
                     break;
@@ -77,7 +77,7 @@ impl Drop for User {
             }
             return;
         }
-        // The daemon is broken, so end the process that its log names.
+        // The daemon did not stop cleanly, so kill the process ID recorded in its log.
         let log = self.log();
         let started = log
             .lines()
@@ -109,7 +109,7 @@ fn kill(process_id: u64) {
         command
     } else {
         let mut command = Command::new("sh");
-        // The daemon is not our child, so we wait until the process has gone.
+        // The daemon is not a direct child process, so poll until it exits.
         let script = if cfg!(target_os = "macos") {
             "kill -9 $0; while kill -0 $0; do :; done"
         } else {
@@ -132,7 +132,7 @@ fn long_link(user: &User) -> PathBuf {
 mod start {
     use super::*;
 
-    /// The process of the daemon could not make its socket, and would only end.
+    /// The launcher rejects an overlong Unix socket path before starting the daemon.
     #[cfg(unix)]
     #[test]
     fn says_that_a_path_is_too_long_for_a_socket() {
@@ -184,7 +184,8 @@ mod start {
         assert_eq!(user.run("status").1["running"], true);
     }
 
-    /// Starts the daemon from a script that opens this number of files, and returns what the daemon has open.
+    /// Starts the daemon from a script that opens `count` files and returns the file targets the daemon
+    /// still holds open.
     #[cfg(target_os = "linux")]
     fn open_files_after_inheriting(count: usize) -> Vec<PathBuf> {
         let user = User::new();
@@ -203,7 +204,7 @@ mod start {
             .collect()
     }
 
-    /// The daemon would otherwise keep a pipe open whose reader waits for its end.
+    /// Inheriting open descriptors would keep pipes open when a parent process waits for EOF.
     #[cfg(target_os = "linux")]
     #[test]
     fn does_not_pass_on_open_files() {
@@ -308,7 +309,8 @@ mod restart {
         assert_ne!(user.start("restart"), other);
     }
 
-    /// Copies `yonder`, and changes the name of the build inside the copy.
+    /// Copies the `yonder` binary and patches its embedded `BUILD` string so it appears to be another
+    /// build.
     fn other_build(directory: &Path) -> PathBuf {
         let mut program = fs::read(env!("CARGO_BIN_EXE_yonder")).unwrap();
         let build = yonder::BUILD.as_bytes();
@@ -322,7 +324,7 @@ mod restart {
         let path = directory.join(format!("other{}", std::env::consts::EXE_SUFFIX));
         fs::copy(env!("CARGO_BIN_EXE_yonder"), &path).unwrap();
         fs::write(&path, program).unwrap();
-        // A Mac with Apple silicon starts no program whose signature is wrong.
+        // Apple silicon Macs refuse to execute a modified binary until it is re-signed.
         #[cfg(target_os = "macos")]
         {
             let mut codesign = Command::new("codesign");

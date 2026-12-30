@@ -3,7 +3,8 @@ name = "yonder"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.101"
-description = "Syncs directories between a client and remote servers in real time over SSH"
+description = "Copies a directory to remote servers over SSH, keeps the copies up to date, and runs commands in them"
+repository = "https://github.com/calebj0seph/yonder"
 license = "AGPL-3.0-or-later"
 
 [lints.rust]

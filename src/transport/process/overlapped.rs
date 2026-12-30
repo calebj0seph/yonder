@@ -1,4 +1,4 @@
-//! Overlapped pipes for Windows' `ssh.exe`.
+//! Overlapped named pipes for Windows' `ssh.exe`.
 
 use std::{
     fs::OpenOptions, io, os::windows::fs::OpenOptionsExt, path::Path, process::Stdio,
@@ -18,15 +18,15 @@ use crate::{ipc::random_hex, transport::output::OutputReader};
 #[cfg(test)]
 mod tests;
 
-/// Tells `ssh.exe` 9.8.2 and later which kind of pipes it has. Earlier versions ignore it.
+/// Environment variable telling `ssh.exe` 9.8.2 and later which pipe mode it has. Earlier versions ignore it.
 pub const STDIO_MODE: &str = "OPENSSH_STDIO_MODE";
 
-/// Tells earlier versions the same. OpenSSH uses this undocumented variable for its own child
-/// processes, so later versions, which could change its format, never get it.
+/// Undocumented OpenSSH variable telling versions before 9.8.2 the same handle types. Because OpenSSH uses it
+/// internally for child processes and could change its format, newer versions never receive it.
 const HANDLE_TYPES: &str = "c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE";
 
-/// Base64 of a 32-bit count of extra handles (0), the type of each standard handle (2, which is
-/// overlapped) and a byte of padding.
+/// Base64-encoded handle table: a 32-bit count of extra handles (0), the type for each of the three standard
+/// handles (2, meaning overlapped), and a padding byte.
 const THREE_OVERLAPPED_HANDLES: &str = "AAAAAAICAgA=";
 
 const VERSION_TIME_LIMIT: Duration = Duration::from_secs(5);
@@ -44,7 +44,7 @@ pub async fn start(mut command: Command, program: &Path) -> io::Result<SshProces
         .stdout(child_stdout)
         .stderr(child_stderr)
         .spawn()?;
-    // `command` holds copies of the child's ends. Until they close, the output never ends.
+    // Drop `command` to close our copies of the child pipe ends, or stdout and stderr would never reach EOF.
     drop(command);
     Ok(SshProcess {
         child,
@@ -54,7 +54,7 @@ pub async fn start(mut command: Command, program: &Path) -> io::Result<SshProces
     })
 }
 
-/// Returns what `ssh -V` prints.
+/// Runs `ssh -V` and returns its stderr output.
 async fn version(program: &Path) -> io::Result<String> {
     let mut command = Command::new(program);
     command.arg("-V").stdin(Stdio::null()).kill_on_drop(true);
@@ -62,7 +62,7 @@ async fn version(program: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
-/// Whether `ssh -V` names a version of Windows' `ssh.exe` that does not know [`STDIO_MODE`].
+/// Returns whether `ssh -V` reports a Windows `ssh.exe` version too old to support [`STDIO_MODE`].
 fn needs_handle_types(version: &str) -> bool {
     let Some(version) = version.strip_prefix("OpenSSH_for_Windows_") else {
         return false;
@@ -79,10 +79,10 @@ enum Direction {
     FromChild,
 }
 
-/// Creates a pipe, and returns our end and the child's end.
+/// Creates a one-way overlapped named pipe and returns our server end and the child's client end.
 ///
-/// Another user could open the pipe before we open the child's end. Opening the child's end then
-/// fails, before anything is written.
+/// Another user could race to open the pipe before we open the child's end. Because `max_instances` is 1,
+/// our open of the child's end then fails before any data is written.
 async fn pipe(direction: Direction) -> io::Result<(NamedPipeServer, Stdio)> {
     let name = format!(r"\\.\pipe\yonder-{}", random_hex()?);
     let is_to_child = matches!(direction, Direction::ToChild);
@@ -98,7 +98,7 @@ async fn pipe(direction: Direction) -> io::Result<(NamedPipeServer, Stdio)> {
         .write(!is_to_child)
         .custom_flags(FILE_FLAG::OVERLAPPED.raw())
         .open(&name)?;
-    // The child's end is already open, so this returns at once. Tokio reads nothing before it.
+    // The child end is already open, so `connect` completes immediately. Tokio requires it before reads.
     ours.connect().await?;
     Ok((ours, childs.into()))
 }

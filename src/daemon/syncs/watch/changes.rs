@@ -1,7 +1,7 @@
-//! What a watcher has reported about a sync since its files were copied.
+//! Tracking watcher reports for a sync as a change count.
 //!
-//! The reports are only counted. A scan remembers the count at its start, and a copy that is equal to that
-//! scan needs another one only after the count has grown.
+//! Individual paths are not queued. A scan records the count when it starts, and a server copy that matches
+//! that scan only needs another flush once the count increases.
 
 use std::{
     path::{Component, Path, PathBuf},
@@ -30,53 +30,55 @@ pub struct Changes {
 #[derive(Default)]
 struct State {
     watched: Option<Watched>,
-    /// The patterns of the last scan. They are `None` while there can be other ones.
+    /// Ignore patterns from the last scan, or `None` before a scan finishes or when the patterns may have
+    /// changed.
     patterns: Option<Arc<Patterns>>,
-    /// The number of times that the patterns can have changed.
+    /// Incremented whenever the ignore patterns may have changed, so a scan started earlier does not install
+    /// stale patterns.
     patterns_version: u64,
 }
 
-/// The directory, while something watches it.
+/// Active watch state for a sync's local directory.
 struct Watched {
     root: PathBuf,
     needs: mpsc::UnboundedSender<Need>,
-    /// Whether the watch task still has a [`Need::Watches`].
+    /// Whether a [`Need::Watches`] message is already queued for the watch task.
     needs_watches: bool,
-    /// Notes in memory that there is a `.yonderignore`.
+    /// Callback that records in memory that `.yonderignore` has been seen.
     note_ignore_file: NoteIgnoreFile,
 }
 
 pub type NoteIgnoreFile = Box<dyn Fn() + Send>;
 
-/// Something that the watch itself needs.
+/// Action the watch task must take in response to watcher notices.
 #[derive(Debug)]
 pub enum Need {
-    /// The watcher may still have to watch new directories, so what appears in them can be missing.
+    /// The watcher may still have to add watches for new directories, so changes inside them can be missed.
     Watches,
-    /// Reports were lost, and with them perhaps a new directory.
+    /// Watcher events were lost, possibly including the creation of a new directory.
     Lost,
     /// A directory cannot be watched.
     Incomplete,
-    /// There is a `.yonderignore`, or there was one a moment ago. Somebody has to store that.
+    /// `.yonderignore` exists, or just existed, and the sighting must be persisted to the registry.
     IgnoreFile,
-    /// The watch does not work any more.
+    /// The watcher stopped working.
     Ended(WatchError),
 }
 
-/// The moment at which a scan starts.
+/// Snapshot of [`Changes`] taken when a scan begins.
 pub struct ScanStart {
-    /// The changes that the scan certainly finds.
+    /// Change count at scan start, which the scan is guaranteed to reflect.
     pub count: u64,
     patterns_version: u64,
 }
 
 impl Changes {
-    /// Returns the count, which wakes the receiver when it grows.
+    /// Subscribes to the change count, waking the receiver whenever it increases.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.count.subscribe()
     }
 
-    /// Takes reports about `root` from now on. What the watch needs goes to `needs`.
+    /// Starts accepting watcher reports for `root`, sending follow-up [`Need`] actions to `needs`.
     pub fn start(
         &self,
         root: &Path,
@@ -93,12 +95,13 @@ impl Changes {
         });
     }
 
-    /// Ignores all reports.
+    /// Clears the active watch so [`Need`] actions are no longer sent and `.yonderignore` sightings are not
+    /// noted. Subsequent `Change` and `Lost` notices still increment the change count.
     pub fn stop(&self) {
         self.state.lock().unwrap().watched = None;
     }
 
-    /// Takes a report of the watcher.
+    /// Handles a notice from the watcher.
     pub fn report(&self, notice: Notice) {
         let need = match notice {
             Notice::Change(change) => return self.report_change(&change),
@@ -114,16 +117,17 @@ impl Changes {
         self.state.lock().unwrap().need(need);
     }
 
-    /// Counts a change, unless it cannot matter to the servers.
+    /// Counts a reported change unless it can be ruled out as irrelevant to the servers.
     fn report_change(&self, change: &Change) {
         let mut state = self.state.lock().unwrap();
-        // The old patterns can have hidden the report of a new directory.
+        // The old ignore patterns may have filtered out a recent `NewDirectory` report, leaving its watch
+        // pending.
         let can_add_watches =
             change.kind == ChangeKind::NewDirectory || can_be_ignore_file(&change.path);
         if can_be_ignore_file(&change.path) {
             state.forget_patterns();
-            // The file can be gone already, so the report itself counts. A report that it has gone does not,
-            // because that can arrive after the user has used `--without-ignore-file`.
+            // `.yonderignore` may already be deleted, so the change report itself counts as a sighting. A
+            // removal report does not, because it can arrive after the user ran `--without-ignore-file`.
             if change.kind != ChangeKind::Removed
                 && is_ignore_file(&change.path)
                 && let Some(watched) = &state.watched
@@ -133,14 +137,15 @@ impl Changes {
             }
         } else if let Some(watched) = &state.watched {
             let (root, patterns) = (watched.root.clone(), state.patterns.clone());
-            // A look at the disk must not hold up a scan that starts.
+            // Release the lock before checking the disk so an incoming scan is not blocked.
             drop(state);
             if !matters(&root, patterns.as_deref(), change) {
                 return;
             }
             state = self.state.lock().unwrap();
         }
-        // Under the lock, so that no scan starts in between.
+        // Hold `state` while incrementing `count` so no scan can start between updating `state`, counting
+        // the change, and queueing `Need::Watches`.
         self.add();
         if can_add_watches
             && let Some(watched) = &mut state.watched
@@ -150,15 +155,16 @@ impl Changes {
         }
     }
 
-    /// Notes that the watch task waits for the watches of all directories that were reported until now.
+    /// Clears the pending [`Need::Watches`] flag before `finish_new_watches` so the next relevant directory
+    /// report can queue another check.
     pub fn take_new_watches(&self) {
         if let Some(watched) = &mut self.state.lock().unwrap().watched {
             watched.needs_watches = false;
         }
     }
 
-    /// Notes that a scan did not find the directory in its place. The watcher can have missed that, and does
-    /// not watch what has changed there since then.
+    /// Reports to the watch task that the local directory is no longer in place. The watcher may have missed
+    /// this, and does not watch changes at that path since then.
     pub fn report_missing_root(&self) {
         self.state
             .lock()
@@ -166,7 +172,7 @@ impl Changes {
             .need(Need::Ended(WatchError::RootGone));
     }
 
-    /// Counts a change of which nothing is known.
+    /// Increments the change count for an unspecified change.
     pub fn add(&self) {
         self.count.send_modify(|count| *count += 1);
     }
@@ -179,7 +185,8 @@ impl Changes {
         }
     }
 
-    /// Judges the next changes by a scan, unless the patterns can have changed since it started.
+    /// Stores the ignore patterns from `scan` for filtering later changes, unless the patterns may have
+    /// changed since `start`.
     pub fn finish_scan(&self, start: &ScanStart, scan: &Scan) {
         let mut state = self.state.lock().unwrap();
         if state.patterns_version == start.patterns_version {
@@ -191,7 +198,7 @@ impl Changes {
 impl State {
     fn need(&self, need: Need) {
         if let Some(watched) = &self.watched {
-            // The other end has gone when the watch ends anyway.
+            // The receiver is dropped when the watch task ends.
             let _ = watched.needs.send(need);
         }
     }
@@ -202,15 +209,15 @@ impl State {
     }
 }
 
-/// Whether a path is that of `.yonderignore`. Windows and macOS ignore the capitalisation.
+/// Returns whether `path` names `.yonderignore` at the root. Windows and macOS match case-insensitively.
 fn is_ignore_file(path: &Path) -> bool {
     let name = path.as_os_str();
     let ignores_case = cfg!(any(windows, target_os = "macos"));
     name == IGNORE_FILE || ignores_case && name.eq_ignore_ascii_case(IGNORE_FILE)
 }
 
-/// Whether a path at the root can lead to `.yonderignore`. Linux has file systems too that ignore the
-/// capitalisation, and a wrong yes only costs a scan.
+/// Returns whether a root-level `path` could refer to `.yonderignore`. Matches case-insensitively on all
+/// platforms because Linux also has case-insensitive file systems, and a false positive only costs a scan.
 fn can_be_ignore_file(path: &Path) -> bool {
     let mut names = path.components();
     names.next().is_some_and(|name| {
@@ -219,15 +226,16 @@ fn can_be_ignore_file(path: &Path) -> bool {
     })
 }
 
-/// Whether a name can be a short one, such as `PROGRA~1`. Windows can report these, and no pattern is
-/// about them.
+/// Returns whether `name` could be a Windows 8.3 short name, such as `PROGRA~1`. Windows can report short
+/// names in watcher events, and ignore patterns do not match them.
 fn can_be_short(name: Component) -> bool {
     let name = name.as_os_str().as_encoded_bytes();
     let mut pairs = name.windows(2);
     cfg!(windows) && pairs.any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
-/// Whether a change can matter to a server. Without patterns, nobody knows what they leave out.
+/// Returns whether `change` could matter to a server. When `patterns` is `None`, no path can be ruled out by
+/// ignore rules.
 fn matters(root: &Path, patterns: Option<&Patterns>, change: &Change) -> bool {
     let path = &*change.path;
     let is_directory_now = || {
@@ -250,12 +258,13 @@ fn matters(root: &Path, patterns: Option<&Patterns>, change: &Change) -> bool {
                 match change.kind {
                     _ if as_file == as_directory => as_file,
                     ChangeKind::NewDirectory => as_directory,
-                    // It can have been the kind of thing that the server has.
+                    // The removed entry may have been the kind (directory or non-directory) that is not
+                    // ignored.
                     ChangeKind::Removed => false,
                     ChangeKind::Modified | ChangeKind::Appeared => match is_directory_now() {
                         Some(true) => as_directory,
                         Some(false) => as_file,
-                        // Nobody knows what it was.
+                        // Cannot tell whether the entry was a directory, so assume it is not ignored.
                         None => false,
                     },
                 }
@@ -265,7 +274,7 @@ fn matters(root: &Path, patterns: Option<&Patterns>, change: &Change) -> bool {
             }
         }
     }
-    // Windows reports every change in a directory as one of the directory too, and no server gets the
-    // attributes of a directory.
+    // Windows also reports a directory as modified whenever anything inside it changes, and servers do not
+    // track directory attributes.
     change.kind != ChangeKind::Modified || is_directory_now() != Some(true)
 }

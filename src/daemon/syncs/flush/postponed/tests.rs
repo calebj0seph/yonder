@@ -32,7 +32,7 @@ async fn waits_longer_after_each_attempt() {
     assert_eq!(waits[7], LAST_RETRY);
 }
 
-/// Changes of other files could otherwise put off the next attempt for ever.
+/// Otherwise edits to other files would keep pushing back the next retry forever.
 #[tokio::test(start_paused = true)]
 async fn does_not_wait_longer_after_a_flush_without_the_files() {
     let mut postponed = Postponed::default();

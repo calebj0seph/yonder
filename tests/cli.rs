@@ -102,7 +102,7 @@ mod errors {
         expect("", &add, "usage", 2);
     }
 
-    /// Nobody may accept by accident that a sync copies what its `.yonderignore` left out.
+    /// `--without-ignore-file` must name one sync explicitly so users cannot accept it by accident.
     #[test]
     fn reports_a_missing_ignore_file_accepted_for_other_than_one_sync() {
         for names in [&[][..], &["--all"], &["one", "two"]] {
@@ -111,7 +111,7 @@ mod errors {
         }
     }
 
-    /// Standard output of `yonder exec` belongs to the program.
+    /// Standard output of `yonder exec` belongs to the remote command.
     #[test]
     fn prints_wrong_arguments_of_exec_on_standard_error() {
         for exec in [
@@ -127,7 +127,7 @@ mod errors {
         }
     }
 
-    /// They have not left this machine, as with any other mistake in the arguments.
+    /// Unsendable command arguments are rejected locally as usage errors (exit code 2).
     #[test]
     fn refuses_arguments_of_a_program_that_nobody_can_send() {
         #[cfg(unix)]
@@ -145,12 +145,13 @@ mod errors {
     #[test]
     fn refuses_a_command_that_nobody_can_run() {
         let exec = ["exec", "my-project", "--server", "devbox", "--"];
-        // This is too long by so little that a reader that forgets the byte order mark stops before the last line.
+        // Exceeds the limit by so little that a reader ignoring the UTF-8 BOM would stop before the last
+        // line.
         let long = ["\u{feff}ls", &"\r\n".repeat(130_046), "exit 17"].concat();
         for (arguments, input, expected) in [
             (&exec[..4], " \r\n", "the command is empty"),
             (&exec[..4], &long, "longer than 127 KiB"),
-            // The input may be meant for something else.
+            // Standard input may be intended for the program rather than as a shell script.
             (&exec, "echo ran", "no program after `--`"),
         ] {
             let directory = configured(DEVBOX);
@@ -189,7 +190,7 @@ mod errors {
         expect("", &serve, "serve-unsupported", 1);
     }
 
-    /// macOS has only names that are valid Unicode.
+    /// macOS rejects non-UTF-8 file names, so this test runs only on Linux.
     #[cfg(all(has_server, target_os = "linux"))]
     #[test]
     fn refuses_a_data_root_above_a_home_directory_that_is_not_unicode() {

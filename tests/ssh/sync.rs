@@ -255,8 +255,8 @@ fn can_be_created_again_after_the_data_root_was_deleted() {
     client.on_server(&format!("test -d ~/deleted-{OS}/my-project"));
 }
 
-/// A container that runs as `root` can leave such files. The message names their directory, because it
-/// is what the user cannot change.
+/// A container running as `root` can leave root-owned files behind. The error names their directory,
+/// because the user cannot modify it.
 #[cfg(unix)]
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
@@ -275,14 +275,15 @@ fn say_what_to_delete_by_hand_when_it_belongs_to_another_user() {
         let (_, document) = client.json(&delete);
         let message = document["error"]["message"].to_string();
         assert!(message.contains("`my-project/cache/foreign`"), "{message}");
-        assert!(message.contains("by hand"), "{message}");
+        assert!(message.contains("from the data root manually"), "{message}");
         fs::remove_dir_all(&foreign).unwrap();
         fs::remove_dir_all(Path::new(&foreign).parent().unwrap()).unwrap();
         client.expect_deletion();
     }
 }
 
-/// Tests of mounts in a sync's directory. Only `root` can mount, which the tests are in a container.
+/// Tests of mounts inside a sync's directory. Only `root` can mount, which is how the container runs
+/// these tests.
 #[cfg(unix)]
 mod mounts {
     use super::*;

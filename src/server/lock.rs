@@ -1,4 +1,4 @@
-//! The lock on the data root, which one client at a time can hold.
+//! Exclusive lock on the data root, held by one client at a time.
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
@@ -15,19 +15,19 @@ use tokio::{
 #[cfg(test)]
 mod tests;
 
-/// The longest wait for another client's lock. A connection that dropped without notice keeps its
-/// lock until its server process has heard nothing for
-/// [`SILENCE_LIMIT`](crate::transport::link::SILENCE_LIMIT), so the wait must be longer than that.
+/// Maximum time to wait for another client's lock. If a connection drops without notice, its server
+/// keeps the lock until [`SILENCE_LIMIT`](crate::transport::link::SILENCE_LIMIT) elapses, so this wait
+/// must be longer.
 pub const LOCK_TIME_LIMIT: Duration = Duration::from_secs(20);
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The reason that the lock could not be taken.
+/// Reason the data root lock could not be acquired.
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
     #[error(
-        "another client has used the data root for the last {limit} seconds{}",
-        .process_id.map(|id| format!(", through process {id}")).unwrap_or_default(),
+        "another connection has held the lock on the data root for the last {limit} seconds{}",
+        .process_id.map(|id| format!(" (process {id})")).unwrap_or_default(),
         limit = LOCK_TIME_LIMIT.as_secs()
     )]
     Held { process_id: Option<u32> },
@@ -35,8 +35,8 @@ pub enum LockError {
     Io { path: PathBuf, source: io::Error },
 }
 
-/// Shows that this process holds the lock. Dropping it releases the lock, and the kernel does so
-/// when the process ends in any way.
+/// Guard holding the data root lock. Dropping it releases the lock, and the kernel also releases it when
+/// the process exits for any reason.
 #[derive(Debug)]
 pub struct RootLock {
     file: File,
@@ -44,19 +44,19 @@ pub struct RootLock {
 
 impl Drop for RootLock {
     fn drop(&mut self) {
-        // Closing the file is not enough while another process has a copy of it, as one that this process is just
-        // starting has until its program runs.
+        // Closing the file alone does not release the lock while another process holds a copy of the
+        // descriptor, such as a child process that has not yet started its program.
         let _ = self.file.unlock();
     }
 }
 
 impl RootLock {
-    /// Takes the lock, and waits up to [`LOCK_TIME_LIMIT`] for another client to release it.
+    /// Acquires the lock, waiting up to [`LOCK_TIME_LIMIT`] for another client to release it.
     pub async fn take(root: &Path) -> Result<Self, LockError> {
         let deadline = Instant::now() + LOCK_TIME_LIMIT;
         loop {
             let root = root.to_owned();
-            // On this thread, a slow disk would stop the pings.
+            // Run the file lock off the async thread so a slow disk does not block pings.
             let attempt = spawn_blocking(move || Self::try_take(&root)).await;
             match attempt.expect("an attempt does not panic") {
                 Err(LockError::Held { .. }) if Instant::now() < deadline => {
@@ -67,7 +67,7 @@ impl RootLock {
         }
     }
 
-    /// Takes the lock on `.yonder/lock`, a file that holds the ID of the last process to do so.
+    /// Acquires the lock on `.yonder/lock` without waiting, recording this process's ID in the file.
     fn try_take(root: &Path) -> Result<Self, LockError> {
         let directory = root.join(".yonder");
         let path = directory.join("lock");
@@ -87,14 +87,15 @@ impl RootLock {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 let mut holder = String::new();
-                // Without the ID, the error still says what is wrong.
+                // Ignore read failures because the `Held` error is still useful without the process ID.
                 let _ = file.read_to_string(&mut holder);
                 let process_id = holder.parse().ok();
                 return Err(LockError::Held { process_id });
             }
             Err(TryLockError::Error(error)) => return Err(io_error(error)),
         }
-        // On a full disk, this fails. A client must still get in, because it could delete something there.
+        // This fails on a full disk, which must not keep a client from connecting, because the client may be
+        // about to delete something.
         let _ = file
             .set_len(0)
             .and_then(|()| write!(file, "{}", std::process::id()));

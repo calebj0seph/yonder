@@ -62,17 +62,18 @@ SERVER  RESULT      COPIED  CHANGED  REMOVED  RESTORED
 devbox  up to date  12      0        0        1
 
 On devbox:
-{}  copied    (2 more, which --json lists)
+{}  copied    (2 more, shown with --json)
   restored  old\\n
 
-Left out on this machine:
+Skipped on this machine:
   socket: it is a socket",
         new.concat()
     );
     assert_eq!(flush_text(&report(vec![copied])), expected);
 }
 
-/// The daemon forgets them after this, so nobody could look them up later.
+/// The daemon forgets restored paths after reporting them, so they cannot be retrieved later with
+/// `--json`.
 #[test]
 fn the_text_names_every_restored_path() {
     let mut restored = paths((10..40).map(|number| format!("file-{number}")));
@@ -87,10 +88,7 @@ fn the_text_names_every_restored_path() {
     };
     let text = flush_text(&report(vec![copied]));
     assert_eq!(text.matches("\n  restored  file-").count(), 30);
-    assert!(
-        text.ends_with("restored  (5 more, for which there was no space)"),
-        "{text}"
-    );
+    assert!(text.ends_with("restored  (5 more omitted)"), "{text}");
 }
 
 #[test]
@@ -102,7 +100,7 @@ fn the_text_says_why_large_files_are_slow() {
         ..copy("devbox")
     };
     let expected =
-        "is open: refused\n  Try the login. Then run `yonder server check devbox`, after";
+        "for large files: refused\n  Try the login. Then run `yonder server check devbox` so";
     let text = flush_text(&report(vec![copied]));
     assert!(text.contains(expected), "{text}");
 }
@@ -149,7 +147,7 @@ fn the_text_names_the_syncs_that_were_skipped() {
         skipped: vec!["old".to_owned().try_into().unwrap()],
     };
     let text = flush_text(&report);
-    assert!(text.contains("nothing to flush"), "{text}");
+    assert!(text.contains("Nothing to flush"), "{text}");
     assert!(text.ends_with("not started: old"), "{text}");
 }
 
@@ -192,7 +190,7 @@ mod verification {
         }
     }
 
-    /// A flush to every server could overwrite edits on one that nobody asked about.
+    /// Flushing every server could overwrite edits on a server the user did not ask to verify.
     #[test]
     fn suggests_a_flush_only_to_the_servers_that_it_was_for() {
         let verification = verification(VerificationResult::Different, false);

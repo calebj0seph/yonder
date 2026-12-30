@@ -24,7 +24,7 @@ fn start(
     )
 }
 
-/// The other side of a connection, which does only what a test makes it do.
+/// Raw peer end of a connection driven directly by a test.
 struct Peer {
     reader: FramedRead<ReadHalf<DuplexStream>, Codec>,
     writer: FramedWrite<WriteHalf<DuplexStream>, Codec>,
@@ -99,7 +99,7 @@ mod heartbeat {
 
     #[tokio::test(start_paused = true)]
     async fn survives_a_side_that_takes_its_messages_late() {
-        // So small that the sending side has to wait too.
+        // Keep the duplex buffer small enough to exert backpressure on the sender as well.
         let (near, far) = duplex(64);
         let ((near, carry_near), (mut far, carry_far)) = (start(near), start(far));
         let count = 4 * QUEUE_LENGTH as u64;
@@ -144,7 +144,7 @@ mod heartbeat {
         let (near, far) = duplex(1024);
         let ((mut link, carry), mut peer) = (start(near), Peer::new(far));
         tokio::spawn(carry);
-        // The first ping comes by itself. Its answer arrives late, and says nothing about now.
+        // The first ping is sent automatically. Its late pong does not prove the peer is still alive now.
         let first = peer.receive().await;
         sleep(Duration::from_secs(1)).await;
         let asked = Instant::now();
@@ -159,7 +159,7 @@ mod heartbeat {
         assert!(answer.await.unwrap());
     }
 
-    /// The other side can send it in advance.
+    /// The peer could send an unsolicited pong before any ping is sent.
     #[tokio::test(start_paused = true)]
     async fn ignores_an_answer_to_a_ping_that_was_never_sent() {
         let (near, far) = duplex(1024);
@@ -189,7 +189,8 @@ mod heartbeat {
         let (mut link, carry) = start(near);
         let mut peer = Peer::new(far);
         let answer = async {
-            // The second ping shows that the time counts from the ping and not from the start.
+            // A second ping checks that round-trip time is measured from each ping rather than connection
+            // start.
             for _ in 0..2 {
                 let ping = peer.receive().await;
                 assert_eq!(ping.message, Message::Ping);
@@ -208,7 +209,7 @@ mod heartbeat {
     }
 }
 
-/// Tests of a side that takes no messages and whose own messages stay in the queue.
+/// Tests when one side stops reading incoming messages and its outgoing queue fills up.
 mod full_queues {
     use super::*;
 
@@ -254,7 +255,8 @@ mod full_queues {
         drop(link.incoming);
     }
 
-    /// The other side takes nothing for almost the whole limit, and then shows that it is alive.
+    /// The peer stays quiet until right before the silence limit, sends messages, and reads a byte after
+    /// the limit.
     #[tokio::test(start_paused = true)]
     async fn keep_the_connection_when_messages_have_just_arrived() {
         let (near, far) = duplex(1024);
@@ -309,8 +311,8 @@ mod ending {
         assert_eq!(ids, [0, 1, 2]);
     }
 
-    /// The first ping fails, because the other side has gone. Whether we read or write first is
-    /// random, so one attempt would not always show a lost message.
+    /// The first ping fails because the peer has already closed its end. Because `select!` chooses
+    /// randomly between reading and writing, repeat 32 times to catch any lost message.
     #[tokio::test(start_paused = true)]
     async fn receives_what_the_other_side_sent_before_it_left() {
         for _ in 0..32 {
@@ -330,7 +332,7 @@ mod ending {
     async fn reports_a_connection_that_is_cut_inside_a_message() {
         let (near, mut far) = duplex(1024);
         let (_link, carry) = start(near);
-        // The length of a message, without the message.
+        // A 4-byte frame header announcing a 9-byte payload, with no payload following it.
         far.write_all(&[0, 0, 0, 9]).await.unwrap();
         far.shutdown().await.unwrap();
         let error = carry.await.unwrap_err();

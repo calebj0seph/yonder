@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// A user who knows a server that cannot be reached, and has a directory called `my-project`.
+/// Creates a user environment with an unreachable `devbox` server and a `my-project` directory.
 fn user() -> User {
     let user = User::new();
     let config = "ssh = 'no-such-ssh'\n\
@@ -74,7 +74,7 @@ fn does_not_start_with_a_damaged_list_of_syncs() {
 mod server_removal {
     use super::*;
 
-    /// Returns a user without a daemon, whose server still has to delete a copy.
+    /// Creates a user environment (without starting the daemon) that has a pending deletion on `devbox`.
     fn owing() -> (User, PathBuf) {
         let user = user();
         user.run("status");
@@ -99,7 +99,7 @@ mod server_removal {
         (user, path)
     }
 
-    /// Otherwise the server would still delete the copy when the user adds it again.
+    /// Otherwise the daemon would still delete the copy on `devbox` if the user later adds `devbox` again.
     #[test]
     fn ends_a_deletion_although_no_daemon_runs() {
         let (user, registry) = owing();

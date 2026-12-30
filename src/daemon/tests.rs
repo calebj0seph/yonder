@@ -80,8 +80,8 @@ async fn closes_the_connection_of_a_program_that_proves_nothing() {
 async fn answers_a_command_while_many_programs_prove_nothing() {
     let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
-    // A pipe on Windows has fewer than 300 instances. On macOS, a socket refuses a program while 128 others wait for
-    // the daemon, and a command then tries again.
+    // A Windows named pipe allows fewer than 300 instances, so 300 stalled peers would exhaust it without
+    // timeouts. On macOS, a socket refuses connections once 128 wait in the backlog, and real commands retry.
     let count = if cfg!(target_os = "macos") { 100 } else { 300 };
     let programs = join_all((0..count).map(|_| endpoint.open()));
     let connected = async { tokio::join!(programs, connect(&directory)) };
@@ -135,7 +135,7 @@ fn flush_request() -> Request {
     })
 }
 
-/// Returns a client with a sync whose server answers like this from now on.
+/// Creates a network with `my-project` on `devbox`, then configures `devbox` to reply using `answer`.
 async fn with_strange_server(answer: fn(&protocol::Request) -> Vec<Reply>) -> Network {
     let network = Network::new(&["devbox"]);
     std::fs::create_dir(network.path("my-project")).unwrap();
@@ -153,7 +153,7 @@ async fn with_strange_server(answer: fn(&protocol::Request) -> Vec<Reply>) -> Ne
     network
 }
 
-/// The command would otherwise hold up the next ones for as long as the server takes.
+/// Otherwise an abandoned verification would block subsequent commands for as long as the server takes.
 #[tokio::test]
 async fn ends_a_verification_when_its_command_has_gone() {
     // The server never answers a comparison.
@@ -176,7 +176,7 @@ async fn ends_a_verification_when_its_command_has_gone() {
     stopped.expect("the sync is still in use").unwrap();
 }
 
-/// The server can hang in its work, or do this on purpose.
+/// The server can stall while working, or send `Reply::Working` indefinitely on purpose.
 #[tokio::test]
 async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
     thread_local!(static HAS_STARTED: Cell<bool> = const { Cell::new(false) });
@@ -229,24 +229,25 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
             let mut daemon = daemon.require_our_build().unwrap();
             let case = format!("{next:?} after {request:?}");
             let answer = tokio::spawn(async move { daemon.ask::<IgnoredAny>(next).await });
-            // `stop` also waits for the last answer of the server, for at most a minute.
+            // `stop` waits up to a minute for the server's last answer.
             tokio::time::pause();
             for _ in 0..120 {
                 tokio::time::advance(Duration::from_secs(1)).await;
-                // Otherwise the clock overtakes the messages, and the connections break.
+                // Yield between ticks so in-flight messages are processed before the paused clock triggers
+                // timeouts.
                 for _ in 0..100 {
                     tokio::task::yield_now().await;
                 }
             }
             tokio::time::resume();
-            // The work on the disk needs real time.
+            // Resume real time because disk I/O runs outside the paused clock.
             let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
             answer.expect(&case).unwrap().unwrap();
         }
     }
 }
 
-/// A command can go away after the daemon has sent the result.
+/// A command can disconnect after the daemon has already sent the flush report.
 #[tokio::test]
 async fn what_a_flush_restored_is_known_until_a_command_has_it() {
     let network = Network::new(&["devbox"]);
@@ -286,7 +287,8 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
     assert_eq!(flush(true).await, ["file"]);
     assert_eq!(flush(true).await, [""; 0]);
 
-    // This command goes away while the flush runs, which then comes to its end.
+    // Disconnect while the flush is in progress, so it finishes on its own and keeps the restored path until
+    // confirmed.
     let theirs = network.path("devbox/my-project/file");
     std::fs::write(&theirs, "theirs").unwrap();
     let (has_started, started) = oneshot::channel();

@@ -27,9 +27,9 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
-/// The version, and a hash of `Cargo.toml`, `Cargo.lock` and everything in `src`.
+/// Package version and hash of `Cargo.toml`, `Cargo.lock` and everything in `src`.
 ///
-/// Any change to those files gives another value, even one to a unit test. The profile, the compiler
-/// options and the place of the source code do not count, so a debug and a release build of the same
-/// source share the value.
+/// Any change to those files produces a different value, including a change to a unit test. The build
+/// profile, compiler options and location of the source tree are excluded, so a debug build and a
+/// release build of the same source share this value.
 pub const BUILD: &str = env!("YONDER_BUILD");

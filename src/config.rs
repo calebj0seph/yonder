@@ -1,4 +1,4 @@
-//! The configuration file, which holds the servers that a client knows.
+//! Reading and editing the configuration file holding a client's configured servers.
 
 use std::{
     collections::BTreeMap,
@@ -28,7 +28,7 @@ mod tests;
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The `ssh` program for each server that does not name its own.
+    /// Default `ssh` program for servers that do not configure their own.
     pub ssh: Option<SshProgram>,
     #[serde(default)]
     pub servers: BTreeMap<ServerName, Server>,
@@ -45,13 +45,14 @@ pub struct Server {
     /// The `ssh` program for this server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshProgram>,
-    /// How many connections the daemon keeps ready for the next `yonder exec` on this server.
+    /// Number of SSH connections the daemon keeps ready for `yonder exec` on this server.
     ///
-    /// Each one has already logged in, so whoever can use the daemon starts a program there without another
-    /// login, and without a touch of a key that asks for one.
+    /// Because each connection has already logged in, any caller that can reach the daemon can run a
+    /// command on the server without another login or touching a key that requires one.
     #[serde(default, skip_serializing_if = "ReadyCount::is_zero")]
     pub exec_ready: ReadyCount,
-    /// How many connections carry a large file, beside the one for everything else. With 1, that one does it.
+    /// Number of SSH connections for large files, in addition to the primary connection. With 1, the
+    /// primary connection carries large files too.
     #[serde(
         default = "one",
         deserialize_with = "connection_count",
@@ -68,35 +69,36 @@ fn is_one(count: &u8) -> bool {
     *count == 1
 }
 
-/// With 16, even a line of 1 Gbps with a round trip of 200 ms is full.
+/// Validates `connections` (1 to 16). Sixteen connections can saturate even a 1 Gbps, 200 ms link.
 fn connection_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     let count = u8::deserialize(deserializer)?;
     let is_valid = (1..=16).contains(&count);
-    let invalid = || D::Error::custom("`connections` has to be a number from 1 to 16");
+    let invalid = || D::Error::custom("`connections` must be a number from 1 to 16");
     is_valid.then_some(count).ok_or_else(invalid)
 }
 
-/// What decides which copy of a sync a server name leads to, and how. Two are equal only when both lead to the
-/// same data root in the same way.
+/// Settings that determine which server data root a server name reaches and how it connects. Two routes
+/// are equal only when they reach the same data root in the same way.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
     destination: Destination,
     root: DataRoot,
     remote_command: RemoteCommand,
-    /// The program that connects, whether the server names its own or not.
+    /// Effective `ssh` program for this server (per-server, global or default).
     ssh: SshProgram,
 }
 
-/// The number of connections that wait for a program, up to [`MAX_READY`].
+/// Number of idle connections kept ready for `yonder exec`, up to [`MAX_READY`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "i64")]
 pub struct ReadyCount(u8);
 
-/// Each connection costs a process of `ssh` here and two processes on the server.
+/// Maximum value of `exec_ready`. Each ready connection holds one local `ssh` process and two processes
+/// on the server.
 const MAX_READY: u8 = 8;
 
 #[derive(Debug, thiserror::Error)]
-#[error("`exec_ready` has to be a number from 0 to {MAX_READY}")]
+#[error("`exec_ready` must be a number from 0 to {MAX_READY}")]
 pub struct InvalidReadyCount;
 
 impl TryFrom<i64> for ReadyCount {
@@ -118,8 +120,8 @@ impl ReadyCount {
     }
 }
 
-/// The name that the user gives a server. It has only lower-case letters, digits, `.`, `_` and
-/// `-`, and starts with a letter or a digit.
+/// Validated server name consisting of ASCII lower-case letters, digits, `.`, `_` and `-`, starting with
+/// a lower-case letter or digit.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ServerName(String);
@@ -138,8 +140,8 @@ impl fmt::Display for ServerName {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "a name has only lower-case letters, digits, `.`, `_` and `-`, \
-     and starts with a letter or a digit"
+    "server names may only contain lower-case letters, digits, `.`, `_` and `-`, \
+     and must start with a lower-case letter or digit"
 )]
 pub struct InvalidServerName;
 
@@ -160,7 +162,7 @@ impl TryFrom<String> for ServerName {
     }
 }
 
-/// The reason that the configuration could not be read or changed.
+/// Error returned when reading or updating the configuration fails.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("could not find your home directory: {0}")]
@@ -180,15 +182,15 @@ pub enum ConfigError {
     ServerNotFound(ServerName),
 }
 
-/// Returns the place of the configuration file. It is `%APPDATA%\yonder\config.toml` on Windows,
-/// and `$XDG_CONFIG_HOME/yonder/config.toml` or `~/.config/yonder/config.toml` elsewhere.
+/// Returns the default configuration file path: `%APPDATA%\yonder\config.toml` on Windows, and
+/// `$XDG_CONFIG_HOME/yonder/config.toml` or `~/.config/yonder/config.toml` elsewhere.
 pub fn default_path() -> Result<PathBuf, ConfigError> {
     let directory = etcetera::choose_base_strategy()?.config_dir();
     Ok(directory.join("yonder").join("config.toml"))
 }
 
 impl Config {
-    /// Reads the configuration file. A file that does not exist holds no servers.
+    /// Loads the configuration file, returning an empty [`Config`] if the file does not exist.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         Ok(Self::find(path)?.unwrap_or_default())
     }
@@ -211,10 +213,10 @@ impl Config {
         configured.cloned().unwrap_or_default()
     }
 
-    /// Returns how a name leads to a server.
+    /// Returns the [`Route`] for `name`, or `None` if `name` is not configured.
     pub fn route(&self, name: &ServerName) -> Option<Route> {
         let server = self.servers.get(name)?;
-        // This names every field, so whoever adds a setting has to decide whether it leads elsewhere.
+        // Destructure every field so adding a setting forces a decision on whether it affects the route.
         let Server {
             destination,
             root,
@@ -252,7 +254,7 @@ impl Config {
     }
 }
 
-/// Adds a server to the configuration file, which is created when it does not exist.
+/// Adds a server to the configuration file, creating the file if it does not exist.
 pub fn add_server(path: &Path, name: &ServerName, server: &Server) -> Result<(), ConfigError> {
     edit(path, |config, document| {
         if config.servers.contains_key(name) {
@@ -263,7 +265,7 @@ pub fn add_server(path: &Path, name: &ServerName, server: &Server) -> Result<(),
             .entry("servers")
             .or_insert_with(|| {
                 let mut servers = Table::new();
-                // Leaves out the header of a table that holds nothing but tables.
+                // Omit the `[servers]` header because it contains only sub-tables.
                 servers.set_implicit(true);
                 Item::Table(servers)
             })
@@ -278,7 +280,8 @@ pub fn add_server(path: &Path, name: &ServerName, server: &Server) -> Result<(),
 pub fn remove_server(path: &Path, name: &ServerName) -> Result<(), ConfigError> {
     edit(path, |config, document| {
         config.server(name)?;
-        // The parser counts the comments at the top of the file as a part of what comes first, so they can go with it.
+        // The parser attaches comments at the top of the file to the first entry, so removing that entry can
+        // remove them too.
         let is_comment = |line: &&str| line.trim().is_empty() || line.trim_start().starts_with('#');
         let text = document.to_string();
         let top: String = text.split_inclusive('\n').take_while(is_comment).collect();
@@ -293,10 +296,10 @@ pub fn remove_server(path: &Path, name: &ServerName) -> Result<(), ConfigError> 
     })
 }
 
-/// Changes the configuration file and keeps the user's comments and layout.
+/// Updates the configuration file. Comments and layout stay, but line endings become LF.
 ///
-/// The lock keeps two commands that run at the same time from losing each other's change. It is
-/// on a file of its own, because the configuration file is replaced.
+/// A separate lock file serialises concurrent edits, because the configuration file itself is replaced
+/// on save.
 fn edit(
     path: &Path,
     change: impl FnOnce(&Config, &mut DocumentMut) -> Result<(), ConfigError>,

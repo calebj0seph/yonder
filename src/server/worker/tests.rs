@@ -22,7 +22,7 @@ use crate::{
 mod base;
 mod copy;
 
-/// A data root with an opened connection, and the end of the queue that takes the replies.
+/// Opens a temporary data root for worker tests.
 async fn root() -> (Arc<OpenRoot>, TestDirectory) {
     let directory = TestDirectory::new();
     let root = open_root(directory.path(), Id::random(), &mpsc::channel(1).0)
@@ -42,7 +42,7 @@ fn named(name: &str) -> SyncKey {
     }
 }
 
-/// Compares the index of a sync with that of an empty directory.
+/// Builds a `CompareIndex` request against an empty index with `FileCheck::None`.
 fn compare(key: &SyncKey) -> Request {
     Request::CompareIndex {
         key: key.clone(),
@@ -58,7 +58,7 @@ fn frame(request_id: u64, message: Request) -> Frame<Request> {
     }
 }
 
-/// Returns the content of a part of a file, which does not compress.
+/// Returns 200 KiB of incompressible random bytes wrapped as [`Compressed`].
 fn content() -> Compressed {
     let mut content = vec![0; 200 * 1024];
     getrandom::fill(&mut content).unwrap();
@@ -98,7 +98,7 @@ async fn a_client_cannot_send_without_end() {
         content: content(),
     };
     let count = MAX_UNANSWERED / request.weight();
-    // The worker does nothing before this task waits for something.
+    // The spawned worker does not run until this task yields, so all requests remain unanswered.
     for id in 0..count {
         let request = frame(id as u64, request.clone());
         workers.send(&key.name, request).unwrap();
@@ -163,7 +163,8 @@ async fn a_deletion_of_an_older_sync_leaves_a_file_on_its_way_alone() {
     assert_eq!(answer(data), changed);
 }
 
-/// The files keep the places for which the other syncs wait, so nothing else can make room.
+/// In-progress large files hold all open-sync slots needed by waiting syncs, so `GiveUpFile` must bypass the
+/// unanswered-request limit to unblock them.
 #[tokio::test]
 async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
     let (root, _directory) = root().await;
@@ -190,7 +191,7 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
         workers.send(&key.name, frame(0, start)).unwrap();
         received.recv().await.unwrap();
     }
-    // What an honest client can still send.
+    // Fill the unanswered-request budget as full as a compliant client can.
     let mut left = MAX_ALL_UNANSWERED;
     for key in waiting {
         let mut left_for_sync = MAX_UNANSWERED;
@@ -221,7 +222,7 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
 mod life {
     use super::*;
 
-    /// Creates syncs without the help of a worker.
+    /// Creates `count` syncs directly in a temporary data root and returns a [`Workers`] pool.
     async fn with_syncs(count: usize) -> (Workers, Vec<SyncKey>, Received, TestDirectory) {
         let (root, directory) = root().await;
         let keys: Vec<_> = (0..count)
@@ -243,7 +244,7 @@ mod life {
         workers.shared.queues.lock().unwrap().len()
     }
 
-    /// A client could otherwise fill the memory with names.
+    /// Otherwise a client could exhaust memory by sending requests for arbitrary nonexistent sync names.
     #[tokio::test(start_paused = true)]
     async fn ends_at_once_without_an_open_sync() {
         let (mut workers, keys, mut received, _directory) = with_syncs(1).await;
@@ -314,7 +315,7 @@ mod life {
         );
     }
 
-    /// Large files of other syncs can hold up the next part on a slow line.
+    /// Large transfers on other syncs can delay the next part of this file on a slow connection.
     #[tokio::test(start_paused = true)]
     async fn goes_on_however_long_the_next_part_of_a_file_takes() {
         let (mut workers, keys, mut received, _directory) = with_syncs(1).await;
@@ -337,7 +338,7 @@ mod life {
         }
     }
 
-    /// The client can have sent the rest of the file before it learns that something is in the way.
+    /// The client can have sent the rest of the file before learning that `StartFile` was refused.
     #[tokio::test(start_paused = true)]
     async fn goes_on_while_the_rest_of_a_refused_file_is_on_its_way() {
         for transfer in [Transfer::Whole, Transfer::Missing { chunk_count: 1 }] {
@@ -378,8 +379,8 @@ mod life {
         }
     }
 
-    /// A worker ends after requests about a sync that does not exist. The next ones come a little later
-    /// each time, so that some arrive while the worker ends.
+    /// A worker for a nonexistent sync exits once its queue empties. Varying the yield count lets new
+    /// requests arrive while the worker is exiting.
     #[tokio::test]
     async fn never_loses_a_request_while_it_ends() {
         let (mut workers, _, mut received, _directory) = with_syncs(0).await;
@@ -401,7 +402,7 @@ mod life {
     }
 }
 
-/// A client gives up on a request about which it hears nothing.
+/// The client times out a request if it receives no progress replies.
 #[tokio::test(start_paused = true)]
 async fn a_client_hears_of_a_long_request_only_while_it_gets_further() {
     let (root, _directory) = root().await;
@@ -442,7 +443,8 @@ async fn a_client_whose_sync_waits_for_a_place_hears_of_the_progress_of_the_othe
         .await;
     let (waiting, requests) = mpsc::unbounded_channel();
     let _waiting = tokio::spawn(run(requests).work(Worker::new(root)));
-    // Something got further before the sync had to wait.
+    // Advance the progress counter before this sync starts waiting, so it does not count as progress during
+    // the wait.
     workers
         .shared
         .progress_count
@@ -464,14 +466,14 @@ async fn a_client_whose_sync_waits_for_a_place_hears_of_the_progress_of_the_othe
     let heard = replies.filter(|reply| reply.request_id == 7).count();
     assert!(heard >= 4, "{heard}");
 
-    // The reports of the sync that waits are no progress.
+    // Sending `Reply::Working` for the waiting sync must not itself count as progress.
     sleep(2 * WORKING_INTERVAL).await;
     while received.try_recv().is_ok() {}
     sleep(3 * WORKING_INTERVAL).await;
     assert!(received.is_empty());
 }
 
-/// None of the requests waits for the reply to the one before.
+/// Pipelined requests for the same sync must still execute in send order.
 #[tokio::test]
 async fn requests_about_one_sync_run_in_their_order() {
     let (root, directory) = root().await;
@@ -517,7 +519,8 @@ async fn requests_about_one_sync_run_in_their_order() {
     assert!(directory.path().join("my-project").is_dir());
 }
 
-/// The index must not call someone else's file ours, even when a full disk stopped the correction.
+/// The index must not claim someone else's file as Yonder's, even if a full disk previously prevented
+/// writing the correction.
 #[tokio::test]
 async fn a_correction_that_failed_comes_before_the_next_request() {
     let (root, _directory) = root().await;
@@ -540,7 +543,7 @@ async fn a_correction_that_failed_comes_before_the_next_request() {
     assert!(worker.corrections.is_empty());
 }
 
-/// They would say that files are there which the new directory does not have.
+/// Stale corrections from an earlier index must not be written into a newly created index.
 #[tokio::test]
 async fn corrections_of_an_old_index_never_get_into_a_new_one() {
     let (root, directory) = root().await;
@@ -678,7 +681,7 @@ async fn what_failed_requests_overwrote_has_a_limit() {
     assert!((1..=MAX_OVERWRITTEN_LENGTH).contains(&length), "{length}");
 }
 
-/// The server would otherwise go on with a file that is gone when the connection ends.
+/// Otherwise the server would keep updating the moved or unlinked index file rather than noticing it is gone.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_index_that_someone_moves_or_replaces_is_lost_at_once() {
@@ -699,7 +702,7 @@ async fn an_index_that_someone_moves_or_replaces_is_lost_at_once() {
 
     std::fs::rename(moved, &index).unwrap();
     assert_eq!(worker.answer(compare.clone(), &|_| true), Reply::IndexEqual);
-    // Only a real server can tell the files apart.
+    // Only Unix server builds check whether the index file was replaced by another inode.
     #[cfg(has_server)]
     {
         let other = directory.path().join("other");
@@ -710,7 +713,8 @@ async fn an_index_that_someone_moves_or_replaces_is_lost_at_once() {
     }
 }
 
-/// The next change needs the index as it is, without the modes.
+/// A flush needs the stored index as it is without filling in unspecified modes. `FileCheck::Modes` and
+/// `FileCheck::All` fill them in when the server can read the file and its executable bit.
 #[cfg(has_server)]
 #[tokio::test]
 async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them() {
@@ -833,7 +837,7 @@ async fn only_a_check_of_all_files_tells_other_modes_from_other_content() {
     }
 }
 
-/// The slow sync has more replies than the queue has room for, and stops until somebody takes them.
+/// The slow sync emits more replies than the channel holds and blocks until the receiver drains them.
 #[tokio::test]
 async fn a_slow_sync_does_not_hold_up_another() {
     let (root, _directory) = root().await;
@@ -885,7 +889,8 @@ async fn a_slow_sync_does_not_hold_up_another() {
     assert_eq!(reply.message, Reply::IndexEqual);
 }
 
-/// Someone changed a file and gave it back its old time. Only reading it shows that.
+/// Someone modified the file and restored its old mtime, so only a full read detects the drift and clears
+/// the cached stat.
 #[tokio::test]
 async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
     let (root, directory) = root().await;
@@ -926,7 +931,8 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
             true
         });
         assert_eq!(answer, Reply::IndexEqual);
-        // The next round opens the index at once, and does not wait for the lock as a connection does.
+        // Close the index synchronously because the next round reuses the open root and could otherwise
+        // reopen the index before the previous worker finishes closing it.
         worker.close();
         has_drifted.get()
     };
@@ -936,7 +942,7 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
     assert!(drifts(FileCheck::Changed));
 }
 
-/// A client gives up a file that changes while it reads it, and then goes on with others.
+/// A client abandons a large file that changes mid-read and moves on to other requests.
 #[tokio::test]
 async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
     let (root, directory) = root().await;
@@ -1003,7 +1009,7 @@ mod recipes_of_all_syncs {
 
     const COUNT: usize = MAX_CHUNKS / 2 + 1;
 
-    /// Two syncs with a worker each, and what they answer.
+    /// Two syncs with a worker each sharing one data root.
     struct Syncs {
         workers: [(Worker, SyncKey); 2],
         _directory: TestDirectory,
@@ -1031,7 +1037,8 @@ mod recipes_of_all_syncs {
             worker.answer(request(key.clone()), &|_| true)
         }
 
-        /// Starts a file whose recipe takes more than half of the room, and returns the reason for a refusal.
+        /// Starts a file whose recipe takes more than half the shared recipe limit, returning any refusal
+        /// reason.
         fn start(&mut self, sync: usize) -> Option<FailureReason> {
             let answer = self.ask(sync, |key| Request::StartFile {
                 key,
@@ -1063,7 +1070,8 @@ mod recipes_of_all_syncs {
         assert!(matches!(syncs.send_recipe(1), Reply::Changed { .. }));
     }
 
-    /// The message can wait for a place in a queue while another flush starts the next file.
+    /// A `GiveUpFile` message for an older file can arrive after another flush has already started a new
+    /// file.
     #[tokio::test]
     async fn stay_when_the_client_gives_up_an_earlier_file() {
         let mut syncs = Syncs::new().await;

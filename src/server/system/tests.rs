@@ -5,7 +5,7 @@ use cap_std::{ambient_authority, fs::Dir};
 use super::*;
 use crate::test_directory::TestDirectory;
 
-/// A directory with the files `one` and `two`, which hold their names.
+/// Creates a temporary directory containing files `one` and `two`, each holding its own name.
 fn place() -> (Dir, TestDirectory) {
     let directory = TestDirectory::new();
     for name in ["one", "two"] {
@@ -78,7 +78,7 @@ mod on_a_server {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     }
 
-    /// The file systems of our tests know the flag for a rename, so nothing else gets here.
+    /// The file systems in our tests support the rename flag, so no other test reaches this fallback.
     #[test]
     fn a_new_name_from_a_link_replaces_nothing() {
         let (handle, directory) = place();
@@ -98,7 +98,7 @@ mod on_a_server {
         assert_eq!(moved, Path::new("missing"));
     }
 
-    /// Opening one for reading normally waits until someone writes to it.
+    /// Opening a FIFO for reading normally blocks until a writer opens it.
     #[test]
     fn opening_a_named_pipe_does_not_wait() {
         let (handle, directory) = place();
@@ -108,7 +108,8 @@ mod on_a_server {
         assert_eq!(status_of_open(&file).unwrap().kind, Kind::Special);
     }
 
-    /// Yonder copies the mode of a file to the file that replaces it, which has another content.
+    /// Yonder copies a file's mode to its replacement, which has different content, so setuid and setgid bits
+    /// must be stripped.
     #[test]
     fn a_status_leaves_out_the_bits_that_run_a_program_as_another_user() {
         let (handle, directory) = place();
@@ -117,7 +118,7 @@ mod on_a_server {
         assert_eq!(status(&handle, "one").unwrap().unwrap().mode, Some(0o755));
     }
 
-    /// They belong to `root`.
+    /// System binaries and config files belong to `root`, testing permission checks for files we do not own.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_status_says_which_files_of_the_system_we_can_run() {
@@ -160,7 +161,7 @@ fn a_file_becomes_executable_for_those_who_may_read_it() {
         (0o710, No, 0o600),
         (0o755, NotSpecified, 0o755),
         (0o644, NotSpecified, 0o644),
-        // Someone has decided who may run it.
+        // Leave custom execute bits untouched when user execute already matches the requested state.
         (0o744, Yes, 0o744),
         (0o654, No, 0o654),
     ] {

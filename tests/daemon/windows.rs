@@ -17,7 +17,7 @@ fn icacls(path: &Path, arguments: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// Returns the security identifiers of the accounts that a path's rules name, in a fixed order.
+/// Returns the sorted security identifiers (SIDs) present in `path`'s access rules.
 fn accounts(path: &Path) -> Vec<String> {
     let directory = tempfile::tempdir().unwrap();
     let saved = directory.path().join("rules");
@@ -39,8 +39,8 @@ fn accounts(path: &Path) -> Vec<String> {
     accounts
 }
 
-/// `S-1-5-32-545` is the group `Users`, and `OW` stands for the account that owns a file, which
-/// could otherwise change its rules.
+/// `S-1-5-32-545` is the `Users` group, and `OW` represents whoever owns the file, who could otherwise
+/// change its access rules.
 #[test]
 fn takes_access_from_another_account_that_had_it() {
     let user = User::new();
@@ -55,7 +55,7 @@ fn takes_access_from_another_account_that_had_it() {
     }
     user.start("start");
 
-    // The PATH can name another `whoami`, such as the one of Git for Windows.
+    // `PATH` may contain a different `whoami`, such as the one shipped with Git for Windows.
     let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     let output = Command::new(windows.join(r"System32\whoami.exe"))
         .args(["/user", "/fo", "csv", "/nh"])
@@ -81,13 +81,13 @@ fn starts_from_a_path_that_is_not_valid_unicode() {
     assert_eq!(process_id(&result(&output)), user.start("status"));
 }
 
-/// Tests in a job object, in which some programs run each command. A job can end every process in
-/// it when the command ends.
+/// Tests running inside a Windows job object, which some parent programs use to terminate all child
+/// processes when a command finishes.
 mod job {
     use super::*;
 
-    /// Runs `yonder daemon start --json` in a job that ends its processes, and then ends the job. Returns what the
-    /// command printed on standard error.
+    /// Runs `yonder daemon start --json` inside a kill-on-close job object, closes the job, and returns the
+    /// command's standard error output.
     fn start_in_job(user: &User, limits: &mut ExtendedLimitInfo) -> String {
         let job = Job::create_with_limit_info(limits.limit_kill_on_job_close()).unwrap();
         // `cmd` waits for a line, so that it is in the job before it starts `yonder`.
@@ -122,7 +122,7 @@ mod job {
         let errors = start_in_job(&user, &mut ExtendedLimitInfo::new());
         let warning: Value = serde_json::from_str(&errors).unwrap();
         assert_eq!(warning["warning"]["code"], "daemon-can-end");
-        // The end of the job ended the daemon as well, and the next command starts another.
+        // Closing the job terminated the daemon too, so the next command starts a new one.
         assert_eq!(user.run("status").1["running"], false);
         assert_eq!(user.run("start").1["running"], true);
     }

@@ -1,5 +1,5 @@
-//! The operations on systems where only tests run a server. They leave gaps in which another process
-//! can change something, and know neither mounts nor links.
+//! Fallback server file operations for platforms where only tests run a server. They leave race windows
+//! where another process can modify entries, ignore mounts, and cannot create or read symlinks.
 
 use std::{fs::File, io, time::SystemTime};
 
@@ -89,7 +89,7 @@ pub fn set_mode(_directory: &Dir, _name: &str, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// A directory keeps the time of its copy.
+/// Copies a file's modification time. Directories keep the modification time of the new copy.
 pub fn copy_attributes(from: &File, to: &File, _has_same_time: bool) -> io::Result<()> {
     let from = from.metadata()?;
     if !from.is_dir() {
@@ -113,7 +113,7 @@ pub fn rename_new(from: &Dir, old: &str, to: &Dir, new: &str) -> io::Result<()> 
     from.rename(old, to, new)
 }
 
-/// Windows cannot do this.
+/// No-op because Windows cannot flush a directory handle.
 pub fn flush_directory(_directory: &Dir) -> io::Result<()> {
     Ok(())
 }

@@ -27,7 +27,7 @@ fn adds_up_what_was_sent() {
     assert_eq!(report.most_sent, [log]);
 }
 
-/// The user has just seen that everything is on the server.
+/// After a command brings the server up to date, only a prior automatic-flush failure is cleared.
 #[test]
 fn forgets_a_failure_but_no_success() {
     let mut history = History::default();
@@ -40,12 +40,12 @@ fn forgets_a_failure_but_no_success() {
     assert_eq!((report.last_seconds_ago, report.error), (None, None));
 }
 
-/// The first copy of a large directory has more paths than there is space for.
+/// The first sync of a large directory sends more distinct paths than [`MAX_PATHS`] can track.
 #[test]
 fn finds_a_path_that_is_sent_again_and_again_among_many() {
     let mut history = History::default();
     let others = |round: usize| (0..700).map(move |number| format!("{round}/{number}"));
-    // Even paths that were sent twice must not keep a new one out for ever.
+    // Even paths sent twice must not crowd out a newly frequent path permanently.
     for _ in 0..2 {
         history.add_sent(others(0).chain(others(1)), 0);
     }

@@ -30,7 +30,7 @@ mod executable_bits;
 mod large_files;
 mod the_regular_check;
 
-/// Longer than the pause before a flush and the rest after a quick one.
+/// Longer than the pause before a flush and the rest after a quick flush.
 const SOON: Duration = Duration::from_secs(3);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
@@ -48,7 +48,7 @@ impl World {
         Self { network, syncs }
     }
 
-    /// Returns a world whose sync is watched, and has copied everything to these servers.
+    /// Creates a watched sync and waits until its initial files are copied to `servers`.
     async fn watched(servers: &[&str]) -> Self {
         let world = Self::new(servers);
         world.create(servers, true).await.unwrap();
@@ -83,17 +83,17 @@ impl World {
         self.syncs.registered(&key).await.unwrap()
     }
 
-    /// Starts the daemon again, which watches what it did before.
+    /// Restarts the daemon and resumes watches for previously watched syncs.
     async fn restart(&mut self) {
         self.syncs = self.network.syncs();
         self.syncs.watch_all().await;
-        // The sync can have been deleted with its directory.
+        // The sync may have been deleted along with its directory.
         if let Some(key) = key(&self.syncs, "my-project").await {
             self.syncs.watching(&key.id).await;
         }
     }
 
-    /// Writes a file of the client, which the watcher reports.
+    /// Writes a local file and reports the modification through the fake watcher.
     fn edit(&self, path: &str, content: &str) {
         fs::write(self.network.path("my-project").join(path), content).unwrap();
         self.network
@@ -101,12 +101,12 @@ impl World {
             .report_change(path, ChangeKind::Modified);
     }
 
-    /// Writes a file of the client, and nobody reports that.
+    /// Modifies `file` locally without sending a watcher notice.
     fn edit_unnoticed(&self) {
         fs::write(self.network.path("my-project/file"), "new").unwrap();
     }
 
-    /// Makes the configuration lead to other data roots.
+    /// Changes the server configuration to point to a different data root.
     fn lead_to_another_root(&self) {
         let path = self.network.config_path();
         let config = fs::read_to_string(&path).unwrap();
@@ -131,7 +131,7 @@ impl World {
         flushed.syncs.remove(0).servers.remove(0)
     }
 
-    /// Ends the watch, but not the sync.
+    /// Stops the watch tasks without changing the sync's state in the registry.
     async fn stop_watching(&self) {
         let turn = match key(&self.syncs, "my-project").await {
             Some(key) => Some(self.syncs.turn(&key.id).await),
@@ -150,7 +150,7 @@ impl World {
         self.syncs.list().await.unwrap().syncs.remove(0)
     }
 
-    /// Returns what the first server got, without asking it.
+    /// Returns the daemon's recorded automatic-flush report for `devbox`, without contacting the server.
     async fn automatic(&self) -> Option<AutomaticFlushes> {
         let key = key(&self.syncs, "my-project").await?;
         let copy = self.syncs.turns.of(&key.id).copy(&server("devbox"));
@@ -199,7 +199,7 @@ mod changes {
         let error = automatic.error.unwrap();
         assert_eq!(error.code, "local-root-unreadable");
         let hint = error.hint.unwrap();
-        assert!(hint.contains("you may read the directory"), "{hint}");
+        assert!(hint.contains("permission to read the directory"), "{hint}");
         assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
     }
 
@@ -232,7 +232,7 @@ mod changes {
         assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
     }
 
-    /// The daemon can have been off while the user changed something.
+    /// The daemon or watch may have been off while the user edited files.
     #[tokio::test(start_paused = true)]
     async fn from_before_the_watch_are_copied() {
         let world = World::watched(&["devbox"]).await;
@@ -256,7 +256,7 @@ mod changes {
         assert_eq!(world.on("devbox", "ignored"), None);
     }
 
-    /// The file of a new pattern can come a moment after the pattern.
+    /// A newly ignored file can appear right after `.yonderignore` is updated.
     #[tokio::test(start_paused = true)]
     async fn of_the_patterns_apply_at_once() {
         let world = World::watched(&["devbox"]).await;
@@ -323,7 +323,7 @@ mod changes {
     }
 }
 
-/// An automatic flush follows the same rule of ownership, and does less.
+/// Automatic flushes follow the same ownership rules as commands, but skip checking untouched server files.
 mod files_on_the_server {
     use super::*;
 
@@ -343,7 +343,7 @@ mod files_on_the_server {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn that_it_overwrites_are_named_by_the_next_command() {
+    async fn that_an_automatic_flush_overwrites_are_named_by_the_next_command() {
         let world = World::watched(&["devbox"]).await;
         fs::write(world.network.path("devbox/my-project/file"), "theirs").unwrap();
         world.edit("file", "new");
@@ -383,7 +383,8 @@ mod files_on_the_server {
         assert!(restored.contains(&"a/b/other".to_owned()), "{restored:?}");
     }
 
-    /// Nothing needs the directory any more, and someone has put a file in its place.
+    /// Once the local edit is undone, nothing needs the server directory any more, so a file placed there on
+    /// the server stays.
     #[tokio::test(start_paused = true)]
     async fn stay_when_the_user_undoes_the_change() {
         let world = World::watched(&["devbox"]).await;
@@ -427,7 +428,7 @@ mod files_on_the_server {
 mod commands {
     use super::*;
 
-    /// Returns a world in which an automatic flush of `new` waits for the scan of another sync.
+    /// Returns a world where an automatic flush of `file` is blocked waiting for an automatic-scan permit.
     async fn with_waiting_flush() -> World {
         let world = World::watched(&["devbox"]).await;
         world.syncs.automatic_scans.forget_permits(1);
@@ -458,7 +459,8 @@ mod commands {
         while world.network.change_count("devbox") == changes {
             sleep(Duration::from_millis(1)).await;
         }
-        // This needs the sync alone. The next flush finds that the server has everything.
+        // `create` takes an exclusive turn and interrupts the flush. The next flush finds the server already
+        // up to date.
         world.create(&["devbox"], true).await.unwrap();
         world.network.set_delay("devbox", Duration::ZERO);
         sleep(HOUR).await;
@@ -468,7 +470,7 @@ mod commands {
 
     /// Without a watch, only commands copy.
     #[tokio::test(start_paused = true)]
-    async fn that_an_automatic_flush_does_not_go_on_after_its_watch() {
+    async fn alone_copy_after_a_watch_ends() {
         let world = with_waiting_flush().await;
         let watchers = &world.network.watchers;
         let error = || WatchError::Failed("the drive has gone".to_owned());
@@ -485,15 +487,15 @@ mod commands {
     }
 
     #[tokio::test]
-    async fn that_an_automatic_flush_sends_nothing_more_after_its_watch() {
+    async fn alone_send_files_after_a_watch_ends() {
         let world = World::new(&["devbox"]);
         world.create(&["devbox"], true).await.unwrap();
-        // The clock runs here, so no fixed time is enough for the first copy.
+        // Real time runs in this test, so wait for an explicit flush instead of sleeping a fixed duration.
         world.flush().await;
         world
             .network
             .set_delay("devbox", Duration::from_millis(500));
-        // This is more than can wait for an answer.
+        // Write enough files to fill the in-flight request window so sending is still in progress.
         for number in 0..200 {
             let file = world.network.path(&format!("my-project/{number}"));
             fs::write(file, crate::sync::chunks::tests::noise(number, 60_000)).unwrap();
@@ -516,7 +518,7 @@ mod commands {
             .subscribe();
         let failed = watching.wait_for(|watching| matches!(watching, Watching::Failed { .. }));
         drop(failed.await.unwrap());
-        // One message can be on its way to the connection.
+        // One request can already be in flight to the connection.
         let allowed = count() + 1;
         sleep(SOON).await;
         assert!(count() <= allowed, "{} messages more", count() - allowed);
@@ -554,7 +556,7 @@ mod commands {
             let started = Instant::now();
             let sync = name("my-project");
             if is_deleted {
-                // The server does not answer this either, which has a time limit of its own.
+                // Make `devbox` fail immediately on delete instead of hanging until its own deletion timeout.
                 world.network.set("devbox", Condition::Down);
                 world.network.cut("devbox").await;
                 world.syncs.delete(sync, true, true).await.unwrap();
@@ -566,7 +568,7 @@ mod commands {
         }
     }
 
-    /// The flush that the command interrupted starts again.
+    /// An automatic flush interrupted by a no-op command resumes afterwards.
     #[tokio::test(start_paused = true)]
     async fn that_change_nothing_only_delay_an_automatic_flush() {
         let world = with_waiting_flush().await;
@@ -589,7 +591,7 @@ mod commands {
         assert_eq!(world.report().await.watching, Some(Watching::Off));
     }
 
-    /// Returns a world in which a change of `file` needs this time to its server.
+    /// Returns a world where an automatic flush of `file` is in flight with `delay` on `devbox`.
     async fn with_delay(delay: Duration) -> World {
         let world = World::watched(&["devbox"]).await;
         world.network.set_delay("devbox", delay);
@@ -626,7 +628,7 @@ mod commands {
         assert_eq!(world.stop().await, []);
     }
 
-    /// Only the daemon before knew whether a change was on its way.
+    /// After a restart, the new daemon does not know whether the previous daemon left changes in flight.
     #[tokio::test(start_paused = true)]
     async fn that_stop_a_sync_after_a_restart_ask_the_server() {
         let mut world = with_delay(Duration::from_secs(70)).await;
@@ -638,7 +640,7 @@ mod commands {
         assert_eq!(world.stop().await, []);
     }
 
-    /// Nothing is on its way, and a login that is not needed takes time.
+    /// When no changes are in flight, stopping skips an unnecessary login.
     #[tokio::test(start_paused = true)]
     async fn that_stop_a_sync_do_not_connect_again_without_a_reason() {
         let world = World::watched(&["devbox"]).await;
@@ -648,7 +650,7 @@ mod commands {
         assert_eq!(world.network.login_count("devbox"), 1);
     }
 
-    /// The server can have got the change before that.
+    /// The server may have received the change before the connection dropped.
     #[tokio::test(start_paused = true)]
     async fn that_stop_a_sync_say_when_the_connection_was_lost() {
         let world = with_delay(Duration::from_secs(8)).await;
@@ -662,13 +664,13 @@ mod commands {
         assert_eq!(world.stop().await, []);
     }
 
-    /// A test that starts on the server after the command must not see files change.
+    /// A command run on the server after `stop` returns must not see files still changing.
     #[tokio::test]
     async fn that_stop_a_sync_return_after_the_last_change_on_the_server() {
         let world = World::new(&["devbox"]);
         let mut noise = vec![0; 60_000];
         getrandom::fill(&mut noise).unwrap();
-        // They take many messages.
+        // Write enough files to span many `Apply` requests.
         for number in 0..100 {
             let file = world.network.path(&format!("my-project/{number}"));
             fs::write(file, &noise).unwrap();
@@ -685,7 +687,7 @@ mod commands {
         assert_eq!(count(), stopped_at);
     }
 
-    /// It has nothing in common with the old one.
+    /// A newly created sync with the same name must not inherit state from the deleted sync.
     #[tokio::test(start_paused = true)]
     async fn that_delete_a_sync_leave_nothing_for_another_one_with_the_name() {
         let world = World::watched(&["devbox"]).await;
@@ -697,11 +699,12 @@ mod commands {
         world.network.watchers.set_error(limit);
         world.create(&["devbox"], true).await.unwrap();
         sleep(HOUR).await;
-        // The command has said that only `yonder flush` copies.
+        // The failed watch told the user that only `yonder flush` copies until watching works.
         assert_eq!(world.on("devbox", "file"), None);
     }
 
-    /// The user would believe that nothing changes on the server.
+    /// Repeating `sync create` for the same directory with `--no-watch` fails, because the user would expect
+    /// automatic copying to stop.
     #[tokio::test(start_paused = true)]
     async fn that_want_no_watching_fail_for_a_watched_sync() {
         let world = World::watched(&["devbox"]).await;
@@ -728,7 +731,7 @@ mod watch {
         assert_eq!(world.report().await.servers[0].state, State::Connected);
     }
 
-    /// `status` promises to copy nothing, so it does not count as a try.
+    /// `status` is read-only, so it does not mark the server as used for automatic flushes.
     #[tokio::test(start_paused = true)]
     async fn waits_after_a_restart_for_a_command_that_tries_the_server() {
         let mut world = World::watched(&["devbox"]).await;
@@ -793,7 +796,7 @@ mod watch {
         assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
     }
 
-    /// Windows can say that a right is missing.
+    /// Windows can report a missing or replaced directory as access denied.
     #[tokio::test(start_paused = true)]
     async fn that_ends_with_the_directory_says_so() {
         let world = World::watched(&["devbox"]).await;
@@ -807,7 +810,7 @@ mod watch {
         assert_eq!(error.code, "local-root-missing");
     }
 
-    /// A directory that cannot be read now can be read later, which nothing reports.
+    /// An unreadable subdirectory can become readable later without producing a watcher event.
     #[tokio::test(start_paused = true)]
     async fn that_lacks_a_directory_is_repeated() {
         let world = World::watched(&["devbox"]).await;
@@ -819,7 +822,7 @@ mod watch {
         assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
     }
 
-    /// On Linux, the watch can lack a new directory then.
+    /// On Linux, lost events can miss a new directory, so the watcher restarts with a cooldown.
     #[tokio::test(start_paused = true)]
     async fn that_lost_reports_starts_again_but_not_all_the_time() {
         let world = World::watched(&["devbox"]).await;
@@ -837,7 +840,8 @@ mod watch {
         assert_eq!(world.report().await.watching, Some(Watching::On));
     }
 
-    /// On Linux, nothing watches a directory that was made while the root was in another place.
+    /// On Linux, a subdirectory created while the root was moved away is not watched until the watcher
+    /// restarts.
     #[tokio::test(start_paused = true)]
     async fn starts_again_after_the_directory_was_moved_away_and_back() {
         let world = World::watched(&["devbox"]).await;
@@ -870,7 +874,7 @@ mod watch {
             None,
         );
         assert!(!create.await.unwrap().is_new);
-        // The flush after the command would copy the change without the watcher.
+        // Wait out the post-rename flush so the next edit proves the watcher is watching the renamed path.
         sleep(SOON).await;
         fs::write(renamed.join("file"), "new").unwrap();
         let watchers = &world.network.watchers;
@@ -879,7 +883,7 @@ mod watch {
         assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
     }
 
-    /// A start that ends late could otherwise claim that the new directory is watched.
+    /// A slow watch startup for the old directory must not set `Watching::On` after the rename.
     #[tokio::test(start_paused = true)]
     async fn of_the_old_directory_says_nothing_after_a_rename() {
         let world = World::watched(&["devbox"]).await;
@@ -926,7 +930,7 @@ mod watch {
     }
 }
 
-/// Windows does not allow such a name.
+/// Windows does not allow newlines in directory names.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_line_break_in_the_name_of_the_directory_ends_no_line_of_a_message() {
@@ -947,7 +951,7 @@ async fn a_line_break_in_the_name_of_the_directory_ends_no_line_of_a_message() {
     assert!(!message.contains('\n'), "{message:?}");
 }
 
-/// The daemon would otherwise never rest. This uses a real watcher, whose reports come in real time.
+/// A scan must not trigger watcher events that cause another flush. Uses a real watcher in real time.
 #[tokio::test]
 async fn an_automatic_flush_does_not_cause_the_next_one() {
     let network = network(&["devbox"]);
@@ -955,14 +959,14 @@ async fn an_automatic_flush_does_not_cause_the_next_one() {
     fs::create_dir(root.join("directory")).unwrap();
     fs::write(root.join("directory/file"), "content").unwrap();
     fs::write(root.join(".yonderignore"), "ignored\n").unwrap();
-    // macOS can report a change from before the watch, and one of the flush after that of a later change.
+    // macOS can deliver events from before the watch started, or deliver scan events after a later write.
     let late_reports = async || {
         if cfg!(target_os = "macos") {
             sleep(Duration::from_secs(2)).await;
         }
     };
     late_reports().await;
-    // Tells the test what was reported, after the daemon has seen it.
+    // Forward each reported path to the test after the daemon's callback has handled it.
     let (report, mut reported) = mpsc::unbounded_channel();
     let start_watcher = watch_with_notify();
     let syncs = network.syncs_with(Box::new(move |root, on_notice| {
@@ -990,7 +994,8 @@ async fn an_automatic_flush_does_not_cause_the_next_one() {
     let file = world.on("devbox", "directory/file");
     assert_eq!(file.as_deref(), Some("content"));
 
-    // Everything that the flush caused is reported before this.
+    // Write an ignored file to wait for the watcher to catch up. On macOS, `late_reports` below also waits
+    // for flush events that can arrive out of order.
     fs::write(root.join("ignored"), "").unwrap();
     let last = async { while reported.recv().await.unwrap().as_os_str() != "ignored" {} };
     let last = tokio::time::timeout(Duration::from_secs(20), last).await;
@@ -1000,8 +1005,8 @@ async fn an_automatic_flush_does_not_cause_the_next_one() {
     assert_eq!(*turns.changes.subscribe().borrow(), 1);
 }
 
-/// The kernel drops the report of a new directory when its queue is full, and nothing watches the directory
-/// then. This fills the real queue, while the watcher waits for the test.
+/// When the kernel inotify queue overflows, a new directory's event is dropped and it goes unwatched until
+/// restart. This test fills the real queue while holding the watcher callback.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_directory_whose_report_was_lost_is_watched_later() {
@@ -1026,7 +1031,7 @@ async fn a_directory_whose_report_was_lost_is_watched_later() {
     world.create(&["devbox"], true).await.unwrap();
 
     let held = gate.lock().unwrap();
-    // The queue takes equal reports that follow each other for one.
+    // inotify coalesces consecutive identical events, so alternate between two files.
     for _ in 0..=limit / 2 {
         fs::write(root.join("a"), "").unwrap();
         fs::write(root.join("b"), "").unwrap();
@@ -1040,15 +1045,15 @@ async fn a_directory_whose_report_was_lost_is_watched_later() {
     };
     fs::write(root.join("new/first"), "").unwrap();
     copied("new/first").await;
-    // The flush does not say that the watch has started again.
+    // The flush alone does not prove the watcher has restarted yet.
     sleep(schedule::PAUSE).await;
     fs::write(root.join("new/second"), "").unwrap();
     let copied = tokio::time::timeout(Duration::from_secs(20), copied("new/second"));
     copied.await.expect("nothing watches the new directory");
 }
 
-/// A real watcher that is busy with a report of `path`, and watches no new directory, until the sender is
-/// dropped.
+/// Returns a real watcher that blocks on a change notice for `path`, stalling new directory watches until
+/// the returned sender is dropped.
 #[cfg(target_os = "linux")]
 fn busy_after(
     path: &'static str,
@@ -1075,8 +1080,8 @@ fn busy_after(
     (start_watcher, busy)
 }
 
-/// Writes a file in the directory `new` as soon as the server has the directory. Then lets the watcher go on,
-/// and waits for the file.
+/// Writes a file in `new` once the server receives that directory, then unblocks the watcher and waits for
+/// the file to be copied.
 #[cfg(target_os = "linux")]
 async fn expect_copied_from_new(world: &World, busy: std::sync::mpsc::Sender<()>) {
     let copied = async {
@@ -1097,7 +1102,7 @@ async fn expect_copied_from_new(world: &World, busy: std::sync::mpsc::Sender<()>
     copied.expect("nobody noticed the file");
 }
 
-/// The watches of a large tree take longer than the pause before a flush.
+/// Installing watches on a large tree can take longer than `PAUSE`.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_edit_in_a_directory_that_waits_for_its_watch_is_copied() {
@@ -1110,7 +1115,7 @@ async fn an_edit_in_a_directory_that_waits_for_its_watch_is_copied() {
     expect_copied_from_new(&world, busy).await;
 }
 
-/// The old patterns say that the directory does not matter, so its report alone causes nothing.
+/// The old ignore patterns filter out `new`, so its creation event alone does not queue a watch barrier.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_edit_in_a_directory_that_the_old_patterns_left_out_is_copied() {
@@ -1137,11 +1142,12 @@ async fn an_edit_in_a_directory_that_the_old_patterns_left_out_is_copied() {
     while world.automatic().await.is_none() {
         sleep(Duration::from_millis(10)).await;
     }
-    // The next flush would otherwise start late enough.
+    // Wait out the minimum rest so it does not give the watcher extra time to install the new watch.
     sleep(schedule::SHORTEST_REST).await;
 
     let held = gate.lock().unwrap();
-    // The report of the first file waits for the gate, and the others come together after it.
+    // Hold the watcher on the first event so the directory creation and `.yonderignore` update arrive
+    // together.
     fs::write(root.join("first"), "").unwrap();
     std::thread::sleep(Duration::from_millis(20));
     fs::create_dir(root.join("new")).unwrap();
@@ -1152,7 +1158,7 @@ async fn an_edit_in_a_directory_that_the_old_patterns_left_out_is_copied() {
     expect_copied_from_new(&world, busy).await;
 }
 
-/// `sync start` says that only `yonder flush` copies the changes then.
+/// When watching fails, `sync start` tells the user that only `yonder flush` copies changes.
 #[tokio::test(start_paused = true)]
 async fn a_failed_watch_copies_nothing() {
     for is_stopped in [true, false] {
@@ -1181,7 +1187,8 @@ async fn a_failed_watch_copies_nothing() {
     }
 }
 
-/// Every message says what to do, and none leads to a loss of files.
+/// When the local directory is still in place, every watch-failure hint tells the user how to flush
+/// manually and never suggests `--yes`.
 #[tokio::test]
 async fn a_failed_watch_has_a_hint() {
     let world = World::new(&["devbox"]);

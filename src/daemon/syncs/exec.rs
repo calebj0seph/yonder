@@ -1,4 +1,4 @@
-//! What `yonder exec` needs of a sync before a program can start.
+//! Preparing a sync and starting a remote program for `yonder exec`.
 
 use std::sync::{Arc, Weak};
 
@@ -24,28 +24,29 @@ use crate::{
     transport::helper::HelperConnection,
 };
 
-/// What a program needs before it can start.
+/// State collected by flushing a sync and connecting to the helper, ready to start a program.
 pub struct Prepared {
-    /// What the user has to know, although the program can run.
+    /// Non-fatal warning to show the user even though the program can run.
     pub warning: Option<CliError>,
     helper: HelperConnection,
     directory: FlushedDirectory,
-    /// The connection of the flush.
+    /// Primary connection used by the flush.
     primary: Weak<Primary>,
 }
 
-/// A program that the helper has been asked to start.
+/// Handle to a program that the helper has been asked to start.
 pub struct Starting {
     pub helper: HelperConnection,
-    /// The connection of the flush.
+    /// Primary connection used by the flush.
     pub primary: Weak<Primary>,
-    /// Keeps the sync from being stopped or deleted. Drop it when the helper has answered, or the program
-    /// could start after such a command has returned.
+    /// Prevents the sync from being stopped or deleted while startup is in flight. Drop once the helper
+    /// replies, otherwise the program could start after a stop or delete command has already returned.
     pub turn: OwnedRwLockReadGuard<()>,
 }
 
 impl Syncs {
-    /// Finds the sync of a command, and adds the command to it. The result tells of a stop from here on.
+    /// Looks up the sync for an `exec` request and registers the command with it. The returned [`End`]
+    /// signals if the sync is stopped or deleted from this point on.
     pub async fn add_exec(&self, request: &ExecRequest) -> Result<(LocalKey, End), CliError> {
         let key = self.find(&request.sync).await?;
         let config = self.servers.existing_config().await?;
@@ -55,16 +56,17 @@ impl Syncs {
         Ok((key, end))
     }
 
-    /// Flushes a sync to a server and connects to the helper there at the same time. Returns when both have
-    /// succeeded. The flush goes on when the caller stops waiting, until a command needs the sync alone.
+    /// Flushes a sync to `server` and connects to the helper there concurrently, returning once both
+    /// succeed. If the caller drops this future, the flush continues until an exclusive command needs the
+    /// sync.
     pub async fn prepare_exec(
         self: &Arc<Self>,
         key: &LocalKey,
         server: &ServerName,
     ) -> Result<Prepared, CliError> {
         self.servers.wait_after_watcher(server).await;
-        // Without this, a server that refuses logins would refuse two at once, and can then block this
-        // machine.
+        // Connect once before joining the flush and helper, because a server that refuses logins would
+        // otherwise receive two failed logins at once and can then block this machine.
         self.primary(server, Caller::Command).await?;
 
         let flush = self.start_flush(key, server);
@@ -77,8 +79,8 @@ impl Syncs {
         };
         let ((warning, directory, primary), mut helper) =
             tokio::try_join!(flush, self.servers.helper(server))?;
-        // The server can end a connection during a long flush. It has not got the request yet, so nothing runs
-        // twice.
+        // The server can close the helper connection during a long flush. Because we have not sent the start
+        // request yet, reconnecting cannot run the program twice.
         if helper.ended.is_finished() {
             helper = self.servers.helper(server).await?;
         }
@@ -90,7 +92,8 @@ impl Syncs {
         })
     }
 
-    /// Asks the helper to start the program. The caller can still drop this right before the request leaves.
+    /// Asks the helper to start the program. The caller can still cancel this future right before the
+    /// request is sent.
     pub async fn start_program(
         &self,
         request: &ExecRequest,
@@ -112,11 +115,11 @@ impl Syncs {
             command: request.command.clone(),
             has_input: request.has_input,
         };
-        // The runtime learns here what happened to all connections meanwhile, such as while the daemon was
-        // suspended. The caller then notices that the command has gone.
+        // Yield so the runtime processes connection events that happened meanwhile (for example while the
+        // daemon was suspended), letting the caller notice if the CLI command has disconnected.
         yield_now().await;
         let sent = helper.link.outgoing.send(frame(ToHelper::Start(start)));
-        // From here on, nobody knows whether the request has arrived.
+        // From here on, we cannot tell whether the start request reached the helper.
         sent.await.map_err(|_| lost_before(&request.server))?;
         Ok(Starting {
             helper,
@@ -128,7 +131,7 @@ impl Syncs {
     /// Returns the error for a command whose sync was stopped or deleted before its program started.
     pub async fn not_started(&self, key: &LocalKey, server: &ServerName) -> CliError {
         let sync = self.started_sync(key, server).await;
-        // The user can have started the sync again already.
+        // The user may have started the sync again already.
         sync.err().unwrap_or_else(|| stopped_before(&key.name))
     }
 
@@ -154,7 +157,8 @@ fn lost_before(server: &ServerName) -> CliError {
         CONNECTION_LOST,
         4,
         format!(
-            "lost the connection to {server} before the server got the request to start the program"
+            "lost the connection to {server} before the server received the request to start the \
+             program"
         ),
         "Nothing has run. Run the command again.".to_owned(),
     )
@@ -165,11 +169,11 @@ fn machine_unknown(server: &ServerName) -> CliError {
         "exec-unavailable",
         4,
         format!(
-            "{server} hides its boot ID, without which Yonder cannot make sure that the program runs in the \
-             directory to which it copied the files"
+            "{server} hides its boot ID, so Yonder cannot verify that the program would run in \
+             the same directory it flushed to"
         ),
-        "Nothing has run. On a Linux server, let the login read \
-         `/proc/sys/kernel/random/boot_id`, which a `/proc` with `subset=pid` hides."
+        "Nothing has run. On a Linux server, allow this login to read \
+         `/proc/sys/kernel/random/boot_id` (mounting `/proc` with `subset=pid` hides it)."
             .to_owned(),
     )
 }

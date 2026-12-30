@@ -1,11 +1,11 @@
-//! The copy of what something else than Yonder made in the base of a new sync.
+//! Copying untracked entries from a base sync into a new sync.
 //!
-//! The copy grows in the staging directory of the new sync, and becomes its directory in one step at the end. The
-//! first flush comes after that, so every file that differs from the base is newer than every file of the copy, and
-//! a program that compares times notices it.
+//! The copy is built inside the new sync's staging directory and moved into place atomically at the end.
+//! The first flush runs afterwards, so every file that differs from the base has a newer modification
+//! time than every copied file, and programs that compare timestamps notice the change.
 //!
-//! A unit is the topmost path at or below which the base's index has nothing. It comes whole, as it was when the
-//! copy started, or not at all.
+//! A "unit" is the topmost path at or below which the base sync's index has no entries. Each unit is
+//! copied whole (apart from skipped descendants), as it was when the copy started, or not at all.
 
 use std::{
     collections::BTreeSet,
@@ -34,20 +34,22 @@ use crate::{
     },
 };
 
-/// The file for the paths that Yonder put into the base. Its modification time is the start of the copy, on the
-/// clock of the file system.
+/// Staging file holding the paths Yonder recorded in the base sync. Its modification time marks the
+/// start of the copy on the file system's clock.
 const LIST: &str = "list";
 
-/// The directory in which the copy grows.
+/// Staging subdirectory in which the untracked copy is built.
 pub const COPY: &str = "copy";
 
-/// The most names in a path of the copy. Each level takes up a part of the stack, and keeps two directories open.
+/// Maximum path depth copied from the base. Each level uses stack space and keeps two directory handles
+/// open.
 const MAX_DEPTH: usize = 100;
 
-/// The most units that a reply names. Their paths and messages have [`MAX_PATHS_LENGTH`] bytes at most.
+/// Maximum number of left-out units reported in a reply, also capped to [`MAX_PATHS_LENGTH`] bytes of
+/// paths and messages.
 const MAX_LEFT_OUT: usize = 100;
 
-/// The reason that a unit does not come.
+/// Reason a unit could not be copied.
 enum Obstacle {
     LeftOut(LeftOut),
     Failed(io::Error),
@@ -65,20 +67,21 @@ impl From<io::Error> for Obstacle {
     }
 }
 
-/// Notes what Yonder put into a base, for [`copy`]. `staging` is that of the new sync.
+/// Writes the base sync's recorded paths into the new sync's `staging` directory for [`copy`].
 pub fn write_list(index: &ServerIndex, staging: &Staging) -> Result<(), IndexError> {
     let list = postcard::to_stdvec(&index.all_paths()?).map_err(io::Error::other)?;
     Ok(staging.directory.write(LIST, list)?)
 }
 
-/// Copies the units of `base` into [`COPY`], and returns those that stay behind.
+/// Copies untracked units from `base` into [`COPY`] and returns the units that were left out.
 ///
-/// This ends after the second in which the copy started, for programs that compare only whole seconds.
+/// Waits until the second after the copy started before returning, for programs that only compare whole
+/// seconds in modification times.
 pub fn copy(staging: &Staging, base: &Dir, skipped: &[WirePath]) -> io::Result<Vec<LeftOut>> {
     let list = staging.directory.read(LIST)?;
     let start = system::status(&staging.directory, LIST)?.ok_or(io::ErrorKind::NotFound)?;
     staging.directory.remove_file(LIST)?;
-    // A full disk can have kept an earlier connection from deleting its copy.
+    // Remove any leftover copy that a full disk prevented an earlier connection from deleting.
     tree::remove(&staging.directory, COPY.as_ref())?;
     staging.directory.create_dir(COPY)?;
     let mut copy = Copy {
@@ -102,21 +105,22 @@ pub fn copy(staging: &Staging, base: &Dir, skipped: &[WirePath]) -> io::Result<V
         length < MAX_PATHS_LENGTH
     });
     if copy.left_out.len() < count {
-        let message = "more paths stay behind than this list has room for";
+        let message = "more paths were left out than this list can hold";
         let cut = left_out(".", Reason::TooMany, message);
         copy.left_out.insert(0, cut);
     }
     Ok(copy.left_out)
 }
 
-/// Puts the copy in the place of the empty directory of the new sync. If something has come into that, it stays, and
-/// this returns why there is no copy.
+/// Moves [`COPY`] into place as the new sync's directory, replacing the empty placeholder. If something
+/// has already been written to the new directory, leaves it untouched and returns the reason nothing was
+/// copied.
 pub fn put_in_place(staging: &Staging, root: &Dir, name: &str) -> Option<Vec<LeftOut>> {
-    // Windows, where only tests run a server, does not replace an empty directory.
+    // On Windows (where only tests run a server), `rename` does not replace an empty directory.
     #[cfg(not(has_server))]
     let _ = root.remove_dir(name);
     let error = staging.directory.rename(COPY, root, name).err()?;
-    let message = format!("nothing was copied, because the new directory has changed ({error})");
+    let message = format!("nothing was copied because the new directory changed ({error})");
     Some(vec![left_out(".", Reason::Changing, &message)])
 }
 
@@ -125,14 +129,14 @@ fn wait_for_next_second(start: i128) {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_nanos().cast_signed());
     let rest = (start / SECOND + 1) * SECOND - now;
-    // The clock can have been set back.
+    // Clamp in case the system clock was set backwards.
     sleep(Duration::from_nanos(rest.clamp(0, SECOND) as u64));
 }
 
 struct Copy<'a> {
     staging: &'a Staging,
     placed: BTreeSet<String>,
-    /// In nanoseconds since 1970.
+    /// Copy start time in nanoseconds since 1970.
     start: i128,
     mount: u64,
     skipped: BTreeSet<String>,
@@ -141,7 +145,7 @@ struct Copy<'a> {
 }
 
 impl Copy<'_> {
-    /// Copies the units in a directory that has something of Yonder.
+    /// Walks a directory containing Yonder-owned entries and copies each untracked unit inside it.
     fn enter(&mut self, from: &Dir, path: &str) -> Result<(), Obstacle> {
         for name in self.names(from, path)? {
             let path = match &name {
@@ -161,8 +165,9 @@ impl Copy<'_> {
         Ok(())
     }
 
-    /// Returns the names in a directory. A path of Yonder or a skipped one can have another spelling than the disk, for
-    /// example on macOS, where a directory keeps its capitalisation. We then add the path in the spelling of the disk.
+    /// Lists the entry names in `from`. A recorded or skipped path can differ in spelling from the name on
+    /// disk (for example on macOS, where an existing directory keeps its capitalisation), so we also record
+    /// any matching on-disk spelling in `placed` or `skipped`.
     fn names(&mut self, from: &Dir, path: &str) -> Result<Names, LeftOut> {
         let names = names(from, path)?;
         let id = |name: &str| {
@@ -185,7 +190,8 @@ impl Copy<'_> {
             let mut new = Vec::new();
             for name in names.iter().flatten().filter(|_| !unlisted.is_empty()) {
                 let id = id(name)?;
-                // Each hard link to a file of Yonder counts, because nothing says which one is the file.
+                // Match every hard link sharing the same inode, because we cannot tell which link
+                // is the recorded or skipped entry.
                 for (old, _) in unlisted.iter().filter(|(_, other)| *other == id) {
                     let below = paths.range(old.clone()..);
                     let rests = below.map_while(|other| other.strip_prefix(&**old));
@@ -208,7 +214,7 @@ impl Copy<'_> {
         if !has_ours && !self.placed.contains(path) {
             return self.copy_unit(from, name, path);
         }
-        // The first flush brings a file of Yonder.
+        // Skip Yonder-owned files and symlinks here because the first flush transfers them.
         if self.look(from, name, path)?.kind == Kind::Directory {
             self.enter(&self.open(from, name, path)?, path)?;
         }
@@ -250,12 +256,13 @@ impl Copy<'_> {
                         self.copy(&from, &name, &to, &path)?;
                     }
                 }
-                // With the old time, a program would take its result about the whole directory for current.
+                // When entries were skipped, do not preserve the directory's old modification time,
+                // or a program caching whole-directory results would mistake them for current.
                 let (from, to) = (from.into_std_file(), to.into_std_file());
                 Ok(system::copy_attributes(&from, &to, is_complete)?)
             }
             Kind::Special => {
-                let message = "is a socket, a pipe or a device";
+                let message = "is a socket, a named pipe or a device";
                 Err(left_out(path, Reason::SpecialFile, message).into())
             }
         }
@@ -267,7 +274,7 @@ impl Copy<'_> {
         self.check_mount(found.mount, path)?;
         self.staging.check_room(found.size)?;
         let mut new = system::create_file(to, name)?;
-        // A program can write to the file for ever.
+        // Cap the copy at the initial size because another program could keep appending indefinitely.
         let copied = io::copy(&mut (&original).take(found.size), &mut new);
         copied.map_err(|error| match is_disk_full(&error) {
             true => Obstacle::Failed(error),
@@ -278,13 +285,14 @@ impl Copy<'_> {
 
     fn look(&self, from: &Dir, name: &str, path: &str) -> Result<Status, LeftOut> {
         if path.split('/').count() > MAX_DEPTH {
-            return Err(left_out(path, Reason::TooDeep, "is too deep"));
+            return Err(left_out(path, Reason::TooDeep, "is nested too deeply"));
         }
         let found = system::status(from, name).map_err(|error| unread(path, &error))?;
         found.ok_or_else(|| changed(path))
     }
 
-    /// Checks the mount of what is open, because something can be mounted at a name at any time.
+    /// Rejects entries on another mount, checking the open handle because a mount can appear at a path
+    /// at any time.
     fn check_mount(&self, mount: u64, path: &str) -> Result<(), LeftOut> {
         if mount != self.mount {
             return Err(left_out(path, Reason::Mounted, "is on another file system"));
@@ -299,15 +307,15 @@ impl Copy<'_> {
         Ok(directory)
     }
 
-    /// Fails with what has changed in a unit since the start. No program can set the change time, so a unit in
-    /// which none is later was the same all the time. A time in the future counts too, because it would be newer
-    /// than those of the first flush.
+    /// Checks a unit, ignoring skipped paths, and fails on the first entry whose change or modification time
+    /// is at or after `self.start`. No program can set the change time, so earlier change times prove the
+    /// copied entries stayed unchanged, and a future modification time could be newer than the first flush.
     fn check(&mut self, from: &Dir, name: &str, path: &str) -> Result<(), LeftOut> {
         if self.skipped.contains(path) {
             return Ok(());
         }
         let found = self.look(from, name, path)?;
-        // What has changed in a directory says more than the directory.
+        // Check children before the directory itself so we report the specific changed entry.
         if found.kind == Kind::Directory {
             let directory = self.open(from, name, path)?;
             for name in self.names(&directory, path)? {
@@ -319,7 +327,11 @@ impl Copy<'_> {
             return Err(changed(path));
         }
         if found.modified >= self.start {
-            return Err(left_out(path, Reason::Changing, "has a time in the future"));
+            return Err(left_out(
+                path,
+                Reason::Changing,
+                "has a modification time in the future",
+            ));
         }
         Ok(())
     }
@@ -327,7 +339,8 @@ impl Copy<'_> {
 
 type Names = BTreeSet<Result<String, LeftOut>>;
 
-/// Returns the names in a directory in their order, and an error for each one that no path of Yonder can have.
+/// Lists the entry names in `directory` in sorted order, returning a `LeftOut` error for any name that
+/// is not valid Unicode.
 fn names(directory: &Dir, path: &str) -> Result<Names, LeftOut> {
     let invalid = |name: OsString| {
         let path = join(path, &name.to_string_lossy());
@@ -362,7 +375,7 @@ fn changed(path: &str) -> LeftOut {
 
 fn unread(path: &str, error: &io::Error) -> LeftOut {
     match error.kind() {
-        // Something has taken it away since we saw it.
+        // The entry or an ancestor directory was removed or replaced since we listed it.
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => changed(path),
         _ => left_out(
             path,

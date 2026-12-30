@@ -27,7 +27,7 @@ impl Place {
         fs::write(path, content).unwrap();
     }
 
-    /// Creates a repository with these files, of which those called `script` are executable.
+    /// Creates a repository containing `files`, marking those ending in `script` as executable.
     fn create(&self, repository: &str, files: &[&str]) {
         fs::create_dir_all(self.path(repository)).unwrap();
         self.git(repository, &["init", "--quiet"]);
@@ -60,7 +60,7 @@ impl Place {
         self.git(repository, &["submodule", "--quiet", "add", library, path]);
     }
 
-    /// Returns the bits of files when the disk has exactly these.
+    /// Reads executable bits for `files` in `directory`, asserting there is no git problem.
     #[track_caller]
     fn bits(&self, directory: &str, files: &[&str]) -> Vec<Executable> {
         let (findings, bits) = self.read(directory, files);
@@ -126,7 +126,7 @@ mod finds {
         assert_eq!(place.bits("large/tools", &files), [Yes, No, NotSpecified]);
     }
 
-    /// Git passes over it too.
+    /// Git skips directories containing an empty `.git` directory too.
     #[test]
     fn the_bits_below_a_directory_that_only_looks_like_a_repository() {
         let place = Place::new();
@@ -162,7 +162,7 @@ mod finds {
         ];
         place.git("my-project", &add);
         let files = ["script", "libs/outer/file", "libs/outer/inner/script"];
-        // Git has not checked out the inner one yet.
+        // Git has not checked out the inner submodule yet.
         assert_eq!(place.bits("my-project", &files), [Yes, No, NotSpecified]);
 
         let update = ["submodule", "--quiet", "update", "--init", "--recursive"];
@@ -217,7 +217,8 @@ mod capitalisation {
         assert_eq!(place.bits("my-project", &["SCRIPT", "File"]), [Yes, No]);
     }
 
-    /// A file system can also tell the two names apart.
+    /// A case-sensitive file system distinguishes `script` and `Script`, so only the exact match gets the
+    /// bit.
     #[test]
     fn tells_apart_two_files_on_the_disk() {
         let place = Place::new();
@@ -248,7 +249,7 @@ mod capitalisation {
         assert_eq!(place.bits("my-project", &["BOTH"]), [NotSpecified]);
     }
 
-    /// Git keeps the first spelling of a directory, and Windows finds it under every other one.
+    /// Git records the original casing of a directory, while Windows matches it under any casing.
     #[test]
     fn can_differ_in_the_directory_that_is_synced() {
         let place = Place::new();
@@ -325,7 +326,7 @@ mod reading {
         );
     }
 
-    /// Someone can use git at any moment, or delete the directory.
+    /// Reading the git index must not block concurrent git commands or deleting the worktree.
     #[test]
     fn stands_in_nobodys_way() {
         let place = Place::new();
@@ -349,7 +350,7 @@ mod reading {
 mod a_repository_of_someone_else {
     use super::*;
 
-    /// Opening the path would log in to that server.
+    /// Opening a UNC path would attempt to authenticate to that remote server.
     #[test]
     fn cannot_send_us_to_another_machine() {
         let place = Place::new();
@@ -493,7 +494,7 @@ mod as_git {
         assert_eq!(place.expect_as_git("my-project"), 2);
     }
 
-    /// Someone syncs a part of the directory that the index does not list.
+    /// Syncing a subdirectory that a sparse index collapses into a sparse directory entry.
     #[test]
     fn nothing_below_a_directory_of_a_sparse_index() {
         let place = Place::new();
@@ -509,7 +510,7 @@ mod as_git {
         }
     }
 
-    /// Git lists such an index with everything that is not on the disk.
+    /// `git ls-files` expands sparse entries that are not on disk, so compare only checked-out files.
     #[test]
     fn for_the_files_on_the_disk_with_a_sparse_index() {
         let place = Place::new();

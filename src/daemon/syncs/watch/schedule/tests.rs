@@ -4,7 +4,7 @@ use super::*;
 
 const NO_CHANGE: Duration = Duration::from_millis(100);
 
-/// Flushes for the changes up to `count`, which takes `duration`.
+/// Simulates a flush covering changes up to `count` that takes `duration`.
 async fn flush(schedule: &mut Schedule, count: u64, duration: Duration, ending: Ending) {
     let started = Instant::now();
     advance(duration).await;
@@ -42,7 +42,7 @@ async fn waits_at_most_5_seconds_for_a_pause() {
     panic!("the changes hold up the flush");
 }
 
-/// The wait starts again with the first change that the server does not have.
+/// The wait restarts from the first change the server does not have yet.
 #[tokio::test(start_paused = true)]
 async fn forgets_the_changes_that_a_command_has_copied() {
     let mut schedule = Schedule::default();
@@ -78,7 +78,7 @@ mod failure {
         }
     }
 
-    /// The change can be what mends it, such as a correction of `.yonderignore`.
+    /// A local change can fix the failure, such as correcting `.yonderignore`.
     #[tokio::test(start_paused = true)]
     async fn is_tried_again_after_the_next_change() {
         let mut schedule = Schedule::default();
@@ -105,7 +105,7 @@ mod failure {
         schedule.retry_now();
         assert_eq!(wait(&mut schedule, 1, 0), Some(Duration::ZERO));
         assert!(!schedule.waits_for_server());
-        // Another failure does not lead to one attempt after another.
+        // Another unreachable failure still waits `FIRST_RETRY` instead of retrying immediately.
         flush(&mut schedule, 1, Duration::ZERO, Ending::Unreachable).await;
         assert_eq!(wait(&mut schedule, 1, 0), Some(FIRST_RETRY));
     }

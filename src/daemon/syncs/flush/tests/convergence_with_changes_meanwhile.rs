@@ -1,5 +1,6 @@
-//! Tests what the user and other programs do at any moment inside a scan or a flush. Whatever that is, no
-//! server gets what `.yonderignore` left out when it was written, or anything from another directory.
+//! Tests concurrent changes by the user or other programs at any point during a scan or flush. Regardless
+//! of timing, no server may receive a file that `.yonderignore` excluded when it was written, or anything
+//! from another directory swapped into the synced directory's place.
 
 use std::{
     path::{Path, PathBuf},
@@ -24,10 +25,11 @@ use crate::{
     test_moments::{self, Moment},
 };
 
-/// Every content and every name that no server may get has this.
+/// Substring placed in every file content and path name that no server may receive.
 const MARK: &str = "forbidden";
 
-/// The files, and whether each is large. The large ones come before small ones.
+/// Test files and whether each is large. Large and small files alternate so some large files sort before
+/// small ones.
 const FILES: [(&str, bool); 6] = [
     ("a", false),
     ("b", true),
@@ -37,10 +39,10 @@ const FILES: [(&str, bool); 6] = [
     ("zz", true),
 ];
 
-/// What the user can have in `.yonderignore`.
+/// Patterns the test can write to `.yonderignore`.
 const PATTERNS: [&str; 5] = ["# none\n", "z\n", "zz\n", "m/\n", "/b\nz\nm/\n"];
 
-/// The size of a large file. The client compares it with that of the server.
+/// Size of a large test file, large enough that the client compares its chunks with the server's copy.
 const LARGE: usize = 150_000;
 
 fn is_left_out(patterns: &str, file: &str) -> bool {
@@ -58,14 +60,15 @@ enum Action {
     Write(usize),
     /// Writes one of [`PATTERNS`].
     SetPatterns(usize),
-    /// Writes patterns that leave out one of [`FILES`], and then the file itself.
+    /// Writes patterns that exclude one of [`FILES`], then writes that file.
     Hide(usize),
     RemovePatterns,
-    /// Uses `--without-ignore-file`, after a look at everything that this copies.
+    /// Accepts the missing `.yonderignore` (as `--without-ignore-file` does), after deleting the files
+    /// that the old patterns excluded.
     GoOnWithoutPatterns,
-    /// Puts a directory in the place of `.yonderignore`.
+    /// Replaces `.yonderignore` with a directory.
     SpoilPatterns,
-    /// Puts another directory in the place of the synced one, or a link to it.
+    /// Replaces the synced directory with another directory, or with a symlink to it.
     TakePlace {
         is_link: bool,
     },
@@ -85,14 +88,15 @@ fn action() -> impl Strategy<Value = Action> {
     ]
 }
 
-/// One flush, or the automatic flushes after some changes.
+/// One manual flush, or the automatic flushes triggered by a batch of changes.
 #[derive(Clone, Debug)]
 struct Phase {
-    /// The files that change before it, so that it has something to do.
+    /// Files modified before the flush so that it has work to do.
     edited: Vec<usize>,
-    /// What else happens before it.
+    /// Actions run before the flush starts.
     before: Vec<Action>,
-    /// What happens during it, each after a number of moments since the last one. Several can come together.
+    /// Actions triggered during the flush, each entry specifying how many test moments to wait after the
+    /// previous one. Multiple actions can run at the same moment.
     during: Vec<(usize, Vec<Action>)>,
     /// Whether the server's disk has no room for a large file.
     is_full: bool,
@@ -116,13 +120,13 @@ fn phase() -> impl Strategy<Value = Phase> {
         })
 }
 
-/// The directories on the client.
+/// Paths and mutable state for actions on the client directory.
 struct Client {
     watchers: FakeWatchers,
-    /// Where the synced directory belongs, and where it is while something else is there.
+    /// Path where the synced directory belongs (`away` holds it while something else is at `root`).
     root: PathBuf,
     away: PathBuf,
-    /// The directory that can take its place.
+    /// Another directory that can be swapped into `root`.
     other: PathBuf,
     /// The copy on the server.
     copy: PathBuf,
@@ -132,18 +136,20 @@ struct Client {
 
 struct State {
     syncs: Arc<Syncs>,
-    /// What takes the place of the synced directory now.
+    /// What currently occupies `root` instead of the synced directory.
     taken_by: Option<Taker>,
-    /// The last patterns that the user has written and not given up.
+    /// The last patterns that the user wrote and has not given up with `--without-ignore-file`, or an empty
+    /// text if a directory took the place of the file before there were any.
     patterns: Option<&'static str>,
-    /// Whether a scan has found the file with the patterns, or an earlier one.
+    /// Whether a scan has seen this `.yonderignore` or an earlier one since patterns were last cleared.
     is_seen: bool,
     write_count: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Taker {
-    /// Windows has refused a part of the change, because a scan uses something in the directory.
+    /// Nothing is at `root` because Windows refused part of the rename while a scan had something open in
+    /// the directory.
     Nothing,
     Directory,
     Link,
@@ -157,7 +163,7 @@ fn content(is_large: bool, seed: usize, is_forbidden: bool) -> Vec<u8> {
 }
 
 impl Client {
-    /// Returns where the synced directory is now.
+    /// Returns the current path of the synced directory (`root`, or `away` while displaced).
     fn place(&self, state: &State) -> &Path {
         match state.taken_by {
             Some(_) => &self.away,
@@ -165,8 +171,9 @@ impl Client {
         }
     }
 
-    /// Deletes a file that is about to be in the sync again. The server still has the copy from before it was
-    /// left out, which would be in the way. Returns whether the client has nothing there any more.
+    /// Deletes a file on both sides before bringing it back into the sync. Removing the server copy clears
+    /// any file left behind from before it was excluded, which would otherwise block the path. Returns
+    /// whether the file is gone on the client.
     fn discard(&self, place: &Path, file: &str) -> bool {
         remove_file(&self.copy.join(file));
         remove_file(&place.join(file))
@@ -194,7 +201,7 @@ impl Client {
                 }
             }
             Action::RemovePatterns => {
-                // Nobody can know what patterns left out that were there only between two looks at them.
+                // Yonder cannot know about a `.yonderignore` that was created and deleted between scans.
                 if !state.is_seen {
                     return;
                 }
@@ -210,7 +217,7 @@ impl Client {
                 self.report(IGNORE_FILE, ChangeKind::Modified);
             }
             Action::TakePlace { is_link } => {
-                // Windows refuses it while something in the directory is open.
+                // Windows refuses the rename while something in the directory is open.
                 if state.taken_by.is_some() || fs::rename(&self.root, &self.away).is_err() {
                     return;
                 }
@@ -235,13 +242,14 @@ impl Client {
         let patterns = state.patterns;
         let is_forbidden = patterns.is_some_and(|patterns| is_left_out(patterns, file));
         let content = content(is_large, state.write_count, is_forbidden);
-        // Windows can refuse it while a flush reads the file.
+        // Windows can refuse the write while a flush is reading the file.
         if fs::write(self.place(state).join(file), content).is_ok() {
             self.report(file, ChangeKind::Modified);
         }
     }
 
-    /// Returns whether the client has these patterns now.
+    /// Writes `new` to `.yonderignore` after discarding any files it stops excluding, and returns whether
+    /// the new patterns are in place.
     fn set_patterns(&self, state: &mut State, new: &'static str) -> bool {
         let place = self.place(state).to_owned();
         let old = state.patterns.unwrap_or_default();
@@ -263,7 +271,8 @@ impl Client {
         is_set
     }
 
-    /// Deletes what the patterns left out, and tells the daemon that nobody needs them.
+    /// Deletes any files excluded by the old patterns and tells the daemon to continue without
+    /// `.yonderignore`, if `.yonderignore` is missing.
     fn go_on_without_patterns(&self, state: &mut State) {
         let place = self.place(state).to_owned();
         if place.join(IGNORE_FILE).symlink_metadata().is_ok() {
@@ -274,25 +283,25 @@ impl Client {
         if !left_out.all(|(file, _)| self.discard(&place, file)) {
             return;
         }
-        // The flush of the command would wait for the scan or the flush during which this happens.
+        // A full flush command would wait for the scan or flush currently running.
         let accept = async {
             let key = state.syncs.find(&name("my-project")).await?;
             let sync = state.syncs.sync(&key).await?;
             state.syncs.accept_missing_ignore_file(&key, &sync).await
         };
-        // The runtime does not let its own thread wait.
+        // Tokio forbids calling `block_on` on its own runtime thread.
         let accepted = thread::scope(|scope| {
             let accept = scope.spawn(|| self.runtime.block_on(accept));
             accept.join().unwrap()
         });
-        // It fails while the directory is not in its place.
+        // `accept_missing_ignore_file` fails while the synced directory is not at `root`.
         if accepted.is_ok() {
             state.patterns = None;
             state.is_seen = false;
         }
     }
 
-    /// Returns the files that a server has to have, with their contents.
+    /// Returns the files the server should have, along with whether each is large and its content.
     fn expected(&self) -> Vec<(&'static str, bool, Vec<u8>)> {
         let state = self.state.lock().unwrap();
         let patterns = state.patterns.unwrap_or_default();
@@ -308,13 +317,13 @@ impl Client {
     }
 }
 
-/// Returns whether nothing is at the path any more.
+/// Removes `path` if present and returns whether nothing remains there.
 fn remove_file(path: &Path) -> bool {
     let _ = fs::remove_file(path);
     path.symlink_metadata().is_err()
 }
 
-/// Returns whether the synced directory is in its place.
+/// Restores the synced directory to `root` if it was displaced, and returns whether it is back in place.
 fn give_back(client: &Client, state: &mut State) -> bool {
     let is_free = match state.taken_by {
         None => return true,
@@ -330,7 +339,7 @@ fn give_back(client: &Client, state: &mut State) -> bool {
     state.taken_by.is_none()
 }
 
-/// Lets things happen during the next scans and flushes.
+/// Installs a test-moment hook that runs the scheduled `during` actions in subsequent scans and flushes.
 fn listen(client: &Arc<Client>, known: &Path, during: &[(usize, Vec<Action>)]) {
     let client = Arc::clone(client);
     let mut at = 0;
@@ -429,15 +438,16 @@ impl World {
         self.syncs.watching(&sync).await;
     }
 
-    /// Lets the daemon do what it does without a command, or flushes as the user does.
+    /// Waits for automatic flushes when the sync is watched, or runs a manual flush otherwise.
     async fn flush(&self, time: Duration) {
         if self.is_watched {
-            // The daemon connects only after a command. This one copies nothing.
+            // The daemon only connects after a command runs. `list` triggers a connection without copying
+            // anything.
             let _ = self.syncs.list().await;
             sleep(time).await;
         } else {
             let _ = self.syncs.servers.forget_failure(&server("devbox")).await;
-            // It can fail, for example because the directory is not in its place.
+            // The flush can fail, for example when the synced directory is displaced from `root`.
             flush(&self.syncs).await;
         }
     }
@@ -467,7 +477,8 @@ impl World {
         assert!(leak.is_none(), "the server got what it may not: {leak:?}");
     }
 
-    /// Lets everything come to rest, and checks what the server has.
+    /// Restores the directory, lets pending flushes settle, and checks that the server has the expected
+    /// files.
     async fn settle(&self) {
         while !give_back(&self.client, &mut self.client.state.lock().unwrap()) {
             sleep(Duration::from_millis(10)).await;
@@ -480,7 +491,8 @@ impl World {
         let ignore_file = self.client.root.join(IGNORE_FILE);
         let is_usable = ignore_file.is_file();
         if !is_usable && self.client.state.lock().unwrap().patterns.is_some() {
-            // Only the user can say what the server may have.
+            // Without a usable `.yonderignore`, the daemon will not flush until the user restores it or
+            // confirms `--without-ignore-file`.
             return;
         }
         if ignore_file.is_dir() {
@@ -498,7 +510,7 @@ impl World {
     }
 }
 
-/// `PROPTEST_CASES` sets another number of cases, for a long run.
+/// Builds the proptest configuration, defaulting to 24 cases unless `PROPTEST_CASES` overrides it.
 fn config() -> ProptestConfig {
     let mut config = ProptestConfig::default();
     if std::env::var_os("PROPTEST_CASES").is_none() {

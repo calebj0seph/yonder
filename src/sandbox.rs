@@ -1,4 +1,4 @@
-//! The sandbox around the process that answers a client.
+//! Sandboxing for the server process.
 
 #[cfg(target_os = "linux")]
 mod linux;

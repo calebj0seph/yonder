@@ -1,7 +1,8 @@
 //! Tests of what `yonder serve` can still do inside its sandbox on macOS.
 //!
-//! The sandbox covers a process for the rest of its life. The test therefore starts this program again, which then
-//! tries everything. Every attempt that the sandbox must deny is also made without it, where nothing may deny it.
+//! Because a sandbox profile applies for the lifetime of the process, the test re-executes this test
+//! binary to run the probes. Every action the sandbox must deny is also run without the sandbox to
+//! confirm it is otherwise allowed.
 #![cfg(all(has_server, target_os = "macos"))]
 
 use std::{
@@ -30,7 +31,7 @@ use yonder::{server::prepare, transport::remote::DataRoot};
 
 /// Returns the result of each attempt, which is `allowed`, `denied` or another error.
 fn attempts(is_sandboxed: bool) -> HashMap<String, String> {
-    // `/tmp` is a symlink. A volume that tells capitalisations apart allows one more attempt.
+    // `/tmp` is a symlink. A case-sensitive volume enables one additional case-mismatch probe.
     let volume = env::var("PROBE_VOLUME").unwrap_or("/tmp".to_owned());
     let directory = tempfile::tempdir_in(volume).unwrap();
     let outside = directory.path().join("outside");
@@ -71,7 +72,7 @@ fn the_process_can_work_only_in_the_root() {
         let with = &with_sandbox[&name];
         let is_allowed = name.ends_with("in the root")
             || name.ends_with("that was open before")
-            // A profile ignores capitalisation, also on a volume that does not.
+            // macOS sandbox profiles match paths case-insensitively, even on case-sensitive volumes.
             || name == "read in another capitalisation";
         let expected = if is_allowed { "allowed" } else { "denied" };
         if (&*without, &**with) != ("allowed", expected) {
@@ -109,7 +110,7 @@ fn try_everything() {
     let data_root = DataRoot::try_from(root.clone()).unwrap();
     prepare(&data_root, false).unwrap();
     let root = Path::new(&root);
-    // Outside the root, the rules for files could be what denies the connection.
+    // Put the socket inside the root so file rules cannot be what denies connecting to it.
     let _socket = UnixListener::bind(root.join("socket")).unwrap();
     prepare(&data_root, is_sandboxed).unwrap();
 
@@ -224,8 +225,8 @@ unsafe extern "C" {
     fn msgctl(id: c_int, command: c_int, buffer: *mut c_void) -> c_int;
 }
 
-/// Creates an object of System V and deletes it. It would outlast this process, and the system has only a few IDs
-/// for all programs.
+/// Creates and immediately removes a System V IPC object, because it would otherwise outlast this
+/// process and system-wide IDs are scarce.
 fn create_and_delete(kind: &str) -> io::Result<()> {
     let key = libc::IPC_PRIVATE;
     // SAFETY: The calls only take numbers, and a buffer that they ignore for `IPC_RMID`.

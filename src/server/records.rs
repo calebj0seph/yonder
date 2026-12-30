@@ -1,10 +1,10 @@
-//! The record of each sync, and the directory that belongs to it.
+//! Sync records in `.yonder/syncs` and the sync directories they track.
 //!
-//! A record is written before its directory is created and removed after its directory is deleted.
-//! An interruption therefore never leaves a directory that Yonder created and does not know.
+//! Each record is written before its directory is created and removed after its directory is deleted, so
+//! an interruption never leaves behind a directory Yonder created without knowing about it.
 //!
-//! The index of a sync is created before the record says [`RecordState::Created`]. When it is missing
-//! after that, it is lost.
+//! A sync's index is created before its record reaches [`RecordState::Created`]. If the index is missing
+//! after that, it is considered lost.
 
 use std::{
     io::{self, Write},
@@ -36,11 +36,11 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The file in `.yonder` that names the client to which the data root belongs.
+/// File in `.yonder` recording the ID of the client that owns the data root.
 const CLIENT_FILE: &str = "client";
 
-/// The longest wait for the programs in a directory to end. The helper of `yonder exec` takes a little more
-/// than 5 seconds for a program that ignores `SIGTERM`.
+/// Maximum time to wait for `yonder exec` programs in a sync directory to exit. The `yonder exec` helper
+/// takes slightly over 5 seconds to stop a program that ignores `SIGTERM`.
 const PROGRAM_TIME_LIMIT: Duration = Duration::from_secs(10);
 
 /// The result of [`Records::delete`].
@@ -49,7 +49,7 @@ pub enum Deletion {
     Done {
         had_directory: bool,
     },
-    /// A program of `yonder exec` still runs in the directory, so everything in it is still there.
+    /// A `yonder exec` program is still running in the directory, so nothing was deleted.
     ProgramRuns,
 }
 
@@ -60,21 +60,21 @@ struct Record {
     state: RecordState,
 }
 
-/// The records and directories in a data root. The caller holds the lock on the data root, except for
-/// [`open_for_program`](Self::open_for_program).
+/// Sync records and directories inside a data root. Callers must hold the data root lock, except for
+/// [`open_for_program`](Self::open_for_program) and [`share_program_lock`](Self::share_program_lock).
 pub struct Records {
     path: PathBuf,
     root: Dir,
     /// `<data root>/.yonder`.
     private: Dir,
-    /// Held while a sync makes the data root belong to the client, which several can do at once.
+    /// Serialises claiming the data root for a client when several sync creations run concurrently.
     claiming: Mutex<()>,
     /// `<data root>/.yonder/syncs`.
     syncs: Dir,
 }
 
 impl Records {
-    /// Opens the data root, in which `.yonder` exists.
+    /// Opens a data root whose `.yonder` directory already exists.
     pub fn open(path: &Path) -> io::Result<Self> {
         let root = Dir::open_ambient_dir(path, ambient_authority())?;
         let private = root.open_dir(".yonder")?;
@@ -88,24 +88,24 @@ impl Records {
         })
     }
 
-    /// Empties the staging directories of all syncs, so that no file of an earlier connection takes up space.
+    /// Empties every sync's staging directory so files left by earlier connections do not take up space.
     pub fn empty_all_staging(&self) -> io::Result<()> {
         for id in staging::syncs(&self.private)? {
-            // `open_sync` tries again what fails here, and the client can still delete the sync.
+            // Any failure here is retried by `open_sync`, and the client can still delete the sync.
             if let Err(IndexError::Lost(_)) = self.empty_staging(&id) {
-                // Without the records, the staged files are of no more use. A failure must not keep other syncs
-                // from being used.
+                // Without the index, these staged files are useless. Ignore removal errors so one broken
+                // sync does not block the others.
                 let _ = staging::remove(&self.private, &id);
             }
         }
         Ok(())
     }
 
-    /// Deletes the staged files that an interruption or an error left. Nobody may have the sync open.
+    /// Deletes leftover staged files from an error or interruption. Nobody may have the sync open.
     ///
-    /// Before that, the index gets back the earlier records of those that did not get to their places. The client
-    /// then sends them again. What is at a path plays no part, because someone else can have changed or deleted a
-    /// file after it got its place.
+    /// First restores the previous index records for any unplaced entries whose staged file is still in
+    /// staging, so the client sends them again. What is currently on disk at those paths is ignored, because
+    /// another program can have modified or deleted a file after it was moved into place.
     pub fn empty_staging(&self, id: &Id) -> Result<(), IndexError> {
         let staging = Staging::open(&self.private, id)?;
         let names = staging.names()?;
@@ -122,8 +122,8 @@ impl Records {
         Ok(staging.clear()?)
     }
 
-    /// Whether the paths still lead to the directories that we opened. We would otherwise work in
-    /// directories that nobody can see.
+    /// Returns whether the data root and its `.yonder` directories still refer to the directories we opened,
+    /// so we do not keep working inside unlinked or replaced directories.
     #[cfg(unix)]
     pub fn is_in_place(&self) -> bool {
         use std::{fs, os::unix::fs::MetadataExt};
@@ -143,16 +143,16 @@ impl Records {
         })
     }
 
-    /// Windows, where only tests use this, lets nobody replace a directory that we have open.
+    /// On Windows (used only by tests), the OS prevents replacing an open directory.
     #[cfg(not(unix))]
     pub fn is_in_place(&self) -> bool {
         self.path.is_dir()
     }
 
-    /// Returns the client that created the first sync, or `None` when there has not been one.
+    /// Returns the ID of the client that claimed the data root, or `None` if no client has claimed it yet.
     pub fn client(&self) -> io::Result<Option<Id>> {
-        let advice = "Delete that file, and run `yonder sync create` again for a sync that is here, \
-                      so that no other client can take the data root";
+        let advice = "Delete that file and run `yonder sync create` again for an existing sync in \
+                      this data root, so that no other client can claim it";
         read(&self.private, CLIENT_FILE, advice)
     }
 
@@ -160,14 +160,15 @@ impl Records {
         let mut syncs = Vec::new();
         for entry in self.syncs.entries()? {
             let file = entry?.file_name();
-            // An interrupted write leaves a file with another extension.
+            // Ignore files with other extensions, such as leftovers from an interrupted write.
             let Some(name) = file.to_str().and_then(|file| file.strip_suffix(".json")) else {
                 continue;
             };
             let name = SyncName::try_from(name.to_owned()).map_err(io::Error::other)?;
-            // The deletion of another sync can finish while we read the list.
+            // Another sync's deletion can finish while we are listing.
             if let Some(Record { id, mut state }) = self.read(&name)? {
-                // Someone deleted the directory. The client can create it again.
+                // The directory was deleted or replaced, so report `Creating` to let the client
+                // recreate it.
                 if state == RecordState::Created
                     && !self
                         .existing(&name)?
@@ -182,11 +183,11 @@ impl Records {
         Ok(syncs)
     }
 
-    /// Creates a sync, or finishes an attempt that was interrupted. The data root then belongs to
-    /// `client`.
+    /// Creates a sync, or finishes an interrupted creation, claiming the data root for `client`.
     ///
-    /// With `copy`, a sync that is not created yet gets what something else than Yonder made in the directory of a
-    /// base, apart from the paths to skip. Returns what the copy lacks.
+    /// When `copy` is `Some((base, skipped))` and the sync is not yet created, copies entries from `base`
+    /// that are neither in its index nor forgotten, omitting `skipped` paths and their descendants. Returns
+    /// any entries that could not be copied.
     pub fn create(
         &self,
         client: &Id,
@@ -200,13 +201,14 @@ impl Records {
             Some(record) if record.id != key.id => return Ok(Err(CreationRefusal::NameTaken)),
             Some(Record { state, .. }) => match state {
                 RecordState::Deleting => return Ok(Err(CreationRefusal::NameTaken)),
-                // Someone else can have deleted the directory, or put something in its place.
+                // Someone may have deleted the directory or replaced it with something else.
                 RecordState::Created => {
                     self.claim(client)?;
                     return match &existing {
                         None => {
-                            // The client would otherwise take the files for copied. This comes first, so
-                            // that an interruption leaves a directory that is still missing.
+                            // Reset the index so the client does not treat missing files as synced.
+                            // Do this before recreating the directory so an interruption still
+                            // leaves the directory missing.
                             index::create(&self.private, &key.id)?;
                             self.root.create_dir(name)?;
                             Ok(Ok(Vec::new()))
@@ -220,7 +222,7 @@ impl Records {
             None => {}
         }
 
-        // An interrupted attempt put nothing into the directory.
+        // An interrupted creation leaves at most an empty directory, so refuse any other existing entry.
         if let Some(metadata) = &existing
             && !(record.is_some()
                 && metadata.is_dir()
@@ -241,7 +243,8 @@ impl Records {
         }
         flush_directory(&self.root)?;
         index::create(&self.private, &key.id)?;
-        // A comparison on a full disk could not create it.
+        // Create the staging directory now because opening the sync later (such as for a comparison) could
+        // not create it on a full disk.
         let staging = Staging::open(&self.private, &key.id)?;
         let Some((base, skipped)) = copy else {
             self.write(key, RecordState::Created)?;
@@ -253,33 +256,33 @@ impl Records {
             self.write(key, RecordState::Created)?;
             Ok(untracked::put_in_place(&staging, &self.root, name.as_str()).unwrap_or(left_out))
         });
-        // What is left after a failure would take up space until the next connection.
+        // Remove any partial copy after a failure so it does not waste space until the next connection.
         let _ = tree::remove(&staging.directory, untracked::COPY.as_ref());
         let left_out = copied?;
         flush_directory(&self.root)?;
         Ok(Ok(left_out))
     }
 
-    /// Notes what Yonder put into a sync, for a copy to the new sync `id`.
+    /// Writes the list of paths Yonder recorded in `index` into `id`'s staging directory for a base copy.
     pub fn list_paths(&self, index: &ServerIndex, id: &Id) -> Result<(), IndexError> {
         untracked::write_list(index, &Staging::open(&self.private, id)?)
     }
 
-    /// Whether the server has a sync with this name and this ID.
+    /// Returns whether the server has a record for `key` (in any state).
     pub fn has(&self, key: &SyncKey) -> io::Result<bool> {
         let record = self.read(&key.name)?;
         Ok(record.is_some_and(|record| record.id == key.id))
     }
 
-    /// Deletes a sync, or finishes an attempt that was interrupted. This first waits for the programs in its
-    /// directory, which could otherwise write into another sync that gets the name.
+    /// Deletes a sync, or finishes an interrupted deletion. Waits for `yonder exec` programs in the
+    /// directory to exit first, because they could otherwise write into a later sync reusing the same name.
     pub fn delete(&self, key: &SyncKey) -> io::Result<Deletion> {
         if !self.has(key)? {
             return Ok(Deletion::Done {
                 had_directory: false,
             });
         }
-        // No program starts from here on.
+        // Marking the record `Deleting` stops new `yonder exec` programs from starting in this directory.
         let recorded = self.write(key, RecordState::Deleting);
         let lock = ProgramLock::take(&self.private, &key.id, PROGRAM_TIME_LIMIT)?;
         let Some(_lock) = lock else {
@@ -287,14 +290,15 @@ impl Records {
         };
         staging::remove(&self.private, &key.id)?;
         match recorded {
-            // A user can delete a sync to get space, so this must work without any. A sync that has
-            // lost its index is as unusable as one with the state, and the client has to delete it.
+            // Deletion must work on a full disk so users can free space. Removing the index instead of
+            // writing `Deleting` still leaves the sync unusable if interrupted, forcing deletion to be
+            // retried.
             Err(error) if is_disk_full(&error) => index::remove(&self.private, &key.id)?,
             recorded => recorded?,
         }
         let had_directory = tree::remove(&self.root, key.name.as_ref())?;
-        // Without its record, a directory that came back after a power cut would look like someone
-        // else's.
+        // Flush the deletion before removing the record so a power cut cannot resurrect the directory
+        // without its record and make it look unowned.
         flush_directory(&self.root)?;
         index::remove(&self.private, &key.id)?;
         program_lock::remove(&self.private, &key.id)?;
@@ -302,7 +306,7 @@ impl Records {
         Ok(Deletion::Done { had_directory })
     }
 
-    /// Opens the index and the staging directory of a sync, which is then empty.
+    /// Opens a sync's index and staging directory, emptying any leftover staged files first.
     pub fn open_sync(&self, key: &SyncKey) -> Result<OpenSync, IndexError> {
         self.require(key)?;
         self.empty_staging(&key.id)?;
@@ -315,17 +319,17 @@ impl Records {
         })
     }
 
-    /// Whether an open sync still has the ID and the index file with which it was opened.
+    /// Returns whether `sync` still matches `key` and its index file is still in place.
     pub fn is_current(&self, sync: &OpenSync, key: &SyncKey) -> bool {
         sync.key == *key && sync.index.is_in_place(&self.private)
     }
 
-    /// Opens the directory of a sync that the server has.
+    /// Opens a sync's directory. The caller must already have verified the sync exists.
     pub fn directory(&self, key: &SyncKey, steps: &Arc<Steps>) -> io::Result<SyncDirectory> {
         SyncDirectory::open(&self.root, &key.name, Arc::clone(steps))
     }
 
-    /// As [`directory`](Self::directory), and fails when the server does not have the sync.
+    /// Opens a sync's directory after verifying with [`require`](Self::require) that the sync exists.
     pub fn existing_directory(
         &self,
         key: &SyncKey,
@@ -335,18 +339,18 @@ impl Records {
         self.directory(key, steps)
     }
 
-    /// Fails unless the server has a sync with this name and this ID that is not being deleted.
+    /// Fails unless the server has a created sync with `key` (in [`RecordState::Created`]).
     fn require(&self, key: &SyncKey) -> io::Result<()> {
         match self.read(&key.name)? {
             Some(record) if record.id == key.id && record.state == RecordState::Created => Ok(()),
-            _ => Err(io::Error::other("the server does not have the sync")),
+            _ => Err(io::Error::other("the server does not have this sync")),
         }
     }
 
-    /// Opens the directory of a sync for a program, if both the data root and the sync belong to the client.
-    /// The server does not delete the directory while the returned lock exists.
+    /// Opens a sync's directory for a `yonder exec` program if the data root belongs to `client` and the
+    /// sync exists. The server cannot delete the directory while the returned [`ProgramLock`] is held.
     ///
-    /// This works without the lock on the data root, because [`write`] replaces each file in one step.
+    /// Safe to call without the data root lock because [`write`] replaces record files atomically.
     #[cfg(has_server)]
     pub fn open_for_program(
         &self,
@@ -356,10 +360,10 @@ impl Records {
         if self.client()?.as_ref() != Some(client) {
             return Err(io::Error::other("the data root belongs to another client"));
         }
-        // The lock would leave a file behind for a sync that is not there.
+        // Check before taking the program lock so we do not create a lock file for a nonexistent sync.
         self.require(key)?;
         let lock = self.share_program_lock(&key.id)?;
-        // A deletion can have started or finished before we had the lock.
+        // Recheck after taking the lock in case deletion started or finished before we acquired it.
         let directory = self.existing_directory(key, &Arc::default())?;
         Ok((directory, lock))
     }
@@ -369,7 +373,7 @@ impl Records {
         ProgramLock::share(&self.private, id)
     }
 
-    /// Makes the data root belong to the client, unless it does already.
+    /// Claims the data root for `client` if no client has claimed it yet.
     fn claim(&self, client: &Id) -> io::Result<()> {
         let _claiming = self.claiming.lock().unwrap();
         if self.client()?.is_none() {
@@ -378,7 +382,7 @@ impl Records {
         Ok(())
     }
 
-    /// Returns what has the name of a sync in the data root, without following a link.
+    /// Returns metadata for `name` in the data root without following symlinks, or `None` if missing.
     fn existing(&self, name: &SyncName) -> io::Result<Option<Metadata>> {
         match self.root.symlink_metadata(name) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -388,8 +392,8 @@ impl Records {
 
     fn read(&self, name: &SyncName) -> io::Result<Option<Record>> {
         let advice = format!(
-            "Move or delete the directory `{name}` next to `.yonder` by hand, and then \
-             delete that file"
+            "Move or delete the directory `{name}` beside `.yonder` manually, then delete that \
+             file"
         );
         read(
             &self.private,
@@ -413,7 +417,8 @@ fn file_name(name: &SyncName) -> String {
     format!("{name}.json")
 }
 
-/// Reads a file in `.yonder`. `advice` says what to do on the server when the file is damaged.
+/// Reads and parses a JSON file in `.yonder`, returning `None` if missing. `advice` is appended to
+/// the error message if the file is damaged.
 fn read<T: for<'a> Deserialize<'a>>(
     private: &Dir,
     file: &str,
@@ -430,7 +435,7 @@ fn read<T: for<'a> Deserialize<'a>>(
     })
 }
 
-/// Replaces a file in one step, and returns when the change would survive a power cut.
+/// Atomically writes `value` as JSON to `file` in `directory` and flushes it to disk.
 fn write(directory: &Dir, file: &str, value: &impl Serialize) -> io::Result<()> {
     let new = format!("{file}.new");
     let write = || {
@@ -439,7 +444,7 @@ fn write(directory: &Dir, file: &str, value: &impl Serialize) -> io::Result<()> 
         content.sync_all()
     };
     if let Err(error) = write() {
-        // Without this, a full disk would leave the file there for good.
+        // Remove the temporary file on error so a full disk does not leave it behind permanently.
         let _ = directory.remove_file(&new);
         return Err(error);
     }

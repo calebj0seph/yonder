@@ -1,4 +1,4 @@
-//! What automatic flushes to one server have done since the daemon started.
+//! Summary of automatic flushes to one server copy.
 
 use std::{collections::HashMap, time::SystemTime};
 
@@ -10,10 +10,10 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The number of paths that we count.
+/// Maximum number of distinct paths tracked at once for `most_sent`.
 const MAX_PATHS: usize = 1000;
 
-/// The number of paths that a report names.
+/// Maximum number of repeatedly sent paths included in [`AutomaticFlushes::most_sent`].
 const MAX_REPORTED: usize = 10;
 
 #[derive(Default)]
@@ -22,7 +22,8 @@ pub struct History {
     flush_count: u64,
     sent_files: u64,
     sent_bytes: u64,
-    /// How often each path was sent. The number can be too low after there were too many paths.
+    /// Approximate send counts per path. Counts can be lower than the true total once more than
+    /// [`MAX_PATHS`] distinct paths have been sent.
     paths: HashMap<String, u64>,
 }
 
@@ -32,7 +33,7 @@ struct Last {
 }
 
 impl History {
-    /// Adds files that were sent. The flush can still have been interrupted.
+    /// Records paths and bytes sent during an automatic flush, including flushes that were interrupted.
     pub fn add_sent(&mut self, files: impl IntoIterator<Item = String>, sent_bytes: u64) {
         self.sent_bytes += sent_bytes;
         for path in files {
@@ -41,7 +42,7 @@ impl History {
         }
     }
 
-    /// Adds a flush that came to its end.
+    /// Records a completed automatic flush and its error, if any.
     pub fn add_flush(&mut self, error: Option<CliError>) {
         self.flush_count += 1;
         self.last = Some(Last {
@@ -56,7 +57,7 @@ impl History {
         } else if self.paths.len() < MAX_PATHS {
             self.paths.insert(path, 1);
         } else {
-            // A path that is sent again and again outlasts the others.
+            // Decrement every tracked count so paths sent repeatedly outlast one-off paths.
             self.paths.retain(|_, count| {
                 *count -= 1;
                 *count > 0
@@ -64,12 +65,12 @@ impl History {
         }
     }
 
-    /// Forgets a failure after which a command has brought the server up to date.
+    /// Clears the last recorded flush if it failed, leaving successful flushes and totals untouched.
     pub fn forget_failure(&mut self) {
         self.last.take_if(|last| last.error.is_some());
     }
 
-    /// Returns the report, or `None` when there is nothing to report.
+    /// Builds the status report, or returns `None` if no automatic flush has finished yet.
     pub fn report(&self) -> Option<AutomaticFlushes> {
         if self.flush_count == 0 {
             return None;

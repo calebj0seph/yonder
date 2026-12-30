@@ -5,10 +5,12 @@ use cap_std::ambient_authority;
 use super::*;
 use crate::test_directory::TestDirectory;
 
-/// The levels of a deep tree. Each one takes up an open file, of which macOS often allows only 256.
+/// Depth of the nested directory test. Each level holds a file descriptor, and macOS often defaults to a
+/// limit of 256.
 const DEPTH: usize = if cfg!(target_os = "macos") { 200 } else { 500 };
 
-/// A directory that holds `tree`, which the tests delete, beside `outside`, which must not change.
+/// Temporary directory containing `root/tree` (to be deleted) alongside `outside/file` (which must remain
+/// intact).
 struct Place {
     directory: TestDirectory,
 }
@@ -113,7 +115,7 @@ mod on_a_server {
         let place = Place::new();
         let long = [b'x'; 255];
         let names: [&[u8]; 8] = [b"-rf", b" ", b"\n", b"\\", b"a:b", b"*", &long, b"\xff\xfe"];
-        // macOS has only names that are valid Unicode.
+        // macOS rejects filenames that are not valid UTF-8.
         let count = if cfg!(target_os = "macos") { 7 } else { 8 };
         for name in &names[..count] {
             let directory = place.path("root/tree").join(OsStr::from_bytes(name));
@@ -123,7 +125,8 @@ mod on_a_server {
         place.expect_removed();
     }
 
-    /// `root` can delete everything, so this shows something only for another user.
+    /// `root` bypasses permission checks, so this test verifies read-only directory handling only when run
+    /// as a non-root user.
     #[test]
     fn removes_read_only_directories_without_a_change_outside() {
         let place = Place::new();
@@ -144,7 +147,7 @@ mod on_a_server {
         set_mode(&place.path("outside"), 0o700);
     }
 
-    /// Another process can put a link in the place of a directory while we delete the tree.
+    /// Another process can swap a symlink into a directory's place while we walk the tree.
     #[test]
     fn does_not_open_a_link_in_the_place_of_a_directory() {
         let place = Place::new();

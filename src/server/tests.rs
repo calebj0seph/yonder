@@ -22,7 +22,7 @@ fn data_root() -> TestDirectory {
     TestDirectory::new()
 }
 
-/// Returns what a server says about a data root on a machine that started with this ID, or that hides it.
+/// Builds [`ServerDetails`] for `root` with an optional `boot_id`.
 pub fn server_details(root: &Path, boot_id: Option<&str>) -> ServerDetails {
     ServerDetails {
         root: root.to_str().unwrap().to_owned(),
@@ -37,13 +37,13 @@ async fn stopped(stop: &Notify) -> ServeError {
     ServeError::Signal
 }
 
-/// A client that has finished the hello, and the server that serves it.
+/// Connected test client after the handshake, together with its spawned server task.
 struct Client {
     client: Id,
     link: Link<Request, Reply>,
-    /// Freezes the client, which leaves the connection open.
+    /// Stops the client link task without closing the connection, simulating a frozen peer.
     freeze: Arc<Notify>,
-    /// Ends the server, as a signal does.
+    /// Signals the server to shut down, as a termination signal does.
     stop: Arc<Notify>,
     served: JoinHandle<Result<(), ServeError>>,
 }
@@ -97,7 +97,7 @@ impl Client {
         self.link.outgoing.send(request).await.unwrap();
     }
 
-    /// Waits for the end of the server, which has a reason to end.
+    /// Waits for the server task to exit and returns its result.
     async fn end(&mut self) -> Result<(), ServeError> {
         let ended = timeout(Duration::from_secs(10), &mut self.served).await;
         ended.expect("the server goes on").unwrap()
@@ -153,7 +153,7 @@ mod connection {
         .await
         .unwrap_err();
         assert!(matches!(error, ServeError::NoHello));
-        // The client got the server's hello all the same.
+        // The server still sent its hello before waiting for the client's.
         assert_eq!(client.read_u8().await.unwrap(), 0);
     }
 
@@ -209,19 +209,19 @@ mod end {
         test_moments::{self, Moment},
     };
 
-    /// A server that a test holds up at a certain moment.
+    /// Test server paused at a chosen [`test_moments`] point.
     struct Halted {
         root: TestDirectory,
         client: Client,
         key: SyncKey,
-        /// By which [`test_moments`] knows the moment.
+        /// Key under which [`test_moments`] intercepts the server.
         place: PathBuf,
         halt: Option<OwnedMutexGuard<()>>,
         reached: mpsc::UnboundedReceiver<()>,
     }
 
     impl Halted {
-        /// The server has put the records of ten files into the index, and none of the files into place.
+        /// Starts a server halted after committing ten files to the index and before moving them into place.
         async fn before_placing() -> Self {
             let mut server = Self::at(|key| key.name.as_str().into()).await;
             server.client.send(put_files(&server.key, "first")).await;
@@ -229,7 +229,7 @@ mod end {
             server
         }
 
-        /// The server has nothing to do, and will stop before it closes the index of its sync.
+        /// Starts a server configured to halt right before closing its sync's index on shutdown.
         async fn before_closing() -> Self {
             let mut server = Self::at(|key| index::path(&key.id).into()).await;
             let put = put_files(&server.key, "first");
@@ -243,7 +243,7 @@ mod end {
             let mut client = Client::connect(&root).await;
             client.open_root().await;
             let id = Id::random();
-            // The moments go by this name, so each test needs its own.
+            // `test_moments` hooks are keyed by sync name or ID, so each test uses a unique name.
             let name = format!("sync-{}", id.as_str()).try_into().unwrap();
             let key = SyncKey { name, id };
             client.request(Request::CreateSync(key.clone())).await;
@@ -275,7 +275,7 @@ mod end {
             reached.expect("the moment does not come").unwrap();
         }
 
-        /// Lets the server go on, and returns how it ended.
+        /// Releases the halt gate and waits for the server to finish.
         async fn end(&mut self) -> Result<(), ServeError> {
             self.halt = None;
             self.client.end().await
@@ -321,7 +321,7 @@ mod end {
     #[tokio::test]
     async fn puts_every_file_into_place_after_the_client_has_gone() {
         let mut server = Halted::before_placing().await;
-        // The connection ends when nobody can send over it any more.
+        // Drop the client's sender so the connection closes.
         server.client.link.outgoing = mpsc::channel(1).0;
         sleep(Duration::from_millis(50)).await;
         server.expect_running();
@@ -360,7 +360,7 @@ mod end {
         );
     }
 
-    /// The event loop has to go on meanwhile, or the limit would not apply.
+    /// Closing an idle index must not block the event loop, otherwise the shutdown deadline could not fire.
     #[tokio::test]
     async fn keeps_the_lock_until_an_idle_index_is_closed() {
         let mut server = Halted::before_closing().await;
@@ -375,15 +375,16 @@ mod end {
         assert_eq!(next.open_root().await, Reply::RootOpened);
     }
 
-    /// Checks that the server ends exactly 3 seconds after a signal, although it is held up.
+    /// Asserts that a halted server exits at the 3-second shutdown deadline after a signal.
     async fn expect_end_at_limit(client: &mut Client) {
-        // Lets every task do what it can at this time.
+        // Yield repeatedly so ready tasks run at the current virtual time.
         let settle = async || {
             for _ in 0..100 {
                 yield_now().await;
             }
         };
-        // The clock now moves only here, because something still runs on another thread.
+        // Pause the clock so virtual time advances only via `advance`, while the halted blocking task waits
+        // on another thread.
         pause();
         client.stop.notify_one();
         settle().await;
@@ -404,10 +405,12 @@ mod end {
         assert_eq!(server.file_count("first"), 0);
     }
 
-    /// The process then ends with the copy, and the next connection deletes what is there.
+    /// When the server exits at the deadline, the copy stops with the process and the next connection cleans
+    /// up staging.
     #[tokio::test]
     async fn does_not_wait_longer_for_a_copy() {
-        // The moments go by the ID of the new sync, so it follows from that of the base.
+        // Derive the new sync's ID deterministically from the base ID so `Halted::at` can register the hook
+        // ahead of time.
         let new_id = |key: &SyncKey| key.id.as_str().chars().rev().collect::<String>();
         let mut server = Halted::at(|key| new_id(key).into()).await;
         let base = server.root.path().join(server.key.name.as_str());
@@ -443,7 +446,7 @@ mod end {
         expect_end_at_limit(&mut server.client).await;
     }
 
-    /// Nobody writes to a named pipe in the place of a file, so the server waits for its content.
+    /// Opening a FIFO with no writer blocks until a writer appears, simulating a hung `open_root`.
     #[cfg(unix)]
     #[tokio::test]
     async fn does_not_wait_longer_for_the_data_root_to_open() {
@@ -455,7 +458,8 @@ mod end {
         assert!(made.unwrap().success());
         let (finish, finished) = std::sync::mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
-            // It comes in any case, because a server that waits on the event loop would block this test.
+            // Open the FIFO after a timeout anyway so a regression that blocks the event loop cannot hang
+            // the test forever.
             let _ = finished.recv_timeout(Duration::from_secs(2));
             std::fs::File::options().write(true).open(pipe).unwrap();
         });
@@ -528,7 +532,7 @@ mod root_lock {
         let root = data_root();
         let mut frozen = Client::connect(&root).await;
         assert_eq!(frozen.open_root().await, Reply::RootOpened);
-        // The client takes no replies, so its requests fill every queue on the way.
+        // Never read replies so requests back up and fill every intermediate queue.
         let fill = async {
             loop {
                 frozen.ask_for_root().await;
@@ -592,7 +596,8 @@ mod root_lock {
     }
 }
 
-/// Nobody may ever use the sync again, and the file can be very large.
+/// A staged large file left by a disconnected client might never be touched again, so the next connection
+/// must delete it.
 #[tokio::test]
 async fn a_new_connection_deletes_the_files_that_an_earlier_one_left() {
     let root = data_root();
@@ -719,7 +724,7 @@ mod syncs {
     }
 }
 
-/// A client whose login allows only one data root must not reach more with it than with the other requests.
+/// `StorePart` must not let a client write outside an existing staged file in its data root.
 #[tokio::test]
 async fn a_part_changes_only_a_file_that_is_on_its_way() {
     let root = data_root();
@@ -737,7 +742,7 @@ async fn a_part_changes_only_a_file_that_is_on_its_way() {
     std::fs::create_dir_all(&all).unwrap();
     let mut client = Client::connect(&root).await;
     let store = Request::StorePart(part.clone());
-    // Nobody has a sync with this ID.
+    // No staging directory exists for this sync ID yet.
     assert_eq!(client.request(store.clone()).await, Reply::Stored(false));
     assert_eq!(std::fs::read_dir(&all).unwrap().count(), 0);
 

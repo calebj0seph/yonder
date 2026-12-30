@@ -1,6 +1,7 @@
 use std::{fs, path::Path};
 
-/// Another text could forget that a user has chosen not to watch.
+/// Other advice strings could forget that a user chose `--no-watch`, so only `advice.rs` may mention
+/// `sync start {`.
 #[test]
 fn no_other_text_names_the_command() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

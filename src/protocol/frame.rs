@@ -15,19 +15,19 @@ use super::decode_exact;
 #[cfg(test)]
 mod tests;
 
-/// The largest encoded frame that either side accepts, in bytes and without the length.
+/// Maximum encoded frame payload size accepted by either side, in bytes (excluding the 4-byte length prefix).
 pub const MAX_FRAME_LENGTH: usize = 1024 * 1024;
 
 const MAX_SAMPLE_LENGTH: usize = 16;
 
-/// A message, with the ID that matches a reply to its request.
+/// Message paired with the request ID that links replies back to their request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame<M> {
     pub request_id: u64,
     pub message: M,
 }
 
-/// An error that ends the connection.
+/// Frame-level error that terminates the connection.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
     /// Reading or writing failed, the stream ended inside a frame, or a frame was longer than
@@ -37,13 +37,13 @@ pub enum FrameError {
     #[error("could not encode or decode a frame: {0}")]
     Encoding(#[from] postcard::Error),
     #[error(
-        "received a message that this build of Yonder does not know. It has the ID {request_id} \
-         and starts with \"{}\"",
+        "received a message that this build of Yonder does not recognise (ID {request_id}, \
+         starts with \"{}\")",
         .start.escape_ascii()
     )]
     UnknownMessage {
         request_id: u64,
-        /// The first bytes of the message, at most 16.
+        /// First bytes of the unrecognised message payload, at most 16.
         start: Vec<u8>,
     },
 }

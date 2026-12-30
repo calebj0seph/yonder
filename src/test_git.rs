@@ -1,4 +1,4 @@
-//! Running `git` in tests, without the configuration and the environment of the person who runs them.
+//! Running `git` in tests, isolated from the caller's git configuration and environment.
 
 use std::{
     env,
@@ -6,13 +6,13 @@ use std::{
     process::{Command, Output},
 };
 
-/// What the tests need. It wins over the configuration of a repository.
+/// Default `git` settings for tests, overriding repository configuration.
 const SETTINGS: &[&str] = &[
     "user.name=tester",
     "user.email=tester@example.com",
     "protocol.file.allow=always",
     "core.autocrlf=false",
-    // Linux would otherwise find that the files on the disk have other bits.
+    // Without this, Linux would report mode differences for files on disk.
     "core.fileMode=false",
     "init.defaultBranch=main",
 ];
@@ -34,7 +34,7 @@ pub fn command(directory: &Path, arguments: &[&str]) -> Command {
     command
 }
 
-/// Runs `git` with success.
+/// Runs `git` in `directory` and panics if it exits with a non-zero status.
 #[track_caller]
 pub fn run(directory: &Path, arguments: &[&str]) -> Output {
     let output = command(directory, arguments).output().unwrap();

@@ -16,8 +16,8 @@ fn parse(content: impl AsRef<[u8]>) -> Result<Patterns, IgnoreFileError> {
     Patterns::parse(content.as_ref())
 }
 
-/// Whether the patterns leave out a path or a directory that holds it, as a scan finds out from the top
-/// down. As in git, no later pattern brings back a file in a directory that is left out.
+/// Returns whether `patterns` excludes `path` or any of its parent directories, matching a top-down scan.
+/// As in git, no later negation pattern re-includes a file inside an excluded directory.
 fn leaves_out(patterns: &Patterns, path: &str, is_directory: bool) -> bool {
     let mut ends = path.match_indices('/').map(|(end, _)| end);
     ends.any(|end| patterns.leaves_out_entry(path[..end].as_ref(), true))
@@ -61,7 +61,8 @@ mod patterns {
         expect("build\n", "build/a", "Build/a");
     }
 
-    /// A Mac takes both forms of a name for one, so a pattern can have another form than the name on the disk.
+    /// macOS treats composed and decomposed Unicode forms as the same name, so a pattern can use a
+    /// different form than the name on disk.
     #[test]
     fn mean_both_forms_of_an_accent() {
         let [composed, decomposed] = ["caf\u{e9}", "cafe\u{301}"];
@@ -120,7 +121,7 @@ mod file {
         assert!(matches!(error, IgnoreFileError::TooLarge), "{error}");
     }
 
-    /// Someone else can have written the link, and it could lead to an endless device.
+    /// A symlink `.yonderignore` could come from someone else and point to an endless device.
     #[cfg(unix)]
     #[test]
     fn cannot_be_a_link() {
@@ -168,7 +169,7 @@ mod file {
         assert!(!leaves_out(&patterns, "a/80000", false));
     }
 
-    /// Someone else can have written the file, and each wildcard can cost time for each name.
+    /// `.yonderignore` can come from someone else, and each wildcard adds matching work for every path.
     #[test]
     fn cannot_have_very_many_wildcards() {
         assert!(parse("?".repeat(10_000)).is_ok());
@@ -185,7 +186,7 @@ mod file {
         assert!(matches!(error, IgnoreFileError::TooLong), "{error}");
     }
 
-    /// Git reads these too, but then a part of the pattern or all of it matches nothing.
+    /// Git accepts these patterns silently, even though part or all of the pattern matches nothing.
     #[test]
     fn cannot_have_a_pattern_that_misses_what_it_means() {
         use PatternError::*;
@@ -200,7 +201,7 @@ mod file {
             ("[e\u{301}]", NotAscii),
             ("[!\u{e9}]", NotAscii),
             ("[a-\u{e9}]", NotAscii),
-            // The composed form of this sign is an ordinary `K`.
+            // The NFC form of the Kelvin sign is an ordinary ASCII `K`.
             ("[\u{212a}]", NotAscii),
             ("[z-a]", EmptyRange(b'z', b'a')),
             ("[[:letter:]]", UnknownGroup("letter".to_owned())),

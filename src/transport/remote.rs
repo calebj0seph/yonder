@@ -1,4 +1,4 @@
-//! The command that `ssh` runs on the server, and the arguments that `ssh` gets.
+//! Remote command formatting and `ssh` argument construction.
 
 use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ use crate::protocol::hello::ServerDetails;
 #[cfg(test)]
 mod tests;
 
-/// The directory on a server that holds every sync. It is absolute or starts with `~/`.
+/// Directory on a server holding all syncs. Must be an absolute path or start with `~/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct DataRoot(String);
@@ -20,7 +20,7 @@ impl DataRoot {
         &self.0
     }
 
-    /// Returns the absolute path, or `None` when that needs a home directory and there is none.
+    /// Returns the absolute path, or `None` if expanding `~/` requires a home directory and `home` is `None`.
     pub fn expand(&self, home: Option<&str>) -> Option<String> {
         match self.0.strip_prefix("~/") {
             Some(rest) => home.map(|home| format!("{home}/{rest}")),
@@ -28,10 +28,9 @@ impl DataRoot {
         }
     }
 
-    /// Whether this is the root that a server reports.
+    /// Returns whether this data root matches the path reported by a server.
     ///
-    /// The comparison ignores repeated and trailing slashes. It does not know about symlinks,
-    /// because only the server can resolve them.
+    /// Ignores repeated and trailing slashes, and does not resolve symlinks because only the server can.
     pub fn matches(&self, server: &ServerDetails) -> bool {
         fn components(path: &str) -> impl Iterator<Item = &str> {
             path.split('/').filter(|component| !component.is_empty())
@@ -41,7 +40,7 @@ impl DataRoot {
     }
 }
 
-/// The name or the path of `yonder` on a server. A path may start with `~/`.
+/// Name or path of the `yonder` executable on a server. Paths may start with `~/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct RemoteCommand(String);
@@ -58,17 +57,17 @@ impl Default for RemoteCommand {
     }
 }
 
-/// The reason that a string is not a [`DataRoot`] or a [`RemoteCommand`].
+/// Reason a string is not a valid [`DataRoot`] or [`RemoteCommand`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidRemotePath {
-    #[error("it is empty")]
+    #[error("the value is empty")]
     Empty,
-    #[error("it contains a control character")]
+    #[error("the value contains a control character")]
     ControlCharacter,
     #[error(
-        "it must be a path that starts with `/` or `~/`. Your shell may have \
-         rewritten it, so quote a path with `~`, and in Git Bash set \
-         MSYS_NO_PATHCONV=1 for one with `/`"
+        "the data root must start with `/` or `~/`. Your shell may have rewritten the path, so \
+         quote paths starting with `~`, and in Git Bash set MSYS_NO_PATHCONV=1 for paths starting \
+         with `/`"
     )]
     NotAbsolute,
 }
@@ -104,24 +103,23 @@ fn check_text(text: &str) -> Result<(), InvalidRemotePath> {
     Ok(())
 }
 
-/// Options that keep the user's SSH configuration from breaking or weakening a connection. `ssh`
-/// uses the first value that it finds for an option, and reads its arguments first.
+/// SSH options that stop the user's SSH configuration from breaking or weakening connections. `ssh` honours
+/// the first value it sees for each option and parses command-line flags before config files.
 const OPTIONS: [&str; 6] = [
-    // At this level `ssh` prints every message that we use to find the cause of a failure. At
-    // `ERROR` it says nothing when the server drops the connection, which looks like a fault in
-    // the pipes.
+    // `INFO` makes `ssh` log every diagnostic message we inspect on failure. At `ERROR` it stays silent when
+    // the server drops the connection, which looks like a pipe fault.
     "LogLevel=INFO",
-    // With a forwarded agent, a compromised server could use the user's keys.
+    // Never forward the user's SSH agent, or a compromised server could use their keys.
     "ForwardAgent=no",
     "ForwardX11=no",
     "ClearAllForwardings=yes",
-    // `ssh` refuses to run our command as well as one from the configuration.
+    // Clear any `RemoteCommand` from the user's config, because `ssh` refuses to combine it with ours.
     "RemoteCommand=none",
-    // A local command would print into the pipe that carries the server's hello.
+    // Disable `LocalCommand`, which could write to stdout and corrupt the server's hello.
     "PermitLocalCommand=no",
 ];
 
-/// An `ssh` program and its arguments.
+/// Configured `ssh` executable and its argument list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshCommand {
     pub program: PathBuf,
@@ -129,8 +127,8 @@ pub struct SshCommand {
 }
 
 impl SshCommand {
-    /// Builds the command that starts `yonder serve` on a server. `ssh` fails instead of asking
-    /// for a password, a passphrase or the approval of a host key.
+    /// Builds the `ssh` command that starts `yonder serve` on a server, failing immediately instead of
+    /// prompting for a password, passphrase or host key approval.
     pub fn serve(
         program: &SshProgram,
         destination: &Destination,
@@ -150,11 +148,11 @@ impl SshCommand {
         )
     }
 
-    /// Builds the command that starts `yonder exec-helper` on a server.
+    /// Builds the `ssh` command that starts `yonder exec-helper` on a server.
     ///
-    /// The command has nothing about the program to run, because the server's shell reads it. `ssh` checks
-    /// the connection as well as we do, because it would otherwise outlive a daemon that crashed while the
-    /// network was gone.
+    /// The remote command omits the program to run because the server's shell parses it. We also enable SSH
+    /// keepalives alongside our own pings, so `ssh` exits instead of outliving a daemon that crashed while
+    /// the network was down.
     pub fn exec_helper(
         program: &SshProgram,
         destination: &Destination,
@@ -179,8 +177,8 @@ impl SshCommand {
         )
     }
 
-    /// Builds the command with which a person approves a server's host key. `ssh` asks on the
-    /// terminal, and then stops without trying a key or asking for a password.
+    /// Builds the `ssh` command for interactively approving a server's host key on the terminal. `ssh` stops
+    /// after host key verification without attempting keys or asking for a password.
     pub fn approve_host_key(program: &SshProgram, destination: &Destination) -> Self {
         Self::new(
             program,
@@ -208,10 +206,10 @@ impl SshCommand {
     }
 }
 
-/// Quotes a word for the server's shell, and lets the shell expand a leading `~/`.
+/// Escapes a word for the server's shell while letting the shell expand a leading `~/`.
 ///
-/// Each special character gets a backslash, because shells such as `fish` read backslashes
-/// inside single quotes differently from POSIX shells.
+/// Escapes every special character with a backslash rather than single quotes, because shells such as `fish`
+/// treat backslashes inside single quotes differently from POSIX shells.
 fn quote(word: &str) -> String {
     let (home, rest) = match word.strip_prefix("~/") {
         Some(rest) => ("~/", rest),

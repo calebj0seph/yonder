@@ -11,7 +11,7 @@ use crate::{
     sync::{index::Entry, source::tests::plain_file},
 };
 
-/// An index in which each file has its content.
+/// Builds an [`Index`] from `(path, content)` pairs.
 fn index(files: &[(&str, &str)]) -> Index {
     let files = files.iter().map(|&(path, content)| {
         let path = path.to_owned().try_into().unwrap();
@@ -33,7 +33,8 @@ async fn with_sync() -> (Network, Arc<Syncs>) {
     (network, syncs)
 }
 
-/// Adds files to the server's index of the sync, and creates those whose content is their name.
+/// Writes `files` into the server's index for `my-project`, creating on disk any file whose content matches
+/// its path.
 async fn write_on_server(network: &Network, syncs: &Syncs, files: &Index) {
     let key = key(syncs, "my-project").await.unwrap();
     let sync = syncs.registered(&key).await.unwrap();
@@ -99,7 +100,7 @@ mod differences {
         assert_eq!(reports.syncs[0].local_files.as_ref().unwrap().count, 2);
     }
 
-    /// Automatic flushes leave these alone, so only the user can find out about them.
+    /// Automatic flushes leave server-side edits alone, so status must show them to the user.
     #[tokio::test]
     async fn name_what_someone_else_did_on_the_server() {
         let (network, syncs) = with_sync().await;
@@ -126,7 +127,7 @@ mod differences {
         fs::write(theirs.join("removed"), "theirs").unwrap();
         fs::remove_dir(theirs.join("empty")).unwrap();
         fs::remove_dir_all(theirs.join("gone")).unwrap();
-        // Both sides have changed this one, and it counts once.
+        // Both sides changed `b`, and it should appear once.
         fs::write(ours.join("b"), "ours").unwrap();
         fs::remove_file(ours.join("removed")).unwrap();
         let change = vec!["a", "b", "empty/", "gone/", "gone/file"];
@@ -138,8 +139,8 @@ mod differences {
         assert!(!theirs.join("gone").exists());
     }
 
-    /// The index takes more frames than the queues on the way can hold. On a busy machine that takes longer than
-    /// a connection may be silent.
+    /// The index spans more frames than the intermediate queues can hold, which on a busy machine can take
+    /// longer than the idle timeout.
     #[tokio::test(start_paused = true)]
     async fn can_come_from_an_index_with_many_parts() {
         let (network, syncs) = with_sync().await;
@@ -156,7 +157,7 @@ mod differences {
         assert_eq!(paths(&status(&syncs).await), expected);
     }
 
-    /// Yonder cannot delete a directory whose content stays.
+    /// Yonder cannot remove a directory while an ignored file inside it stays on the server.
     #[tokio::test]
     async fn keep_the_directory_of_a_file_that_is_ignored_now() {
         let (network, syncs) = with_sync().await;
@@ -181,7 +182,7 @@ mod differences {
         assert_eq!(paths(&reports)[0], ["a", "b"]);
     }
 
-    /// Every file would otherwise look deleted.
+    /// Otherwise every file in the sync would look deleted.
     #[tokio::test]
     async fn are_unknown_when_the_local_directory_was_replaced() {
         let (network, syncs) = with_sync().await;
@@ -191,7 +192,7 @@ mod differences {
         assert_eq!(states(&reports)[0].2, State::LocalRootMissing);
         assert_eq!(reports.syncs[0].servers[0].differences, None);
         assert!(reports.syncs[0].local_files.is_none());
-        // Nothing read the new directory.
+        // Ensure the replacement directory was not scanned or indexed.
         assert!(!network.path("client/indexes").exists());
     }
 

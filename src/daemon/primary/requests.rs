@@ -1,4 +1,4 @@
-//! The requests on a connection that wait for an answer.
+//! Tracking in-flight requests and matching replies on a server connection.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,35 +27,36 @@ pub mod memory;
 #[cfg(test)]
 mod tests;
 
-/// The code of the error for a request whose connection ended before the answer.
+/// Error code when the connection ends before the server replies.
 pub const CONNECTION_LOST: &str = "server-connection-lost";
 
-/// The code of the error after which nothing has happened on the server, because the data root is not
-/// the one that it opened.
+/// Error code when the server refuses a request without acting because the data root was deleted or replaced
+/// after it was opened.
 pub const ROOT_REPLACED: &str = "server-root-replaced";
 
-/// How long a server can have a request without a sign that it works on it. The server reports long work
-/// every 10 seconds.
+/// Maximum time to wait without progress on a request. During long work that keeps making progress, the
+/// server usually sends [`Reply::Working`] every 10 seconds.
 pub const RESPONSE_LIMIT: Duration = Duration::from_secs(60);
 
-/// All replies to a request before the last one.
+/// Intermediate reply parts accumulated before a request's final reply, plus the final reply's budget
+/// reservation.
 #[derive(Debug, Default)]
 pub struct Answer {
-    /// The one of [`Reply::Compares`].
+    /// Directory ID from [`Reply::Compares`].
     pub directory: Option<DirectoryId>,
-    /// The paths of each [`Reply::Drifted`].
+    /// Batches of paths from [`Reply::Drifted`] replies.
     pub drifted: Parts<WirePath>,
-    /// The paths of each [`Reply::OtherModes`].
+    /// Batches of paths from [`Reply::OtherModes`] replies.
     pub other_modes: Parts<WirePath>,
-    /// The entries of each [`Reply::IndexPart`].
+    /// Batches of entries from [`Reply::IndexPart`] replies.
     pub index: Parts<(WirePath, Entry)>,
-    /// The chunks of the [`Reply::Missing`].
+    /// Chunk set from [`Reply::Missing`].
     pub missing: Counted<ChunkSet>,
-    /// The memory of the last reply, for a receiver that keeps something of it.
+    /// Budget reservation for the final reply, for callers that retain data from it.
     pub last: Option<Reserved>,
 }
 
-/// The parts that a server can still send before its last reply to a request.
+/// Intermediate reply kinds the server is still allowed to send before the final reply.
 #[derive(Clone, Copy)]
 enum Expected {
     Nothing,
@@ -78,10 +79,10 @@ impl Expected {
     }
 }
 
-/// The code of the error for an answer that does not fit into the [`Budget`].
+/// Error code when the shared [`Budget`] lacks room to receive or sort an answer.
 pub const ANSWER_TOO_LARGE: &str = "server-answer-too-large";
 
-/// The last reply to a request, and what came before it.
+/// Final reply to a request together with its accumulated [`Answer`], or the error that aborted it.
 pub type Answered = Result<(Reply, Answer), CliError>;
 
 pub struct Requests {
@@ -90,43 +91,45 @@ pub struct Requests {
     /// The absolute path of the data root on the server.
     root: String,
     state: Mutex<State>,
-    /// Of all answers of the server, also those over earlier connections that are still in use.
+    /// Memory budget for replies on this connection, shared across primary connections to the same server so
+    /// data retained from earlier connections still counts.
     pub budget: Budget,
-    /// Wakes those that wait for an answer to make room.
+    /// Wakes tasks waiting for unanswered-request room or for in-flight changes to finish.
     changed: Notify,
     end: CancellationToken,
 }
 
 enum State {
     Open(Open),
-    /// The connection has ended, and every request fails with this error. The server had not answered to every
-    /// change of these syncs.
+    /// The connection has ended, so every request fails with this error. The set lists syncs with changes the
+    /// server had not yet acknowledged when the connection ended.
     Ended(CliError, BTreeSet<SyncKey>),
 }
 
 struct Open {
     last_id: u64,
-    /// By ID, which is also the order in which the server gets them. A request stays until its last reply
-    /// even if nobody waits for that, because it counts for the limits of the server until then.
+    /// Keyed by request ID, matching the order in which the server receives them. Entries remain until the
+    /// final reply arrives even if the caller dropped its [`Pending`], because the request still counts
+    /// towards the server's unanswered limits until then.
     waiting: BTreeMap<u64, Waiting>,
-    /// When the last reply to any request came.
+    /// When the most recent reply to any request arrived.
     last_reply: Instant,
 }
 
 struct Waiting {
-    /// The server limits the requests for each name.
+    /// Sync name this request targets, used to enforce per-sync unanswered limits.
     sync: Option<SyncName>,
-    /// The sync in which the request can change files that others see.
+    /// Sync whose visible files this request can change (`Apply` or `EndFile`).
     changed_sync: Option<SyncKey>,
     weight: usize,
     expected: Expected,
-    /// Who asked, and the answer so far. `None` when the answer did not fit into the budget or when nobody
-    /// waits, so that the rest of it is dropped.
+    /// Caller's reply channel and accumulated [`Answer`]. Cleared to `None` if the answer exceeds the budget
+    /// or the caller drops [`Pending`], so remaining parts are discarded.
     asker: Option<(oneshot::Sender<Answered>, Answer)>,
-    /// When we last had a reason to believe that the request gets further.
+    /// When the request was queued or we last received a reply for the same sync. Until we know the server
+    /// has received this request, any reply counts.
     last_progress: Instant,
-    /// Whether the server certainly has the request, because it has replied to it or
-    /// to a later one.
+    /// Whether the server has definitely received this request, inferred from a reply to it or a later ID.
     has_arrived: bool,
 }
 
@@ -154,8 +157,9 @@ impl Requests {
         self.state.lock().unwrap()
     }
 
-    /// Gives a request to the connection as soon as the limits of the server allow it. The time for that has a
-    /// limit, except for [`Request::GiveUpFile`], which nobody waits for and nobody repeats.
+    /// Queues a request on `outgoing` once the server's unanswered limits allow it. Times out if no progress
+    /// is made within [`RESPONSE_LIMIT`], except for [`Request::GiveUpFile`], which waits indefinitely
+    /// because no caller waits for or retries it.
     pub async fn send(
         self: &Arc<Self>,
         outgoing: &mpsc::Sender<Frame<Request>>,
@@ -190,7 +194,7 @@ impl Requests {
             };
             let permit = match timeout_at(deadline()?, place).await {
                 Ok(Some(Ok(permit))) => permit,
-                // The reason comes with the end of the connection.
+                // `outgoing` closed, so wait for `ended()` to report the connection's closing error.
                 Ok(Some(Err(_))) => return Err(self.ended().await),
                 Ok(None) => continue,
                 Err(_) if deadline()? <= Instant::now() => return Err(stuck()),
@@ -216,7 +220,7 @@ impl Requests {
                 has_arrived: false,
             };
             open.waiting.insert(request_id, waiting);
-            // Under the lock, so that the server gets the requests in the order of their IDs.
+            // Send while holding the lock so requests reach the server in request-ID order.
             permit.send(Frame {
                 request_id,
                 message,
@@ -229,8 +233,8 @@ impl Requests {
         }
     }
 
-    /// Passes a reply on. Replies to requests that we did not send are dropped. A part that does not belong to
-    /// its request ends the connection, and this returns the error for that.
+    /// Delivers an incoming reply frame. Ignores frames for unknown or already-completed request IDs. An
+    /// unexpected intermediate part ends the connection and returns the corresponding error.
     pub fn receive(
         &self,
         Frame {
@@ -263,7 +267,7 @@ impl Requests {
         if !is_expected {
             drop(state);
             let message = format!(
-                "{} sent a part of an answer that does not fit the request",
+                "{} sent an unexpected reply part for the request",
                 self.server
             );
             let error = CliError::unexpected(super::SERVER_FAILED, message);
@@ -274,8 +278,8 @@ impl Requests {
         let now = Instant::now();
         open.last_reply = now;
         for (id, waiting) in &mut open.waiting {
-            // While we do not know that the server has a request, another answer shows that the line
-            // still moves.
+            // Until we know the server has received a request, any reply on the connection shows the link is
+            // still moving.
             if waiting.sync == sync || !waiting.has_arrived {
                 waiting.last_progress = now;
             }
@@ -292,28 +296,28 @@ impl Requests {
             ANSWER_TOO_LARGE,
             1,
             format!(
-                "an answer of {} does not fit into the {} MiB of memory that all its answers can take up \
-                 together",
+                "a reply from {} does not fit into the {} MiB of memory that all replies from \
+                 that server share",
                 self.server,
                 MAX_MEMORY / MIB
             ),
-            "Try again when fewer commands and flushes use the server. If that does not \
-             help, stop large syncs that you do not need now with `yonder sync stop \
+            "Try again when fewer commands and flushes are using the server. If that does not \
+             help, stop large syncs that you do not need right now with `yonder sync stop \
              <NAME>`."
                 .to_owned(),
         )
     }
 
-    /// Fails every request that waits, and every later one.
+    /// Marks the connection as ended, failing all in-flight and subsequent requests.
     pub fn end(&self, reason: &str) {
         self.end_with(lost(reason));
     }
 
-    /// As [`end`](Self::end), with the error of the requests. The first error stays.
+    /// Ends the connection with `error` if it is still open. Subsequent calls keep the first error.
     fn end_with(&self, error: CliError) {
         let mut state = self.lock();
         if let State::Open(_) = *state {
-            // This drops the askers, which tells those that wait.
+            // Replacing `State::Open` drops every waiting sender, waking callers awaiting a reply.
             let unfinished = state.unfinished_changes();
             *state = State::Ended(error, unfinished);
         }
@@ -322,13 +326,13 @@ impl Requests {
         self.changed.notify_waiters();
     }
 
-    /// Returns the syncs for which the server can still change files, because it has not answered yet.
+    /// Returns syncs with file-changing requests that have not yet received a final reply.
     pub fn unfinished_changes(&self) -> BTreeSet<SyncKey> {
         self.lock().unfinished_changes()
     }
 
-    /// Waits until the server has answered to every change of a sync. Returns `false` when the connection
-    /// ended before that.
+    /// Waits until the server has replied to every in-flight change for `sync`. Returns `false` if the
+    /// connection ends first.
     pub async fn finish_changes(&self, sync: &SyncKey) -> bool {
         loop {
             let changed = self.changed.notified();
@@ -345,7 +349,7 @@ impl Requests {
         }
     }
 
-    /// Waits for the end of the connection, and returns the error for it.
+    /// Waits until the connection ends and returns its closing error.
     pub async fn ended(&self) -> CliError {
         self.end.cancelled().await;
         let error = self.lock().open().err();
@@ -382,7 +386,8 @@ impl State {
 }
 
 impl Open {
-    /// Whether the server accepts another request of this weight. It counts only those about syncs.
+    /// Returns whether the per-sync and total unanswered-weight limits allow another request. Requests
+    /// without a sync are neither limited nor counted.
     fn has_room(&self, sync: Option<&SyncName>, weight: usize, limits: [usize; 2]) -> bool {
         let Some(sync) = sync else {
             return true;
@@ -400,10 +405,10 @@ impl Open {
         of_sync <= max_of_sync && of_all <= max_of_all
     }
 
-    /// Returns when a request that cannot be sent yet has waited too long since the last progress.
+    /// Returns the deadline for queuing a request, based on the last sign of progress.
     fn deadline(&self, sync: Option<&SyncName>, started: Instant) -> Instant {
         let mut of_sync = self.waiting.values();
-        // The oldest one is the one on which the server works.
+        // The oldest waiting request for this sync is the one the server is currently processing.
         let oldest = of_sync.find(|waiting| sync.is_some() && waiting.sync.as_ref() == sync);
         let last_progress = match oldest {
             Some(oldest) => oldest.last_progress,
@@ -414,8 +419,8 @@ impl Open {
 }
 
 impl Waiting {
-    /// Adds a part of the answer. Returns `false` when it does not belong to the request, or when it is empty,
-    /// because a server could send such parts without end.
+    /// Appends an intermediate reply part to the answer. Returns `false` if the part is unexpected for this
+    /// request or is empty (which would let a faulty server stream empty parts indefinitely).
     fn add(&mut self, part: Reply, budget: &Budget, no_room: impl FnOnce() -> CliError) -> bool {
         let is_expected = match (&part, self.expected) {
             (Reply::Compares(_), Expected::DriftedOrIndex) => {
@@ -453,7 +458,7 @@ impl Waiting {
         true
     }
 
-    /// Passes the answer on with the last reply.
+    /// Delivers the final reply and accumulated [`Answer`] to the caller, if it fits in `budget`.
     fn finish(&mut self, last: Reply, budget: &Budget, no_room: impl FnOnce() -> CliError) {
         let Some(memory) = budget.reserve(size_of_reply(&last)) else {
             self.fail(no_room());
@@ -461,12 +466,12 @@ impl Waiting {
         };
         if let Some((asker, mut answer)) = self.asker.take() {
             answer.last = Some(memory);
-            // Whoever asked can have gone.
+            // Ignore send errors if the caller already dropped `Pending`.
             let _ = asker.send(Ok((last, answer)));
         }
     }
 
-    /// Drops the answer so far, and the rest when it comes.
+    /// Fails the caller with `error` and discards the accumulated answer and any later parts.
     fn fail(&mut self, error: CliError) {
         if let Some((asker, _)) = self.asker.take() {
             let _ = asker.send(Err(error));
@@ -474,7 +479,7 @@ impl Waiting {
     }
 }
 
-/// A request that is on its way or in progress.
+/// Handle for an in-flight request awaiting its reply.
 pub struct Pending {
     id: u64,
     answered: oneshot::Receiver<Answered>,
@@ -482,7 +487,7 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// Waits for the answer as long as the server gets further with it.
+    /// Waits for the reply, timing out if the server makes no progress for [`RESPONSE_LIMIT`].
     pub async fn answer(&mut self) -> Answered {
         let mut deadline = Instant::now() + RESPONSE_LIMIT;
         loop {
@@ -502,7 +507,8 @@ impl Pending {
         }
     }
 
-    /// Waits for the answer as long as the connection lives.
+    /// Waits for the reply without a progress timeout, ending only when the reply arrives or the connection
+    /// closes.
     pub async fn answer_without_limit(mut self) -> Answered {
         match (&mut self.answered).await {
             Ok(answered) => self.check(answered),
@@ -517,13 +523,15 @@ impl Pending {
                 "the data root `{}` was deleted or replaced",
                 self.requests.root
             );
-            // The next command must not wait for the server to close the connection.
+            // Mark the connection ended immediately so the next command does not wait for the server to close
+            // it.
             self.requests.end(&message);
             return Err(CliError::new(
                 ROOT_REPLACED,
                 4,
                 message,
-                "Try again. Yonder then uses the data root that is there now, or creates it."
+                "Run the command again to use the current data root on the server, or create a \
+                 new one."
                     .to_owned(),
             ));
         }
@@ -539,7 +547,8 @@ impl Pending {
 }
 
 impl Drop for Pending {
-    /// Frees the memory of what has arrived. The request itself stays until its last reply.
+    /// Releases the memory held by intermediate replies. The request entry stays tracked until the server
+    /// sends its final reply.
     fn drop(&mut self) {
         if let State::Open(open) = &mut *self.requests.lock()
             && let Some(waiting) = open.waiting.get_mut(&self.id)
@@ -554,15 +563,14 @@ fn lost(reason: &str) -> CliError {
         CONNECTION_LOST,
         4,
         format!("the connection ended before the server answered: {reason}"),
-        "Run the same command again. Yonder then connects again, and continues where \
-         it stopped."
+        "Run the same command again. Yonder reconnects and continues from where it stopped."
             .to_owned(),
     )
 }
 
 fn stuck() -> CliError {
     not_responding(format!(
-        "the connection works, but the server has not got further with a request for {} seconds",
+        "the connection is open, but the server has made no progress on a request for {} seconds",
         RESPONSE_LIMIT.as_secs()
     ))
 }
@@ -572,9 +580,8 @@ pub fn not_responding(message: String) -> CliError {
         "server-not-responding",
         4,
         message,
-        "Check on the server whether its disk still answers, and try again. If that \
-         does not help, run `yonder daemon restart`, which also ends what other \
-         commands have in progress."
+        "Check whether the server's disk is still responding, then try again. If that does not \
+         help, run `yonder daemon restart`, which also stops any other commands in progress."
             .to_owned(),
     )
 }

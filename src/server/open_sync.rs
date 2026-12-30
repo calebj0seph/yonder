@@ -1,4 +1,4 @@
-//! A sync that is open for changes, with the files that a client sends for it.
+//! Open state for a sync receiving changes and large files from a client.
 
 use std::{
     io::{self, Read},
@@ -33,25 +33,25 @@ pub struct OpenSync {
     pub index: ServerIndex,
     pub staging: Staging,
     pub incoming: LargeFile,
-    /// The number that the client gave the last large file.
+    /// Sequence number the client assigned to the latest large file.
     pub file_number: u64,
 }
 
-/// The large file that is on its way.
+/// State of any large file transfer currently in progress.
 pub enum LargeFile {
     None,
-    /// Something is in its way, or there is no room for its recipe or its content. The client can have sent parts of it
-    /// before it learns that.
+    /// Refused because something is in the way or there is no room for the recipe or content. The client may
+    /// already have sent further parts before learning of the refusal.
     Refused,
     Whole(Box<Incoming>),
     /// The client is still sending the recipe.
     Recipe(Box<Recipe>),
-    /// The client is sending the chunks that were missing here.
+    /// The client is sending the chunks missing on the server.
     Assembly(Box<Assembly>),
 }
 
 impl OpenSync {
-    /// Makes the changes of one message. `base` is the directory from which it copies files.
+    /// Applies the changes from one `Apply` request, copying [`ContentSource::Base`] files from `base`.
     pub fn apply(
         &mut self,
         directory: &SyncDirectory,
@@ -59,7 +59,8 @@ impl OpenSync {
         changes: &Changes,
         overwritten: &mut Vec<WirePath>,
     ) -> Result<Applied, IndexError> {
-        // The order makes sure that no path comes twice, and that directories come in time.
+        // Strict ordering prevents duplicate paths within each list and ensures parent directories are
+        // created before their children and removed after them.
         let removals = changes.removals.iter().map(Removal::path);
         let puts = changes.puts.iter().map(|put| &put.path);
         if !removals.is_sorted_by(|a, b| a > b) || !puts.is_sorted_by(|a, b| a < b) {
@@ -79,8 +80,9 @@ impl OpenSync {
         Ok(applied)
     }
 
-    /// Writes the new files to the staging directory. Returns them, and those that cannot be written. Files
-    /// that the server cannot copy from the base or from another path are in neither list.
+    /// Stages entries from `changes`, returning the [`New`] entries to apply and any per-path failures.
+    /// Entries whose content could not be copied from `base` (except when the disk is full) or from another
+    /// path are omitted from both lists.
     fn stage(
         &mut self,
         directory: &SyncDirectory,
@@ -102,7 +104,8 @@ impl OpenSync {
                 }
                 ContentSource::Base(size) => {
                     let Some(base) = &mut base else { continue };
-                    // A build knows from the time that a file has changed.
+                    // Preserve the base file's modification time only for new files, so a build
+                    // tool notices when an existing file is replaced.
                     let is_replaced = target
                         .find(&put.path)
                         .is_ok_and(|place| place.found.is_some());
@@ -116,7 +119,8 @@ impl OpenSync {
                 }
                 ContentSource::Copy { from, size } => {
                     let copied = copy_file(&mut self.staging, &mut target, from, put, *size, false);
-                    // The removals can make space for the content.
+                    // Ignore disk-full errors here because this message's removals may free enough
+                    // space afterwards.
                     let is_full = copied.as_ref().is_err_and(is_disk_full);
                     if !is_full && let Some(staged) = copied? {
                         new.push(New::of(put, Some(staged)));
@@ -125,7 +129,9 @@ impl OpenSync {
                 }
             };
             let Some(content) = rest.split_off(..length as usize) else {
-                return Err(io::Error::other("the contents are too short").into());
+                return Err(
+                    io::Error::other("the message content is shorter than declared").into(),
+                );
             };
             let staged = match put.entry {
                 Entry::Directory => Ok(None),
@@ -138,9 +144,10 @@ impl OpenSync {
                     Ok(staged) => Ok(Some(staged)),
                     Err(error) => match (disk_full(&put.path, &error), put.entry) {
                         (Some(failure), _) => Err(failure),
-                        // Linux does not accept every text as the target of a link.
+                        // Linux rejects some byte sequences as symlink targets, so report a
+                        // per-path failure instead of aborting the message.
                         (None, Entry::Symlink(_)) => {
-                            let reason = format!("could not create the link: {error}");
+                            let reason = format!("could not create the symlink: {error}");
                             Err(failed(&put.path, reason))
                         }
                         (None, _) => return Err(error.into()),
@@ -153,13 +160,13 @@ impl OpenSync {
             }
         }
         if !rest.is_empty() {
-            return Err(io::Error::other("the contents are too long").into());
+            return Err(io::Error::other("the message content is longer than declared").into());
         }
         Ok((new, refused))
     }
 
-    /// Starts to receive a large file, unless something is in its way. `recipe_room` is what the recipes of
-    /// all syncs share.
+    /// Starts receiving a large file unless something blocks its path or there is no room for its recipe or
+    /// content. `recipe_room` is the chunk permit pool shared by all active recipes across syncs.
     pub fn start_file(
         &mut self,
         directory: &SyncDirectory,
@@ -205,8 +212,8 @@ impl OpenSync {
         })
     }
 
-    /// Adds chunks to the recipe of the large file. When they complete it, this takes what it can from the
-    /// file that Yonder has at the path, and returns the chunks that are missing.
+    /// Appends `chunks` to the active large file's recipe. Once the recipe is complete, reuses matching
+    /// chunks from any existing Yonder-owned file at that path and returns the chunks still missing.
     pub fn add_to_recipe(
         &mut self,
         directory: &SyncDirectory,
@@ -226,18 +233,18 @@ impl OpenSync {
             return Ok(Default::default());
         }
         let path = recipe.path.clone();
-        // The missing chunks tell the client what a file has, so it must be ours.
+        // Reporting missing chunks reveals the existing file's content, so only reuse a file Yonder owns.
         let record = self.index.get(&path)?;
         let is_ours = record.is_some_and(|record| matches!(record.entry, Entry::File { .. }));
         let mut position = directory.position();
         let place = position.find(&path);
-        // Without an older version that we can read, everything is missing.
+        // If no readable Yonder-owned file exists at this path, every chunk is missing.
         let old = place
             .as_ref()
             .ok()
             .filter(|_| is_ours)
             .and_then(|place| place.open_file(path.name()).ok()?);
-        // Another program can write to the file faster than we read it.
+        // Cap reads at the initial size because another program could append faster than we read.
         let old = old.map(|(file, status)| file.take(status.size));
         let steps = &directory.steps;
         match Assembly::start(*recipe, old, &mut self.staging, steps) {
@@ -272,8 +279,8 @@ impl OpenSync {
         }
     }
 
-    /// Gives up the large file when the disk has no space for it, which frees what it has taken. The client
-    /// can have sent more parts of it already. Any other error is one of the disk or of the client.
+    /// Abandons the active large file on a disk-full error, discarding its staged file to free space and
+    /// marking it refused so parts already sent by the client are ignored. Propagates any other error.
     fn refuse(&mut self, path: &WirePath, error: io::Error) -> Result<Applied, IndexError> {
         let failure = disk_full(path, &error).ok_or(error)?;
         self.give_up_file();
@@ -284,7 +291,7 @@ impl OpenSync {
         })
     }
 
-    /// Puts the large file into its place, if it is what the client says.
+    /// Moves the staged large file into place if it has the announced size and its content matches `entry`.
     pub fn end_file(
         &mut self,
         directory: &SyncDirectory,
@@ -322,7 +329,7 @@ impl OpenSync {
         )
     }
 
-    /// Deletes a large file that did not come to its end.
+    /// Discards any in-flight large file transfer (or refusal) and removes its staged file if one exists.
     pub fn give_up_file(&mut self) {
         let (_, staged) = match self.take_incoming() {
             LargeFile::None | LargeFile::Refused | LargeFile::Recipe(_) => return,
@@ -332,7 +339,8 @@ impl OpenSync {
         self.staging.discard(&staged);
     }
 
-    /// Whether more of a large file can come. Closing the sync would lose the file, or the refusal.
+    /// Returns whether a large file transfer is active, including a refused one. Closing the sync would
+    /// lose the staged file or forget the refusal.
     pub fn is_receiving(&self) -> bool {
         !matches!(self.incoming, LargeFile::None)
     }
@@ -342,9 +350,9 @@ impl OpenSync {
     }
 }
 
-/// Copies the file at `from`, if it has the content that the client wants for `put`. Something else can have
-/// changed it, so only the bytes that were copied count. A program that knows the content of a file can find
-/// out in this way whether the server has it there.
+/// Copies the file at `from` into staging if its copied bytes match the content requested in `put`.
+/// Another program can modify the file concurrently, so only the hash of the copied bytes counts. A
+/// client that knows a file's content can use this to check whether the server holds that file at `from`.
 fn copy_file(
     staging: &mut Staging,
     source: &mut Position<'_>,
@@ -365,8 +373,9 @@ fn copy_file(
     if status.size != size {
         return Ok(None);
     }
-    // The client decides about the executable bit if it knows it. In a base, the file at the same path says it, while
-    // a file at another path only happens to have the content. Yonder has to read the file later.
+    // Use the client's executable bit when specified. Otherwise preserve the source mode only for a base
+    // copy at the same path, because a file copied from another path only happens to share content. Keep
+    // owner read permission so Yonder can read the file later.
     let is_unknown = put.entry.executable() == Executable::NotSpecified;
     let keeps_mode = is_unknown && matches!(put.source, ContentSource::Base(_));
     let mode = status.mode.filter(|_| keeps_mode).map(|mode| mode | 0o400);
@@ -374,5 +383,5 @@ fn copy_file(
 }
 
 fn unexpected() -> io::Error {
-    io::Error::other("the client sent a part of a file that does not come next")
+    io::Error::other("the client sent a file part out of sequence")
 }

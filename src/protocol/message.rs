@@ -1,13 +1,14 @@
-//! The messages that travel in frames after the hello.
+//! Messages carried in frames after the hello handshake.
 //!
-//! Each side chooses the IDs of the requests that it sends. A reply repeats the ID of its request,
-//! so several requests can be in progress at once. The server handles the requests that name the same
-//! sync one after the other, in the order in which it receives them. Other replies can arrive in
-//! another order than their requests. Several replies come only to [`Request::CompareIndex`] and
-//! [`Request::AddToRecipe`], and [`Reply::Working`] can come before the reply to any request about a sync.
+//! Each side chooses the request IDs it sends, and each reply repeats its request's ID so several requests
+//! can be in flight concurrently. The server handles requests for the same sync sequentially in the order
+//! received (except [`Request::StorePart`], which runs concurrently on bulk connections), while replies to
+//! requests for different syncs or without a sync can arrive out of order. Multi-part replies occur only for
+//! [`Request::CompareIndex`] and [`Request::AddToRecipe`], and [`Reply::Working`] can precede the final
+//! reply to any request about a sync.
 //!
-//! From the first release on, raise [`PROTOCOL_VERSION`](super::hello::PROTOCOL_VERSION) with every change
-//! here. A side that receives a message that it does not know ends the connection.
+//! From the first release onwards, bump [`PROTOCOL_VERSION`](super::hello::PROTOCOL_VERSION) for every
+//! change here. A side that receives an unrecognised message closes the connection.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +31,7 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// Anything that a side can send. `M` is [`Request`] from the client and [`Reply`] from the server.
+/// Top-level message sent in a frame. `M` is [`Request`] from the client and [`Reply`] from the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message<M> {
     /// Asks the other side for a [`Pong`](Self::Pong).
@@ -39,131 +40,135 @@ pub enum Message<M> {
     Content(M),
 }
 
-/// What a client asks of a server.
+/// Requests sent from a client to a server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
-    /// Takes the lock on the data root, and keeps it until the connection ends. The server waits
-    /// for another client's lock before it replies. When it cannot take the lock, or when the data
-    /// root belongs to another client, it ends the connection after the reply.
+    /// Acquires the lock on the data root and holds it until the connection ends. The server waits for
+    /// another client's lock before replying. If it cannot acquire the lock or the data root belongs to
+    /// another client, it closes the connection after sending the reply.
     ///
-    /// Repeating the request changes nothing, so a client can use it to find out whether the server
-    /// still answers.
+    /// Repeating this request changes nothing, so a client can use it to check whether the server still
+    /// responds.
     ///
-    /// Every other request needs the lock. A client that only checks a server does not send this
-    /// request, so it never has to wait for another client.
+    /// Every other request except [`StorePart`](Self::StorePart) requires the lock. A client that only
+    /// checks a server does not send this request, so it never waits on another client.
     OpenRoot { client: Id },
-    /// Asks for the record of every sync in the data root.
+    /// Requests the [`ServerSync`] record of every sync in the data root.
     ListSyncs,
-    /// Creates a sync's record and directory. Repeating the request finishes an attempt that was
-    /// interrupted, and changes nothing after one that succeeded. If someone has deleted the directory since
-    /// then, it is created again and the index becomes empty too, because a client can rely on the index
-    /// without a look at the files.
+    /// Creates a sync's record and directory. Repeating this request finishes an interrupted attempt and
+    /// changes nothing after a completed one. If someone deleted the directory since creation, the server
+    /// recreates it and clears the index as well, because a client can rely on the index without reading
+    /// the files.
     ///
-    /// The first sync makes the data root belong to the client.
+    /// Creating the first sync binds the data root to this client.
     CreateSync(SyncKey),
-    /// Notes everything that Yonder put into the sync `key`, for a [`CreateWithCopy`](Self::CreateWithCopy) of the
-    /// sync with the ID `new`. The copy starts at this moment. The server answers with [`Reply::PathsListed`].
+    /// Records the paths Yonder put into sync `key`, including forgotten ones, starting a
+    /// [`CreateWithCopy`](Self::CreateWithCopy) for the new sync with ID `new`. The server replies with
+    /// [`Reply::PathsListed`].
     ListPaths { key: SyncKey, new: Id },
-    /// Creates a sync as [`CreateSync`](Self::CreateSync) does. If it is not created yet, it gets a copy of what
-    /// something else than Yonder made in the directory of `base`. A [`ListPaths`](Self::ListPaths) for it has
-    /// to come before this.
+    /// Creates a sync as [`CreateSync`](Self::CreateSync) does. If the sync does not exist yet, the server
+    /// copies entries from `base` that Yonder did not put there. A [`ListPaths`](Self::ListPaths) for this
+    /// sync must precede this request.
     CreateWithCopy {
         key: SyncKey,
         base: SyncKey,
-        /// The paths that stay behind, with everything in them.
+        /// Paths to skip during the copy, together with everything under them.
         skipped: Vec<WirePath>,
     },
-    /// Deletes a sync's directory with everything in it, and then its record. It succeeds when there
-    /// is no such sync, so repeating the request finishes an attempt that was interrupted.
+    /// Deletes a sync's directory and everything inside it, then removes its record. Succeeds if no such
+    /// sync exists, so repeating the request finishes an interrupted deletion.
     DeleteSync(SyncKey),
-    /// Asks for the server's index of a sync, unless it is equal to the client's. The server answers
-    /// with [`Reply::IndexEqual`], or with a [`Reply::IndexPart`] for each part and then
+    /// Requests the server's index for a sync unless its digest matches `digest`. The server replies with
+    /// [`Reply::IndexEqual`], or with zero or more [`Reply::IndexPart`] replies followed by
     /// [`Reply::IndexEnd`].
     ///
-    /// The index says what Yonder wrote, and something else can have changed the files since. When the server
-    /// reads files for the `check`, [`Reply::Compares`] comes first, and then a [`Reply::Drifted`] or
-    /// [`Reply::OtherModes`] for each part of the paths where that happened. Both sides are equal only when the
-    /// server answers [`Reply::IndexEqual`] and neither of them before it.
+    /// The index records what Yonder wrote, and external changes can have modified files since then. When
+    /// `check` makes the server read files, [`Reply::Compares`] arrives first, followed by a
+    /// [`Reply::Drifted`] or [`Reply::OtherModes`] reply for each part of the changed paths. Both sides are
+    /// equal only when the server replies [`Reply::IndexEqual`] with neither [`Reply::Drifted`] nor
+    /// [`Reply::OtherModes`] before it.
     CompareIndex {
         key: SyncKey,
         /// The digest of the client's index.
         digest: Digest,
         check: FileCheck,
     },
-    /// Changes files and directories. The server answers with [`Reply::Changed`].
+    /// Applies file and directory changes. The server replies with [`Reply::Changed`].
     Apply {
         key: SyncKey,
-        /// Another sync, from whose directory the server copies what comes from
-        /// [`ContentSource::Base`](super::change::ContentSource::Base). It does not have to exist any more.
+        /// Base sync from whose directory the server copies
+        /// [`ContentSource::Base`](super::change::ContentSource::Base) entries. This sync does not need to
+        /// still exist.
         base: Option<SyncKey>,
         changes: Changes,
     },
-    /// Starts to send a file that is too large for [`Apply`](Self::Apply). The server answers with
-    /// [`Reply::Changed`], which already names the path when the server refuses the file, for example because
-    /// something is in the way. An answer to a later part names it when the disk has no space for the file.
-    /// The client does not have to wait for that, because the server then takes the other parts and the end of
-    /// the file without storing anything, and names no other failure for them.
+    /// Starts transferring a file that is too large for [`Apply`](Self::Apply). The server replies with
+    /// [`Reply::Changed`], listing `path` in `failed` immediately if it refuses the file (for example
+    /// because something is in the way). If the server runs out of disk space later, the reply to that
+    /// later part lists `path` in `failed`. The client does not have to wait for each reply before sending
+    /// more parts, because once a file is refused the server discards subsequent parts and
+    /// [`EndFile`](Self::EndFile) without storing data or reporting further failures for them.
     ///
-    /// Only one such file of a sync can be on its way. The next request of the flush that is no part of
-    /// the file gives it up, as [`gives_up_file`](Self::gives_up_file) says. Without one, the server keeps
-    /// the file as long as the connection lives, so a client that stops in the middle sends
+    /// Only one large file per sync can be in flight at a time. The next flush request that is not part of
+    /// the file cancels it, as [`gives_up_file`](Self::gives_up_file) defines. Otherwise the server keeps
+    /// the staged file for the life of the connection, so a client that aborts mid-transfer sends
     /// [`GiveUpFile`](Self::GiveUpFile).
     StartFile {
         key: SyncKey,
-        /// No other file on the connection has the same number.
+        /// Sequence number unique among large files sent on this connection.
         number: u64,
         path: WirePath,
         size: u64,
         transfer: Transfer,
     },
-    /// Sends the next chunks of the file's recipe, for [`Transfer::Missing`]. The server answers with
-    /// [`Reply::Changed`]. The recipe is complete when its chunks have the size of the file together. The
-    /// server then takes what it can from the file that Yonder has at the path, and says with a
-    /// [`Reply::Missing`] before its answer which chunks it needs.
+    /// Appends chunks to the active file's recipe for [`Transfer::Missing`] or [`Transfer::Bulk`]. The
+    /// server replies with [`Reply::Changed`]. Once the chunks' lengths sum to the file's size, the server
+    /// reuses matching chunks from its own existing file at that path and sends [`Reply::Missing`] before
+    /// [`Reply::Changed`] if any chunks are still needed.
     AddToRecipe { key: SyncKey, chunks: Vec<Chunk> },
-    /// Sends the next part of the file, or the next of the chunks that the server needs, in their order and
-    /// each as a whole. The server answers with [`Reply::Changed`] when the content is stored.
+    /// Sends the next part of the file, or the next chunks the server requested, in order and each as a
+    /// whole chunk. The server replies with [`Reply::Changed`] once the content is stored.
     FileData { key: SyncKey, content: Compressed },
-    /// Puts the file into its place, if it has the size and the content that the client announced. The
-    /// server answers with [`Reply::Changed`].
+    /// Moves the staged large file into place if its size and content match `entry`. The server replies
+    /// with [`Reply::Changed`].
     EndFile { key: SyncKey, entry: Entry },
-    /// Says that no more of the file with this number comes. It can arrive when the next flush has already
-    /// started another file, which then goes on. The server answers with [`Reply::FileGivenUp`].
+    /// Aborts the in-flight large file with `number`. If the next flush has already started another file,
+    /// this request leaves that newer file untouched. The server replies with [`Reply::FileGivenUp`].
     GiveUpFile { key: SyncKey, number: u64 },
-    /// Writes a part of a file that another connection has started with [`Transfer::Bulk`]. Only a connection that
-    /// has not opened the data root can send this. The server answers with [`Reply::Stored`].
+    /// Writes a part of a file started on another connection with [`Transfer::Bulk`]. Only a connection
+    /// that has not opened the data root can send this. The server replies with [`Reply::Stored`].
     StorePart(FilePart),
 }
 
-/// A part of a large file that can come at any time while the file is on its way.
+/// Part of a large file that can arrive at any time while a [`Transfer::Bulk`] transfer is in progress.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePart {
     pub key: SyncKey,
-    /// The name of the file in its [`Transfer::Bulk`].
+    /// Transfer identifier from the file's [`Transfer::Bulk`].
     pub name: Id,
     pub offset: u64,
     pub content: Compressed,
 }
 
-/// How many syncs a server has open at once for one client. Requests about others wait until one of these has
-/// nothing to do, which it does not have while a large file is on its way. A client therefore flushes at most
-/// this many at the same time.
+/// Maximum number of syncs a server keeps open concurrently for one client. Requests for other syncs wait
+/// until one of the open syncs becomes idle, which cannot happen while a large file transfer is in progress,
+/// so a client flushes at most this many syncs concurrently.
 pub const MAX_OPEN_SYNCS: usize = 32;
 
-/// How many bytes of requests about one sync can wait for an answer, as [`Request::weight`] counts
-/// them. The server ends the connection when a client goes beyond this.
+/// Maximum total [`Request::weight`] in bytes of unanswered requests for a single sync. The server closes
+/// the connection if a client exceeds this limit.
 pub const MAX_UNANSWERED: usize = 8 * 1024 * 1024;
 
-/// How many bytes of requests about all syncs together can wait for an answer.
+/// Maximum total [`Request::weight`] in bytes of unanswered requests across all syncs combined.
 pub const MAX_ALL_UNANSWERED: usize = 64 * 1024 * 1024;
 
-/// How many bytes [`Request::GiveUpFile`] can take up beyond both limits. Only this request makes room when
-/// syncs that wait for a place have used up everything else.
+/// Extra byte budget allowed for [`Request::GiveUpFile`] above both unanswered limits. Only this request can
+/// free a sync slot when queued syncs have already exhausted the normal budgets.
 const GIVE_UP_ROOM: usize = 1024 * 1024;
 
 impl Request {
-    /// Whether a flush sends the request only after the end of a large file, or when it has given the file
-    /// up. Another command can ask for a comparison in the middle of a flush.
+    /// Returns whether a flush sends this request only after finishing or giving up any active large file.
+    /// Another command can still request an index comparison in the middle of a flush.
     pub fn gives_up_file(&self) -> bool {
         match self {
             Self::Apply { .. } | Self::StartFile { .. } => true,
@@ -184,7 +189,7 @@ impl Request {
         }
     }
 
-    /// Returns the sync that the request is about.
+    /// Returns the sync this request targets, if any.
     pub fn key(&self) -> Option<&SyncKey> {
         match self {
             Self::OpenRoot { .. } | Self::ListSyncs => None,
@@ -203,8 +208,7 @@ impl Request {
         }
     }
 
-    /// Returns how many bytes of requests about its sync, and about all syncs, can wait for an answer once
-    /// this one is sent.
+    /// Returns the per-sync and all-syncs unanswered byte limits that apply once this request is sent.
     pub fn limits(&self) -> [usize; 2] {
         let extra = match self {
             Self::GiveUpFile { .. } => GIVE_UP_ROOM,
@@ -213,8 +217,8 @@ impl Request {
         [MAX_UNANSWERED + extra, MAX_ALL_UNANSWERED + extra]
     }
 
-    /// Returns about how many bytes the request takes up while it waits. Both sides must count the
-    /// same, so the size of a type does not matter.
+    /// Returns the approximate memory weight in bytes of this request while unanswered. Both sides must
+    /// compute the same value, so in-memory Rust type sizes are not used.
     pub fn weight(&self) -> usize {
         const REQUEST: usize = 1024;
         const CHANGE: usize = 128;
@@ -241,174 +245,175 @@ impl Request {
     }
 }
 
-/// How the content of a large file gets to the server.
+/// How the content of a large file is transferred to the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Transfer {
-    /// The client sends all of it.
+    /// The client sends the entire file in sequence.
     Whole,
-    /// The client sends a recipe, and then only the chunks that the file on the server does not have. The
-    /// server reserves room for the recipe, and refuses the file when the recipes of all syncs together
-    /// would have more than [`MAX_CHUNKS`](super::recipe::MAX_CHUNKS).
+    /// The client sends a recipe, then only the chunks missing from the server's existing file. The server
+    /// reserves recipe space up front and refuses the file if all active sync recipes together would exceed
+    /// [`MAX_CHUNKS`](super::recipe::MAX_CHUNKS).
     Missing {
-        /// The most chunks that the recipe has.
+        /// Maximum number of chunks the recipe will contain.
         chunk_count: u32,
     },
-    /// As [`Missing`](Self::Missing), but the chunks come over other connections, at any place of the file and in
-    /// any order. The client sends the end of the file when the server has stored all of them.
+    /// Like [`Missing`](Self::Missing), except missing chunks arrive over separate bulk connections at
+    /// arbitrary offsets and in any order. The client sends [`Request::EndFile`] once all parts are stored.
     Bulk {
         chunk_count: u32,
-        /// Tells the file from every other one on its way.
+        /// Identifier distinguishing this in-flight transfer from every other.
         name: Id,
     },
 }
 
-/// How the server compares its files with its index.
+/// How thoroughly the server checks files on disk against its index during [`Request::CompareIndex`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileCheck {
-    /// It does not look at the files.
+    /// Compares the index without reading files on disk.
     None,
-    /// As [`Changed`](Self::Changed), and it shows modes. The parts of the index then have the executable bit that
-    /// a file has where the index itself does not specify one, so they are for people and not for the next change.
-    /// Such a comparison can come in the middle of a flush.
+    /// Checks changed files like [`Changed`](Self::Changed), and also fills in each file's current
+    /// executable bit in [`Reply::IndexPart`] where the index does not specify one. The returned parts are
+    /// therefore for display and not for planning changes. This check can run in the middle of a flush.
     Modes,
-    /// It reads the files that something can have changed, as far as their size, modification time
-    /// and inode show.
+    /// Reads files whose size, modification time or inode indicates they may have changed on disk.
     Changed,
-    /// It reads every file, shows modes as with [`Modes`](Self::Modes), and tells the files with another
-    /// executable bit apart from those with other content.
+    /// Reads every file, populates unspecified modes like [`Modes`](Self::Modes), and separates mode-only
+    /// changes into [`Reply::OtherModes`] instead of [`Reply::Drifted`].
     All,
 }
 
-/// Identifies a sync. The server never touches the directory of a sync that has the same name and
-/// another ID.
+/// Identifies a sync by name and ID. The server never touches a sync directory that shares the same name but
+/// has a different ID.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SyncKey {
     pub name: SyncName,
     pub id: Id,
 }
 
-/// Tells a directory from every other one on the same machine, until that restarts.
+/// Identifies a directory on a single machine until that machine restarts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryId {
     pub device: u64,
     pub inode: u64,
-    /// When the directory was created, in seconds since 1970 and nanoseconds, because a new directory can get
-    /// the inode of a deleted one. `None` on a file system that does not say.
+    /// Directory creation timestamp as seconds since 1970 and nanoseconds, used because a new directory can
+    /// reuse a deleted directory's inode. `None` on file systems that do not report creation time.
     pub created_at: Option<(i64, u32)>,
 }
 
-/// What a server answers.
+/// Replies sent from a server to a client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     RootOpened,
-    /// Another client kept the lock on the data root for too long.
+    /// Another client held the data root lock past the wait limit.
     RootLocked {
-        /// The server process that holds the lock, when it is known.
+        /// Process ID of the server process holding the lock, if known.
         process_id: Option<u32>,
     },
-    /// The syncs in the data root were created by another client.
+    /// The syncs in the data root belong to a different client.
     RootOfOtherClient,
-    /// Someone has deleted or replaced the data root since the client opened it, so the server has
-    /// not done what the request asks. It ends the connection after this reply. A new connection
-    /// uses the directory that is there now.
+    /// Someone deleted or replaced the data root after the client opened it, so the server did not perform
+    /// the request and closes the connection after this reply. A new connection uses whichever directory is
+    /// at that path now.
     RootReplaced,
-    /// The server still works on the request, and has got further since the last such reply. More replies
-    /// to the same request follow.
+    /// Progress heartbeat showing the server is still making progress (on this request, or on another sync
+    /// while this request waits for an open-sync slot). Further replies to the same request follow.
     Working,
     Syncs(Vec<ServerSync>),
-    /// Names what a copy lacks.
+    /// Sync created, listing any paths that could not be copied from the base.
     SyncCreated(#[serde(deserialize_with = "at_most_max_changes")] Vec<LeftOut>),
     PathsListed,
     CreationRefused(CreationRefusal),
     SyncDeleted {
-        /// Whether this request deleted a directory. An earlier one can have done it already.
+        /// Whether this request deleted a directory. An earlier request can have deleted it already.
         had_directory: bool,
     },
-    /// The server has not deleted the directory of the sync, because a program of `yonder exec` still runs in
-    /// it. The client can repeat the request.
+    /// The sync directory was not deleted because a `yonder exec` program is still running in it. The client
+    /// can retry the request.
     ProgramRuns,
-    /// The directory whose files the server compares with its index, when the check makes it read files. More
-    /// replies to the same request follow.
+    /// Identity of the directory being checked against the index when the request's [`FileCheck`] reads
+    /// files. Further replies to the same request follow.
     Compares(DirectoryId),
-    /// Paths where the server has something else than its index says, and at least one. More replies to
-    /// the same request follow.
+    /// Non-empty batch of paths whose entries on disk differ from the server's index. Further replies to the
+    /// same request follow.
     Drifted(Vec<WirePath>),
-    /// Paths where only the executable bit of a file is not as the server's index says, and at least one. The
-    /// server sends them only for [`FileCheck::All`], and otherwise has them in [`Drifted`](Self::Drifted). More
-    /// replies to the same request follow.
+    /// Non-empty batch of paths where only a file's executable bit differs from the server's index. Sent
+    /// only for [`FileCheck::All`], and otherwise included in [`Drifted`](Self::Drifted). Further replies to
+    /// the same request follow.
     OtherModes(Vec<WirePath>),
     IndexEqual,
-    /// Some entries of the server's index, and at least one. More replies to the same request follow.
+    /// Non-empty batch of entries from the server's index. Further replies to the same request follow.
     IndexPart(Vec<(WirePath, Entry)>),
     IndexEnd,
-    /// The server's index of a sync is missing or damaged, although the sync has had one since its
-    /// creation. This can also follow an [`IndexPart`](Self::IndexPart).
+    /// The server's index for a sync is missing or damaged even though the sync had one since creation. This
+    /// can also follow one or more [`IndexPart`](Self::IndexPart) replies.
     IndexLost(Failure),
-    /// The chunks of a recipe that the server needs, and at least one. A chunk that the recipe has several
-    /// times is there only at its first position. [`Changed`](Self::Changed) follows.
+    /// Non-empty set of recipe chunks the server still needs. A chunk that appears several times in the
+    /// recipe is marked only at its first position. [`Changed`](Self::Changed) follows.
     Missing(ChunkSet),
-    /// The server has done what a request to change files asks, except at the paths in `failed`.
+    /// The server applied the requested file changes except for the paths in `failed`.
     Changed {
         failed: Vec<FailedPath>,
-        /// Paths at which something else had changed or deleted what Yonder put there. The request has
-        /// replaced it, created it again or deleted it, whatever happened at other paths. The list also
-        /// has those of an earlier request that got no such answer.
+        /// Paths where an external change or deletion to a Yonder-owned entry was undone by this request
+        /// (replaced, recreated or deleted), regardless of failures at other paths. Also includes paths
+        /// restored by earlier requests that did not receive a [`Changed`](Self::Changed) reply.
         overwritten: Vec<WirePath>,
     },
-    /// The file is not on its way any more. This leaves the paths for [`Changed`](Self::Changed) to the next
-    /// request, because the client does not read this answer.
+    /// Confirms the in-flight large file has been cancelled. Any accumulated `overwritten` paths are left
+    /// for the next [`Changed`](Self::Changed) reply, because the client does not read this reply.
     FileGivenUp,
-    /// The server could not do anything of what the request asks, because its disk is full, for example for the
-    /// index. A disk without space for one file gives [`Changed`](Self::Changed). Otherwise this is like
+    /// The request failed because the server's disk is full (for example when updating the index). Running
+    /// out of space for a single file reports [`Changed`](Self::Changed) instead. Otherwise behaves like
     /// [`Failed`](Self::Failed).
     DiskFull(Failure),
-    /// The server could not do what the request asks, for a reason that only a person can use.
-    /// It can have done a part of it, and it has given up a file that was on its way.
+    /// The request failed for a reason the client cannot handle automatically, only report to the user. The
+    /// server may have completed part of the request and has cancelled any in-flight large file.
     Failed(Failure),
-    /// Whether the part of a file is at its place. The file can be not on its way any more, or the disk full.
+    /// Whether the [`FilePart`] was stored. It can be `false`, for example, if the transfer is no longer
+    /// active or the disk is full.
     Stored(bool),
 }
 
-/// A sync as the server's record describes it.
+/// Sync record as reported by the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerSync {
     pub key: SyncKey,
     pub state: RecordState,
 }
 
-/// How far the server has come with a sync.
+/// Lifecycle state of a sync record on the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RecordState {
-    /// The directory may be missing, or it is empty.
+    /// Creation started, so the directory may be missing or empty.
     Creating,
     Created,
-    /// Some of the directory's content may be gone.
+    /// Deletion started, so some of the directory's content may already be gone.
     Deleting,
 }
 
-/// The reason that a server does not create a sync.
+/// Reason a server refused to create a sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CreationRefusal {
-    /// There is something with that name in the data root that is not the directory of a sync as far
-    /// as the records say.
+    /// An entry with the sync's name already exists in the data root and does not belong to any recorded
+    /// sync.
     DirectoryExists,
-    /// Another sync has the name, or the deletion of one was interrupted.
+    /// Another sync already uses this name, or an earlier sync's deletion was interrupted.
     NameTaken,
 }
 
-/// The server's explanation of a failure. A server can choose any text, and the reader can be a program
-/// that follows what it reads. Show it through [`quoted`](Self::quoted), next to words of our own.
+/// Server-supplied failure explanation. Because a server can send arbitrary text and the reader may be a
+/// program that acts on what it reads, display it via [`quoted`](Self::quoted) alongside our own wording.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("{}", self.quoted())]
 #[serde(from = "String")]
 pub struct Failure(pub String);
 
-/// The most characters of an explanation that we show.
+/// Maximum number of characters kept and shown from a [`Failure`].
 const MAX_EXPLANATION_LENGTH: usize = 500;
 
 impl From<String> for Failure {
-    /// Keeps only what we show, because a client can have many explanations in memory.
+    /// Truncates to [`MAX_EXPLANATION_LENGTH`] characters so many stored failures cannot consume unbounded
+    /// memory.
     fn from(mut text: String) -> Self {
         if let Some((end, _)) = text.char_indices().nth(MAX_EXPLANATION_LENGTH) {
             text.truncate(end);
@@ -419,13 +424,13 @@ impl From<String> for Failure {
 }
 
 impl Failure {
-    /// Returns the start of the text on one line, without control characters.
+    /// Returns the first [`MAX_EXPLANATION_LENGTH`] characters on one line with control characters escaped.
     pub fn text(&self) -> String {
         let start: String = self.0.chars().take(MAX_EXPLANATION_LENGTH).collect();
         escape_controls(&start)
     }
 
-    /// Returns the text as something that the server says.
+    /// Formats the failure text as a quotation attributed to the server.
     pub fn quoted(&self) -> String {
         format!("The server says: \"{}\"", self.text().replace('"', "'"))
     }

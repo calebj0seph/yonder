@@ -4,7 +4,7 @@ use crate::{
     sync::id::Id,
 };
 
-/// A sync on one server, whose automatic flushes sent a file often.
+/// Builds a single-server `SyncReport` whose automatic flushes repeatedly sent one file.
 pub fn report(state: State, watching: Watching, error: Option<CliError>) -> SyncReport {
     let most_sent = SentPath {
         path: "build/log.txt".to_owned(),
@@ -106,7 +106,7 @@ hint: mend path-blocked";
 NAME        SERVER  STATE     WATCHED  LAST AUTOMATIC FLUSH  DIRECTORY
 my-project  devbox  deleting  -        -                     /work/my-project
 
-Yonder deletes my-project on devbox by itself as soon as it can, so you do not have to do anything.";
+Yonder will delete my-project on devbox automatically as soon as it can, so no action is needed.";
         assert_eq!(list_text(&reports), expected);
     }
 
@@ -127,15 +127,15 @@ Yonder deletes my-project on devbox by itself as soon as it can, so you do not h
         let removed = [server("devbox"), server("backup")].into();
         let text = deletion_text(&name, &removed, &deletion);
         for part in [
-            "Removed backup, devbox from my-project, which goes on with buildbox",
+            "Removed backup, devbox from my-project, which continues on buildbox",
             "devbox  /srv/yonder/my-project",
             "backup",
-            "is back",
+            "is reachable again",
         ] {
             assert!(text.contains(part), "{text}");
         }
         deletion.owing.clear();
-        assert!(!deletion_text(&name, &removed, &deletion).contains("is back"));
+        assert!(!deletion_text(&name, &removed, &deletion).contains("is reachable again"));
 
         deletion.deleted.clear();
         deletion.missing.push(server("devbox"));
@@ -144,7 +144,7 @@ Yonder deletes my-project on devbox by itself as soon as it can, so you do not h
         assert!(text.contains("devbox did not have"), "{text}");
     }
 
-    /// Yonder does not log in again before that.
+    /// Yonder does not retry SSH login on its own after authentication fails.
     #[test]
     fn asks_for_a_login_that_a_deletion_waits_for() {
         let refused = error("server-auth-failed", 4);
@@ -161,8 +161,8 @@ Yonder deletes my-project on devbox by itself as soon as it can, so you do not h
                 }],
             };
             let text = list_text(&reports);
-            assert!(!text.contains("do not have to do"), "{text}");
-            assert!(text.contains("before the login works"), "{text}");
+            assert!(!text.contains("no action is needed"), "{text}");
+            assert!(text.contains("until the SSH login works"), "{text}");
             assert_eq!(text.matches("hint: mend server-auth-failed").count(), 1);
         }
     }
@@ -178,15 +178,15 @@ Yonder deletes my-project on devbox by itself as soon as it can, so you do not h
             unavailable_servers: Vec::new(),
         };
         let text = list_text(&reports);
-        let warning = "warning: my-project is not deleted on devbox yet: server-failed!";
+        let warning = "warning: my-project has not been deleted on devbox yet: server-failed!";
         assert!(text.contains(warning), "{text}");
-        assert!(!text.contains("do not have to do"), "{text}");
+        assert!(!text.contains("no action is needed"), "{text}");
         let document = reports_json(&reports);
         let error = &document["syncs"][0]["servers"][0]["deletion_error"];
         assert_eq!(error["code"], "server-failed");
     }
 
-    /// Every sync of the server would otherwise repeat it.
+    /// Without deduplication, every sync using the unreachable server would repeat the warning.
     #[test]
     fn warns_once_about_a_server_that_cannot_be_reached() {
         let unreachable = error("server-unreachable", 4);
@@ -223,9 +223,9 @@ mod creation {
     fn says_that_the_files_are_still_on_their_way() {
         let text = text(State::Connected, Watching::On, true);
         assert!(text.starts_with("Created my-project\n"), "{text}");
-        assert!(text.contains("Nothing has been sent yet"), "{text}");
+        assert!(text.contains("No files have been sent yet"), "{text}");
         assert!(
-            text.contains("copies the files in the background"),
+            text.contains("copying the files in the background"),
             "{text}"
         );
     }
@@ -246,7 +246,10 @@ mod creation {
     fn names_the_command_that_copies_when_nothing_watches() {
         let text = text(State::Connected, Watching::Off, true);
         assert!(!text.contains("in the background"), "{text}");
-        assert!(text.contains("`yonder flush my-project` copies"), "{text}");
+        assert!(
+            text.contains("Run `yonder flush my-project` to copy"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -258,12 +261,12 @@ mod creation {
         assert!(text.contains("hint: mend watch-limit"), "{text}");
     }
 
-    /// It can have been flushed many times.
+    /// An existing sync may have been flushed many times, so do not claim no files have been sent yet.
     #[test]
     fn is_not_claimed_for_a_sync_that_exists() {
         let text = text(State::Connected, Watching::On, false);
-        assert!(text.starts_with("This sync exists already"), "{text}");
-        assert!(!text.contains("Nothing has been sent"), "{text}");
+        assert!(text.starts_with("This sync already exists"), "{text}");
+        assert!(!text.contains("No files have been sent"), "{text}");
         assert!(!text.contains("yonder sync start"), "{text}");
     }
 
@@ -271,13 +274,14 @@ mod creation {
     fn says_how_to_start_a_sync_that_is_stopped() {
         let text = text(State::Stopped, Watching::Off, false);
         assert!(text.contains("`yonder sync start my-project`"), "{text}");
-        // The user can have stopped a sync that was never watched.
+        // The user may have stopped a sync that was never watched.
         let without_watch = "`yonder sync start my-project --no-watch`";
         assert!(text.contains(without_watch), "{text}");
         assert!(!text.contains("yonder flush"), "{text}");
     }
 
-    /// Yonder deletes a watched sync on its servers with its directory.
+    /// Yonder deletes a watched sync's server copies when its local directory is deleted, so do not
+    /// suggest starting without `--no-watch`.
     #[test]
     fn names_no_start_with_a_watch_to_a_user_who_wants_none() {
         let sync = report(State::Stopped, Watching::Off, None);
@@ -297,7 +301,7 @@ mod creation {
             "{text}"
         );
         assert!(!text.contains("`yonder sync start my-project`"), "{text}");
-        // Only this copies something then.
+        // With `--no-watch`, changes are copied only by commands such as `yonder flush`.
         assert!(text.contains("`yonder flush my-project`"), "{text}");
     }
 }
@@ -325,7 +329,7 @@ mod start {
         assert_eq!(unavailable["code"], "server-unreachable");
     }
 
-    /// Nothing watches the sync any more, but the last changes are still on their way.
+    /// Watching has stopped, but the last changes are still in flight to the server.
     #[test]
     fn names_a_server_on_which_files_can_still_change() {
         let output = started_output(

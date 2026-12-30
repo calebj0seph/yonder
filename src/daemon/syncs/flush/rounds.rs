@@ -1,8 +1,8 @@
-//! Making the copy of a sync on one server equal to the directory on the client.
+//! Bringing a sync's copy on one server up to date with the local directory.
 //!
-//! A round scans the directory, sends what differs, and asks the server for a comparison right behind
-//! that. The answer has to say that the server's index is what we sent, and that its files are what the
-//! index says. Nothing else counts as success, so a wrong belief about the server only costs a round.
+//! Each round scans the local directory, sends the differences, and immediately asks the server to
+//! compare its state. A round succeeds only when the server confirms its index matches what we sent and,
+//! when files are checked, that they match the index, so a wrong assumption only costs a round.
 
 use std::{
     cell::RefCell,
@@ -67,35 +67,36 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// How often a flush sends what differs before it gives up.
+/// Maximum number of ordinary rounds per connection before giving up. Outdated rounds have a separate
+/// limit of the same size, and the base-copy round does not count.
 const MAX_ROUNDS: usize = 3;
 
-/// The wait before the next round when a file could not be read. Some programs, such as virus scanners,
-/// keep a file for themselves for a moment.
+/// Delay before the next round when a file could not be read, because programs such as virus scanners
+/// briefly lock a file.
 const UNREAD_DELAY: Duration = Duration::from_millis(200);
 
-/// The number of messages that can wait for the connection.
+/// Maximum number of outgoing requests buffered between the reader thread and the connection.
 const QUEUE_LENGTH: usize = 4;
 
-/// A sync whose directory a flush sends.
+/// Inputs and coordination handles for flushing one sync to one server.
 pub struct Source<'a> {
     pub syncs: &'a Syncs,
     pub name: &'a SyncName,
     pub server: &'a ServerName,
     pub sync: &'a Sync,
-    /// The directory of the sync, from which the whole flush reads.
+    /// Open handle to the sync's local directory, used throughout the flush.
     pub root: &'a Arc<OpenDirectory>,
     pub caller: Caller,
     pub copy: &'a ServerCopy,
-    /// The commands that work on the sync alone, for which a flush ends unless somebody waits for it.
+    /// Exclusive commands on this sync, which a flush yields to once no caller is waiting for it.
     pub lone_commands: &'a Claims,
-    /// Cancelled when the command that waited for the flush or the watch that caused it has gone.
+    /// Cancelled when the waiting command stops waiting or the watch that triggered this flush ends.
     pub abandoned: &'a CancellationToken,
 }
 
-/// Waits until a flush has to end for a command that works on the sync alone. Without this, a server that never
-/// gets to the end of its work would hold up `yonder sync stop` for ever. An automatic flush also ends with its
-/// watch, because only commands copy then.
+/// Waits until this flush must yield to an exclusive command on the sync. Without this, a server that
+/// never finishes would hold up `yonder sync stop` indefinitely. An automatic flush also ends when its
+/// watch stops, because only commands copy after that.
 pub async fn gives_way(caller: Caller, abandoned: &CancellationToken, lone_commands: &Claims) {
     if caller.is_automatic() {
         select! {
@@ -103,74 +104,73 @@ pub async fn gives_way(caller: Caller, abandoned: &CancellationToken, lone_comma
             () = lone_commands.any() => {}
         }
     } else {
-        // The user who waits can end the flush.
+        // Do not yield to an exclusive command while a caller is still waiting for this flush.
         abandoned.cancelled().await;
         lone_commands.any().await;
     }
 }
 
-/// What a flush has found out and done so far. It outlasts a lost connection.
+/// Progress accumulated across rounds of a flush. Preserved across lost connections.
 #[derive(Default)]
 pub struct Progress {
     /// The server's index at the start of the flush.
     pub first: Option<ServerIndex>,
-    /// The server's index as its last answer said, or `None` while we do not know it.
+    /// Server index reported by the last completed round, or `None` while unknown.
     pub last: Option<ServerIndex>,
-    /// Paths at which something had changed the server's copy, and at which the server has undone that.
+    /// Paths modified or deleted on the server outside Yonder that the server has now restored.
     pub restored: BTreeSet<WirePath>,
-    /// Paths that had drifted before a round without an end, so its connection broke. The server can have
-    /// restored them, and nobody gets the answer that says so.
+    /// Paths that had drifted before a round that ended mid-flight (for example after a lost connection).
+    /// The server can have restored them without our receiving the reply that says so.
     pub sent_again: BTreeSet<WirePath>,
     pub forgotten: BTreeSet<WirePath>,
     /// What the last scan left out.
     pub left_out: Vec<LeftOut>,
-    /// Why the last scan did not know which files are executable, or not for certain.
+    /// Why the last scan could not determine executable bits, or could not do so reliably.
     pub executable_problem: Option<git::Problem>,
-    /// What keeps the server from being up to date. Those on the server come first, and no more than
-    /// [`MAX_FAILED`] of them.
+    /// Per-path failures keeping the server out of date. Server-side failures come first (at most
+    /// [`MAX_FAILED`] of them), followed by local unread paths.
     pub failed: Vec<FailedPath>,
-    /// The number of other paths that failed on the server.
+    /// Count of additional server-side failed paths omitted from `failed`.
     pub more_failed: usize,
-    /// Those in `sent_again` that the server has not restored, because they failed.
+    /// Paths in `sent_again` that failed on the server and were therefore not restored.
     pub failed_again: BTreeSet<WirePath>,
-    /// The files that the server can only replace to set their executable bit. The rest of the flush sends their
-    /// content, although nobody has changed them on the server.
+    /// Files whose executable bit the server can only update by replacing them. Later rounds send their
+    /// content even though nothing has changed them on the server.
     needs_new_file: HashSet<WirePath>,
-    /// The number of messages that changed something on the server. The parts of a large file do not
-    /// count, because a lost connection makes them useless.
+    /// Number of requests that applied visible changes on the server. Individual parts of a large file do
+    /// not count, because a lost connection discards them.
     pub change_count: usize,
     /// The number of [`Changes`](crate::daemon::syncs::watch::changes::Changes) that the last scan found.
     pub scanned_changes: u64,
     pub sent: SentContent,
-    /// The files that this flush leaves out if they are still the same, because they have failed a short
-    /// time ago.
+    /// Files that recently failed and are skipped by this flush (refused paths only while unchanged).
     pub postponed: PostponedFiles,
-    /// The files that the next automatic flushes leave out, with those that this one has left out.
+    /// Files for subsequent automatic flushes to skip, including those skipped by this flush.
     pub to_postpone: PostponedFiles,
-    /// The directory whose files the server has compared at the end of the last round.
+    /// Identifier of the server directory whose files were compared at the end of the last round.
     pub directory: Option<DirectoryId>,
-    /// The memory of the answers that have paths in `restored`.
+    /// Budget reservations for server replies whose paths are held in `restored`.
     memory: Vec<Reserved>,
-    /// The sync from whose copy the server takes files in the next round. It does that once in a flush.
+    /// Base sync the server copies files from in the next round, used in at most one completed round.
     pub base: Option<SyncKey>,
 }
 
-/// The files that went to the server, also those that the server then refused.
+/// Files and symlinks sent to the server, including those the server later refused.
 #[derive(Default)]
 pub struct SentContent {
-    /// A path appears as often as it was sent.
+    /// Each path appears once for every time it was sent.
     pub paths: Vec<String>,
-    /// The size of the content after the compression. The server can take a part of a large file from the old
-    /// version there, which does not count.
+    /// Compressed bytes sent to the server. Chunks the server reuses from its existing copy of a large
+    /// file are not counted.
     pub bytes: u64,
-    /// The large file that was announced last, until a part of it or its end is sent.
+    /// Path of the most recently announced large file, held until a data part or `EndFile` is sent.
     announced: Option<String>,
-    /// Whether the last request was such a part or end.
+    /// Whether this `SentContent` came from a `FileData` or `EndFile` request.
     continues: bool,
 }
 
 impl SentContent {
-    /// Returns what one request sends.
+    /// Extracts the paths and compressed byte count sent by one request.
     fn of(request: &Request) -> Self {
         let mut content = Self::default();
         match request {
@@ -181,7 +181,7 @@ impl SentContent {
                     is_sent && put.entry != Entry::Directory
                 });
                 content.paths = files.map(|put| put.path.as_str().to_owned()).collect();
-                // The compression of nothing also has a size.
+                // Compressing an empty buffer still produces non-zero framing bytes.
                 if !content.paths.is_empty() {
                     content.bytes = changes.contents.compressed_length() as u64;
                 }
@@ -211,23 +211,24 @@ impl SentContent {
     }
 }
 
-/// How a round ended.
+/// Outcome of a single flush round.
 struct Round {
     /// The server's index after the round.
     index: ServerIndex,
-    /// The paths where the server's files are not what its index says, or can be something else.
+    /// Paths where the server's files differ from its index, or might differ.
     drifted: Counted<BTreeSet<WirePath>>,
     failed: Vec<FailedPath>,
-    /// As in [`Progress`].
+    /// Additional server-side failed paths omitted from `failed`, as in [`Progress::more_failed`].
     more_failed: usize,
-    /// Whether another round cannot do more.
+    /// Whether running another round cannot make further progress.
     is_final: bool,
-    /// Whether the round ended early, because `.yonderignore` has changed since the scan.
+    /// Whether the round stopped early because `.yonderignore` changed or could not be read since the
+    /// scan.
     is_outdated: bool,
 }
 
-/// Runs rounds until the server is up to date or until another round cannot help. `known` is the server's
-/// index if we know it. The reasons for a failure at single paths are in [`Progress::failed`].
+/// Runs flush rounds until the server is up to date or another round cannot help. `known` is the cached
+/// server index if available. Per-path failure reasons are recorded in [`Progress::failed`].
 pub async fn run(
     source: &Source<'_>,
     primary: &Primary,
@@ -265,8 +266,9 @@ pub async fn run(
         let scanned = blocking(move || scanned.for_server(&theirs)).await;
         failures.leave_out(std::mem::take(&mut postponed), &scanned.scan.index);
         if source.check() == FileCheck::None {
-            // The server does not say that someone has deleted or replaced one of our directories. Without
-            // it, nothing in it can be changed. The user can have undone the change since the last round.
+            // With `FileCheck::None`, the server does not report deleted or replaced directories, yet
+            // entries inside a missing directory cannot be updated. Mark needed parent directories as
+            // drifted so the next round recreates them if the user has undone the change.
             drifted.extend(needed_directories(&scanned.scan.index, &index, &failures));
         }
         progress.first.get_or_insert_with(|| index.clone());
@@ -284,8 +286,9 @@ pub async fn run(
             .run_round(primary, &scanned, index, drifted, &mut failures, progress)
             .await?;
         if let Some(before) = before {
-            // `for_server` makes another copy for each flush, although nothing may have changed. The index from
-            // before can be shared, and it counts for the budget if it came from the server.
+            // When git executable bits are unknown, `for_server` builds a fresh index per flush even if
+            // nothing changed. Reuse `before` when equal so the existing allocation is shared and keeps
+            // its budget accounting if it came from the server.
             let after = done.index.clone();
             let index = blocking(move || if *before == *after { before } else { after });
             done.index = index.await;
@@ -299,7 +302,8 @@ pub async fn run(
         progress.failed_again = failed_again.cloned().collect();
         let mut needs_new_file = Vec::new();
         if !source.caller.is_automatic() {
-            // An automatic flush would undo edits on the server that nobody has asked it to look for.
+            // Replacing the file would undo edits on the server that an automatic flush was not asked to
+            // check for.
             needs_new_file = failures.needing_new_file();
         }
         failures.has_copied |= !done.is_outdated;
@@ -315,13 +319,14 @@ pub async fn run(
                 return Err(scan_failed(source.name, source.sync, &error));
             }
         } else if has_used_base {
-            // The round did not send the files that the base lacks, so it does not count.
+            // A base-copy round does not send content for files missing from the base, so do not count it
+            // against `MAX_ROUNDS`.
         } else if round == MAX_ROUNDS {
             if progress.failed.is_empty() {
                 progress.failed = failure::changing_on_server(&done.drifted);
             }
             if progress.failed.is_empty() {
-                let message = "the server's list of files is not what this machine sent";
+                let message = "the server's file list does not match what this machine sent";
                 return Err(CliError::unexpected(SERVER_FAILED, message.to_owned()));
             }
             break;
@@ -337,8 +342,9 @@ pub async fn run(
     Ok(())
 }
 
-/// Returns the directories that hold something which the server does not have yet, at the paths where another
-/// round can help or below them. A removal needs no directory.
+/// Returns local directories that contain entries the server does not have yet, when the directory or an
+/// ancestor has a non-lasting failure that another round can retry. Removals do not need their parent
+/// directories recreated.
 fn needed_directories(ours: &Index, server: &Index, failures: &Failures) -> BTreeSet<WirePath> {
     let is_open = |path: &str| {
         let failed = failures.paths.get(path);
@@ -384,13 +390,13 @@ impl Source<'_> {
         scanned.ok_or_else(|| self.syncs.root_missing(self.name, self.sync))
     }
 
-    /// Waits until the flush has to end for a command, or with its watch.
+    /// Waits until this flush must yield to an exclusive command, or until its watch stops.
     pub async fn gives_way(&self) {
         gives_way(self.caller, self.abandoned, self.lone_commands).await;
     }
 
-    /// As [`gives_way`](Self::gives_way), before the flush has done anything. It then also ends for a flush of
-    /// the same copy by a command, which does all of it.
+    /// Like [`gives_way`](Self::gives_way), used before the flush has started work. An automatic flush
+    /// also yields to an explicit command flushing the same copy, because that command flushes everything.
     pub async fn gives_way_early(&self) {
         match self.caller {
             Caller::Command | Caller::Viewer => self.gives_way().await,
@@ -401,8 +407,8 @@ impl Source<'_> {
         }
     }
 
-    /// Returns how the server looks at its files. An automatic flush does not ask for that, so it leaves
-    /// edits on the server alone that are not in the way of a change here.
+    /// Returns the file check level to request from the server. Automatic flushes skip checking files on
+    /// disk, leaving server-side edits alone unless they are in the way of a local change.
     fn check(&self) -> FileCheck {
         match self.caller {
             Caller::Command | Caller::Viewer => FileCheck::Changed,
@@ -410,8 +416,9 @@ impl Source<'_> {
         }
     }
 
-    /// Sends what differs from the server's `index`, and the paths in `drifted` again. `failures` has those
-    /// of the rounds before, and gets those of this one.
+    /// Plans and sends differences from the server's `index` (plus paths in `drifted`), then compares the
+    /// result with the server. `failures` carries failures from earlier rounds and is updated with this
+    /// round's failures.
     async fn run_round(
         &self,
         primary: &Primary,
@@ -432,7 +439,8 @@ impl Source<'_> {
             }
         }
         for removal in &plan.removals {
-            // An earlier round can have ended before it sent another decision.
+            // Update `forgotten` for both variants because an earlier round can have recorded a different
+            // decision without completing it.
             match removal {
                 Removal::Forget(path) => progress.forgotten.insert(path.clone()),
                 Removal::Remove(path) => progress.forgotten.remove(path),
@@ -443,7 +451,8 @@ impl Source<'_> {
         let unread = std::mem::take(&mut plan.unread);
 
         if !self.caller.is_automatic() {
-            // The user can have saved the file only once, and waits for the result.
+            // Retry changing large files on explicit flushes, because the user can have saved the file once
+            // and be waiting for the command to finish.
             failures.changing.clear();
         }
         failures.start_round(&mut plan, &scanned.scan, index.clone());
@@ -482,7 +491,8 @@ impl Source<'_> {
             let (expected, digest) = match index {
                 Some(index) => {
                     let digest = Digest::of(&index);
-                    // It has entries of the server's index, so it takes the place of that in the budget.
+                    // This expected index is a separate allocation that can hold entries from `server`,
+                    // so transfer `server`'s budget reservation to it.
                     (server.map(|_| Arc::new(index)), digest)
                 }
                 None => (Arc::clone(&scan.scan.index).into(), scan.digest),
@@ -526,7 +536,7 @@ impl Source<'_> {
         })
     }
 
-    /// Sends everything in the plan. Returns what was sent, and the requests without an answer.
+    /// Sends everything in `plan`, returning what differed from the plan and any unanswered requests.
     async fn send(
         &self,
         primary: &Primary,
@@ -537,8 +547,8 @@ impl Source<'_> {
         progress: &mut Progress,
     ) -> Result<(Sent, Answers), CliError> {
         let (queue, mut outgoing) = mpsc::channel(QUEUE_LENGTH);
-        // Dropping `missing` after an error ends the wait of the thread. It cannot travel in the queue, because
-        // a message that arrives while the queue closes stays there.
+        // Dropping `missing` on error unblocks the reader thread. It cannot travel inside `queue`, because
+        // a message already in `queue` when the queue closes stays buffered there.
         let (missing, awaited) = mpsc::channel(1);
         let mut sender = Sender::new(
             Arc::clone(self.root),
@@ -555,7 +565,8 @@ impl Source<'_> {
             match blocking(move || sender.send(plan)).await {
                 Ok(sent) => Ok(sent),
                 Err(Interrupted::RootMissing) => Err(self.syncs.root_missing(self.name, self.sync)),
-                // The other future has closed the queue, and returns the reason.
+                // `send` closed the queue and returns the actual error, so pend until `try_join!` cancels
+                // this future.
                 Err(Interrupted::Closed) => pending().await,
                 Err(Interrupted::Outdated) => unreachable!("this is no error for the sender"),
             }
@@ -577,7 +588,7 @@ impl Source<'_> {
                                 return Ok(ControlFlow::Break(Some(error)));
                             }
                             if step == Step::EndRecipe {
-                                // Nobody waits when the thread has ended.
+                                // Ignore send errors if the reader thread has already exited.
                                 let _ = missing.send(answer.missing).await;
                             }
                         }
@@ -587,10 +598,11 @@ impl Source<'_> {
                     Ok::<_, CliError>(ControlFlow::Continue(()))
                 };
                 let next_step = select! {
-                    // Nothing more may go to the server after that.
+                    // Check `gives_way` first so nothing more is sent to the server once we must yield.
                     biased;
                     () = self.gives_way() => {
-                        // After the last change nothing changes there any more.
+                        // Drop trailing requests that cannot change visible files, because we only need
+                        // answers that could report overwritten edits.
                         while answers.back().is_some_and(|(step, _)| !step.changes_files()) {
                             answers.pop_back();
                         }
@@ -602,9 +614,9 @@ impl Source<'_> {
                     ControlFlow::Continue(()) => {}
                     ControlFlow::Break(None) => break,
                     ControlFlow::Break(Some(error)) => {
-                        // This ends the thread at the next chunk of a file.
+                        // Closing the receiver stops the reader thread at the next chunk or request.
                         outgoing.close();
-                        // The answers name the edits on the server that were overwritten.
+                        // Drain pending answers so we record any server-side edits we already overwrote.
                         let _ = self.take_answers(answers, failures, progress).await;
                         return Err(error);
                     }
@@ -612,11 +624,12 @@ impl Source<'_> {
             }
             Ok(answers)
         };
-        // An error drops the queue, which ends the thread that reads.
+        // Returning on error drops `outgoing` and `missing`, stopping the reader thread.
         tokio::try_join!(read, send)
     }
 
-    /// Takes every answer that still comes, also after one that ends the flush, and returns the first error.
+    /// Processes remaining pending answers in order and returns the first error. Stops waiting if a request
+    /// fails for any reason other than exceeding the answer budget.
     async fn take_answers(
         &self,
         answers: Answers,
@@ -634,7 +647,7 @@ impl Source<'_> {
                     let is_refused = error.code == ANSWER_TOO_LARGE;
                     result = result.and(Err(error));
                     if !is_refused {
-                        // The others do not come either.
+                        // Do not keep waiting for later answers after a connection error or timeout.
                         return result;
                     }
                 }
@@ -643,7 +656,7 @@ impl Source<'_> {
         result
     }
 
-    /// Takes the answer to a request that changes files.
+    /// Processes the server's reply to an outgoing flush request.
     fn take_answer(
         &self,
         step: Step,
@@ -670,7 +683,8 @@ impl Source<'_> {
                     (Some(number), _) if has_failed => {
                         failures.refused.store(*number, Ordering::Relaxed);
                     }
-                    // The server takes the end of a file that it has refused, and does nothing.
+                    // The server accepts `EndFile` for a refused file without applying anything, so do
+                    // not count it as a change.
                     (Some(number), Step::EndFile(_))
                         if *number != failures.refused.load(Ordering::Relaxed) =>
                     {
@@ -679,7 +693,7 @@ impl Source<'_> {
                     _ => {}
                 }
                 let has_added = failures.add(failed);
-                // An answer that adds no path is gone after this.
+                // Keep the reply's budget reservation only if we retained paths from it.
                 if progress.restored.len() > restored_before {
                     progress.memory.extend(memory);
                 } else if has_added {
@@ -693,19 +707,20 @@ impl Source<'_> {
     }
 }
 
-/// What comes next while the thread reads the files.
+/// Next event while streaming requests from the reader thread.
 pub enum Next {
     Request(Outgoing),
-    /// The answer to the oldest request, with what came before it.
+    /// Reply to the oldest unanswered request, together with its preceding multi-part replies.
     Answer(Step, Reply, Answer),
-    /// There was no room for the answer to the oldest request. The others still come.
+    /// The oldest request's answer exceeded the memory budget. Subsequent answers still arrive.
     Refused(CliError),
-    /// Everything has been sent.
+    /// The reader thread finished queueing all requests.
     End,
 }
 
-/// Waits for the oldest answer or the next request to send. The thread can read a file for minutes before it
-/// has another request, and must not go on after an error or the end of the connection.
+/// Waits for the oldest pending answer, the next queued request, or the connection ending. The reader
+/// thread can spend minutes reading a large file between requests, so we must notice an error or a
+/// dropped connection immediately rather than waiting for the next request.
 pub async fn next(
     outgoing: &mut mpsc::Receiver<Outgoing>,
     answers: &mut Answers,
@@ -730,7 +745,7 @@ pub async fn next(
     }
 }
 
-/// The requests of a round without an answer.
+/// In-flight requests for a round that are still waiting for a reply, in send order.
 pub type Answers = VecDeque<(Step, Pending)>;
 
 impl Round {
@@ -743,7 +758,8 @@ impl Round {
     ) -> Self {
         let Compared { drifted, index, .. } = compared;
         if index.is_none() && drifted.is_empty() {
-            // The server has everything, whatever failed on the way.
+            // The server matches `expected` with no drift, so any earlier server-side failures no longer
+            // apply.
             failures.paths.clear();
             return Self {
                 index: expected.clone(),
@@ -755,7 +771,8 @@ impl Round {
             };
         }
         let index = index.unwrap_or_else(|| expected.clone());
-        // The rest decides about another round.
+        // Mark the round as final if every unread path is already skipped and every remaining drifted or
+        // mismatched path has a lasting failure.
         let is_lasting = |path: &WirePath| failures.has_lasting(path);
         let is_final = failures.has_skipped_all(&unread)
             && drifted.iter().all(is_lasting)
@@ -781,12 +798,13 @@ impl Round {
     }
 }
 
-/// What the server must have after a round in which nothing failed.
+/// Expected server state after a round if no server-side change failed.
 struct Expectation {
-    /// `None` when it is the index of the scan.
+    /// `None` when the expected index is identical to the scan's index.
     index: Option<Index>,
-    /// Every path where that is not what the client has, or a directory above it or a path below it. With
-    /// any of them, the server is not up to date, whatever it says about the index.
+    /// Covers every path where the expected index might not match the client, via that path itself, an
+    /// ancestor directory, or a descendant path. When non-empty, the server is not up to date even if
+    /// its index matches `index`.
     unread: Vec<FailedPath>,
 }
 
@@ -814,7 +832,8 @@ impl Expectation {
             index.remove(path);
         }
         let mut named: HashSet<_> = unread.iter().map(|one| one.path.clone()).collect();
-        // A directory stays because of what is named in it.
+        // Ancestor directories of unread paths are kept only because of those children, so we do not need
+        // to report them separately.
         let holds_named: HashSet<_> = unread
             .iter()
             .flat_map(|one| {
@@ -822,7 +841,8 @@ impl Expectation {
                 ends.map(|(end, _)| one.path[..end].to_owned())
             })
             .collect();
-        // Nothing else takes an entry from the server, and each such entry gets a name here.
+        // Every entry preserved from `server`'s index passes through here so it is guaranteed to be
+        // covered by `unread`.
         let mut take_from_server = |path: &WirePath, entry: Option<&Entry>| {
             match entry {
                 Some(entry) => index.insert(path.clone(), *entry),
@@ -837,7 +857,7 @@ impl Expectation {
             }
         };
         for path in &after_scan {
-            // The round has removed a directory that was there.
+            // If `server` had a directory here, `plan.removals` already removed it before sending puts.
             let entry = server.get(path);
             take_from_server(path, entry.filter(|entry| **entry != Entry::Directory));
         }
@@ -851,10 +871,10 @@ impl Expectation {
     }
 }
 
-/// The client's directory as it is now.
+/// Live view of the client's synced directory during planning.
 struct Now {
     opener: RefCell<Opener>,
-    /// The names in each directory that was listed. The root is an empty path.
+    /// Cached directory listings keyed by parent path, with `""` for the root.
     listed: RefCell<HashMap<String, HashSet<OsString>>>,
 }
 
@@ -871,8 +891,8 @@ impl Client for Now {
     fn find(&self, path: &WirePath) -> Option<bool> {
         let mut opener = self.opener.borrow_mut();
         let is_directory = opener.is_directory(path).ok()?;
-        // Some file systems, such as that of Windows, also find a file under another capitalisation or a
-        // short name. Only the listing has the name itself.
+        // Some file systems, such as on Windows, resolve a path under a different capitalisation or a
+        // short name, so check the parent directory's listing for the exact name.
         let parent = path.parent();
         let parent = parent.as_ref().map_or("", WirePath::as_str);
         let mut listed = self.listed.borrow_mut();
@@ -900,46 +920,50 @@ impl Client for Now {
     }
 }
 
-/// Why the server did not do what we asked at a path.
+/// Recorded server-side failure for one path.
 struct Failed {
-    /// The place in the order in which the failures came.
+    /// Insertion order of this failure across the flush.
     number: usize,
     reason: FailureReason,
-    /// Whether another round of this flush cannot help. Only a person can change what is in the way, and space
-    /// only comes when other files or flushes make some.
+    /// Whether another round of this flush cannot fix the failure. A blocking entry needs user action,
+    /// and disk space or recipe room only frees up when other files or flushes finish.
     is_lasting: bool,
 }
 
-/// The paths at which the server did not do what we asked.
+/// Server-side failures and skipped changing files tracked across rounds of a flush.
 #[derive(Default)]
 struct Failures {
-    /// All of them. Only the first [`MAX_FAILED`] have the text of the server.
+    /// Failures still tracked in this round. Only the first [`MAX_FAILED`] keep the server's error text.
     paths: HashMap<String, Failed>,
-    /// The number of paths that were added so far, over all rounds.
+    /// Total number of failures inserted across all rounds, used to preserve arrival order.
     count: usize,
-    /// The memory of the answers that named the paths.
+    /// Budget reservations for server replies that contributed entries to `paths`.
     memory: Vec<Reserved>,
-    /// The large files that changed while they were sent. An automatic flush does not try them again, whatever
-    /// they have now, because it could send them in vain for ever. That of a command has a few rounds for them.
+    /// Large files that changed while being sent. Automatic flushes skip them regardless of their
+    /// current content so they are not re-sent in vain indefinitely, whereas a command flush retries them
+    /// for a few rounds.
     changing: BTreeSet<WirePath>,
-    /// Those in `changing` that this round would have to send.
+    /// Large files from `changing` that this round would otherwise have sent.
     skipped: BTreeSet<WirePath>,
-    /// The indexes of the client and of the server. A path in neither is none of ours.
+    /// Client and server indexes for the current round. Any path in neither index does not belong to
+    /// this round.
     known: [ServerIndex; 2],
-    /// The number of the last large file that the server refused, which the thread that reads also needs.
+    /// Sequence number of the last large file refused by the server, shared with the reader thread.
     refused: Arc<AtomicU64>,
-    /// The number of the large file to which the next answers belong.
+    /// Sequence number of the large file currently being answered by the server.
     receiving: Option<u64>,
-    /// Whether the server has had its chance to copy files from other paths. What it lacks after that is sent.
+    /// Whether a completed round has already offered server-side copies. Any files still missing
+    /// afterwards are sent normally.
     has_copied: bool,
 }
 
 impl Failures {
-    /// Returns the paths that failed, for the next automatic flushes to leave out. They have no text, whose
-    /// memory nobody would count.
+    /// Returns failed paths for subsequent automatic flushes to skip. Error text is stripped because
+    /// postponed failures are not tracked in the memory budget.
     fn to_postpone(&self) -> Vec<FailedPathOnServer> {
         let mut all: Vec<_> = self.paths.iter().collect();
-        // An automatic flush has nothing else to send for these, and no later one can do more.
+        // Automatic flushes send no content for `NeedsNewFile` and no later automatic flush can resolve
+        // it, so there is nothing to postpone.
         all.retain(|(_, failed)| failed.reason != FailureReason::NeedsNewFile);
         all.sort_unstable_by_key(|(_, failed)| failed.number);
         let all = all.into_iter().map(|(path, failed)| {
@@ -953,7 +977,8 @@ impl Failures {
         all.collect()
     }
 
-    /// Adds the paths that failed in an earlier flush, if the client still has the same there.
+    /// Seeds failures from postponed files of an earlier flush: `changing` files unconditionally, and
+    /// `refused` paths while the client still has the same entry there.
     fn leave_out(&mut self, postponed: PostponedFiles, index: &Index) {
         self.changing.extend(postponed.changing);
         for (failed, entry) in postponed.refused {
@@ -963,13 +988,14 @@ impl Failures {
         }
     }
 
-    /// Forgets the failures at which this round tries again, or that the user has undone. Takes the others out
-    /// of the plan, with everything below them.
+    /// Drops failures that this round will retry or that the local directory has moved past, and removes
+    /// puts for the remaining failed paths, their descendants, and skipped changing files from `plan`.
     fn start_round(&mut self, plan: &mut Plan, scan: &Scan, server: ServerIndex) {
         let known = [Arc::clone(&scan.index).into(), server];
         let [before, _] = std::mem::replace(&mut self.known, known);
         self.receiving = None;
-        // Something else at the path is another file. The first round knows nothing from before.
+        // Retry if the local entry changed since the last round. On the first round `before` is empty
+        // (postponed paths were already checked in `leave_out`).
         let is_same = |path: &str| {
             let path: WirePath = path.to_owned().try_into().expect("it was a `WirePath`");
             before.is_empty() || before.get(&path) == scan.index.get(&path)
@@ -986,11 +1012,13 @@ impl Failures {
             self.memory.clear();
         }
         plan.puts.retain(|put| !self.covers(&put.path));
-        // A directory or a small file can have taken the place of one.
+        // Only skip paths that are still large files (`seen.is_some()`), because a directory, symlink or
+        // small file can have replaced the changing file.
         let skipped = plan.puts.iter();
         let skipped = skipped.filter(|put| put.seen.is_some() && self.changing.contains(&put.path));
         self.skipped = skipped.map(|put| put.path.clone()).collect();
-        // A scan can come to a file at a moment at which it changes, and then leaves it out.
+        // Keep a changing file tracked even when the scan left it out as unread, because the scan can
+        // have hit the file mid-change so it is absent from `plan.puts`.
         let is_unread = |path: &WirePath| {
             let mut left_out = scan.left_out.iter();
             left_out.any(|one| one.path == path.as_str() && one.reason.is_unread())
@@ -1000,7 +1028,8 @@ impl Failures {
         plan.puts.retain(|put| !self.skipped.contains(&put.path));
     }
 
-    /// Whether another round cannot read more, because it skips these files too.
+    /// Returns whether every path in `unread` is already in `skipped`, so another round cannot read any
+    /// more of them.
     fn has_skipped_all(&self, unread: &[FailedPath]) -> bool {
         let skipped = |one: &FailedPath| {
             let path = one.path.clone().try_into();
@@ -1009,7 +1038,7 @@ impl Failures {
         unread.iter().all(skipped)
     }
 
-    /// Whether the path or a directory that holds it has failed.
+    /// Returns whether `path` or any ancestor directory of it is already in `paths`.
     fn covers(&self, path: &WirePath) -> bool {
         !self.paths.is_empty()
             && path
@@ -1017,11 +1046,12 @@ impl Failures {
                 .any(|part| self.paths.contains_key(part))
     }
 
-    /// Returns whether there is a new one.
+    /// Records newly failed paths from a server reply, returning whether any new failure was added.
     fn add(&mut self, failed: Vec<FailedPathOnServer>) -> bool {
         let count_before = self.count;
         for one in failed {
-            // Each later message with something below a path that failed names the path again.
+            // Later requests with entries beneath a failed directory report that path again, so ignore
+            // paths we do not track or already cover.
             if !self.knows(&one.path) || self.covers(&one.path) {
                 continue;
             }
@@ -1039,7 +1069,7 @@ impl Failures {
 
     fn insert(&mut self, failed: FailedPathOnServer, is_lasting: bool) {
         let FailedPathOnServer { path, mut reason } = failed;
-        // Nobody sees the texts of the others.
+        // Drop the server's error text once we already have `MAX_FAILED` entries for the report.
         if self.paths.len() >= MAX_FAILED {
             reason.forget_text();
         }
@@ -1061,8 +1091,8 @@ impl Failures {
             .collect()
     }
 
-    /// Returns the first [`MAX_FAILED`], in the order in which they came. Those that wait for a command come
-    /// last, because an automatic flush tries the others again.
+    /// Returns up to [`MAX_FAILED`] failed paths in arrival order. `NeedsNewFile` failures come last
+    /// because they wait for a command, whereas an automatic flush retries the other failures.
     fn first(&self) -> Vec<FailedPathOnServer> {
         let mut all: Vec<_> = self.paths.iter().collect();
         all.sort_unstable_by_key(|(_, failed)| {
@@ -1081,7 +1111,7 @@ impl Failures {
         self.known.iter().any(|index| index.contains_key(path))
     }
 
-    /// Whether another round cannot help the path or a directory that holds it.
+    /// Returns whether `path` or any ancestor directory has a lasting failure that another round cannot fix.
     fn has_lasting(&self, path: &WirePath) -> bool {
         !self.paths.is_empty()
             && path.with_parents().any(|part| {

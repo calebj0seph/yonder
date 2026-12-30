@@ -1,4 +1,4 @@
-//! Compares our patterns with the ones of the real git.
+//! Compares our `.yonderignore` pattern matching against `git check-ignore`.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -11,8 +11,7 @@ use proptest::{array::uniform4, collection::vec, prelude::*, sample::select};
 use super::*;
 use crate::test_git;
 
-/// The content of an ignore file, and paths of which some are left out. Those of directories end
-/// with `/`.
+/// Ignore file content paired with paths to test. Directory paths end with `/`.
 const CASES: &[(&str, &[&str])] = &[
     ("*.{js,ts}", &["a.js", "a.ts", "a.{js,ts}"]),
     (
@@ -53,14 +52,14 @@ const CASES: &[(&str, &[&str])] = &[
     ("a/b**/c", &["a/bx/c", "a/bc", "a/bx/y/c"]),
 ];
 
-/// The content of an ignore file, and paths to ask about.
+/// Ignore file content paired with paths to check.
 type Case = (String, Vec<String>);
 
 /// A repository in which each case has a directory with its own ignore file.
 struct Git(TestDirectory);
 
 impl Git {
-    /// Returns `None` without git, or with one before 2.52, where `a/b**/c` wrongly matches `a/bc`.
+    /// Returns `None` if `git` is unavailable or older than 2.52, where `a/b**/c` wrongly matches `a/bc`.
     fn new() -> Option<Self> {
         let directory = TestDirectory::new();
         let output = test_git::command(directory.path(), &["--version"])
@@ -77,7 +76,7 @@ impl Git {
         Some(Self(directory))
     }
 
-    /// Starts the command that reads paths from its input and prints the ones that are left out.
+    /// Starts `git check-ignore` reading NUL-separated paths from stdin and printing excluded paths.
     fn check(&self) -> Child {
         let settings = ["-c", "core.ignoreCase=false", "-c", "core.excludesFile="];
         let arguments = ["check-ignore", "--no-index", "-z", "--stdin"];
@@ -86,8 +85,8 @@ impl Git {
         command.spawn().unwrap()
     }
 
-    /// Returns the cases and paths about which we and git differ, and what git says. Git compares bytes, so it
-    /// gets the composed form of everything.
+    /// Returns every `(content, path, in_git)` triple where our matcher disagrees with `git`. Because
+    /// `git` compares raw bytes, both the ignore files and paths are passed in composed Unicode form.
     fn differences(&self, cases: &[Case]) -> Vec<(String, String, bool)> {
         let mut input = Vec::new();
         for (number, (content, paths)) in cases.iter().enumerate() {
@@ -131,13 +130,13 @@ impl Git {
     }
 }
 
-/// What stands for itself, in a pattern and in a name.
+/// Literal characters and strings used in generated patterns and paths.
 const TEXTS: &[&str] = &[
     "a", "b", "ab", "1", "-", "_", ".", "{", "}", ",", "!", "#", "^", "]", ":", " ", "A", "\u{e9}",
     "e\u{301}",
 ];
 
-/// What can be inside a class.
+/// Fragments used inside generated `[...]` character classes.
 const MEMBERS: &[&str] = &[
     "a",
     "b",
@@ -172,12 +171,12 @@ const MEMBERS: &[&str] = &[
     "\u{e9}",
 ];
 
-/// What a wildcard can stand for.
+/// Path fragments generated to test wildcard matching.
 const COVERED: &[&str] = &[
     "", "a", "b", "1", "-", "_", "[", "]", ":", "\u{e9}", "/", "a/", "/b", "a/b/1",
 ];
 
-/// Makes a part of a pattern, and a part of each of four names that it can match.
+/// Generates one pattern fragment along with fragments for four candidate paths.
 fn part() -> impl Strategy<Value = (String, [String; 4])> {
     let same = |text: &str| std::array::from_fn(|_| text.to_owned());
     let covered = || uniform4(select(COVERED).prop_map(str::to_owned));
@@ -199,7 +198,7 @@ fn part() -> impl Strategy<Value = (String, [String; 4])> {
     ]
 }
 
-/// Makes a line, and names that it can match.
+/// Generates one ignore-file line along with candidate paths.
 fn line() -> impl Strategy<Value = (String, Vec<String>)> {
     let start = select(&["", "", "", "!", "!", "/", "!/"][..]);
     let end = select(&["", "", "", "", "/", "  ", "\\ ", "\\", "\r"][..]);
@@ -214,8 +213,8 @@ fn line() -> impl Strategy<Value = (String, Vec<String>)> {
     })
 }
 
-/// Makes an ignore file without the lines that we refuse. The first line often leaves out much, so that a later
-/// one can bring something back.
+/// Generates a valid ignore file by discarding lines our parser rejects. The first line often excludes
+/// broadly so later negation lines can re-include paths.
 fn case() -> impl Strategy<Value = Case> {
     let first = select(&["", "*", "a", "a*/", "/*"][..]);
     (first, vec(line(), 1..4)).prop_map(|(first, lines)| {
@@ -227,7 +226,8 @@ fn case() -> impl Strategy<Value = Case> {
             }
             for name in names {
                 let mut parts = name.split('/').filter(|part| !part.is_empty()).peekable();
-                // On Windows, git takes a backslash for a slash. A name of dots or spaces can be another directory.
+                // On Windows, git treats a backslash as a path separator, and names of only dots or spaces
+                // are invalid or refer to another directory.
                 let is_name = |part: &str| {
                     !part.trim_matches(['.', ' ']).is_empty()
                         && !(cfg!(windows) && part.contains('\\'))
@@ -242,7 +242,7 @@ fn case() -> impl Strategy<Value = Case> {
     })
 }
 
-/// `PROPTEST_CASES` sets another number of cases, for a long run. Each one asks about some 1,600 paths.
+/// Runs 7 cases (about 1,600 paths each) by default, or respects `PROPTEST_CASES` for longer runs.
 fn config() -> ProptestConfig {
     let mut config = ProptestConfig::default();
     if std::env::var_os("PROPTEST_CASES").is_none() {

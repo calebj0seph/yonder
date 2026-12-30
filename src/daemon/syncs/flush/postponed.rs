@@ -1,4 +1,4 @@
-//! The files that automatic flushes leave out for a while, because one of them has just failed.
+//! Paths that automatic flushes temporarily skip after they fail.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -13,14 +13,14 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The files that failed in a flush, or that the flush left out.
+/// Paths that failed during a flush or were skipped because an earlier flush postponed them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PostponedFiles {
-    /// The paths that the server refused for whatever reason, with what the client had there. Everything below
-    /// them is left out too. Anything else at the path is something new.
+    /// Paths refused by the server, paired with the client's entry at the time. Descendants of these paths
+    /// are skipped too, while a different local entry at the path is treated as new and retried.
     pub refused: Vec<(FailedPath, Entry)>,
-    /// The large ones that a program changed while we sent them. It probably does so again, so any later
-    /// content at the path counts as the same file.
+    /// Large files that changed locally while being sent. Because the writer is likely still modifying them,
+    /// they stay skipped even if their content changes.
     pub changing: BTreeSet<WirePath>,
 }
 
@@ -30,17 +30,17 @@ impl PostponedFiles {
     }
 }
 
-/// Reading a large file can take minutes, and so can sending it or many small ones. A change of another file
-/// must not cause that again while the reason of the failure is probably still there.
+/// Backoff state for paths that failed during a flush. Reading or sending a large file (or many small ones)
+/// can take minutes, so edits to other files must not retry failed paths while the cause likely persists.
 #[derive(Default)]
 pub struct Postponed {
     files: PostponedFiles,
-    /// When the next automatic flush tries the files again, and the wait until then.
+    /// Earliest time the next automatic flush retries these paths, and the delay that led to that deadline.
     retry: Option<(Instant, Duration)>,
 }
 
 impl Postponed {
-    /// Returns the files that an automatic flush leaves out now.
+    /// Returns the paths that an automatic flush should currently skip.
     pub fn files(&self) -> PostponedFiles {
         match self.until() {
             Some(_) => self.files.clone(),
@@ -48,14 +48,14 @@ impl Postponed {
         }
     }
 
-    /// Returns when the wait ends, unless that is over.
+    /// Returns when the current backoff ends, or `None` if it has already elapsed.
     pub fn until(&self) -> Option<Instant> {
         let (until, _) = self.retry?;
         (until > Instant::now()).then_some(until)
     }
 
-    /// Notes every file that failed in a flush or that the flush left out. Each wait is longer than the
-    /// last one, and only a flush that has tried the files starts another.
+    /// Records the paths that failed in a flush or were skipped by it. Only a flush that tried the paths
+    /// (`has_tried`) starts a new backoff period, backing off via [`next_retry`].
     pub fn update(&mut self, failed: PostponedFiles, has_tried: bool) {
         if failed.is_empty() {
             *self = Self::default();

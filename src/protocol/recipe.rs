@@ -1,4 +1,4 @@
-//! The list of the chunks that make up a large file, and the choice of some of them.
+//! Chunk recipes for large files and bitsets of missing chunks.
 
 use serde::{Deserialize, Serialize};
 
@@ -7,15 +7,15 @@ use crate::sync::index::ContentId;
 #[cfg(test)]
 mod tests;
 
-/// The most chunks that a recipe can have, and all recipes together that a server receives at the same time.
-/// It limits the memory that a client can fill, and has room for a file of about 70 GiB.
+/// Maximum number of chunks in a single recipe, and across all recipes a server holds concurrently. This
+/// bounds server memory usage and covers a file of roughly 70 GiB.
 pub const MAX_CHUNKS: usize = if cfg!(test) { 100 } else { 1024 * 1024 };
 
-/// A part of a file, as [`split`](crate::sync::chunks::split) makes it.
+/// Single chunk of a file as produced by [`split`](crate::sync::chunks::split).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Chunk {
     pub content: ContentId,
-    /// In bytes.
+    /// Chunk length in bytes.
     pub length: u32,
 }
 
@@ -28,8 +28,8 @@ impl Chunk {
     }
 }
 
-/// Some of the chunks of a recipe, by their position in it. It has one bit for each chunk up to the last one
-/// in the set, so it always fits into a frame.
+/// Bitset of chunk indices within a recipe. Stores one bit per chunk up to the highest set index, so a set
+/// for up to [`MAX_CHUNKS`] chunks always fits in one frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkSet(Vec<u8>);
 
@@ -47,7 +47,7 @@ impl ChunkSet {
         byte.is_some_and(|byte| byte & (1 << (position % 8)) != 0)
     }
 
-    /// Returns the number of bytes that the set takes up.
+    /// Returns the encoded byte length of the bitset.
     pub fn size(&self) -> usize {
         self.0.len()
     }

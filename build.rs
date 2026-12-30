@@ -1,5 +1,5 @@
-//! Names each version of the source code, because development builds share one version number, and
-//! sets `has_server` where `yonder serve` can run.
+//! Computes a build identifier from the source code, because development builds share one package
+//! version, and enables `has_server` on platforms where `yonder serve` can run.
 
 use std::{
     env, fs,
@@ -8,7 +8,8 @@ use std::{
 };
 
 fn main() {
-    // On Linux, the sandbox names the system calls of these architectures. Nobody tests the server on an Intel Mac.
+    // On Linux, the sandbox names the system calls for these architectures. The server is not tested on
+    // Intel Macs.
     let target = ["OS", "ARCH"].map(|part| env::var(format!("CARGO_CFG_TARGET_{part}")).unwrap());
     println!("cargo::rustc-check-cfg=cfg(has_server)");
     if let ["linux", "x86_64" | "aarch64"] | ["macos", "aarch64"] =

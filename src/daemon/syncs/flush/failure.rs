@@ -1,4 +1,4 @@
-//! What keeps a server from being up to date, as the command shows it.
+//! Failures that keep a server from being up to date, formatted for command output.
 
 use std::collections::BTreeSet;
 
@@ -20,20 +20,20 @@ use crate::{
     transport::escape_controls,
 };
 
-/// The number of paths that failed that we keep.
+/// Maximum number of failed paths we keep.
 pub const MAX_FAILED: usize = 1000;
 
-/// The code of the error for a server that has every file, but maybe not every executable bit.
+/// Error code when the server has every file, but some executable bits may not be right.
 pub const EXECUTABLE_BITS_UNCLEAR: &str = "executable-bits-unclear";
 
-/// The code of the error for a file that only a command replaces, because an automatic flush could undo an edit.
+/// Error code when only a user command may replace a file, because an automatic flush could undo an edit.
 pub const EXECUTABLE_BIT_NOT_SET: &str = "executable-bit-not-set";
 
 const UNREADABLE: &str = "file-unreadable";
 const CHANGING: &str = "file-changing";
 
-/// Describes a path at which the server did not do what we asked. The message and the hint are our own, and
-/// what the server says is apart from them.
+/// Describes a path where a change failed on the server. We supply the message and hint ourselves, and keep
+/// the server's own explanation separate.
 pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerName) -> FailedPath {
     let find = format!("Run `yonder path {name} --server {server}` to find the directory.");
     let (code, message, reason, hint) = match &failed.reason {
@@ -42,7 +42,7 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
             "something else is in the way on the server, or something is mounted there",
             Some(reason),
             format!(
-                "{find} Move what is in the way somewhere else, or unmount it, and try again."
+                "{find} Move whatever is in the way somewhere else, or unmount it, and try again."
             ),
         ),
         FailureReason::DiskFull(reason) => (
@@ -53,23 +53,26 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
         ),
         FailureReason::NoRoom => (
             "server-busy",
-            "too many large files are on their way to the server at once",
+            "too many large files are being sent to the server at the same time",
             None,
-            "Wait until the other flushes to this server have ended, and try again. Yonder then sends the \
-             file."
+            "Wait for the other flushes to this server to finish, then try again. Yonder will send \
+             the file."
                 .to_owned(),
         ),
         FailureReason::NeedsNewFile => (
             EXECUTABLE_BIT_NOT_SET,
-            "Yonder can set its executable bit only with a new file on the server",
+            "setting the executable bit requires replacing the file on the server",
             None,
-            format!("Run `yonder flush {name} --server {server}`, which replaces the file."),
+            format!("Run `yonder flush {name} --server {server}` to replace the file."),
         ),
         FailureReason::Failed(reason) => (
             "path-failed",
-            "the server could not change it",
+            "the server could not update this path",
             Some(reason),
-            format!("{find} Look for example at who can write there, and try again."),
+            format!(
+                "{find} Check, for example, who can write to that path on the server, then try \
+                 again."
+            ),
         ),
     };
     FailedPath {
@@ -78,7 +81,7 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
     }
 }
 
-/// Describes what could not be read during the scan, and the files that could not be read after it.
+/// Describes paths that could not be read during the scan, and files that could not be read afterwards.
 pub fn unread(left_out: &[LeftOut], after_scan: Vec<(WirePath, Unread)>) -> Vec<FailedPath> {
     let in_scan = left_out.iter().filter_map(|one| {
         let message = one.message.clone();
@@ -92,7 +95,7 @@ pub fn unread(left_out: &[LeftOut], after_scan: Vec<(WirePath, Unread)>) -> Vec<
     let after_scan = after_scan.into_iter().map(|(path, reason)| match reason {
         Unread::Unreadable(message) => unreadable(path.as_str(), message),
         Unread::Changing => {
-            let message = "it changed while Yonder read it";
+            let message = "changed while Yonder was reading it";
             changing(path.as_str(), message.to_owned())
         }
     });
@@ -104,27 +107,26 @@ pub fn is_unread(failed: &FailedPath) -> bool {
 }
 
 fn unreadable(path: &str, message: String) -> FailedPath {
-    let hint = "Close the program that uses it, or change its permissions, and try again. If the \
-                server does not need it, leave it out with `.yonderignore`.";
+    let hint = "Close any program using that path, or change its permissions, then try again. If \
+                the server does not need that path, exclude it with `.yonderignore`.";
     new(path, UNREADABLE, message, hint)
 }
 
 fn changing(path: &str, message: String) -> FailedPath {
-    let hint = "Try again when nothing writes there. If the server does not need it, leave it out \
-                with `.yonderignore`.";
+    let hint = "Try again when nothing is writing to that path. If the server does not need that \
+                path, exclude it with `.yonderignore`.";
     new(path, CHANGING, message, hint)
 }
 
-/// Describes files that something on the server changes again and again.
+/// Describes files that another program on the server changes or deletes as soon as we restore them.
 pub fn changing_on_server(paths: &BTreeSet<WirePath>) -> Vec<FailedPath> {
     let paths = paths.iter().take(MAX_FAILED).map(|path| {
         new(
             path.as_str(),
             "server-file-changing",
-            "something on the server changes or deletes it as soon as Yonder has restored it"
-                .to_owned(),
-            "Stop the program on the server that does this, and try again. If that program \
-             makes the file, leave it out with `.yonderignore`.",
+            "changed or deleted on the server as soon as Yonder restores it".to_owned(),
+            "Stop the program on the server that is changing or deleting the file, and try again. \
+             If that program creates the file, exclude it with `.yonderignore`.",
         )
     });
     paths.collect()
@@ -140,8 +142,9 @@ fn new(path: &str, code: &'static str, message: String, hint: &str) -> FailedPat
     }
 }
 
-/// Says that the server has all files, and that some can have an old executable bit. Returns `None` when git
-/// does not have the bits either, because no command can then find them out.
+/// Reports that the server has every file, though some may still have an earlier executable bit. Returns
+/// `None` when there is no problem, or when git has no executable bits either, because no command can
+/// determine them.
 pub fn executable_bits(
     name: &SyncName,
     server: &ServerName,
@@ -151,8 +154,8 @@ pub fn executable_bits(
     Some(CliError {
         code: EXECUTABLE_BITS_UNCLEAR.into(),
         message: format!(
-            "{server} has the content of every file of `{name}`, but Yonder cannot tell which files are \
-             executable now, because {}",
+            "{server} has the content of every file in `{name}`, but Yonder cannot tell which \
+             files are executable because {}",
             problem.message
         ),
         hint: problem.hint.clone(),
@@ -160,8 +163,9 @@ pub fn executable_bits(
     })
 }
 
-/// Makes one error of the paths that failed, with the code and the hint of the first. That is one that another
-/// flush can help, if there is any. `more_failed` is the number of those that `failed` does not have.
+/// Combines the failed paths into a single error, using the code and hint of the first failure that another
+/// flush can help, or the first failure overall if none qualifies. `more_failed` counts additional failed
+/// paths omitted from `failed`.
 pub fn error(
     name: &SyncName,
     server: &ServerName,
@@ -179,7 +183,7 @@ pub fn error(
     Some(CliError {
         code: first.code.clone(),
         message: format!(
-            "{server} does not have every change of `{name}`. `{}`: {}{more}",
+            "{server} does not have every change for `{name}`. `{}`: {}{more}",
             escape_controls(&first.path),
             first.text()
         ),

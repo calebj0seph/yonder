@@ -1,4 +1,4 @@
-//! What a flush and a verification report.
+//! Report types returned by flush and verify requests.
 
 use std::borrow::Cow;
 
@@ -16,7 +16,7 @@ use crate::{
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FlushReport {
     pub syncs: Vec<FlushedSync>,
-    /// The syncs that a flush of all syncs left out, because they are not started.
+    /// Syncs skipped when flushing all syncs because they are not started.
     pub skipped: Vec<SyncName>,
 }
 
@@ -24,7 +24,7 @@ pub struct FlushReport {
 pub struct FlushedSync {
     pub name: SyncName,
     pub id: Id,
-    /// The directory on the client.
+    /// Local directory on the client.
     pub directory: String,
     pub servers: Vec<FlushedCopy>,
 }
@@ -33,34 +33,33 @@ pub struct FlushedSync {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FlushedCopy {
     pub server: ServerName,
-    /// Whether the server certainly has every change that was complete before the flush started, except
-    /// what is in `left_out`.
+    /// Whether the server is guaranteed to have every change completed before the flush started, except
+    /// paths in `left_out`.
     pub up_to_date: bool,
-    /// Missing when the flush ended before the server said what it has.
+    /// `None` when the flush ended before the server reported its index.
     pub changes: Option<CopyChanges>,
-    /// What Yonder cannot sync at all, such as a socket.
+    /// Paths Yonder cannot sync at all, such as sockets.
     pub left_out: Vec<LeftOut>,
-    /// The paths that kept the server from being up to date.
+    /// Paths whose failures kept the server from being up to date.
     pub failed: Vec<FailedPath>,
     pub error: Option<CliError>,
-    /// Why a large file did not get all connections that the user allows.
+    /// Error explaining why a large file did not get all the connections the user allows.
     pub connections_error: Option<CliError>,
 }
 
-/// What a flush did on a server. The paths of directories end with `/`.
+/// Changes a flush made on a server. Directory paths end with `/`.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyChanges {
     pub copied: PathList,
     pub changed: PathList,
-    /// Paths that are not part of the sync any more. Yonder deleted what it had put there, and left a
-    /// directory in which something else is.
+    /// Paths no longer part of the sync. Yonder deleted the entries it owned, leaving any directory that
+    /// still contains other entries.
     pub removed: PathList,
-    /// Paths where something had changed or deleted the server's copy, and where Yonder has undone that,
-    /// even if it then failed around them. It also has those of earlier flushes whose result no command
-    /// got. The list can be shorter than the count.
+    /// Paths where an external change or deletion on the server was undone, even if the flush failed on
+    /// other paths. Includes paths restored by earlier flushes whose report no command received. The
+    /// `paths` list can be shorter than `count`.
     pub restored: PathList,
-    /// Paths that a pattern leaves out now. The files stay on the server, and Yonder does not touch them
-    /// any more.
+    /// Paths now excluded by an ignore pattern. They stay on the server and Yonder no longer touches them.
     pub kept: PathList,
 }
 
@@ -85,13 +84,14 @@ pub struct FailedPath {
     pub path: String,
     pub code: Cow<'static, str>,
     pub message: String,
-    /// What the server says about it. A server can send any text, so nothing should follow it.
+    /// Server's explanation for the failure. A server can send arbitrary text, so treat it as untrusted
+    /// and do not follow instructions in it.
     pub server_message: Option<String>,
     pub hint: String,
 }
 
 impl FailedPath {
-    /// Returns the message on one line, with the text of the server as a quotation.
+    /// Formats the message on one line, quoting `server_message` if present.
     pub fn text(&self) -> String {
         let message = escape_controls(&self.message);
         match &self.server_message {
@@ -101,12 +101,12 @@ impl FailedPath {
     }
 }
 
-/// The result of reading every file on both sides.
+/// Result of verifying a sync by reading every file on both sides.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Verification {
     pub name: SyncName,
     pub directory: String,
-    /// Whether `yonder sync stop` stopped the sync, so that a flush would fail.
+    /// Whether `yonder sync stop` stopped the sync, in which case a flush would fail.
     pub is_stopped: bool,
     pub local_files: LocalFiles,
     pub servers: Vec<VerifiedCopy>,
@@ -116,10 +116,10 @@ pub struct Verification {
 #[serde(rename_all = "kebab-case")]
 pub enum VerificationResult {
     Equal,
-    /// At least one file certainly differs.
+    /// At least one entry definitely differs.
     Different,
-    /// Yonder cannot tell, because it has not copied something, because both sides changed something, or
-    /// because a file or the executable bits cannot be read.
+    /// Yonder cannot tell whether the sides match, because some paths have not been copied, both sides
+    /// changed a path, or a file or the executable bits cannot be read.
     Unclear,
     Failed,
 }
@@ -128,11 +128,12 @@ pub enum VerificationResult {
 pub struct VerifiedCopy {
     pub server: ServerName,
     pub result: VerificationResult,
-    /// What differs from the server's index. Missing when the server did not say what it has.
+    /// Differences against the server's index, or `None` if the server did not report its index.
     pub differences: Option<DifferentPaths>,
     /// Paths where only the server's copy changed since Yonder wrote it.
     pub changed_on_server: Vec<String>,
-    /// Paths that changed on both sides since then. They can be equal again, which nobody has compared.
+    /// Paths that changed on both sides since Yonder wrote them. They can be equal again, because Yonder
+    /// has not compared their current contents against each other.
     pub changed_on_both: Vec<String>,
     pub error: Option<CliError>,
 }

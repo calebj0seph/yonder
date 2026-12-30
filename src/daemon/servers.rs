@@ -42,24 +42,24 @@ mod tests;
 
 use ready::Ready;
 
-/// The shortest time between a failed attempt to connect and the next one. An SSH server can block
-/// an address from which failures come quickly.
+/// Minimum wait between a failed connection attempt and the next retry, because an SSH server can block an
+/// address that fails repeatedly in quick succession.
 const RETRY_DELAY: Duration = Duration::from_secs(15);
 
-/// The number of logins to one server that can be in progress for commands that run a program. With the one for
-/// the syncs and the one for a [ready connection](ready), they stay below the number at which an SSH server
-/// starts to refuse some, which is 10 by default.
+/// Maximum concurrent helper logins to one server for `yonder exec` commands. Together with one login for
+/// syncs and one for a [ready connection](ready), this stays below the default threshold of 10 at which an
+/// SSH server starts refusing some logins.
 pub const MAX_HELPER_LOGINS: usize = 4;
 
 type Connecting = Pin<Box<dyn Future<Output = Result<Connection, ConnectError>> + Send>>;
 
-/// Opens a connection. Tests join it to a server in the same process.
+/// Factory for server connections. Tests wire this to an in-process fake server.
 pub type Dial = Arc<dyn Fn(SshCommand, DataRoot, Role) -> Connecting + Send + Sync>;
 
 type ConnectingToHelper =
     Pin<Box<dyn Future<Output = Result<HelperConnection, ConnectError>> + Send>>;
 
-/// Opens a connection to the helper of `yonder exec`. Tests take the helper's side themselves.
+/// Factory for `yonder exec` helper connections. Tests implement the helper end directly.
 pub type DialHelper = Box<dyn Fn(SshCommand) -> ConnectingToHelper + Send + Sync>;
 
 /// Returns the function that connects to a helper with the system's `ssh`.
@@ -82,8 +82,8 @@ pub fn dial_with_ssh() -> Dial {
 
 pub struct Servers {
     client: Id,
-    /// The configuration file. We read it for each use, so an edit applies to the next one, and no command
-    /// goes back to what the file said before.
+    /// Path to the configuration file. Re-read on each operation so edits take effect immediately and no
+    /// command falls back to an older version.
     config: PathBuf,
     registry: Arc<tokio::sync::Mutex<Registry>>,
     dial: Dial,
@@ -91,18 +91,19 @@ pub struct Servers {
     servers: Mutex<BTreeMap<ServerName, Arc<Server>>>,
 }
 
-/// What we know of one server.
+/// Per-server connection state and coordination.
 struct Server {
-    /// Held during a login, so that commands that need the same server share it.
+    /// Serialises primary logins so concurrent commands needing the same server share one login attempt.
     login: tokio::sync::Mutex<()>,
-    /// One for each login to the helper that can be in progress for a command.
+    /// Permits capping concurrent helper logins for `yonder exec` commands.
     helper_logins: Semaphore,
-    /// Wakes a command that waits for a place, when a connection to the helper is ready.
+    /// Wakes a command waiting for a helper login slot once a ready connection becomes available.
     became_ready: Notify,
     state: Mutex<State>,
-    /// The memory of its answers, over all connections, because an index can outlast its connection.
+    /// Shared memory budget for replies from this server across connections, because retained indexes can
+    /// outlast their connection.
     budget: Budget,
-    /// Wakes the automatic flushes that wait for the server, when a command has reached or tried it.
+    /// Signals waiting automatic flushes once a command has reached or tried this server.
     reached: watch::Sender<()>,
 }
 
@@ -119,40 +120,42 @@ impl Default for Server {
     }
 }
 
-/// The state is complete between any two steps of a login, because whoever waits for one can go away.
+/// Mutable state for one server. Must stay consistent across `.await` points during login because a waiting
+/// caller can be cancelled at any time.
 #[derive(Default)]
 struct State {
-    /// How to reach the server. A change in the configuration file changes this command, which makes the
-    /// rest obsolete. The command for the helper differs only in a fixed part.
+    /// Configured `ssh` command for the server. A configuration change that alters this command invalidates
+    /// the rest of the state. The helper command differs only in a fixed part.
     ssh: Option<SshCommand>,
-    /// Whether a command that may copy files has tried to reach the server. A login can ask for a touch of
-    /// a key, so no automatic flush may start the first one.
+    /// Whether a command has allowed automatic flushes to log in to this server. Automatic flushes must not
+    /// start the first login, because logging in can require touching a security key.
     is_used: bool,
     outcome: Outcome,
     ready: Ready,
-    /// The last login to the helper that failed. The connection in `outcome` can stay open meanwhile.
+    /// Most recent failed helper login. The primary connection in `outcome` can remain open meanwhile.
     helper_failure: Option<Failure>,
     bulk_failure: LoginFailure,
-    /// The syncs for which an earlier connection ended before the server answered to every change. The
-    /// server can still make these changes until another connection opens the data root.
+    /// Syncs that still had unacknowledged file changes when an earlier connection ended. The server can keep
+    /// applying those changes until a new connection opens and locks the data root.
     unfinished: BTreeSet<SyncKey>,
-    /// Whether the daemon has had the data root open. Before that, changes from an earlier daemon can still
-    /// be on their way.
+    /// Whether this daemon has opened the data root on this server. Until it has, changes from an earlier
+    /// daemon can still be running on the server.
     has_connected: bool,
 }
 
-/// Who needs a connection.
+/// Kind of caller requesting a server connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Caller {
     Command,
-    /// A command that promises to change no file, so nothing is copied because of it.
+    /// Read-only command that does not mark the server as used, so automatic flushes do not start because of
+    /// it.
     Viewer,
-    /// An automatic flush, or a login for a later command.
+    /// Background work: an automatic flush or a refill login for a ready helper connection.
     Watcher,
 }
 
 impl Caller {
-    /// Whether nobody asked for the work, so that it gives way to commands.
+    /// Returns whether this caller is background work that should yield to explicit commands.
     pub fn is_automatic(self) -> bool {
         match self {
             Self::Command | Self::Viewer => false,
@@ -163,18 +166,18 @@ impl Caller {
 
 #[derive(Default)]
 enum Outcome {
-    /// There is no result, for example because nobody waited for the last attempt.
+    /// No connection result is cached (for example because the previous attempt was cancelled).
     #[default]
     NotTried,
     Connected(Arc<Primary>),
     Failed(Failure),
 }
 
-/// Why there is no connection for the syncs, or none to the helper.
+/// Recorded failure for a primary or helper connection attempt.
 #[derive(Clone)]
 enum Failure {
-    /// Only a command from the user allows another login, because an SSH server can block an
-    /// address after a few that it refused.
+    /// Authentication failed. No further login is attempted until the user clears it with a command, because
+    /// an SSH server can block an address after repeated authentication failures.
     LoginRefused(CliError),
     Other {
         error: CliError,
@@ -197,14 +200,14 @@ impl Failure {
         }
         let hint = reported.hint.unwrap_or_default();
         reported.hint = Some(format!(
-            "{hint} Then run `yonder server check {name}`, which lets Yonder log in again."
+            "{hint} Then run `yonder server check {name}` so Yonder can log in again."
         ));
         Self::LoginRefused(reported)
     }
 
     fn other(name: &ServerName, mut error: CliError, caller: Caller) -> Self {
         error.hint = Some(format!(
-            "{} Then run `yonder server check {name}`, after which Yonder tries again at once.",
+            "{} Then run `yonder server check {name}` so Yonder retries immediately.",
             error.hint.unwrap_or_default(),
         ));
         let at = Instant::now();
@@ -247,8 +250,8 @@ impl Servers {
         self.server(name).reached.subscribe()
     }
 
-    /// Returns the open connection to a server, or connects. Soon after a failure it returns the
-    /// same error without another attempt.
+    /// Returns the open primary connection to `name`, connecting if needed. While a recent failure or refused
+    /// login blocks retries, returns that error without attempting another connection.
     pub async fn primary(
         &self,
         name: &ServerName,
@@ -286,7 +289,7 @@ impl Servers {
                 }
                 Outcome::NotTried | Outcome::Connected(_) | Outcome::Failed(_) => {}
             }
-            // A login that the server refused to the helper would fail here as well.
+            // If the server refused authentication to the helper, a primary login would be refused too.
             if let Some(Failure::LoginRefused(error)) = &state.helper_failure {
                 return Err(error.clone());
             }
@@ -315,7 +318,8 @@ impl Servers {
             // The user can have removed the server meanwhile.
             if state.ssh.as_ref() == Some(&ssh) {
                 if result.is_ok() {
-                    // The lock on the data root shows that the server has ended the earlier connection.
+                    // Acquiring the data root lock proves the server has finished handling any earlier
+                    // connection.
                     state.unfinished.clear();
                     state.has_connected = true;
                 }
@@ -351,8 +355,9 @@ impl Servers {
         }
     }
 
-    /// Opens a connection to the helper on a server, and returns it with the `ssh` of [`State`]. The rules after
-    /// a failure are those of [`primary`](Self::primary), whose own connection can stay open all the time.
+    /// Opens a helper connection to `name` and returns it alongside the server's configured [`SshCommand`].
+    /// Applies the same retry-backoff rules as [`primary`](Self::primary). The primary connection can stay
+    /// open.
     async fn log_in_to_helper(
         &self,
         name: &ServerName,
@@ -392,11 +397,12 @@ impl Servers {
             if state.ssh.as_ref() != Some(&ssh) {
                 return error;
             }
-            // Nobody saw this attempt, so its error would be a surprise for a command.
+            // Do not cache background failures other than refused logins, because a command that did not see
+            // this attempt would receive a surprise error.
             if caller.is_automatic() && !matches!(failure, Failure::LoginRefused(_)) {
                 return error;
             }
-            // Another login at the same time can have been refused, which counts for longer.
+            // Keep a concurrent `LoginRefused` error, because it blocks retries until the user clears it.
             if let Some(Failure::LoginRefused(refused)) = &state.helper_failure {
                 return refused.clone();
             }
@@ -409,9 +415,9 @@ impl Servers {
         }
     }
 
-    /// Makes the next command open a new connection if this is still the current one, because the server's name
-    /// can lead to another machine now. Flushes that run keep the old one until they end. The ready connections
-    /// can lead to the other machine too.
+    /// Closes all ready helper connections and drops the cached primary connection if it is still `old`,
+    /// because `name` may now resolve to a different machine. Running flushes keep using `old` until they
+    /// finish.
     pub fn disconnect(&self, name: &ServerName, old: &Weak<Primary>) {
         let server = self.server(name);
         let mut state = server.state.lock().unwrap();
@@ -423,8 +429,8 @@ impl Servers {
         }
     }
 
-    /// Returns the last connection to a server, which can have ended, unless there has been a reason for
-    /// another one since.
+    /// Returns the cached primary connection for `name` (even if closed), or `None` if no connection is
+    /// currently cached.
     pub fn current(&self, name: &ServerName) -> Option<Arc<Primary>> {
         match &self.server(name).state.lock().unwrap().outcome {
             Outcome::Connected(primary) => Some(Arc::clone(primary)),
@@ -432,13 +438,14 @@ impl Servers {
         }
     }
 
-    /// Returns why a server does not have all connections for large files that the user allows.
+    /// Returns the bulk login failure for `name`, if any, when more than one connection is configured.
     pub fn bulk_failure(&self, name: &ServerName) -> Option<CliError> {
         self.current(name)?.bulk.as_ref()?.failure()
     }
 
-    /// Waits until a command can connect, if an automatic flush has just failed to do so. The user did not
-    /// see that attempt, so its error would be a surprise.
+    /// Waits out the retry delay if an automatic flush recently failed to connect for a reason other than a
+    /// refused login, so the command retries cleanly instead of surfacing an error from a background attempt
+    /// the user did not see.
     pub async fn wait_after_watcher(&self, name: &ServerName) {
         let server = self.server(name);
         let login = server.login.lock().await;
@@ -454,8 +461,9 @@ impl Servers {
         sleep_until(failed_at + RETRY_DELAY).await;
     }
 
-    /// Waits until the server has answered to every change of a sync that it got, at most until `deadline`.
-    /// This connects if only that can show it. Returns whether nothing changes there any more.
+    /// Waits until `deadline` for `name` to acknowledge every in-flight change for `sync`, connecting if
+    /// needed to acquire the data root lock and prove earlier changes finished. Returns `true` once no
+    /// server-side changes remain in flight.
     pub async fn finish_changes(
         &self,
         name: &ServerName,
@@ -475,8 +483,8 @@ impl Servers {
         let finished = async {
             let primary = match open {
                 Some(primary) => primary,
-                // Only one connection at a time has the data root open, so this one shows that an earlier
-                // one has ended.
+                // Only one connection can hold the data root lock at a time, so connecting proves any earlier
+                // connection has ended.
                 None => match self.primary(name, Caller::Viewer).await {
                     Ok(primary) => primary,
                     Err(_) => return false,
@@ -487,19 +495,21 @@ impl Servers {
         timeout_at(deadline, finished).await.unwrap_or(false)
     }
 
-    /// Waits for a new reply from a server. An open connection does not show that the server is still
-    /// there, because it takes 15 seconds to notice a silent one.
+    /// Checks that the server still responds by sending a fresh `OpenRoot` request. An open connection alone
+    /// does not prove the server is still reachable, because detecting a silent link takes 15 seconds.
     pub async fn check(&self, primary: &Primary) -> Result<(), CliError> {
         primary.open_root(self.client.clone()).await
     }
 
-    /// Whether a command has tried to reach a server, without which the daemon does not log in by itself.
+    /// Returns whether a command has tried to reach `name`. Until then, the daemon does not log in
+    /// automatically.
     pub fn is_used(&self, name: &ServerName) -> bool {
         self.server(name).state.lock().unwrap().is_used
     }
 
-    /// Lets the next command and the next automatic flush connect at once, because the user has just
-    /// reached the server. The ready connections close, so that later programs get what the login gives now.
+    /// If `name` is still configured, clears cached connection failures and marks it as used so the next
+    /// command or automatic flush can connect immediately. Closes ready helper connections so later programs
+    /// pick up the current login environment.
     pub async fn forget_failure(&self, name: &ServerName) -> Result<(), CliError> {
         let server = self.server(name);
         let _login = server.login.lock().await;
@@ -525,17 +535,18 @@ impl Servers {
         Ok(())
     }
 
-    /// Reads the configuration. This closes the connections to servers that the user has removed from it,
-    /// because each one keeps a data root locked. A server also owes no deletion any more when its name does
-    /// not lead to it now, even if the name leads there again later. A change that is undone before the next
-    /// call has no effect. This also closes the ready connections that the file does not ask for any more.
+    /// Reads the configuration file, returning an empty config if the file is missing. Closes connections to
+    /// removed servers (because each open connection keeps a data root locked), trims excess ready helper
+    /// connections, and cancels owed deletions whose server route changed (even if restored later). An edit
+    /// reverted before the next call has no effect.
     pub async fn config(&self) -> Result<Config, CliError> {
-        // A program that saves the file can leave a moment without it, so this says nothing about the servers.
+        // Saving a file can briefly leave it missing, so treat absence as an empty read without closing
+        // servers.
         Ok(self.find_config().await?.unwrap_or_default())
     }
 
-    /// As [`config`](Self::config), but fails without a configuration file, because nobody knows then how to
-    /// reach a server or which ones have to delete a sync.
+    /// Like [`config`](Self::config), but returns an error if the configuration file is missing, because
+    /// Yonder cannot tell how to reach a server or which servers still owe deletions without it.
     pub async fn existing_config(&self) -> Result<Config, CliError> {
         let config = self.find_config().await?;
         config.ok_or_else(|| ConfigError::Missing(self.config.clone()).into())
@@ -556,7 +567,7 @@ impl Servers {
         Ok(Some(config))
     }
 
-    /// Strikes the owed deletions on servers to which the configuration does not lead.
+    /// Removes owed deletions whose configured server route no longer matches `config`.
     async fn end_deletions(&self, config: &Config) -> Result<(), CliError> {
         let mut registry = Arc::clone(&self.registry).lock_owned().await;
         let mut kept = registry.owed_deletions().to_vec();
@@ -564,7 +575,10 @@ impl Servers {
             let is_kept = config.route(server).as_ref() == Some(route);
             if !is_kept {
                 let name = &key.name;
-                info!("{name} stays on {server}, which has left the configuration or changed there");
+                info!(
+                    "cancelling the pending deletion of {name} on {server}, because {server} was \
+                     removed from the configuration or changed"
+                );
             }
             is_kept
         });
@@ -583,7 +597,7 @@ impl Servers {
 }
 
 impl State {
-    /// Forgets everything that belongs to another way to reach the server.
+    /// Resets all state tied to the previous `ssh` command, disconnecting any open primary connection.
     fn reset(&mut self, ssh: Option<SshCommand>) {
         self.disconnect();
         self.ssh = ssh;
@@ -593,7 +607,8 @@ impl State {
         self.bulk_failure = Default::default();
     }
 
-    /// Closes the connection, which would keep the data root locked.
+    /// Drops the cached primary connection (recording its unfinished syncs) so it does not keep the data root
+    /// locked.
     fn disconnect(&mut self) {
         if let Outcome::Connected(primary) = std::mem::take(&mut self.outcome) {
             self.unfinished.extend(primary.unfinished_changes());
@@ -601,11 +616,11 @@ impl State {
     }
 }
 
-/// The code of the error for an automatic flush to a server that no command has tried. Nobody has to do
-/// anything about it.
+/// Error code when an automatic flush skips a server that no command has tried yet. Expected and requires no
+/// action.
 pub const NOT_USED: &str = "server-not-used";
 
-/// The code of the error for a refused login, which only a command from the user can repeat.
+/// Error code for a refused SSH login, which is not retried until the user clears it with a command.
 pub const LOGIN_REFUSED: &str = "server-auth-failed";
 
 fn not_used(name: &ServerName) -> CliError {

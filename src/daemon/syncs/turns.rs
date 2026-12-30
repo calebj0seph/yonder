@@ -1,11 +1,12 @@
-//! Which commands for a sync wait for each other.
+//! Concurrency coordination for commands and flushes on a sync.
 //!
-//! A command that creates, stops, starts or deletes a sync waits until no other command works on it.
-//! The others run at the same time, except that the flushes to one server take turns. A server that is
-//! slow or gone therefore does not hold up a flush to another one.
+//! Commands that create, stop, start or delete a sync take an exclusive turn and wait until active
+//! flushes and other turn-taking commands (such as status, verify and exec) finish. Those shared operations
+//! run concurrently, except that flushes to the same server copy take turns so a slow or unreachable server
+//! does not hold up flushes to other servers.
 //!
-//! Automatic flushes take turns too, and give way to commands. What they left is done by the command, or
-//! by the next automatic flush.
+//! Automatic flushes also take turns per copy and yield to commands, leaving any remaining work for the
+//! command or the next automatic flush.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -39,26 +40,26 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The number of copies whose index we keep, apart from those of watched syncs. One for 20,000 files takes
-/// about 3 MB, and a flush without it only has to get it from the server again.
+/// Target maximum number of unwatched copies whose server index we cache in memory. An index of 20,000
+/// files takes about 3 MB, and evicting one only costs fetching it from the server on the next flush.
 const MAX_KNOWN: usize = 16;
 
 #[derive(Default)]
 pub struct Turns {
-    /// By the ID, so that nobody who waited for a sync works with another one that has got the name.
+    /// Keyed by sync ID so a task waiting on a deleted sync never touches a newer sync with the same name.
     syncs: Mutex<BTreeMap<Id, Arc<SyncTurns>>>,
-    /// The copies that know their index. The one that was flushed last comes last.
+    /// Unwatched copies with a cached server index, ordered from least to most recently flushed.
     known: Mutex<VecDeque<Weak<ServerCopy>>>,
 }
 
 #[derive(Default)]
 pub struct SyncTurns {
     sync: Arc<RwLock<()>>,
-    /// The commands that work on the sync alone, or wait for that.
+    /// Exclusive commands currently running on this sync or waiting for a [`LoneTurn`].
     pub lone_commands: Claims,
-    /// The scans for commands that run or wait.
+    /// Command scans currently running or waiting to run on this sync.
     pub command_scans: Claims,
-    /// Held during a scan, because two scans cannot use the cache at the same time.
+    /// Held during a scan, because two scans cannot use the cache concurrently.
     pub scan: Arc<tokio::sync::Mutex<Option<LastScan>>>,
     copies: Mutex<BTreeMap<ServerName, Arc<ServerCopy>>>,
     pub changes: Arc<Changes>,
@@ -66,46 +67,46 @@ pub struct SyncTurns {
     pub root: WatchedRoot,
 }
 
-/// Keeps every other command away from a sync.
+/// Exclusive turn on a sync, blocking flushes and other turn-taking commands until dropped.
 pub struct LoneTurn {
     _turn: OwnedRwLockWriteGuard<()>,
     _claim: Claim,
 }
 
-/// The copy of a sync on a server.
+/// Per-server coordination state for one copy of a sync.
 #[derive(Default)]
 pub struct ServerCopy {
-    /// What we know of the server's index. A flush holds the lock until it ends.
+    /// Cached server index for this copy. A flush (or verification) holds the lock until it finishes.
     pub known: tokio::sync::Mutex<Option<KnownIndex>>,
-    /// The number of flushes that run or wait for their turn.
+    /// Number of flushes currently running or waiting for their turn on this copy.
     flush_count: AtomicUsize,
-    /// Those among them that a command asked for.
+    /// Command-initiated flushes currently running or waiting on this copy.
     pub commands: Claims,
     copied: Mutex<Option<Copied>>,
-    /// Tells the automatic flushes that a failure may have gone, because the server has the sync again.
+    /// Wakes automatic flushes when the server may have recreated the sync.
     pub repaired: Notify,
     pub automatic: Mutex<History>,
     pub postponed: Mutex<Postponed>,
 }
 
-/// What a server has, as an answer over one connection said. After another connection, the server can be
-/// another machine or have another data root.
+/// Last scan change count confirmed copied to this server over one connection. A new connection can lead to
+/// a different machine or data root.
 struct Copied {
-    /// The number of [`Changes`].
+    /// Local [`Changes`] count at the start of the scan that the flush copied.
     change_count: u64,
     primary: Weak<Primary>,
     at: Instant,
 }
 
-/// The server's index as its last answer to a comparison said. Only this client changes it, over one
-/// connection. If it is wrong all the same, the next comparison shows that.
+/// Server index reported by the last comparison over one connection. Only this client modifies the server's
+/// index over that connection, and if it is wrong anyway, the next comparison detects it.
 pub struct KnownIndex {
     primary: Weak<Primary>,
     pub index: ServerIndex,
 }
 
 impl KnownIndex {
-    /// Returns the index if it is known from this connection.
+    /// Returns the cached index if it came from `primary`.
     pub fn from(self, primary: &Arc<Primary>) -> Option<ServerIndex> {
         let is_same = std::ptr::eq(self.primary.as_ptr(), Arc::as_ptr(primary));
         is_same.then_some(self.index)
@@ -118,19 +119,19 @@ impl Turns {
         Arc::clone(syncs.entry(sync.clone()).or_default())
     }
 
-    /// Returns the turns of a sync that something has used. This adds nothing for a sync that is gone.
+    /// Looks up existing turns for `sync` without creating an entry if none exists.
     pub fn find(&self, sync: &Id) -> Option<Arc<SyncTurns>> {
         self.syncs.lock().unwrap().get(sync).cloned()
     }
 
-    /// Forgets everything about a sync that is gone.
+    /// Removes all coordination state for a deleted sync.
     pub fn forget(&self, sync: &Id) {
         self.syncs.lock().unwrap().remove(sync);
     }
 
-    /// Keeps the index of a copy, and drops that of the copy that was flushed the longest time ago when
-    /// there are too many. Those of watched syncs do not count, and stay until
-    /// [`SyncTurns::forget_automatic`].
+    /// Caches `index` for `copy`, and if more than [`MAX_KNOWN`] unwatched indexes are cached, evicts the
+    /// least recently flushed one that is not locked. Watched syncs do not count towards the limit and stay
+    /// cached until [`SyncTurns::forget_automatic`].
     pub fn keep(
         &self,
         copy: &Arc<ServerCopy>,
@@ -153,7 +154,7 @@ impl Turns {
         }
         all.push_back(Arc::downgrade(copy));
         if all.len() > MAX_KNOWN {
-            // One that is in use, such as this one, keeps its place in the list.
+            // Skip copies whose `known` lock is held (including this one), leaving them in the queue.
             let oldest = all.iter().position(|copy| {
                 copy.upgrade().is_none_or(|copy| {
                     let known = copy.known.try_lock();
@@ -166,8 +167,8 @@ impl Turns {
 }
 
 impl SyncTurns {
-    /// Opens the directory of the sync. If it is not in its place, the watch learns that too, because it can
-    /// have missed it.
+    /// Opens the sync's local directory. If the directory is no longer in place, reports that to the watch
+    /// in case the watcher missed it.
     pub fn open_root(
         &self,
         directory: &LocalDirectory,
@@ -180,8 +181,8 @@ impl SyncTurns {
         Ok(root)
     }
 
-    /// Waits until no other command works on the sync, and holds up the later ones. This interrupts
-    /// automatic flushes.
+    /// Waits for an exclusive turn on the sync, blocking flushes and other turn-taking commands until
+    /// dropped. Signals automatic flushes and abandoned command flushes to yield.
     pub async fn alone(&self) -> LoneTurn {
         let claim = self.lone_commands.claim();
         LoneTurn {
@@ -190,7 +191,7 @@ impl SyncTurns {
         }
     }
 
-    /// Returns the turn of a sync that nobody else knows yet.
+    /// Immediately takes the first exclusive turn on a newly registered sync that no other task can see yet.
     pub fn first(&self) -> LoneTurn {
         let turn = Arc::clone(&self.sync).try_write_owned();
         LoneTurn {
@@ -199,7 +200,7 @@ impl SyncTurns {
         }
     }
 
-    /// Waits until no command changes the sync itself.
+    /// Takes a shared turn on the sync, waiting until no exclusive command holds it.
     pub async fn shared(&self) -> OwnedRwLockReadGuard<()> {
         Arc::clone(&self.sync).read_owned().await
     }
@@ -209,8 +210,8 @@ impl SyncTurns {
         Arc::clone(copies.entry(server.clone()).or_default())
     }
 
-    /// Notes that a server can have got an empty directory for the sync, so that a flush has to look. Only
-    /// the holder of a [`LoneTurn`] may call this.
+    /// Clears cached server state for `server` because it may now hold an empty sync directory, forcing the
+    /// next flush to compare and waking automatic flushes. Only the holder of a [`LoneTurn`] may call this.
     pub fn start_empty(&self, server: &ServerName) {
         let copy = self.copy(server);
         *copy.known.try_lock().expect("no flush runs") = None;
@@ -219,8 +220,8 @@ impl SyncTurns {
         copy.repaired.notify_one();
     }
 
-    /// Forgets the server's indexes, and what automatic flushes did. Only the holder of a [`LoneTurn`] may
-    /// call this.
+    /// Clears all cached server indexes, automatic-flush history and postponed files for this sync. Only the
+    /// holder of a [`LoneTurn`] may call this.
     pub fn forget_automatic(&self) {
         for copy in self.copies.lock().unwrap().values() {
             let known = copy.known.try_lock();
@@ -236,14 +237,14 @@ impl ServerCopy {
         self.flush_count.load(Ordering::Relaxed) > 0
     }
 
-    /// Counts a flush until the result is dropped.
+    /// Increments the active flush count until the returned [`Flushing`] guard is dropped.
     pub fn start_flush(self: &Arc<Self>) -> Flushing {
         self.flush_count.fetch_add(1, Ordering::Relaxed);
         Flushing(Arc::clone(self))
     }
 
-    /// Returns the number of changes of the sync that the server has, as far as we know. `current` is the
-    /// connection to the server now.
+    /// Returns the [`Changes`] count known to have been copied over `current`, or `0` if unknown or from an
+    /// earlier connection.
     pub fn copied(&self, current: Option<&Arc<Primary>>) -> u64 {
         let copied = self.copied.lock().unwrap();
         let known = copied.as_ref().filter(|copied| {
@@ -253,12 +254,12 @@ impl ServerCopy {
         known.map_or(0, |copied| copied.change_count)
     }
 
-    /// Returns when a flush last found or made the server equal.
+    /// Returns when a flush last brought this server copy up to date (or confirmed it already was).
     pub fn compared_at(&self) -> Option<Instant> {
         self.copied.lock().unwrap().as_ref().map(|copied| copied.at)
     }
 
-    /// Notes that the server lacks something, although no change was reported.
+    /// Clears the recorded copied state so the watcher flushes again even without new local change events.
     pub fn forget_copied(&self) {
         *self.copied.lock().unwrap() = None;
     }

@@ -15,11 +15,12 @@ use super::directory::StateDirectory;
 #[cfg(test)]
 mod tests;
 
-/// The size at which a new log starts. The previous one stays, so both take twice as much.
+/// Size threshold at which the log rotates to a new file. The previous log stays as `.old`, so both files
+/// together take roughly twice this.
 const MAX_SIZE: u64 = 1024 * 1024;
 
-/// Sends the messages of this process to the log and to standard error, which a daemon in the
-/// background does not have.
+/// Initialises logging to both the daemon log file and standard error (which is discarded when the daemon
+/// runs in the background).
 pub fn start(directory: &StateDirectory) -> io::Result<()> {
     let log = Mutex::new(LogFile::create(directory.log(), MAX_SIZE)?);
     tracing_subscriber::fmt()
@@ -31,7 +32,7 @@ pub fn start(directory: &StateDirectory) -> io::Result<()> {
     Ok(())
 }
 
-/// A new file, which moves to `<name>.old` when the next write would make it too long.
+/// Rotating log file that renames itself to `<name>.old` before a write would exceed `max_size`.
 struct LogFile {
     path: PathBuf,
     file: File,
@@ -40,7 +41,7 @@ struct LogFile {
 }
 
 impl LogFile {
-    /// Moves the previous file to `<name>.old`, and creates a new one.
+    /// Renames any existing log file to `<name>.old` and creates a fresh log file.
     fn create(path: PathBuf, max_size: u64) -> io::Result<Self> {
         match fs::rename(&path, path.with_added_extension("old")) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),

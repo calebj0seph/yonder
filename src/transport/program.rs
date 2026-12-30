@@ -1,4 +1,4 @@
-//! The type for the `ssh` program that Yonder runs.
+//! Validated `ssh` executable path or command name.
 
 use std::path::{Path, PathBuf};
 
@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 mod tests;
 
-/// An absolute path to an `ssh` program, or the name of one in the PATH.
+/// Absolute path to an `ssh` executable, or a bare program name resolved via `PATH`.
 ///
-/// A relative path is refused, because it would name another program in each directory, such as
-/// one inside a project that the user downloaded.
+/// Relative paths are rejected because they would resolve to different executables depending on the working
+/// directory, such as a file inside a downloaded project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct SshProgram(PathBuf);
@@ -21,8 +21,8 @@ impl SshProgram {
     }
 }
 
-/// Windows' own `ssh.exe` is named by its path, because Git for Windows can put another `ssh.exe`
-/// first in the PATH, and that one cannot reach Windows' SSH agent.
+/// Uses Windows' built-in `ssh.exe` by full path, because Git for Windows can put another `ssh.exe` earlier
+/// on `PATH` that cannot talk to Windows' SSH agent.
 impl Default for SshProgram {
     #[cfg(windows)]
     fn default() -> Self {
@@ -36,7 +36,7 @@ impl Default for SshProgram {
     }
 }
 
-/// The reason that a string is not an [`SshProgram`].
+/// Error returned when a string is not a valid [`SshProgram`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the `ssh` program must be an absolute path or a program name without a directory")]
 pub struct InvalidSshProgram;

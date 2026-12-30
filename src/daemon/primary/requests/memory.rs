@@ -1,8 +1,8 @@
-//! The memory that the answers of a server take up.
+//! Memory accounting for replies received from a server.
 //!
-//! The [`Budget`] counts what arrives from a server and the indexes that we keep of it. Lists that we make from
-//! that for a report, such as that of `yonder status`, do not count, because the budget already limits what they
-//! are made from.
+//! [`Budget`] tracks incoming replies and the server indexes retained from them. Lists derived from those
+//! values for reports (such as `yonder status`) are not counted separately, because the budget already bounds
+//! the data they are built from.
 
 use std::{
     ops::{Deref, DerefMut},
@@ -22,11 +22,11 @@ mod tests;
 
 pub const MIB: usize = 1024 * 1024;
 
-/// The most memory that everything from one server can take up, in bytes. It has room for the indexes of 30
-/// syncs with 200,000 files each, and keeps a server from filling the memory of this machine.
+/// Maximum memory in bytes reserved for replies and indexes from one server. Large enough for 30 syncs of
+/// 200,000 files each, while preventing a server from exhausting this machine's memory.
 pub const MAX_MEMORY: usize = if cfg!(test) { 48 } else { 1024 } * MIB;
 
-/// Counts the bytes that values from one server take up.
+/// Tracks bytes currently reserved for replies and retained data from one server.
 #[derive(Clone, Debug, Default)]
 pub struct Budget(Arc<AtomicUsize>);
 
@@ -36,7 +36,7 @@ impl Budget {
         self.0.load(Ordering::Relaxed)
     }
 
-    /// Returns `None` when there is not enough room.
+    /// Reserves `size` bytes from the budget, or returns `None` if doing so would exceed [`MAX_MEMORY`].
     pub fn reserve(&self, size: usize) -> Option<Reserved> {
         let add = |used: usize| Some(used + size).filter(|used| *used <= MAX_MEMORY);
         let (order, budget) = (Ordering::Relaxed, self.clone());
@@ -44,10 +44,10 @@ impl Budget {
         Some(Reserved { size, budget })
     }
 
-    /// Sorts the items of several lists, which takes long when there are many. Returns `None` when there is not
-    /// enough room for that.
+    /// Collects items from `parts` into a sorted collection `C`, returning `None` if the budget lacks room
+    /// for the temporary copy and collection nodes. Can take a long time when there are many items.
     pub fn sort<T, C: FromIterator<T>>(&self, parts: Parts<T>) -> Option<Counted<C>> {
-        /// What the nodes of a sorted collection take up beyond their items, for each item.
+        /// Estimated per-item overhead for the tree nodes of a sorted collection beyond the items themselves.
         const NODE_SHARE: usize = 16;
 
         let count = parts.iter().map(|(items, _)| items.len()).sum();
@@ -68,7 +68,7 @@ impl Budget {
     }
 }
 
-/// A part of a [`Budget`], which is free again when this is dropped.
+/// Guard holding a reserved slice of a [`Budget`], releasing it on drop.
 #[derive(Debug)]
 pub struct Reserved {
     size: usize,
@@ -81,11 +81,11 @@ impl Drop for Reserved {
     }
 }
 
-/// Lists that arrived one after the other, each with its memory.
+/// Batches received across multi-part replies, each paired with its [`Budget`] reservation.
 pub type Parts<T> = Vec<(Vec<T>, Reserved)>;
 
-/// A value that counts for the [`Budget`] of a server until its last clone is dropped. One of our own, which
-/// [`From`] makes, does not count.
+/// Value counted against a server's [`Budget`] until its last clone is dropped. Values constructed via
+/// [`From`] reserve no budget.
 #[derive(Clone, Debug, Default)]
 pub struct Counted<T> {
     value: T,
@@ -131,7 +131,7 @@ impl<T> DerefMut for Counted<T> {
     }
 }
 
-/// Returns how much memory a reply takes up apart from its own fixed size.
+/// Returns the estimated heap memory used by `reply`, excluding its own fixed-size fields.
 pub fn size_of_reply(reply: &Reply) -> usize {
     match reply {
         Reply::Drifted(paths) | Reply::OtherModes(paths) => {
@@ -151,7 +151,8 @@ pub fn size_of_reply(reply: &Reply) -> usize {
                 | FailureReason::Failed(reason) => allocated(reason.0.len()),
                 FailureReason::NoRoom | FailureReason::NeedsNewFile => 0,
             });
-            // A flush keeps these in a hash map, which can have room for more than twice as many.
+            // A flush stores failed paths in a hash map, whose backing table can allocate room for more than
+            // twice as many entries.
             4 * size_of_list(failed)
                 + size_of_paths(failed.iter().map(|failed| &failed.path))
                 + reasons.sum::<usize>()
@@ -189,8 +190,8 @@ pub fn size_of_reply(reply: &Reply) -> usize {
     }
 }
 
-/// Returns the size of a list that goes into [`Parts`]. Those can have room for twice as many lists as
-/// they hold.
+/// Returns the estimated memory of one batch stored in [`Parts`], accounting for `Vec` growth leaving
+/// capacity for up to twice as many batches.
 fn size_of_part<T>(part: &Vec<T>) -> usize {
     size_of_list(part) + 2 * size_of::<(Vec<T>, Reserved)>()
 }
@@ -204,8 +205,8 @@ fn size_of_paths<'a>(paths: impl IntoIterator<Item = &'a WirePath>) -> usize {
     sizes.sum()
 }
 
-/// Returns what an allocation of this size takes up. The allocators of the systems that we support add at most
-/// 16 bytes, and round up to a multiple of 16.
+/// Estimates the actual bytes consumed by an allocation of `size`. Allocators on supported platforms add at
+/// most 16 bytes of overhead and round up to a 16-byte multiple.
 fn allocated(size: usize) -> usize {
     match size {
         0 => 0,

@@ -1,4 +1,4 @@
-//! The comparison of a sync's files and directories on the client with those on a server.
+//! Comparing a sync's index on the client with a server's index.
 
 use super::{
     index::{Entry, Index},
@@ -8,34 +8,35 @@ use super::{
 #[cfg(test)]
 mod tests;
 
-/// What makes a server's files and directories equal to the client's. Each list is in the order of the
-/// paths, in which a directory comes before what is in it.
+/// Changes needed to make a server's index match the client's. Each list is in path order, where a
+/// directory comes before its contents.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Differences {
     pub create: Vec<WirePath>,
-    /// Includes a file that is now a directory, and a directory that is now a file. What was in such a
-    /// directory is in one of the lists below.
+    /// Includes kind changes, such as a file replacing a directory or vice versa. Entries that were inside a
+    /// replaced directory appear in one of the lists below.
     pub change: Vec<WirePath>,
     pub remove: Vec<WirePath>,
-    /// Paths that stay on the server, and that Yonder does not sync any more.
+    /// Paths that stay on the server, which Yonder no longer syncs.
     pub forget: Vec<WirePath>,
-    /// Paths about which the server must keep what it has, because we do not know what the client has.
-    /// Both sides cannot be equal before we do.
+    /// Paths where the server must keep its current entry, because we do not know what is on the client.
+    /// Both sides cannot be equal until we do.
     pub keep: Vec<WirePath>,
 }
 
-/// The reason that the client's index lacks a path.
+/// Reason a path from the server's index is absent from the client's index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Absence {
-    /// It is gone, or something that Yonder cannot sync has taken its place.
+    /// The entry is gone, or something Yonder cannot sync has replaced it.
     Gone,
-    /// The user wants Yonder to leave it out.
+    /// The user wants Yonder to leave this path out.
     LeftOut,
-    /// It could not be read, so it can be there.
+    /// The path could not be read, so an entry can still exist there.
     Unread,
 }
 
-/// Compares two indexes. `absence` says why the client's index lacks a path of the server's.
+/// Compares `client` and `server`. `absence` reports why a path present in `server` is missing from
+/// `client`.
 pub fn compare(
     client: &Index,
     server: &Index,

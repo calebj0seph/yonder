@@ -24,16 +24,16 @@ use crate::windows::{
     },
 };
 
-/// How many commands can be connected at the same time. Windows allows no higher limit.
+/// Maximum number of commands that can be connected concurrently. Windows allows no higher limit.
 const INSTANCES: usize = 254;
 
-/// The most that one write passes on to an instance. Each instance keeps buffers as large as its largest
-/// writes, and the daemon keeps every instance.
+/// Maximum bytes passed in a single write to a pipe instance. Windows keeps each instance's buffer as large
+/// as its largest write, and the daemon keeps every instance open.
 const MAX_WRITE_LENGTH: usize = 64 * 1024;
 
 pub type ClientStream = NamedPipeClient;
 
-/// The daemon's end of a connection. Dropping it makes the instance of the pipe free for another command.
+/// The daemon's end of a pipe connection. Dropping it releases the pipe instance for another command.
 pub struct ServerStream(OwnedMutexGuard<NamedPipeServer>);
 
 impl AsyncRead for ServerStream {
@@ -65,31 +65,32 @@ impl AsyncWrite for ServerStream {
     }
 }
 
-/// Every instance of the pipe that Windows allows.
+/// Listener that holds all pipe instances Windows allows.
 ///
-/// Another program of the same user could add an instance of its own as soon as we close one. We therefore
-/// keep all of them open until the listener is dropped, and use each one again.
+/// Another program running as the same user could create an instance of its own as soon as we closed one. We
+/// therefore keep all [`INSTANCES`] open until the listener is dropped and reuse each one.
 pub struct Listener(FuturesUnordered<BoxFuture<'static, NextClient>>);
 
-/// An instance, and whether a client has connected to it.
+/// A locked pipe instance together with the result of waiting for a client to connect.
 type NextClient = (OwnedMutexGuard<NamedPipeServer>, io::Result<()>);
 
 impl Listener {
-    /// Fails when another program has an instance of the pipe.
+    /// Creates all pipe instances at `address`, failing if another program already holds an instance.
     pub fn bind(address: &str) -> io::Result<Self> {
-        // Gives all access to the current user and none to anyone else. The default would let every user
-        // read from the pipe.
+        // Grant full access to the current user and none to anyone else, because the default descriptor
+        // would let every user read from the pipe.
         let rules = format!("D:P(A;;GA;;;{})", current_user()?);
         let rules = convert_string_security_descriptor_to_security_descriptor(&rules)?;
         let mut options = ServerOptions::new();
         options.max_instances(INSTANCES);
-        // The first instance sets the rules and the limit for all of them.
+        // The first instance sets the security descriptor and instance limit for the whole pipe.
         let mut instances = vec![create_first_pipe_instance(
             options.clone(),
             address,
             &rules,
         )?];
-        // If another program is quicker and creates one, the last of these fails.
+        // Creating all remaining slots ensures that if another program raced us and created an instance, the
+        // final iteration fails.
         for _ in 1..INSTANCES {
             instances.push(options.create(address)?);
         }
@@ -108,7 +109,8 @@ impl Listener {
     }
 }
 
-/// Waits until the last client no longer needs the instance, and then for the next client.
+/// Waits until the daemon drops the previous [`ServerStream`], disconnects the pipe, and waits for the next
+/// client.
 async fn use_again(instance: Arc<Mutex<NamedPipeServer>>) -> NextClient {
     let instance = instance.lock_owned().await;
     match instance.disconnect() {
@@ -122,17 +124,17 @@ async fn wait_for_client(instance: OwnedMutexGuard<NamedPipeServer>) -> NextClie
     (instance, connected)
 }
 
-/// Returns a random name, because every user can see the names of pipes and create a pipe with a
-/// name that they expect.
+/// Returns a random pipe name, because every user can list pipe names and pre-create a predictable name.
 pub fn address(_state_directory: &Path) -> io::Result<String> {
     Ok(format!(r"\\.\pipe\yonder-{}", super::random_hex()?))
 }
 
-/// Connects with Tokio's client, which keeps the program at the other end from acting as the current user.
+/// Connects using Tokio's named pipe client, which prevents the server at the other end from impersonating
+/// the current user.
 pub async fn connect(address: &str) -> io::Result<ClientStream> {
     loop {
         match ClientOptions::new().open(address) {
-            // Other commands use every instance.
+            // All pipe instances are currently in use by other commands.
             Err(error)
                 if error.raw_os_error() == Some(co::ERROR::PIPE_BUSY.raw().cast_signed()) =>
             {

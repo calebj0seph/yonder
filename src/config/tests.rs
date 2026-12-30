@@ -85,7 +85,7 @@ mod loading {
             ),
             (
                 "[servers.a]\ndestination = \"a\"\nroot = \"srv\"",
-                "must be a path that starts",
+                "the data root must start with",
             ),
             (
                 "[servers.A]\ndestination = \"a\"\nroot = \"/srv\"",
@@ -181,7 +181,7 @@ mod adding {
 mod replacing_the_file {
     use super::*;
 
-    /// A handle that was open before the edit shows whether the edit wrote to the same file.
+    /// An open file handle from before the edit detects whether the edit overwrote the file in place.
     #[test]
     fn never_writes_to_the_old_file() {
         let fixture = Fixture::new(TWO_SERVERS);
@@ -229,7 +229,7 @@ mod replacing_the_file {
     fn keeps_the_access_rules() {
         let fixture = Fixture::new(TWO_SERVERS);
         let path = fixture.path.to_str().unwrap();
-        // Removes the rules that come from the directory, and leaves one for the file's owner.
+        // Remove inherited directory rules and leave only full control for whoever owns the file.
         icacls(&[path, "/inheritance:r", "/grant:r", "*S-1-3-4:F"]);
         let before = icacls(&[path]);
         add_server(&fixture.path, &name("new"), &server()).unwrap();
@@ -243,7 +243,7 @@ mod replacing_the_file {
         let path = fixture.path.to_str().unwrap();
         icacls(&[path, "/inheritance:r", "/grant:r", "*S-1-3-4:F"]);
         let before = icacls(&[path]);
-        // A new file here can be renamed, and its owner cannot change its access rules.
+        // Files created here can be renamed, but whoever owns them cannot change their access rules.
         let directory = fixture.path.parent().unwrap();
         let rule = "*S-1-3-4:(OI)(CI)M";
         icacls(&[
@@ -308,7 +308,7 @@ mod removing {
                     for server in removed {
                         remove_server(&fixture.path, &name(server)).unwrap();
                     }
-                    // The parser always writes a line feed.
+                    // The parser always writes line feeds.
                     assert_eq!(
                         fixture.text(),
                         format!("{TOP}{rest}"),

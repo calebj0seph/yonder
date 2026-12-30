@@ -17,7 +17,7 @@ fn name() -> ServerName {
     "devbox".to_owned().try_into().unwrap()
 }
 
-/// Connects to a server that is there.
+/// Opens a primary connection to `devbox`, panicking on error.
 async fn open(servers: &Servers) -> Arc<Primary> {
     match servers.primary(&name(), Caller::Command).await {
         Ok(primary) => primary,
@@ -125,7 +125,7 @@ mod failure {
     }
 }
 
-/// Changes how the client reaches the server.
+/// Rewrites the configuration file so `devbox` uses a different data root.
 fn change_configuration(network: &Network) {
     let text = "[servers.devbox]\ndestination = \"devbox\"\nroot = \"/srv/other\"\n";
     std::fs::write(network.config_path(), text).unwrap();

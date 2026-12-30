@@ -1,27 +1,27 @@
-//! The contents of files, which cross the connection compressed.
+//! Compressed file contents sent over the protocol.
 
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 mod tests;
 
-/// The most content that one message can hold before compression, in bytes.
+/// Maximum uncompressed content size in a single message, in bytes.
 pub const MAX_CONTENT_LENGTH: usize = 256 * 1024;
 
 const LEVEL: i32 = 3;
 
-/// Content that is one `zstd` frame.
+/// File content compressed as a single `zstd` frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compressed {
-    /// The length before compression, as the sender declares it.
+    /// Uncompressed length in bytes, as declared by the sender.
     length: u32,
     data: Vec<u8>,
 }
 
-/// The reason that content cannot be decompressed.
+/// Reason compressed content could not be decompressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ContentError {
-    #[error("a message has more than {} KiB of content", MAX_CONTENT_LENGTH / 1024)]
+    #[error("a message contains more than {} KiB of content", MAX_CONTENT_LENGTH / 1024)]
     TooLong,
     #[error("the compressed content of a message is damaged")]
     Damaged,
@@ -40,8 +40,8 @@ impl Compressed {
         }
     }
 
-    /// Returns the content. A frame that holds more than it declares is refused without
-    /// decompressing the rest.
+    /// Decompresses and returns the content. A frame larger than its declared length is rejected without
+    /// decompressing the excess.
     pub fn decompress(&self) -> Result<Vec<u8>, ContentError> {
         let length = self.length as usize;
         if length > MAX_CONTENT_LENGTH {

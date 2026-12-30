@@ -1,7 +1,7 @@
-//! The registry, which holds every sync of this client.
+//! Persistent registry holding every sync known to this client.
 //!
-//! It is one small JSON file that we replace as a whole. The [cache](crate::sync::scan) of each sync can be
-//! rebuilt and has a file of its own. The registry cannot, so it stays readable for people.
+//! Stored as one small JSON file replaced as a whole. Each sync's scan [cache](crate::sync::scan) can be
+//! rebuilt and lives in its own file, whereas the registry cannot be rebuilt and stays human-readable.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,8 +31,8 @@ pub struct Registry {
     sightings: Sightings,
 }
 
-/// The syncs in which somebody has found a `.yonderignore`, and that is not stored yet. The next change of the
-/// registry stores it. A watcher adds to this without a wait for the registry or the disk.
+/// Sync IDs where a `.yonderignore` file has been seen but not yet persisted. Recorded on the next registry
+/// write so a watcher can note a sighting without waiting on the registry lock or disk.
 #[derive(Clone, Default)]
 pub struct Sightings(Arc<Mutex<BTreeSet<Id>>>);
 
@@ -44,8 +44,8 @@ impl Sightings {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Content {
-    /// Identifies this client to the servers. It must outlive the daemon, because each data root
-    /// belongs to one client.
+    /// Identifies this client to servers. Must persist across daemon restarts because each data root belongs
+    /// to one client.
     client: Id,
     pub syncs: Syncs,
     pub owed_deletions: Vec<OwedDeletion>,
@@ -57,29 +57,29 @@ pub type Syncs = BTreeMap<SyncName, Sync>;
 pub struct Sync {
     pub id: Id,
     pub directory: LocalDirectory,
-    /// The servers with the ID of the copy on each. A server that is added again gets another ID, so nothing that
-    /// was meant for the old copy can reach the new one.
+    /// Servers and the copy ID on each. Re-adding a server assigns a new copy ID so requests meant for an old
+    /// copy cannot affect the new one.
     pub servers: BTreeMap<ServerName, Id>,
     pub direction: Direction,
     pub state: SyncState,
-    /// Whether somebody has found a `.yonderignore` in the directory. If the file then goes away, nothing is
-    /// copied until it is back or `yonder flush --without-ignore-file` clears this.
+    /// Whether a `.yonderignore` file has been seen in the local directory. If it disappears later, Yonder
+    /// stops copying until the file returns or `yonder flush --without-ignore-file` clears this flag.
     pub has_seen_ignore_file: bool,
-    /// The copies of another sync from which a new one takes the files that both have, for the servers to which no
-    /// flush has succeeded yet. The other sync can be deleted, and another one can have its name.
+    /// Base sync copies from which servers can copy matching files until a flush succeeds with no failed
+    /// paths. The base sync may have been deleted since, and a different sync may now reuse its name.
     pub base: BTreeMap<ServerName, SyncKey>,
-    /// The paths that flushes to each server restored and that no command has shown yet.
+    /// Paths restored by flushes on each server that no command has shown to the user yet.
     pub unseen: BTreeMap<ServerName, Unseen>,
 }
 
-/// The number of paths that a copy can have in [`Unseen`].
+/// Maximum number of paths stored explicitly per server copy in [`Unseen`].
 pub const MAX_UNSEEN: usize = 10_000;
 
-/// Paths that a user still has to learn about.
+/// Restored paths not yet reported to the user.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unseen {
     paths: BTreeSet<String>,
-    /// The number of paths for which there was no space.
+    /// Count of additional paths beyond [`MAX_UNSEEN`] that were not stored individually.
     more_count: usize,
 }
 
@@ -101,7 +101,7 @@ impl Unseen {
         }
     }
 
-    /// Forgets what a list had.
+    /// Removes the paths and overflow count already reported in `seen`.
     pub fn remove(&mut self, seen: &PathList) {
         for path in &seen.paths {
             self.paths.remove(path);
@@ -111,22 +111,22 @@ impl Unseen {
     }
 }
 
-/// A copy of a sync that this client has deleted, and that the server still has.
+/// Sync copy deleted locally that still needs to be deleted on the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwedDeletion {
     pub key: SyncKey,
     pub directory: LocalDirectory,
     pub server: ServerName,
-    /// How the configuration led to the server when the client deleted the copy. The name can lead to another
-    /// machine later, which owes nothing.
+    /// Configured route to the server when the copy was deleted. If the server name later points elsewhere,
+    /// that other machine does not owe this deletion.
     pub route: Route,
 }
 
-/// The copies on servers that are no orphans.
+/// Server copy IDs that are known to this client and therefore not orphans.
 #[derive(Default)]
 pub struct KnownCopies {
-    /// The IDs of the copies of the syncs. A server can have got another name, or have two, so such a copy is
-    /// known on every server.
+    /// Copy IDs belonging to registered syncs. Recognised on any server name because a server can be renamed
+    /// or configured under more than one name.
     pub synced: BTreeSet<Id>,
     /// The copies that servers still have to delete.
     pub owed: BTreeSet<(Id, ServerName)>,
@@ -138,25 +138,25 @@ impl KnownCopies {
     }
 }
 
-/// The side whose changes a sync carries to the other side.
+/// Direction in which a sync propagates changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Direction {
     ClientToServer,
 }
 
-/// What the user last asked of a sync.
+/// Desired running state of a sync as last set by the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SyncState {
-    /// The daemon watches the directory and copies changes by itself.
+    /// The daemon watches the directory and copies changes automatically.
     Started,
-    /// Only `yonder flush` copies changes.
+    /// Only explicit commands (`yonder flush` and `yonder exec`) copy changes.
     StartedWithoutWatching,
     Stopped,
 }
 
-/// Identifies a sync on this machine. A server knows only the [`SyncKey`] of its copy, which has another ID.
+/// Identifies a sync locally. Each server knows only its own copy's [`SyncKey`], which has a separate ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalKey {
     pub name: SyncName,
@@ -181,7 +181,8 @@ impl Sync {
 }
 
 impl Content {
-    /// Returns a sync to change, unless another one has its name now.
+    /// Returns a mutable reference to the sync for `key`, or `None` if it was deleted or another sync now has
+    /// its name.
     pub fn sync_mut(&mut self, key: &LocalKey) -> Option<&mut Sync> {
         let sync = self.syncs.get_mut(&key.name);
         sync.filter(|sync| sync.id == key.id)
@@ -197,7 +198,7 @@ impl SyncState {
         }
     }
 
-    /// Whether a flush copies the sync.
+    /// Returns whether the sync is started and can be flushed.
     pub fn is_started(self) -> bool {
         match self {
             Self::Started | Self::StartedWithoutWatching => true,
@@ -207,8 +208,8 @@ impl SyncState {
 }
 
 impl Registry {
-    /// Reads the registry. A file that does not exist holds no syncs, and a damaged one gives
-    /// [`io::ErrorKind::InvalidData`].
+    /// Loads the registry from `path`. A missing file starts an empty registry with a new client ID, and
+    /// invalid JSON returns [`io::ErrorKind::InvalidData`].
     pub fn open(path: PathBuf) -> io::Result<Self> {
         let content = match fs::read(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Content {
@@ -234,7 +235,7 @@ impl Registry {
         &self.content.syncs
     }
 
-    /// Returns a sync, unless another one has its name now.
+    /// Returns the sync for `key`, or `None` if it was deleted or another sync now has its name.
     pub fn sync(&self, key: &LocalKey) -> Option<&Sync> {
         let sync = self.syncs().get(&key.name);
         sync.filter(|sync| sync.id == key.id)
@@ -258,7 +259,7 @@ impl Registry {
         &self.sightings
     }
 
-    /// Whether somebody has found a `.yonderignore` in the directory of a sync, also if that is not stored.
+    /// Returns whether a `.yonderignore` has been seen for this sync, even if not yet persisted.
     pub fn has_seen_ignore_file(&self, key: &LocalKey) -> bool {
         self.sightings.0.lock().unwrap().contains(&key.id) || self.has_stored_ignore_file(key)
     }
@@ -267,24 +268,25 @@ impl Registry {
         self.sync(key).is_some_and(|sync| sync.has_seen_ignore_file)
     }
 
-    /// Notes that somebody has found a `.yonderignore`. After an error, the registry still knows it until the
-    /// daemon ends, and the next change stores it.
+    /// Records that a `.yonderignore` was seen and persists it. If writing fails, the sighting stays in
+    /// memory until the daemon stops and is written on the next registry change.
     pub fn note_ignore_file(&mut self, key: &LocalKey) -> io::Result<()> {
         self.sightings.add(&key.id);
         self.store_sighting(key)
     }
 
-    /// Stores that a watcher has found a `.yonderignore`, unless the user has gone on without the file since.
+    /// Persists a pending `.yonderignore` sighting for `key`, unless it is already stored or no longer
+    /// pending (for example because the user continued without the ignore file).
     pub fn store_sighting(&mut self, key: &LocalKey) -> io::Result<()> {
-        // Mostly, it is stored already.
+        // Usually the sighting is already persisted.
         if self.has_stored_ignore_file(key) || !self.has_seen_ignore_file(key) {
             return Ok(());
         }
         self.change(|_| ())
     }
 
-    /// Notes the paths that a flush has restored, and returns all that no command has shown yet. When this
-    /// cannot store the new ones, only the returned list has them.
+    /// Records paths restored by a flush and returns all restored paths not yet shown to the user. If saving
+    /// the registry fails, the new paths still appear in the returned list but are not persisted.
     pub fn add_unseen(
         &mut self,
         key: &LocalKey,
@@ -304,16 +306,17 @@ impl Registry {
             }
         });
         if let Err(error) = changed {
-            warn!("could not store what a flush restored: {error}");
+            warn!("could not save the list of files that a flush restored: {error}");
         }
         list
     }
 
-    /// Changes the content, and returns when the change is on the disk. After an error the content is the
-    /// same as before, and the next change replaces whatever reached the disk.
+    /// Applies `change` to a copy of the registry and replaces the file on disk. On error, in-memory state
+    /// stays unchanged and the next successful write replaces whatever reached disk.
     pub fn change(&mut self, change: impl FnOnce(&mut Content)) -> io::Result<()> {
         let mut content = self.content.clone();
-        // A watcher can add another one meanwhile.
+        // Snapshot pending sightings so any sighting added concurrently by a watcher is kept for the next
+        // write.
         let stored = self.sightings.0.lock().unwrap().clone();
         for sync in content.syncs.values_mut() {
             sync.has_seen_ignore_file |= stored.contains(&sync.id);

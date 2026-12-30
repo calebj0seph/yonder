@@ -12,23 +12,23 @@ use crate::{
     transport::{destination::Destination, error::ConnectError},
 };
 
-/// What to do about a server that syncs use and the configuration does not have.
+/// Hint shown when syncs still reference a server that is missing from the configuration.
 pub const MISSING_SERVER_ADVICE: &str = "\
-Add the server again under this name. If it is gone for good, remove it from each sync that \
-uses it, with `yonder sync delete <NAME> --server <SERVER> --skip-unreachable`. For a sync without another server, \
-leave out `--server`, which deletes the sync.";
+Add the server again under this name. If the server is gone for good, remove it from each sync that \
+uses it with `yonder sync delete <NAME> --server <SERVER> --skip-unreachable`. If a sync has no \
+other servers, leave out `--server` to delete the whole sync.";
 
-/// The code of the error for a server that the configuration does not have.
+/// Error code when a server is missing from the configuration.
 pub const SERVER_NOT_FOUND: &str = "server-not-found";
 
-/// The exit code of every error of a server that cannot be reached.
+/// Exit code for errors when a server cannot be reached.
 pub const UNAVAILABLE: u8 = 4;
 
-/// The code of the error for a configuration file that does not exist.
+/// Error code when the configuration file does not exist.
 pub const CONFIG_MISSING: &str = "config-missing";
 
-/// What to do about a full disk on a server.
-pub const DISK_FULL_HINT: &str = "Free some space on the server's disk, and try again. Yonder leaves 16 MiB of it free for its own lists of files.";
+/// Hint shown when a server's disk is full.
+pub const DISK_FULL_HINT: &str = "Free some space on the server's disk and try again. Yonder keeps 16 MiB free for its own file lists.";
 
 /// An error with a stable code for scripts, and a message and a hint for people. The daemon sends
 /// its errors to the command in this form.
@@ -59,7 +59,7 @@ impl CliError {
         }
     }
 
-    /// Returns the object that `--json` prints. The process itself ends with the exit code.
+    /// Returns the JSON object that `--json` prints, without the exit code.
     pub fn json(&self) -> Value {
         json!({ "code": self.code, "message": self.message, "hint": self.hint })
     }
@@ -88,13 +88,13 @@ impl From<ConfigError> for CliError {
             ConfigError::Invalid { .. } => (
                 "config-invalid",
                 2,
-                "Correct the file by hand. Yonder has not changed it.".to_owned(),
+                "Fix the configuration file manually. Yonder has not changed it.".to_owned(),
             ),
             ConfigError::Missing(_) => (
                 CONFIG_MISSING,
                 2,
-                "Put the file back, because Yonder knows no server without it. If you have no \
-                 servers any more, create an empty one."
+                "Restore the file, because Yonder's list of servers is in it. If you no longer \
+                 have any servers, create an empty file at that path."
                     .to_owned(),
             ),
             ConfigError::ServerExists(name) => (
@@ -105,7 +105,7 @@ impl From<ConfigError> for CliError {
             ConfigError::ServerNotFound(_) => (
                 SERVER_NOT_FOUND,
                 3,
-                "Run `yonder server list` to see the names.".to_owned(),
+                "Run `yonder server list` to see the configured servers.".to_owned(),
             ),
         };
         Self::new(code, exit_code, message, hint)
@@ -118,8 +118,9 @@ impl From<DaemonError> for CliError {
         let (code, hint) = match error {
             DaemonError::Config(error) => return error.into(),
             DaemonError::Registry { source, .. } if source.kind() == io::ErrorKind::InvalidData => {
-                let hint = "Correct the file, or restore a copy of it. Do not delete it, because this \
-                            machine would then forget its syncs, and their servers would refuse it.";
+                let hint = "Fix the file, or restore a backup of it. Do not delete it, because \
+                            Yonder would lose its list of syncs, and their servers would then \
+                            refuse to sync with this machine.";
                 return Self::new("state-unavailable", 1, message, hint.to_owned());
             }
             DaemonError::NoHomeDirectory(_)
@@ -129,14 +130,16 @@ impl From<DaemonError> for CliError {
             }
             DaemonError::NotAnswering | DaemonError::EndpointFile { .. } => (
                 "daemon-not-answering",
-                "End the `yonder daemon run` process, and try again.",
+                "Terminate the `yonder daemon run` process, then try again.",
             ),
-            DaemonError::OtherBuild { .. } => {
-                ("daemon-other-build", "Run `yonder daemon restart`.")
-            }
+            DaemonError::OtherBuild { .. } => (
+                "daemon-other-build",
+                "Run `yonder daemon restart`. This also stops running flushes and every program \
+                     started by `yonder exec`.",
+            ),
             DaemonError::Start(_) => (
                 "daemon-start-failed",
-                "Run `yonder daemon run`, which prints the daemon's log in this terminal.",
+                "Run `yonder daemon run` to see the daemon's log output in this terminal.",
             ),
             DaemonError::Stopped => ("daemon-stopped", "Run the command again."),
         };
@@ -154,7 +157,7 @@ impl From<io::Error> for CliError {
     fn from(error: io::Error) -> Self {
         Self::unexpected(
             "output-failed",
-            format!("could not print the result: {error}"),
+            format!("could not write the output: {error}"),
         )
     }
 }

@@ -1,4 +1,4 @@
-//! What each system does in its own way about processes.
+//! Platform-specific process inspection and signalling.
 
 #[cfg(target_os = "linux")]
 mod linux;

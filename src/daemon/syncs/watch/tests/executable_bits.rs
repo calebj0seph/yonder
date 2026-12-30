@@ -1,15 +1,15 @@
-//! The executable bits of files that the daemon copies by itself.
+//! Executable-bit handling during automatic flushes.
 
 use super::*;
 
-/// On Linux, the file system has the bits.
+/// On Unix, executable bits come from the file system.
 #[cfg(has_server)]
 mod from_the_file_system {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
-    /// Makes a file of the client executable, which the watcher reports.
+    /// Sets the executable bit on a local file and reports the change through the fake watcher.
     fn make_executable(world: &World, path: &str) {
         let file = world.network.path("my-project").join(path);
         fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
@@ -35,7 +35,8 @@ mod from_the_file_system {
         assert_eq!(after.sent_files, before.sent_files);
     }
 
-    /// The server takes the file over, and only a command puts a new one in its place.
+    /// The server adopts the matching hard-linked file, and only an explicit command replaces it to set its
+    /// executable bit.
     #[tokio::test(start_paused = true)]
     async fn wait_for_a_command_where_the_server_has_the_file_under_another_name_too() {
         let world = World::watched(&["devbox"]).await;
@@ -58,8 +59,8 @@ mod from_the_file_system {
         assert!(is_executable(&world, "script"));
     }
 
-    /// The server cannot change the mode of a file that has another name elsewhere. Trying it again and again
-    /// would not help.
+    /// The server cannot `chmod` a hard-linked file, so automatic flushes stop retrying on a failure schedule
+    /// and wait for a command.
     #[tokio::test(start_paused = true)]
     async fn that_need_a_new_file_wait_for_a_command() {
         let mut world = World::new(&["devbox"]);
@@ -79,10 +80,10 @@ mod from_the_file_system {
         assert_eq!(error.code, "executable-bit-not-set");
         let hint = error.hint.unwrap();
         assert!(hint.contains("`yonder flush my-project"), "{hint}");
-        assert!(!hint.contains("tries again by itself"), "{hint}");
+        assert!(!hint.contains("Yonder retries within"), "{hint}");
         assert!(!is_executable(&world, "file"));
 
-        // Other files still arrive, and one that fails for another reason is tried again.
+        // Other files still copy, and a file that fails for another reason is retried normally.
         world.edit("other", "content");
         sleep(SOON).await;
         assert_eq!(world.on("devbox", "other").as_deref(), Some("content"));
@@ -100,7 +101,8 @@ mod from_the_file_system {
         assert_eq!(world.automatic().await.unwrap().error, None);
     }
 
-    /// As above. A command sends a new file, which needs space.
+    /// Setting the executable bit on a hard-linked file requires replacing it, so only that file fails when
+    /// the server disk is full.
     #[tokio::test(start_paused = true)]
     async fn that_need_space_fail_only_for_their_file() {
         let world = World::watched(&["devbox"]).await;
@@ -128,14 +130,13 @@ mod from_the_file_system {
     }
 }
 
-/// On Windows, git has the bits.
+/// On Windows, executable bits come from git.
 #[cfg(windows)]
 mod from_git {
     use super::*;
     use crate::{ipc::flush::VerificationResult, sync::index::Executable, test_git::run};
 
-    /// Returns a world in which git says that `script` is executable, and in which the daemon checks the sync
-    /// from time to time.
+    /// Returns a world with periodic checks enabled where git marks `script` as executable.
     async fn world() -> World {
         let network = network(&["devbox"]);
         let root = network.path("");
@@ -157,7 +158,7 @@ mod from_git {
         fs::write(world.network.path(".git/index"), "broken").unwrap();
     }
 
-    /// Returns the index of the server that the daemon keeps for the next flush.
+    /// Returns the server index cached by the daemon for the next flush.
     async fn kept(world: &World) -> Arc<crate::sync::index::Index> {
         let copy = world.syncs.turns.of(&world.id().await);
         let copy = copy.copy(&server("devbox"));
@@ -181,7 +182,8 @@ mod from_git {
         assert_eq!(bit_of_script(&world).await, Executable::Yes);
     }
 
-    /// The regular checks come all the same.
+    /// Periodic checks still run without resending files or reallocating the cached index when nothing
+    /// changed.
     #[tokio::test(start_paused = true)]
     async fn that_cannot_be_read_lead_to_nothing_while_nothing_changes() {
         let world = world().await;
@@ -223,7 +225,7 @@ mod from_git {
         let flushed = world.flush().await;
         assert_eq!(flushed.error.unwrap().code, "executable-bits-unclear");
         assert_eq!(bit_of_script(&world).await, Executable::Yes);
-        // The failure of the command is none for the automatic flushes.
+        // The command's executable-bit error is not recorded as an automatic-flush error.
         assert_eq!(world.automatic().await.unwrap().error, None);
     }
 }

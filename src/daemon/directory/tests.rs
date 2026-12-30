@@ -45,7 +45,8 @@ mod access {
         }
     }
 
-    /// A directory can pass its list on to everything that is made in it, and the mode does not limit the list.
+    /// A directory can pass its access control list on to entries created inside it, and the Unix mode does
+    /// not restrict that list.
     #[cfg(target_os = "macos")]
     #[test]
     fn removes_the_access_list_that_the_directory_has_inherited() {
@@ -67,7 +68,7 @@ mod access {
             let directory = StateDirectory::at(path).unwrap();
             fs::write(directory.endpoint(), "key").unwrap();
             for path in [directory.path(), &directory.endpoint()] {
-                // Each rule of a list has a line of its own.
+                // Each ACL entry adds a line to `ls -lde`, so one line means no ACL entries remain.
                 let shown = run("ls", &["-lde"], path);
                 assert_eq!(shown.lines().count(), 1, "{shown}");
             }
@@ -83,22 +84,23 @@ mod access {
         windows::security::tests::{self as security, icacls},
     };
 
-    /// Gives all access to the group `Users`.
+    /// Grants full access to the `Users` group.
     const OTHERS: &str = "*S-1-5-32-545:(OI)(CI)F";
 
-    /// Returns the access rules of the file that a path leads to.
+    /// Returns the access rules of the target at `path`.
     fn rules(path: &Path) -> String {
-        // `icacls` finds a long path, and what a link leads to, only in this form.
+        // `icacls` handles long paths and resolves links only when given a canonicalised path.
         security::rules(&fs::canonicalize(path).unwrap())
     }
 
-    /// `P` says that the directory inherits nothing, and `OW` stands for the account that owns a file.
+    /// `P` marks that the directory inherits no rules, and `OW` is the account that owns the file.
     #[track_caller]
     fn assert_private(directory: &Path) {
         assert_eq!(rules(directory), "D:PAI(A;OICI;RC;;;OW)(A;OICI;FA;;;USER)");
     }
 
-    /// Creates a directory that others can access, in another one that they can access.
+    /// Creates a directory accessible to other users inside a parent directory that is also accessible to
+    /// them.
     fn open_to_others(name: &str) -> StateDirectory {
         let parent = TestDirectory::new();
         icacls(parent.path(), &["/grant", OTHERS]);

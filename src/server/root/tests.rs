@@ -73,7 +73,7 @@ fn refuses_a_root_that_its_owner_cannot_use() {
     let (_directory, home) = directory_with_home();
     let root = home.join("yonder");
     prepare(&root, Some(&home)).unwrap();
-    // macOS cannot open a directory without the right to read it, to find its mode.
+    // macOS cannot open an unreadable directory to inspect its mode.
     let unreadable = cfg!(target_os = "linux").then_some(0o300);
     for mode in unreadable.into_iter().chain([0o500, 0o600]) {
         set_mode(&root, mode);
@@ -107,8 +107,7 @@ fn refuses_a_link_in_a_directory_that_other_users_can_change() {
     fs::create_dir(&shared).unwrap();
     set_mode(&shared, 0o777);
     symlink(&private, shared.join("yonder")).unwrap();
-    // This link leads through the shared directory, which is in neither its own path nor the
-    // resolved one.
+    // This symlink traverses `shared`, which appears in neither the input path nor the resolved target.
     symlink(shared.join("yonder"), home.join("link")).unwrap();
     for root in [shared.join("yonder"), home.join("link")] {
         let message = prepare(&root, Some(&home)).unwrap_err().to_string();
@@ -117,7 +116,7 @@ fn refuses_a_link_in_a_directory_that_other_users_can_change() {
     }
 }
 
-// The sandbox of macOS would cover the other tests too.
+// macOS sandboxing applies process-wide and would confine the other tests too.
 #[cfg(target_os = "linux")]
 #[test]
 fn stays_with_the_checked_directory_when_another_takes_its_place() {
@@ -131,7 +130,7 @@ fn stays_with_the_checked_directory_when_another_takes_its_place() {
     let moved = home.join("moved");
     fs::rename(&path, &moved).unwrap();
     symlink(&private, &path).unwrap();
-    // The sandbox covers only the thread that asks for it.
+    // On Linux, the sandbox confines only the calling thread.
     std::thread::spawn(move || {
         crate::sandbox::confine(&root).unwrap();
         fs::write(moved.join("file"), "content").unwrap();

@@ -44,45 +44,49 @@ pub mod requests;
 #[cfg(test)]
 mod tests;
 
-/// The most automatic flushes that use a connection at once. The first flushes of many syncs can take long,
-/// and the rest of [`MAX_OPEN_SYNCS`] is always there for commands.
+/// Maximum number of automatic flushes sharing one connection concurrently. The remaining slots of
+/// [`MAX_OPEN_SYNCS`] stay reserved for explicit commands, because initial flushes of many syncs can take a
+/// long time.
 pub const MAX_AUTOMATIC_FLUSHES: usize = MAX_OPEN_SYNCS / 2;
 
-/// The right to flush over a connection.
+/// Permit allowing one flush to run over a [`Primary`] connection.
 pub struct FlushPlace<'a> {
     _place: SemaphorePermit<'a>,
     _automatic: Option<SemaphorePermit<'a>>,
 }
 
-/// A connection that can have many requests in progress. Dropping it closes the connection.
+/// Multiplexed server connection supporting many concurrent requests. Dropping it closes the connection.
 pub struct Primary {
     /// The absolute path of the data root on the server.
     pub root: String,
     pub boot_id: Option<String>,
-    /// The number of the last large file that was started.
+    /// Sequence number of the most recently started large file transfer.
     pub last_file: Arc<AtomicU64>,
-    /// One for each sync that the server can have open.
+    /// One permit for each open sync slot the server allows.
     flush_places: Semaphore,
-    /// One for each automatic flush among these.
+    /// Sub-limit restricting how many of `flush_places` automatic flushes can hold concurrently.
     automatic_places: Semaphore,
     outgoing: mpsc::Sender<Frame<Request>>,
     requests: Arc<Requests>,
-    /// The connections for large files. One of those has none itself.
+    /// Pool of bulk connections for large files, or `None` when this `Primary` is itself a bulk connection.
     pub bulk: Option<Arc<Bulk>>,
 }
 
-/// What a server has. It counts for the server's budget, unless the client has the same index anyway.
+/// A server's index for a sync. Counts towards the server's memory budget unless shared from the client's
+/// own index.
 pub type ServerIndex = Counted<Arc<Index>>;
 
-/// What a server says when it compares its index of a sync with the client's.
+/// Result of comparing the server's index for a sync against the client's digest.
 pub struct Compared {
-    /// The directory whose files the server has compared, or `None` when it has not looked at them.
+    /// Identifier of the server directory whose files were checked, or `None` if files on disk were not
+    /// checked.
     pub directory: Option<DirectoryId>,
-    /// The paths where the server has something else than its index says.
+    /// Paths where the entries on disk differ from the server's index.
     pub drifted: Counted<BTreeSet<WirePath>>,
-    /// The paths where only the executable bit is not as the server's index says, after a [`FileCheck::All`].
+    /// Paths where only a file's executable bit differs from the server's index, populated only for
+    /// [`FileCheck::All`].
     pub other_modes: Counted<BTreeSet<WirePath>>,
-    /// The server's index, or `None` when it is equal.
+    /// The server's index, or `None` if its digest matched the client's.
     pub index: Option<ServerIndex>,
 }
 
@@ -103,20 +107,21 @@ impl Primary {
                 while let Some(frame) = incoming.recv().await {
                     if let Err(error) = requests.receive(frame) {
                         info!("closed the connection to {name}: {}", error.message);
-                        // The server could otherwise go on to send.
+                        // Abort the link task so the server cannot keep sending frames.
                         ended.abort();
                         return;
                     }
                 }
                 let reason = match ended.await {
                     Ok(Err(error)) => error.to_string(),
-                    _ => "it was closed".to_owned(),
+                    _ => "connection closed".to_owned(),
                 };
                 info!("the connection to {name} ended: {reason}");
                 requests.end(&reason);
                 if let Some(mut ssh) = ssh {
-                    // Without its goodbye, the login can stay on the server for hours, because the reset that Windows
-                    // sends for a killed program can arrive too early to count.
+                    // Wait briefly for `ssh` to finish closing the session. Otherwise the login can linger
+                    // on the server for hours, because the reset Windows sends for a killed process can
+                    // arrive too early to count.
                     let _ = timeout(Duration::from_secs(1), ssh.wait()).await;
                 }
             }
@@ -147,21 +152,22 @@ impl Primary {
         self.requests.unfinished_changes()
     }
 
-    /// Waits until the server has answered to every change of a sync. Returns `false` when the connection
-    /// ended before that.
+    /// Waits until the server has replied to every in-flight change for `sync`. Returns `false` if the
+    /// connection ends first.
     pub async fn finish_changes(&self, sync: &SyncKey) -> bool {
         self.requests.finish_changes(sync).await
     }
 
-    /// Waits until the connection has ended, and returns the error for that. The result does not keep the
+    /// Returns a future that resolves with the closing error once the connection ends, without keeping the
     /// connection open.
     pub fn ended(&self) -> impl Future<Output = CliError> + use<> {
         let requests = Arc::clone(&self.requests);
         async move { requests.ended().await }
     }
 
-    /// Waits until fewer flushes use the connection than the server can have syncs open. Without this, the
-    /// requests of the others would wait there and use up what can be unanswered.
+    /// Acquires a flush slot within [`MAX_OPEN_SYNCS`] (and within [`MAX_AUTOMATIC_FLUSHES`] when
+    /// `is_automatic` is `true`). Without this limit, extra flushes would queue requests on the server and
+    /// exhaust the shared unanswered-request budget.
     pub async fn place_for_flush(&self, is_automatic: bool) -> Result<FlushPlace<'_>, CliError> {
         const ENDLESS: &str = "nothing closes the semaphore";
         let place = async {
@@ -182,33 +188,37 @@ impl Primary {
         }
     }
 
-    /// Takes the lock on the data root, which every other request needs. Later calls only show that the
-    /// server still answers.
+    /// Acquires the lock on the data root, which every other primary request requires. Repeating this call
+    /// changes nothing and only checks that the server still responds.
     pub async fn open_root(&self, client: Id) -> Result<(), CliError> {
         match self.request(Request::OpenRoot { client }).await? {
             Reply::RootOpened => Ok(()),
             Reply::RootLocked { process_id } => {
-                let process = process_id.map(|id| format!(", process {id} on the server"));
+                let process = process_id.map(|id| format!(" (process {id} on the server)"));
                 Err(CliError::new(
                     "server-root-locked",
                     4,
                     format!(
-                        "another connection keeps the data root locked{}",
+                        "the data root is locked by another connection{}",
                         process.unwrap_or_default()
                     ),
-                    "Stop the other Yonder, or give this machine another data root, with `root` in \
-                     the configuration file, which `yonder server --help` names. If two servers in \
-                     that file lead to the same data root, use only one of them."
+                    "Stop the other Yonder instance, or set a different `root` for this machine \
+                     in the configuration file (`yonder server --help` shows where that file is). \
+                     If two configured servers point to the same data root, use only one of them."
                         .to_owned(),
                 ))
             }
             Reply::RootOfOtherClient => Err(CliError::new(
                 "server-root-of-other-client",
                 4,
-                format!("the data root `{}` belongs to Yonder on another machine, or of another user", self.root),
-                "Give this machine another data root, with `root` in the configuration file, which \
-                 `yonder server --help` names. Delete `.yonder/client` in the data root only if that \
-                 Yonder is gone for good, or was on this machine before it lost its list of syncs."
+                format!(
+                    "the data root `{}` belongs to Yonder on another machine or for another user",
+                    self.root
+                ),
+                "Set a different `root` for this machine in the configuration file (`yonder \
+                 server --help` shows where that file is). Delete `.yonder/client` in the data \
+                 root only if that other Yonder installation is gone for good, or was on this \
+                 machine before its list of syncs was lost."
                     .to_owned(),
             )),
             reply => Err(unexpected(&reply)),
@@ -222,8 +232,9 @@ impl Primary {
         }
     }
 
-    /// Creates a sync. With a base, the server first copies what Yonder did not put there, apart from the paths to
-    /// skip, and this returns what stays behind.
+    /// Creates a sync on the server. When `copy` supplies a base sync and paths to skip and the sync does not
+    /// exist yet, the server first copies entries from the base that Yonder did not put there (excluding
+    /// skipped paths) and returns any entries that could not be copied.
     pub async fn create_sync(
         &self,
         key: SyncKey,
@@ -241,7 +252,8 @@ impl Primary {
                     Reply::IndexLost(reason) => return Err(index_lost(&base.name, &reason)),
                     reply => return Err(unexpected(&reply)),
                 }
-                // Copying many files can take any time.
+                // Copying many files can take an unbounded amount of time, so do not apply a response
+                // timeout.
                 let create = Request::CreateWithCopy { key, base, skipped };
                 self.send(create).await?.answer_without_limit().await?.0
             }
@@ -253,8 +265,8 @@ impl Primary {
         }
     }
 
-    /// Returns whether this deleted a directory. Deleting many files can take any time, so the wait has
-    /// no limit.
+    /// Deletes a sync on the server and returns whether a directory was removed. Waits without a timeout
+    /// because deleting many files can take an unbounded amount of time.
     pub async fn delete_sync(&self, key: SyncKey) -> Result<bool, CliError> {
         let pending = self.send(Request::DeleteSync(key)).await?;
         match pending.answer_without_limit().await?.0 {
@@ -262,18 +274,18 @@ impl Primary {
             Reply::ProgramRuns => Err(CliError::new(
                 "program-running",
                 6,
-                "a program that `yonder exec` started still runs in the sync's directory. Nothing in the \
-                 directory has been deleted"
+                "a program started by `yonder exec` is still running in the sync's directory. \
+                 Nothing in the directory has been deleted"
                     .to_owned(),
-                "The server is already ending the program, so run the same command again in a \
-                 few seconds. If this error stays, end the program on the server."
+                "The server is already stopping the program, so run the same command again in a \
+                 few seconds. If this error persists, stop the program on the server yourself."
                     .to_owned(),
             )),
             reply => Err(unexpected(&reply)),
         }
     }
 
-    /// Compares the server's index of a sync with the digest of the client's.
+    /// Compares the server's index for a sync against the client's `digest`.
     pub async fn compare_index(
         &self,
         key: SyncKey,
@@ -286,7 +298,7 @@ impl Primary {
             .await
     }
 
-    /// Asks for a comparison that comes after everything that was sent before.
+    /// Sends a [`Request::CompareIndex`] ordered after all earlier requests for the same sync.
     pub async fn start_comparison(
         &self,
         key: SyncKey,
@@ -303,18 +315,19 @@ impl Primary {
         })
     }
 
-    /// Sends a request that changes files. The requests about one sync arrive in the order of the calls,
-    /// if each call starts after the one before has returned.
+    /// Sends a request over the connection. Requests for the same sync reach the server in call order as long
+    /// as each call starts after the previous one returns.
     pub async fn send(&self, message: Request) -> Result<Pending, CliError> {
         self.requests.send(&self.outgoing, message).await
     }
 
-    /// Tells the server that no more of a large file comes. This does not wait, so a flush that is cancelled
-    /// can call it too.
+    /// Cancels an in-flight large file transfer in the background without waiting, so a cancelled flush can
+    /// call it.
     pub fn give_up_file(&self, key: SyncKey, number: u64) {
         let (requests, outgoing) = (Arc::clone(&self.requests), self.outgoing.clone());
         tokio::spawn(async move {
-            // This fails only when the connection has ended, and the file with it.
+            // Ignore errors because sending only fails once the connection has ended, which already drops the
+            // transfer.
             let _ = requests
                 .send(&outgoing, Request::GiveUpFile { key, number })
                 .await;
@@ -327,7 +340,7 @@ impl Primary {
     }
 }
 
-/// A comparison that the server has not finished.
+/// In-flight index comparison awaiting the server's reply.
 pub struct Comparison {
     name: SyncName,
     pending: Pending,
@@ -344,7 +357,8 @@ impl Comparison {
             reply => return Err(unexpected(&reply)),
         };
         let budget = self.requests.budget.clone();
-        // A large index takes long to sort, which must not stop the pings.
+        // Building sorted collections from a large index can take a long time and must not stall the async
+        // runtime's pings.
         let compared = tokio::task::spawn_blocking(move || {
             let index = match index {
                 Some(parts) => Some(budget.sort::<_, Index>(parts)?.map(Arc::new)),
@@ -373,20 +387,20 @@ pub fn index_lost(name: &SyncName, reason: &Failure) -> CliError {
         INDEX_LOST,
         6,
         format!(
-            "the server has lost its list of the files of `{name}` that Yonder copied, so Yonder cannot \
-             tell which files there are its own. {}",
+            "the server has lost its list of copied files for `{name}`, so Yonder cannot tell \
+             which files on the server are its own. {}",
             reason.quoted()
         ),
         format!(
-            "If someone moved `.yonder/indexes` in the data root on the server, put it \
-             back. Otherwise save the files that you need from every server, and then run \
-             `yonder sync delete {name}`, which deletes them there, and create the sync \
-             again."
+            "If someone moved `.yonder/indexes` in the data root on the server, move it back. \
+             Otherwise copy any files you need off every server, delete the sync with `yonder \
+             sync delete {name}` (which deletes the copies on the servers), and create the sync \
+             again, with `--no-watch` if it had that option."
         ),
     )
 }
 
-/// Returns the error for a reply that is not what the request asks for.
+/// Converts an error or unexpected [`Reply`] into a [`CliError`].
 pub fn unexpected(reply: &Reply) -> CliError {
     match reply {
         Reply::DiskFull(failure) => CliError::new(
@@ -399,13 +413,13 @@ pub fn unexpected(reply: &Reply) -> CliError {
             SERVER_FAILED,
             1,
             format!(
-                "the server could not do what this command needs. {}",
+                "the server could not complete the request. {}",
                 failure.quoted()
             ),
-            "Correct the cause on the server, and try again.".to_owned(),
+            "Fix the problem on the server and try again.".to_owned(),
         ),
         _ => {
-            let message = "the server sent a reply that does not fit the request";
+            let message = "the server sent an unexpected reply to the request";
             CliError::unexpected(SERVER_FAILED, message.to_owned())
         }
     }

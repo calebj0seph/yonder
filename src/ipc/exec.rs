@@ -1,4 +1,4 @@
-//! What `yonder exec` asks of the daemon, and how the two then talk.
+//! Messages exchanged between `yonder exec` and the daemon.
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -20,47 +20,48 @@ use crate::{
 pub struct ExecRequest {
     pub sync: SyncName,
     pub server: ServerName,
-    /// As in [`Start`](crate::protocol::exec::Start), like `has_input`.
+    /// Command to run, with the same meaning as in [`Start`](crate::protocol::exec::Start) (as for
+    /// `has_input`).
     pub command: ShellCommand,
     pub has_input: bool,
 }
 
-/// What the daemon sends after an [`ExecRequest`].
+/// Messages the daemon sends to `yonder exec` after receiving an [`ExecRequest`].
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
-    /// Something that the user has to know, although the program can run.
+    /// Non-fatal warning to show the user before the program runs.
     Warning(CliError),
-    /// The daemon now asks the server to start the program. If no other answer comes, the program can have
-    /// run.
+    /// Sent before the daemon asks the server to start the program. If no further message arrives, the
+    /// program may have run.
     Starting,
     FromProgram(FromProgram),
-    /// The last message, in place of the program's own.
+    /// Final message, sent instead of [`FromProgram::Ended`].
     Failed(CliError),
 }
 
-/// Returns the error for a program whose end nobody has seen. `cause` says why.
+/// Builds the error reported when the program's outcome is unknown, using `cause` as the reason.
 pub fn outcome_unknown(cause: &str) -> CliError {
     CliError::new(
         "exec-outcome-unknown",
         1,
-        format!("{cause}, so Yonder does not know what became of the program"),
-        "The program may have run, as a whole or in part, so look with `ssh` at what it changed \
-         before you run it again. `yonder exec` would first undo changes to copied files. If the \
-         program still runs, the server ends it."
+        format!("{cause}, so Yonder cannot tell what happened to the program"),
+        "The program may have run in full or in part. Check what it changed over `ssh` before \
+         running the command again, because `yonder exec` would first undo changes to copied \
+         files. If the program is still running, the server stops it."
             .to_owned(),
     )
 }
 
-/// A connection that carries messages of type `Theirs` to this side, and `Ours` from it.
+/// Framed connection carrying incoming `Theirs` messages and outgoing `Ours` messages.
 pub struct Frames<S, Theirs, Ours> {
     pub incoming: FramedRead<ReadHalf<S>, FrameCodec<Theirs>>,
     pub outgoing: FramedWrite<WriteHalf<S>, FrameCodec<Ours>>,
 }
 
 impl<S: AsyncRead + AsyncWrite> Connection<S> {
-    /// Turns a connection of lines into one of frames. Both sides do this right after the
-    /// [`ExecRequest`], and the command sends nothing more until the program has started, so no frame has
-    /// arrived yet.
+    /// Switches a line-based connection to framed messages. Both sides call this immediately after the
+    /// [`ExecRequest`], and the command sends nothing else until the program starts, so no frame bytes are
+    /// buffered in the line codec yet.
     pub fn into_frames<Theirs, Ours>(self) -> Frames<S, Theirs, Ours> {
         let (reader, writer) = split(self.0.into_inner());
         Frames {
@@ -70,7 +71,7 @@ impl<S: AsyncRead + AsyncWrite> Connection<S> {
     }
 }
 
-/// Returns the next message, or `None` when the other side has gone.
+/// Returns the next incoming message, or `None` when the connection closes or a read fails.
 pub async fn next<S: AsyncRead, M>(
     incoming: &mut FramedRead<ReadHalf<S>, FrameCodec<M>>,
 ) -> Option<M>

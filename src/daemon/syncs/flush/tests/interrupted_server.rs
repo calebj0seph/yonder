@@ -1,19 +1,19 @@
-//! Tests of a server that ends at any moment while it changes files, and of the automatic flush after that.
+//! Tests of a server that stops at any point while applying changes, and of the automatic flush afterwards.
 //!
-//! A panic ends the server in place of a kill. Nothing on the way out touches the staged files.
+//! A panic stops the server instead of a kill, and unwinding does not touch the staged files.
 
 use std::sync::Mutex;
 
 use super::*;
 
-/// What the change of [`prepare`] leaves at a path on the server, or `None` for nothing.
+/// Expected content at specific paths on the server, or `None` if the path should be absent.
 type Expected = Vec<(&'static str, Option<&'static str>)>;
 
-/// The files that get their places in the change, in this order.
+/// Files moved into place by the changes in [`prepare`], in path order.
 const NEW: [&str; 5] = ["changed", "directory", "new", "new-directory/file", "z"];
 
-/// Copies a sync, and then changes it in every way without copying that. Each test needs its own `name`, because
-/// the moments go by it.
+/// Creates and flushes a sync, then applies one of each kind of local change without flushing again. Each
+/// test needs a distinct `name`, because [`test_moments`] keys hooks by sync name.
 async fn prepare(name: &str) -> (Network, Arc<Syncs>) {
     let network = Network::new(&["devbox"]);
     let ours = network.path(name);
@@ -32,7 +32,7 @@ async fn prepare(name: &str) -> (Network, Arc<Syncs>) {
     fs::remove_dir_all(ours.join("removed")).unwrap();
     fs::remove_dir(ours.join("directory")).unwrap();
     fs::remove_file(ours.join("file")).unwrap();
-    // The server copies this one.
+    // The server copies `moved` from `large` instead of receiving it again.
     fs::rename(ours.join("large"), ours.join("moved")).unwrap();
     for directory in ["file", "new-directory"] {
         fs::create_dir(ours.join(directory)).unwrap();
@@ -49,13 +49,13 @@ async fn prepare(name: &str) -> (Network, Arc<Syncs>) {
         symlink("target", ours.join("link")).unwrap();
     }
     let syncs = network.syncs();
-    // An automatic flush goes only to a server that a command has reached.
+    // An automatic flush only connects to a server after a command has tried to.
     command_connection(&syncs).await;
     (network, syncs)
 }
 
-/// Runs an automatic flush during which the server ends at the moment with this number. `act` gets the number of
-/// each moment before that, and of that one. Returns `None` when the flush does not have so many moments.
+/// Runs an automatic flush during which the server panics at moment `end`, calling `act` for every moment up
+/// to and including `end`. Returns `None` if the flush finishes before reaching `end`.
 async fn flush_with_end(
     syncs: &Arc<Syncs>,
     name: &str,
@@ -109,7 +109,7 @@ pub fn tree(root: &Path) -> BTreeMap<PathBuf, String> {
     tree
 }
 
-/// Checks that these paths are as `expected` on the server, and all others as on the client.
+/// Checks that paths in `expected` have the given state on the server, and all others match the client.
 #[track_caller]
 fn expect_on_server(network: &Network, name: &str, expected: &Expected, end: usize) {
     let mut ours = tree(&network.path(name));
@@ -125,7 +125,7 @@ fn expect_on_server(network: &Network, name: &str, expected: &Expected, end: usi
     assert_eq!(theirs, ours, "after an end at moment {end}");
 }
 
-/// The least number of moments in the change of [`prepare`], so that no test ends too early.
+/// Minimum number of moments reached when flushing [`prepare`], so a test cannot pass by ending early.
 const LEAST_MOMENTS: usize = 15;
 
 #[tokio::test]
@@ -176,7 +176,7 @@ async fn leaves_the_edits_of_someone_else_alone() {
     }
 }
 
-/// A new path is not ours before our file is there.
+/// A new path does not belong to Yonder until our file is in place.
 #[tokio::test]
 async fn never_replaces_a_file_that_someone_else_put_at_a_new_path() {
     let name = "interrupted-and-taken";
@@ -189,7 +189,8 @@ async fn never_replaces_a_file_that_someone_else_put_at_a_new_path() {
             let is_taken = Arc::clone(&is_taken);
             let taken = theirs.join("z");
             move |_, _| {
-                // After the first file has its place, the index has the path, and our file is not there yet.
+                // Once the first file is in place, the index already records `z`, while our staged `z`
+                // has not been moved there yet.
                 let is_first_placed = fs::read(theirs.join(NEW[0])).unwrap() == b"new";
                 if is_first_placed && !taken.exists() {
                     fs::write(&taken, "theirs").unwrap();
@@ -206,7 +207,7 @@ async fn never_replaces_a_file_that_someone_else_put_at_a_new_path() {
             assert_eq!(copy.failed.len(), 1, "{copy:?}");
             expect_on_server(&network, name, &vec![("z", Some("theirs"))], end);
         } else {
-            // The server ended before that moment.
+            // The server stopped before reaching that moment.
             expect_success(&copy);
         }
     }

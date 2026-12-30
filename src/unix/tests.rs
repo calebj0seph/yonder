@@ -2,7 +2,7 @@ use std::process::Command;
 
 use super::*;
 
-/// The number of a process is free again after `wait`.
+/// A process ID is freed once `wait` reaps the exited child.
 #[test]
 fn a_process_that_has_gone_has_no_session() {
     let ours = session_of(rustix::process::getpid());

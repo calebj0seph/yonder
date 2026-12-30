@@ -1,4 +1,4 @@
-//! The type for the place that `ssh` connects to.
+//! Validated SSH destination address.
 
 use std::fmt;
 
@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 mod tests;
 
-/// An SSH destination, such as `devbox`, `user@host` or `ssh://user@host:2222`.
+/// SSH destination such as `devbox`, `user@host` or `ssh://user@host:2222`.
 ///
-/// Only letters, digits and `. _ - + @ : / [ ] %` are allowed, and neither the user nor the
-/// host starts with `-`. The `ssh://` form cannot have `%` or `+`, because `ssh` decodes them
-/// there into other characters. `ssh` therefore cannot read a destination as an option, and a
-/// `ProxyCommand` in the user's SSH configuration cannot run part of one as a shell command.
+/// Only ASCII letters, digits and `. _ - + @ : / [ ] %` are allowed, and neither the user nor the host may
+/// start with `-`. The `ssh://` form also forbids `%` and `+`, because `ssh` decodes them into other
+/// characters in URIs. These checks prevent `ssh` from parsing a destination as an option and prevent a
+/// `ProxyCommand` in the user's SSH configuration from executing part of it as a shell command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Destination(String);
@@ -29,7 +29,7 @@ impl fmt::Display for Destination {
     }
 }
 
-/// The reason that a string is not a [`Destination`].
+/// Reason a string is not a valid [`Destination`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidDestination {
     #[error("the user or the host is empty")]
@@ -56,7 +56,7 @@ impl TryFrom<String> for Destination {
             return Err(InvalidDestination::Character(character));
         }
         let address = uri.unwrap_or(&destination);
-        // A user name may contain `@`, so the host follows the last one.
+        // A username may contain `@`, so the host starts after the last `@`.
         let (user, host) = match address.rsplit_once('@') {
             Some((user, host)) => (Some(user), host),
             None => (None, address),

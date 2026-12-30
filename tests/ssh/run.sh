@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Runs the tests in tests/ssh.rs, which need an SSH server.
+# Runs the tests in `tests/ssh.rs`, which require an SSH server.
 #
 # Usage: bash tests/ssh/run.sh
 #
-# It needs Docker. It starts an SSH server in one Ubuntu and one Fedora container and runs the
-# tests inside each. A second Ubuntu container blocks Landlock's system calls, as if the kernel had
-# no Landlock. On Windows it also runs the tests on Windows, with Windows' own ssh.exe against the
-# first Ubuntu container. It never uses your own SSH keys, configuration or agent.
+# Requires Docker. Starts an SSH server in an Ubuntu container and a Fedora container, and runs the
+# tests inside each. A second Ubuntu container blocks Landlock system calls to simulate a kernel
+# without Landlock. On Windows, the script also runs the tests on the host using Windows' `ssh.exe`
+# against the first Ubuntu container. It never uses your own SSH keys, configuration or agent.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 export MSYS_NO_PATHCONV=1
 
 temporary=$(mktemp -d)
 clean_up() {
-  # A job that is still building would start its container after the clean-up.
+  # A background job still building could otherwise start its container after `docker rm`.
   wait
   docker rm -f "yonder-ssh-ubuntu-$$" "yonder-ssh-fedora-$$" "yonder-ssh-no-landlock-$$" \
     >/dev/null 2>&1
@@ -21,7 +21,7 @@ clean_up() {
 }
 trap clean_up EXIT
 
-# Lets the tests mount something in a sync's directory.
+# Allows the tests to create mounts inside the container.
 can_mount=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined)
 
 # Starts a container, and waits until its SSH server answers.
@@ -31,7 +31,7 @@ start() { # <image> <container> [option...]
       'until ssh-keyscan 127.0.0.1 2>/dev/null | grep -q .; do sleep 0.1; done'
 }
 
-# Prints the ID of the image, because another run of this script can give the name to its own image.
+# Prints the image ID instead of using the tag, because a concurrent run can retag the same name.
 build() { # <distribution> <base image>
   git ls-files -z --cached --others --exclude-standard |
     tar --null --files-from - --create |

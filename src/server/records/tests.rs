@@ -32,7 +32,7 @@ impl Root {
             .map(drop)
     }
 
-    /// Leaves the record that an interruption leaves.
+    /// Overwrites the sync record directly to simulate an interrupted state.
     fn interrupt(&self, key: &SyncKey, state: RecordState) {
         self.records.write(key, state).unwrap();
     }
@@ -45,7 +45,7 @@ impl Root {
             .map(|sync| sync.state)
     }
 
-    /// Whether the sync has an index that can be used.
+    /// Returns whether the sync's index can be opened.
     fn has_index(&self, key: &SyncKey) -> bool {
         self.records.open_sync(key).is_ok()
     }
@@ -74,7 +74,7 @@ mod create {
         assert!(root.has_index(&key));
     }
 
-    /// Nobody would find out that the index was lost.
+    /// Replacing a missing index on re-create would hide that the index was lost.
     #[test]
     fn does_not_replace_a_lost_index() {
         let (root, key) = (Root::new(), key("my-project"));
@@ -317,7 +317,7 @@ mod place {
     }
 }
 
-/// Tests of a new connection after one that ended before two files were in their places.
+/// Tests of recovery when a previous connection ended before two staged files were moved into place.
 mod unplaced {
     use super::*;
     use crate::{
@@ -336,7 +336,7 @@ mod unplaced {
         Record::unread(Entry::file(ContentId::of(content)))
     }
 
-    /// Returns a data root whose sync has the staged files and the records of `new` and `replaced`.
+    /// Creates a sync with two staged files (`new` and `replaced`) recorded as unplaced in its index.
     fn interrupted() -> (Root, SyncKey) {
         let (root, key) = (Root::new(), key("my-project"));
         root.create(&key).unwrap();
@@ -390,8 +390,8 @@ mod unplaced {
         expect_taken_back(&root, &key);
     }
 
-    /// Where a file gets its place through a link, the server can end while it still has the staged name too. The next
-    /// flush then takes the file for its own again, because it has the content.
+    /// Where the server places a file by linking it, an interruption can leave the file under its staged name
+    /// as well. The next flush adopts the file at the path, because its content matches.
     #[cfg(has_server)]
     #[test]
     fn stay_in_their_place_without_a_record_when_they_have_it_already() {
@@ -402,7 +402,8 @@ mod unplaced {
         assert_eq!(fs::read(&placed).unwrap(), b"new");
     }
 
-    /// The staged file of a placement that failed can stay, because nothing depends on its deletion.
+    /// A staged file left behind after a failed placement can stay on disk without reverting later index
+    /// changes.
     #[test]
     fn stay_as_they_are_after_a_later_change() {
         let (root, key) = interrupted();
@@ -417,14 +418,14 @@ mod unplaced {
     #[test]
     fn are_taken_back_before_the_sync_is_used_when_the_connection_could_not() {
         let (root, key) = interrupted();
-        // Nobody else can open the index meanwhile.
+        // Hold the index open so `empty_all_staging` cannot repair it yet.
         let index = ServerIndex::open(&root.records.private, &key.id).unwrap();
         root.records.empty_all_staging().unwrap();
         drop(index);
         expect_taken_back(&root, &key);
     }
 
-    /// Windows does not delete a file that is open like this.
+    /// Windows refuses to delete a file held open without delete-sharing permission.
     #[cfg(windows)]
     #[test]
     fn keep_the_sync_from_being_used_until_nothing_is_staged() {
@@ -442,7 +443,8 @@ mod unplaced {
         expect_taken_back(&root, &key);
     }
 
-    /// The server can end during the copy for a new sync, and also before that sync has an index.
+    /// The server can exit before creating the new sync's index or partway through copying files from the
+    /// base.
     #[test]
     fn are_taken_back_beside_what_is_left_of_a_copy() {
         for has_index in [true, false] {

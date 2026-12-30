@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::*;
 
-/// Returns bytes that look random and are the same for every call with the same seed.
+/// Returns deterministic pseudo-random bytes for `seed`.
 pub fn noise(seed: u64, length: usize) -> Vec<u8> {
     let mut noise = vec![0; length];
     let mut hasher = blake3::Hasher::new();
@@ -35,9 +35,9 @@ fn an_insertion_changes_only_the_chunks_near_it() {
     assert!(changed.count() <= 2);
 }
 
-/// A new version of the crate can move the ends of the chunks. A client and a server with different
-/// versions would then send every file as a whole without an error. When this test fails after
-/// the first release, raise the protocol version.
+/// A new version of the chunking crate can move chunk boundaries, which would make a client and server
+/// on different versions transfer every chunked file in full without an error. If this test fails after
+/// the first release, bump the protocol version.
 #[test]
 fn the_ends_of_the_chunks_never_move_within_a_protocol_version() {
     let lengths = split_all(&noise(1, 500_000)).into_iter();

@@ -61,7 +61,8 @@ fn stays_the_same_when_the_disk_fails() {
     assert!(registry.syncs().is_empty());
 }
 
-/// Without the note, the next daemon would copy what the file left out.
+/// Without recording that the sync had a `.yonderignore`, the next daemon would copy previously ignored files
+/// if the file went missing.
 #[test]
 fn stores_with_a_deletion_that_another_sync_has_an_ignore_file() {
     let (_directory, mut registry) = registry();
@@ -82,13 +83,13 @@ fn stores_with_a_deletion_that_another_sync_has_an_ignore_file() {
     assert_eq!(reopened.syncs().len(), 1);
 }
 
-/// A daemon that comes back without the file would be another client.
+/// If the registry file were lost during a write, the next daemon would generate a new client ID.
 #[test]
 fn stays_in_its_place_when_the_daemon_dies_during_a_change() {
     const PATH: &str = "YONDER_TEST_REGISTRY";
 
     if let Some(path) = std::env::var_os(PATH) {
-        // This process stands for the daemon, and ends by itself if the test does.
+        // Child process acting as the daemon, exiting on its own if the parent test stops.
         let mut registry = Registry::open(path.into()).unwrap();
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(20) {
@@ -116,7 +117,7 @@ fn stays_in_its_place_when_the_daemon_dies_during_a_change() {
     }
 }
 
-/// Nobody may ever look at the result of a flush.
+/// Bounds the list in case no command ever inspects the flush results.
 #[test]
 fn unseen_paths_have_a_limit() {
     let paths = |range: std::ops::Range<usize>| range.map(|number| format!("{number:06}"));
@@ -126,7 +127,7 @@ fn unseen_paths_have_a_limit() {
     let list = unseen.list();
     assert_eq!((list.paths.len(), list.count), (MAX_UNSEEN, MAX_UNSEEN + 5));
 
-    // Another flush restores something after the command got its list.
+    // Simulate another flush recording a restored path after the command already fetched the list.
     unseen.add(paths(MAX_UNSEEN + 5..MAX_UNSEEN + 6));
     unseen.remove(&list);
     assert_eq!(unseen.list().count, 1);

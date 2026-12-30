@@ -1,4 +1,4 @@
-//! The sandbox from Landlock and a seccomp filter.
+//! Linux sandbox built from Landlock and a seccomp filter.
 
 use std::fs::File;
 
@@ -9,11 +9,11 @@ use landlock::{
 
 mod filter;
 
-/// The oldest Landlock that is strict enough. Before version 3, which came with Linux 6.2, a
-/// confined process could still truncate files outside the root.
+/// Minimum Landlock ABI required. Before version 3 (Linux 6.2), a confined process could still truncate files
+/// outside the root.
 const REQUIRED: ABI = ABI::V3;
 
-/// The newest Landlock that the `landlock` crate knows.
+/// Newest Landlock ABI supported by the `landlock` crate.
 const NEWEST: ABI = ABI::V10;
 
 /// What the process may do inside the root. It cannot start programs or create device files,
@@ -27,8 +27,8 @@ const ALLOWED: BitFlags<AccessFs> = make_bitflags!(AccessFs::{
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
     #[error(
-        "the server's kernel does not provide version 3 of Landlock, which Yonder's sandbox needs \
-         and Linux has since 6.2"
+        "the server's kernel does not support Landlock version 3, which Yonder's sandbox requires \
+         (available since Linux 6.2)"
     )]
     Unsupported,
     #[error("could not set up the sandbox: {0}")]
@@ -44,8 +44,8 @@ pub enum SandboxError {
 ///
 /// The process can then no longer open, create, change, rename or delete anything outside `root`,
 /// start a program, or share a socket, memory, messages or semaphores with another process. Newer
-/// kernels also deny signals to processes outside the sandbox. We make no exceptions, because the process already has
-/// its libraries loaded.
+/// kernels also deny signals to processes outside the sandbox. We make no exceptions, because the process
+/// already has its libraries loaded.
 ///
 /// Inside `root`, a mode, an owner, times and extended attributes can be changed only through an
 /// open file, because the filter cannot tell where a path leads.
@@ -58,7 +58,7 @@ pub fn confine(root: &File) -> Result<(), SandboxError> {
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(REQUIRED))
         .map_err(|_| SandboxError::Unsupported)?
-        // What newer kernels can also deny is denied where possible, such as TCP from Linux 6.7.
+        // Deny additional operations on newer kernels where supported, such as TCP from Linux 6.7.
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::from_all(NEWEST))?
         .handle_access(AccessNet::from_all(NEWEST))?

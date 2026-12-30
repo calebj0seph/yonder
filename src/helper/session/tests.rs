@@ -10,13 +10,14 @@ use super::*;
 /// Starts a program in a new session. macOS has no `setsid`.
 const SETSID: &str = "perl -e 'use POSIX; POSIX::setsid(); exec @ARGV'";
 
-/// The leader of a new session, which stands for the helper.
+/// Session leader process standing in for the helper.
 struct Leader(Child);
 
 impl Leader {
-    /// Runs a script that prints the IDs of processes on one line, and returns them.
+    /// Runs `script` in a new session and returns the leader together with the PIDs printed on its first
+    /// line.
     fn start(script: &str) -> (Self, Vec<Pid>) {
-        // Only the processes of the script keep the pipe open.
+        // Redirect `sleep`'s stdout so only the script's own processes keep the pipe open.
         let script = format!("{script}\nexec sleep 1000 >/dev/null");
         let mut leader = Command::new("sh")
             .args(["-c", &format!("exec {SETSID} sh -c \"$0\""), &script])
@@ -45,8 +46,8 @@ impl Drop for Leader {
     }
 }
 
-/// Whether a thread of a process has not ended. A process that has ended can stay in the list of processes,
-/// because its parent, such as the first process of a container, may never wait for it.
+/// Returns whether the process still has a live thread. An exited process can remain in the process table as
+/// a zombie when its parent, such as a container's PID 1, never reaps it.
 fn is_running(id: Pid) -> bool {
     if cfg!(target_os = "macos") {
         let script = format!("ps -o stat= -p {id} | grep -qv '[EZ]'");
@@ -69,7 +70,7 @@ async fn ends_processes_in_other_groups() {
     assert!(leader.0.try_wait().unwrap().is_none(), "the leader ended");
 }
 
-/// Linux shows such a process like one that has ended.
+/// Linux reports a process whose main thread has exited as if the whole process had ended.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn ends_a_process_whose_main_thread_has_ended() {
@@ -93,7 +94,7 @@ async fn ends_a_process_whose_main_thread_has_ended() {
             pthread_exit(NULL);
         }";
     std::fs::write(&source, code).unwrap();
-    // Rust needs this compiler too.
+    // `cc` is available wherever Rust itself builds.
     let mut compiler = Command::new("cc");
     compiler.args(["-pthread", "-o"]).args([&program, &source]);
     assert!(compiler.status().unwrap().success());
@@ -104,7 +105,7 @@ async fn ends_a_process_whose_main_thread_has_ended() {
     assert!(!is_running(ids[0]));
 }
 
-/// The paused clock skips the wait for the process.
+/// The paused clock skips the grace-period wait before `SIGKILL`.
 #[tokio::test(start_paused = true)]
 async fn kills_a_process_that_ignores_sigterm() {
     let script = r#"sh -c 'trap "" TERM; echo $$; while :; do sleep 1000; done' &"#;
@@ -139,7 +140,7 @@ async fn leaves_a_process_that_started_its_own_session() {
     kill_process(ids[0], Signal::KILL).unwrap();
 }
 
-/// Nobody waits for the process, so it keeps its ID.
+/// Nobody reaps the exited process, so its PID stays in the process table as a zombie.
 #[tokio::test]
 async fn does_not_wait_for_a_process_that_has_ended() {
     let (leader, _) = Leader::start("true & echo $!");

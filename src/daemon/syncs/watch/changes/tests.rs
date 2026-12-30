@@ -33,7 +33,7 @@ impl Place {
         place
     }
 
-    /// As [`new`](Self::new), after a scan.
+    /// Like [`new`](Self::new), with an initial scan completed.
     fn scanned(patterns: &str) -> Self {
         let place = Self::new(patterns);
         let start = place.changes.start_scan();
@@ -88,16 +88,16 @@ mod patterns {
         assert!(place.counts("cafe", ChangeKind::Removed));
     }
 
-    /// Windows reports the directory with every change in it.
+    /// Windows also reports the directory itself whenever anything inside it changes.
     #[test]
     fn hide_a_directory_only_while_it_is_one() {
         let place = Place::scanned("target/\n");
         assert!(!place.counts("target", ChangeKind::Modified));
         assert!(!place.counts("target", ChangeKind::Appeared));
-        // It was a file that the server has, or an ignored directory.
+        // Could have been either a tracked file or an ignored directory.
         assert!(place.counts("target", ChangeKind::Removed));
         fs::remove_dir_all(place.root().join("target")).unwrap();
-        // It can have been a file, which the server has.
+        // Cannot tell on disk whether the path was a file or an ignored directory.
         assert!(place.counts("target", ChangeKind::Appeared));
         assert!(!place.counts("target", ChangeKind::NewDirectory));
         fs::write(place.root().join("target"), "a file").unwrap();
@@ -166,7 +166,7 @@ mod patterns {
     }
 }
 
-/// Every write on Windows reports the directory too, also before the first scan.
+/// Every write on Windows also reports the directory itself, even before the first scan.
 #[test]
 fn a_change_of_a_directory_itself_does_not_count() {
     for place in [Place::new(""), Place::scanned("")] {
@@ -178,7 +178,7 @@ fn a_change_of_a_directory_itself_does_not_count() {
     }
 }
 
-/// A program can make thousands of them at once, and one answer of the watcher is enough for all.
+/// A program can create thousands of directories at once, and one watcher barrier covers them all.
 #[test]
 fn new_directories_need_the_watcher_once_until_it_deals_with_them() {
     let mut place = Place::scanned("target/\n");

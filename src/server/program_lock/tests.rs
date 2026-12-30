@@ -20,7 +20,8 @@ fn waits_until_nobody_shares_the_lock() {
     let released = thread::spawn(move || {
         shared.map(|lock| {
             thread::sleep(Duration::from_millis(100));
-            // The other thread can have the lock before this one goes on after the release.
+            // Record the timestamp before dropping, because the waiting thread can acquire the lock before
+            // this thread resumes.
             let released_at = Instant::now();
             drop(lock);
             released_at

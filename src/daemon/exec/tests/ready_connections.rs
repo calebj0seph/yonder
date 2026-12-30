@@ -1,4 +1,4 @@
-//! Tests of the connections that wait for the next command.
+//! Tests of the ready helper connections kept open for subsequent commands.
 
 use futures_util::future::join_all;
 use tokio::{
@@ -10,32 +10,32 @@ use tokio::{
 use super::*;
 
 const LOGIN_TIME: Duration = Duration::from_secs(1);
-/// Long enough for every login that a command leads to.
+/// Long enough for every helper login triggered by a command to finish.
 const SOON: Duration = Duration::from_secs(10);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
-/// What the logins to the helper have done so far, and what they do from now on.
+/// Recorded history and behaviour settings for simulated helper logins.
 #[derive(Default)]
 struct Logins {
-    /// When each one started.
+    /// Start timestamp of each login attempt.
     starts: Vec<Instant>,
     in_progress: usize,
     most_in_progress: usize,
     failure: Option<fn() -> ConnectError>,
-    /// How long a login takes longer than [`LOGIN_TIME`]. Each login keeps what this was at its start.
+    /// Extra duration added to [`LOGIN_TIME`] for each login, captured when the login starts.
     delay: Duration,
-    /// Ends each helper so long after its login, also a silent one.
+    /// Closes each helper connection this long after its login completes, including silent connections.
     lifetime: Option<Duration>,
-    /// Makes a helper silent right after its login. Each login keeps what this was at its start.
+    /// Whether a helper stops replying immediately after login, captured when the login starts.
     is_silent: bool,
-    /// Makes the helpers so far silent, as a lost network does.
+    /// Notified to make all existing helpers stop replying, simulating a lost network.
     silence: Arc<Notify>,
 }
 
-/// When a command began, and the command.
+/// Command start time, client frames and task handle for a running `exec`.
 type Started = (Instant, Command, JoinHandle<()>);
 
-/// A daemon that keeps connections ready, whose logins take [`LOGIN_TIME`].
+/// A daemon configured with ready helper connections whose logins take [`LOGIN_TIME`].
 struct World {
     daemon: Daemon,
     logins: Arc<Mutex<Logins>>,
@@ -55,7 +55,7 @@ impl World {
         world
     }
 
-    /// Returns a world in which a command has run, so that the connections are ready.
+    /// Returns a world after one command has run, with `exec_ready` connections open and ready.
     async fn after_a_command(exec_ready: usize) -> Self {
         let mut world = Self::new(exec_ready).await;
         world.run().await;
@@ -64,7 +64,7 @@ impl World {
         world
     }
 
-    /// Replaces something in the configuration file. The first time adds the line with `exec_ready`.
+    /// Replaces `from` with `to` in the configuration file, adding `exec_ready = 0` first if absent.
     fn configure(&self, from: &str, to: &str) {
         let path = self.daemon.network.config_path();
         let mut config = fs::read_to_string(&path).unwrap();
@@ -83,12 +83,12 @@ impl World {
         self.logins.lock().unwrap().in_progress
     }
 
-    /// Changes what the next logins do.
+    /// Updates the simulated login behaviour for subsequent logins.
     fn change_logins(&self, change: impl FnOnce(&mut Logins)) {
         change(&mut self.logins.lock().unwrap());
     }
 
-    /// Starts several commands at once, and returns how long the start of each program took.
+    /// Starts `count` commands concurrently and returns how long each remote program took to start.
     async fn run_at_once(&mut self, count: usize) -> Vec<Duration> {
         let commands = (0..count).map(|_| self.exec()).collect();
         self.start_times(commands).await
@@ -99,7 +99,7 @@ impl World {
         (Instant::now(), command, run)
     }
 
-    /// Starts the program of each command, and returns how long that took since the command began.
+    /// Acknowledges `Started` for every command and returns how long each took from launch to starting.
     async fn start_times(&mut self, mut commands: Vec<Started>) -> Vec<Duration> {
         let started = commands.iter_mut().map(async |(began, command, _)| {
             assert_eq!(next(&mut command.incoming).await, Some(Answer::Starting));
@@ -123,14 +123,14 @@ impl World {
         }
     }
 
-    /// Runs a program on the oldest connection that no command has had, and returns how long its start took.
+    /// Runs a command on the oldest unused helper connection and returns how long it took to start.
     async fn run(&mut self) -> Duration {
         let started = Instant::now();
         self.daemon.exec_started().await;
         started.elapsed()
     }
 
-    /// Returns the other side of the ready connections, the oldest first.
+    /// Returns the helper side of every ready connection currently queued, oldest first.
     fn ready(&mut self) -> Vec<Helper> {
         std::iter::from_fn(|| self.daemon.helpers.try_recv().ok()).collect()
     }
@@ -140,7 +140,7 @@ async fn log_in(
     logins: Arc<Mutex<Logins>>,
     connected: mpsc::UnboundedSender<Helper>,
 ) -> Result<HelperConnection, ConnectError> {
-    /// Ends the login, also when nobody waits for it any more.
+    /// Decrements `in_progress` when the login finishes or is dropped while still waiting.
     struct InProgress(Arc<Mutex<Logins>>);
 
     impl Drop for InProgress {
@@ -169,12 +169,13 @@ async fn log_in(
     let frames = FramedRead::new(reader, FrameCodec::new());
     let (sender, mut sent) = duplex(1024);
     let (helper, carry) = link(frames, sender, QUEUE_LENGTH);
-    // The test can be over.
+    // Ignore send errors if the test has already ended.
     let _ = connected.send(helper);
     let silence = Arc::clone(&logins.silence);
     let lifetime = logins.lifetime.unwrap_or(24 * HOUR);
     tokio::spawn(async move {
-        // A silent helper still reads, so that a test sees the end of its connection.
+        // Keep draining incoming bytes on a silent helper so the test can still observe the daemon closing
+        // it.
         let pass_on = async {
             if !is_silent {
                 select! {
@@ -199,9 +200,9 @@ async fn log_in(
     })
 }
 
-/// Checks that the daemon has closed a connection without a request.
+/// Asserts that the daemon closes the helper connection without sending a request.
 async fn expect_closed(helper: &mut Helper) {
-    // A silent connection ends by itself a little later.
+    // A silent connection would close on its own after a longer wait.
     let received = timeout(LOGIN_TIME, helper.incoming.recv()).await;
     let received = received.expect("the connection is open");
     assert!(received.is_none(), "{received:?}");
@@ -250,7 +251,7 @@ mod use_by_commands {
         let mut world = World::after_a_command(1).await;
         let commands: Vec<_> = (0..4).map(|_| world.daemon.exec()).collect();
         sleep(SOON).await;
-        // Three commands and one connection for later.
+        // Three logins for the remaining commands and one to replace the used ready connection.
         assert_eq!(world.login_count(), 2 + 4);
         let mut helpers = world.ready();
         let requests = helpers
@@ -261,7 +262,7 @@ mod use_by_commands {
         assert!(most <= MAX_HELPER_LOGINS + 1, "{most} logins at once");
     }
 
-    /// The network can be gone for some seconds before the pings show it.
+    /// The network can drop for a few seconds before pings detect it.
     #[tokio::test(start_paused = true)]
     async fn logs_in_after_two_seconds_when_they_are_silent() {
         let mut world = World::after_a_command(3).await;
@@ -277,13 +278,13 @@ mod use_by_commands {
         }
     }
 
-    /// Each of them can end while a command waits for its answer.
+    /// Ready connections can close while a command is waiting for a reply from an earlier one.
     #[tokio::test(start_paused = true)]
     async fn waits_two_seconds_for_all_of_them_together() {
         let mut world = World::new(3).await;
         world.change_logins(|logins| logins.lifetime = Some(SOON));
         world.run().await;
-        // The logins end one second after another, and so do the connections.
+        // The ready logins finish one second apart, so their connections expire one second apart too.
         sleep(SOON + LOGIN_TIME / 2).await;
         world.change_logins(|logins| {
             logins.silence.notify_waiters();
@@ -296,7 +297,7 @@ mod use_by_commands {
         assert_eq!((login - started).as_millis(), 2000);
     }
 
-    /// Commands that start meanwhile would otherwise get the places before it.
+    /// Otherwise, commands starting in the meantime would take the login slots ahead of the waiting command.
     #[tokio::test(start_paused = true)]
     async fn loses_no_more_than_two_seconds_to_a_silent_one_when_others_follow() {
         let mut times = Vec::new();
@@ -310,7 +311,7 @@ mod use_by_commands {
             sleep(LOGIN_TIME / 10).await;
             commands.extend((0..MAX_HELPER_LOGINS).map(|_| world.exec()));
             let mut started = world.start_times(commands).await;
-            // The others begin at the same moment, and any of them can be the last to get a place.
+            // The other commands start concurrently, so any of them can get the last login slot.
             started[1..].sort();
             times.push(started);
         }
@@ -319,7 +320,8 @@ mod use_by_commands {
         }
     }
 
-    /// Every place is taken when the second one becomes ready, and free before it would have to answer.
+    /// Every login slot is taken when the second ready connection arrives, and frees up before its reply
+    /// deadline.
     #[tokio::test(start_paused = true)]
     async fn waits_two_seconds_for_silent_ones_that_become_ready_one_after_another() {
         let mut times = Vec::new();
@@ -327,7 +329,7 @@ mod use_by_commands {
             let mut world = World::new(exec_ready).await;
             world.run().await;
             world.change_logins(|logins| logins.delay = LOGIN_TIME * 7 / 2);
-            // These get the places before the first connection is ready.
+            // Fill every login slot before the first ready connection finishes logging in.
             let others: Vec<_> = (0..MAX_HELPER_LOGINS).map(|_| world.exec()).collect();
             sleep(LOGIN_TIME / 2).await;
             world.change_logins(|logins| {
@@ -347,12 +349,13 @@ mod use_by_commands {
         assert_eq!(times[0], times[1]);
     }
 
-    /// The network works again then.
+    /// The network is working again by the time the third connection becomes ready.
     #[tokio::test(start_paused = true)]
     async fn keeps_only_those_that_became_ready_while_another_one_was_silent() {
         let mut world = World::new(3).await;
         world.run().await;
-        // The first two are ready after this, and the login for the third one is under way.
+        // Wait until the second ready login has started so the delay below applies only to the third. After
+        // the next sleep, the first two connections are ready and the third is still logging in.
         sleep(LOGIN_TIME * 3 / 2).await;
         world.change_logins(|logins| logins.delay = LOGIN_TIME);
         sleep(LOGIN_TIME).await;
@@ -371,8 +374,8 @@ mod use_by_commands {
         assert!(matches!(message, ToHelper::Start(_)), "{message:?}");
     }
 
-    /// Returns a world in which every place for a login is taken. After [`LOGIN_TIME`], one of the places becomes
-    /// free and a connection becomes ready, both before a command that waits can run.
+    /// Returns a world where every login slot is taken. At [`LOGIN_TIME`] from the start, one slot frees up
+    /// and a ready connection arrives before a waiting command can run.
     async fn before_a_place_and_a_connection() -> (World, Vec<Started>) {
         let mut world = World::new(1).await;
         world.run().await;
@@ -382,14 +385,14 @@ mod use_by_commands {
         others.extend((1..MAX_HELPER_LOGINS).map(|_| world.exec()));
         sleep(LOGIN_TIME / 10).await;
         world.change_logins(|logins| logins.delay = Duration::ZERO);
-        // One for the test, and one for the connection.
+        // One login per slot for `others`, plus one for the ready connection.
         assert_eq!(world.logins_in_progress(), MAX_HELPER_LOGINS + 1);
         (world, others)
     }
 
     #[tokio::test(start_paused = true)]
     async fn gives_a_new_one_to_a_command_that_gets_a_place_at_the_same_time() {
-        // The command could choose the connection by chance.
+        // Repeat because the command could pick the ready connection by chance.
         for _ in 0..20 {
             let (mut world, _others) = before_a_place_and_a_connection().await;
             let command = world.exec();
@@ -402,7 +405,7 @@ mod use_by_commands {
     async fn leaves_a_command_its_place_when_another_one_takes_the_new_one() {
         let (mut world, _others) = before_a_place_and_a_connection().await;
         let servers = Arc::clone(&world.daemon.syncs.servers);
-        // This takes the connection right after it became ready, and goes away.
+        // Takes the ready connection as soon as it arrives, then drops it immediately.
         let other = tokio::spawn(async move {
             sleep(LOGIN_TIME * 8 / 10).await;
             timeout(Duration::ZERO, servers.helper(&server()))
@@ -442,7 +445,7 @@ mod use_by_commands {
     async fn logs_in_at_once_when_they_have_ended() {
         let mut world = World::after_a_command(2).await;
         drop(world.ready());
-        // The daemon has not noticed it yet.
+        // Run immediately before the daemon notices that the ready connections closed.
         let time = world.run().await;
         assert!(time < LOGIN_TIME + Duration::from_secs(1), "{time:?}");
     }
@@ -473,13 +476,13 @@ mod end {
         sleep(HOUR).await;
         assert_eq!(world.login_count(), 2);
 
-        // The next command begins again.
+        // The next command starts a fresh login and refills the ready connection.
         assert!(world.run().await >= LOGIN_TIME);
         sleep(SOON).await;
         assert_eq!(world.login_count(), 4);
     }
 
-    /// The account and the environment of the login can have changed since.
+    /// The remote account or login environment can have changed since the connection was opened.
     #[tokio::test(start_paused = true)]
     async fn comes_ten_minutes_after_the_login_despite_other_commands() {
         let mut world = World::after_a_command(3).await;
@@ -511,7 +514,7 @@ mod end {
             let mut world = World::after_a_command(2).await;
             let mut ready = world.ready();
             world.configure(from, to);
-            // Any command reads the configuration.
+            // Listing syncs triggers a configuration reload.
             let _ = world.daemon.syncs.answer(SyncRequest::List).await;
             for helper in &mut ready[left..] {
                 expect_closed(helper).await;
@@ -524,7 +527,7 @@ mod end {
         }
     }
 
-    /// A login that has begun would otherwise go on.
+    /// Otherwise a ready-connection login already in progress would continue.
     #[tokio::test(start_paused = true)]
     async fn comes_with_a_lower_number_during_a_login_too() {
         let mut world = World::new(2).await;
@@ -550,7 +553,8 @@ mod end {
         }
     }
 
-    /// Nothing was asked of the connection yet, so no program can start twice.
+    /// No request has been sent on the closed connection yet, so opening another cannot start the program
+    /// twice.
     #[tokio::test(start_paused = true)]
     async fn during_the_flush_leads_to_another_one_for_the_command() {
         for exec_ready in [0, 1] {
@@ -568,7 +572,7 @@ mod end {
         }
     }
 
-    /// Later programs then get the environment that a login gives now.
+    /// Subsequent commands then get a fresh login environment.
     #[tokio::test(start_paused = true)]
     async fn comes_after_a_check_of_the_server() {
         let mut world = World::after_a_command(1).await;
@@ -577,7 +581,7 @@ mod end {
         expect_closed(&mut world.ready()[0]).await;
     }
 
-    /// Each of the next commands would otherwise fail in the same way.
+    /// Otherwise subsequent commands using the remaining ready connections would fail the same way.
     #[tokio::test(start_paused = true)]
     async fn comes_when_one_leads_to_another_directory() {
         let mut world = World::after_a_command(2).await;
@@ -591,7 +595,8 @@ mod end {
     }
 }
 
-/// Another account would run the program. The change comes during the login, or while the connection waits.
+/// A stale connection could run the program under the old server configuration, whether the change happens
+/// during login or while the connection is waiting.
 #[tokio::test(start_paused = true)]
 async fn are_not_used_after_the_server_was_configured_in_another_way() {
     for wait in [LOGIN_TIME / 2, SOON] {
@@ -601,7 +606,7 @@ async fn are_not_used_after_the_server_was_configured_in_another_way() {
         world.configure("/srv/yonder", "/srv/other");
         sleep(LOGIN_TIME).await;
         let mut old = world.ready();
-        // The command has its connection for the sync already.
+        // Ask for a helper connection directly, as a command would with its primary connection already open.
         let _helper = world.daemon.syncs.servers.helper(&server()).await;
         assert_eq!(world.login_count(), 3);
         expect_closed(&mut old[0]).await;
@@ -629,7 +634,7 @@ async fn leave_the_rest_alone_when_their_number_changes() {
 mod failed_login {
     use super::*;
 
-    /// Returns a world in which the login after a command has just failed.
+    /// Returns a world where the ready-connection login after a command has just failed.
     async fn after_a_failure(failure: fn() -> ConnectError) -> World {
         let mut world = World::after_a_command(1).await;
         world.change_logins(|logins| logins.failure = Some(failure));
@@ -647,7 +652,8 @@ mod failed_login {
         assert!(time < 2 * LOGIN_TIME, "{time:?}");
     }
 
-    /// The command that waited for the place of the failed one would get the same error.
+    /// Without isolating the failure, commands waiting for a login slot would receive the failed command's
+    /// error.
     #[tokio::test(start_paused = true)]
     async fn of_one_command_means_nothing_to_three_others_during_a_login_for_later() {
         let mut world = World::after_a_command(1).await;
@@ -674,7 +680,7 @@ mod failed_login {
         assert_eq!(world.login_count(), 3);
     }
 
-    /// An SSH server can block this machine after a few logins that it refused.
+    /// An SSH server can block this machine after a few refused logins.
     #[tokio::test(start_paused = true)]
     async fn that_the_server_refused_ends_every_login() {
         let world = after_a_failure(refused).await;

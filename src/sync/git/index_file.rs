@@ -1,8 +1,8 @@
-//! Reading git's index, the file with the mode of each file that git tracks. Git describes the format in
+//! Parsing git's index file, which records the mode of each tracked file. The format is specified in
 //! `gitformat-index`.
 //!
-//! The file can come from someone else, so nothing in it is certain. We check every length, and take time only in
-//! proportion to the size of the file. Only one path is in memory at a time.
+//! Because the index can come from an untrusted repository, we treat all fields as untrusted, validate
+//! every length, and run in time linear in the file size while keeping only one path in memory at a time.
 
 use std::{
     fs::File,
@@ -14,60 +14,63 @@ use crate::sync::{index::Executable, path};
 #[cfg(test)]
 pub mod tests;
 
-/// The largest index that we read. One for a million files has about 150 MiB.
+/// Maximum index file size we read, in bytes. An index for a million files is about 150 MiB.
 const MAX_SIZE: u64 = 256 * 1024 * 1024;
 
-/// The longest path. An index of version 4 can repeat a long path in a few bytes, so without a limit a small
-/// file could take very long.
+/// Maximum path length in bytes. Version 4 indexes use prefix compression, so without a limit a small file
+/// could expand to very long paths and take a long time to parse.
 const MAX_PATH_LENGTH: usize = path::MAX_LENGTH;
 
-/// The length of an entry before its object ID.
+/// Fixed byte length of an index entry before its object ID.
 const FIELDS_LENGTH: usize = 40;
 
-/// The place of the mode in an entry.
+/// Byte offset of the file mode within an index entry.
 const MODE_START: usize = 24;
 
-/// The flag of an entry that has two more bytes of flags.
+/// Entry flag indicating that two extra bytes of extended flags follow.
 const EXTENDED: u16 = 0x4000;
 
-/// The flags that hold the length of the path. A path that is too long for them has all of them set.
+/// Bitmask for the path length stored in an entry's flags. Longer paths set all bits in this mask.
 const PATH_LENGTH_MASK: u16 = 0xfff;
 
-/// The lengths of an object ID.
+/// Supported object ID lengths, in bytes.
 const SHA1_LENGTH: usize = 20;
 const SHA256_LENGTH: usize = 32;
 
-/// The content of an index that we can read.
+/// Validated contents of a git index file.
 #[derive(Debug)]
 pub struct IndexFile {
     content: Vec<u8>,
     hash_length: usize,
 }
 
-/// What an index can have at a path.
+/// Entry type recorded for a path in a git index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tracked {
     File(Executable),
     Submodule,
-    /// A directory of a sparse index, which does not say what is in it. The path ends with `/`.
+    /// Unexpanded directory in a sparse index, whose contents are not listed. Its path ends with `/`.
     Collapsed,
 }
 
-/// The reason that an index cannot be used.
+/// Reason a git index file cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unusable {
     Damaged,
-    /// Git keeps a part of the index in another file.
+    /// Git stores part of the index in a separate shared file.
     Split,
-    /// A version or an extension that we do not know, and without which the rest can mean something else.
+    /// Unsupported index version or mandatory extension, without which the rest can mean something else.
     Unknown(String),
 }
 
-/// Reads the content of an index, and closes the file.
+/// Reads an index file's contents and closes the file.
 pub fn read(file: File) -> io::Result<Vec<u8>> {
     let size = file.metadata()?.len();
     if size > MAX_SIZE {
-        let message = format!("it is larger than {} MiB", MAX_SIZE / 1024 / 1024);
+        let message = format!(
+            "the index file is larger than {} MiB",
+            MAX_SIZE / 1024 / 1024
+        );
         return Err(io::Error::new(io::ErrorKind::FileTooLarge, message));
     }
     let mut content = Vec::with_capacity(size as usize);
@@ -76,10 +79,10 @@ pub fn read(file: File) -> io::Result<Vec<u8>> {
 }
 
 impl IndexFile {
-    /// Checks the content of an index.
+    /// Validates the contents of a git index file and detects its hash length.
     pub fn new(content: Vec<u8>) -> Result<Self, Unusable> {
-        // The index does not say how long its hashes are, and reading the configuration of git would need
-        // another parser. With the wrong length, the paths and the end of the file do not fit.
+        // The index format does not record its hash length, and reading git's config would require another
+        // parser. With the wrong hash length, the entry paths and the end of the file do not align.
         let check = |hash_length| visit(&content, hash_length, |_, _| {}).map(|()| hash_length);
         let hash_length = check(SHA1_LENGTH).or_else(|error| {
             check(SHA256_LENGTH).map_err(|other| match other {
@@ -93,8 +96,8 @@ impl IndexFile {
         })
     }
 
-    /// Visits everything in the index in the order of the paths, which start at the top of the repository. Each
-    /// path comes once.
+    /// Visits each tracked regular file, submodule and collapsed directory with a valid UTF-8 path in path
+    /// order, relative to the repository root. Each visited path appears once.
     pub fn for_each(&self, visit_one: impl FnMut(&str, Tracked)) {
         visit(&self.content, self.hash_length, visit_one).expect("we have checked the content");
     }
@@ -116,7 +119,7 @@ fn visit(
     }
     let count = rest.number()?;
 
-    // The path and the stage of the last entry.
+    // Path and merge stage of the previous entry.
     let mut path = Vec::new();
     let mut last_stage = 0;
     for _ in 0..count {
@@ -141,7 +144,8 @@ fn visit(
             return Err(Unusable::Damaged);
         }
         if version < 4 {
-            // Between 1 and 8 zeros make the length a multiple of 8, and one of them is already gone.
+            // Entries are padded to an 8-byte boundary with 1 to 8 NUL bytes, and `until_nul` already
+            // consumed one.
             let length = entry.len() - rest.0.len();
             rest.take(length.next_multiple_of(8) - length)?;
         }
@@ -149,12 +153,14 @@ fn visit(
         let stage = (flags >> 12) & 3;
         let order = end.cmp(&path[kept..]);
         let is_in_order = order.is_gt() || order.is_eq() && stage > last_stage;
-        // The paths of a split index can be empty, and its extension comes later.
+        // Split-index entries can have empty paths, and the `link` extension that rejects them appears
+        // later.
         if !is_in_order && length > 0 {
             return Err(Unusable::Damaged);
         }
-        // During a merge, a path has the common ancestor as stage 1, our version as 2 and theirs as 3. Ours is
-        // what the file had before the merge, so the bit does not change until the user resolves the conflict.
+        // During a merge, stage 1 is the common ancestor, stage 2 is our version and stage 3 is theirs. We
+        // keep stage 2 when present, because the file keeps its pre-merge mode until the user resolves the
+        // conflict.
         let is_other_side = stage == 1 || stage == 3 && order.is_eq() && last_stage == 2;
         path.truncate(kept);
         path.extend_from_slice(end);
@@ -165,10 +171,10 @@ fn visit(
             0o100_000 => Tracked::File(Executable::No),
             0o160_000 => Tracked::Submodule,
             0o040_000 => Tracked::Collapsed,
-            // A symlink, which is an ordinary file on a system without them.
+            // Symlinks, which are ordinary files on systems without symlink support.
             _ => continue,
         };
-        // A name that is not valid Unicode cannot be on a server.
+        // Paths that are not valid UTF-8 cannot be synced to a server.
         if let Ok(path) = str::from_utf8(&path) {
             visit_one(path, tracked);
         }
@@ -180,7 +186,7 @@ fn visit(
         rest.take(length as usize)?;
         match name {
             b"link" => return Err(Unusable::Split),
-            // It says only that there can be directories among the entries.
+            // The `sdir` extension only indicates that sparse directory entries can appear in the index.
             b"sdir" => {}
             _ if name[0].is_ascii_uppercase() => {}
             _ => {
@@ -192,7 +198,7 @@ fn visit(
     Ok(())
 }
 
-/// The part of an index that we have not read yet. Going beyond its end means that the index is damaged.
+/// Unread slice of an index file. Reading past the end produces [`Unusable::Damaged`].
 struct Bytes<'a>(&'a [u8]);
 
 impl<'a> Bytes<'a> {
@@ -213,8 +219,8 @@ impl<'a> Bytes<'a> {
         self.array().map(u16::from_be_bytes)
     }
 
-    /// Reads a number of any length, as version 4 has it. Each byte has 7 bits, and all but the last one have
-    /// the highest bit set.
+    /// Reads a version 4 variable-length integer. Each byte carries 7 value bits, with the high bit set on
+    /// every byte except the last.
     fn variable_number(&mut self) -> Result<usize, Unusable> {
         let mut number = 0_usize;
         loop {
@@ -223,18 +229,18 @@ impl<'a> Bytes<'a> {
             if byte & 0x80 == 0 {
                 return Ok(number);
             }
-            // No path is so long.
+            // No valid path can be this long.
             if number > MAX_PATH_LENGTH {
                 return Err(Unusable::Damaged);
             }
-            // Git adds 1, so that no number has two forms.
+            // Git adds 1 before shifting so every number has a unique encoding.
             number = (number + 1) << 7;
         }
     }
 
-    /// Reads up to a zero, which it leaves out.
+    /// Reads bytes up to and excluding the next NUL byte, consuming the NUL byte.
     fn until_nul(&mut self) -> Result<&'a [u8], Unusable> {
-        // Without the limit, looking for a zero that is far away would take long for each entry.
+        // Stop looking for the NUL byte once the path would exceed `MAX_PATH_LENGTH`.
         let mut start = self.0.iter().take(MAX_PATH_LENGTH + 1);
         let length = start.position(|byte| *byte == 0);
         let found = self.take(length.ok_or(Unusable::Damaged)?)?;

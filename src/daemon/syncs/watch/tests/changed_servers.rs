@@ -1,4 +1,4 @@
-//! Adding a server to a sync and removing one, which never touches the copy on another server.
+//! Adding and removing servers on an existing sync without disturbing copies on other servers.
 
 use std::pin::pin;
 
@@ -7,7 +7,7 @@ use crate::daemon::syncs::tests::states;
 
 const BOTH: [&str; 2] = ["buildbox", "devbox"];
 
-/// Returns a world with both servers, whose sync is watched and has copied everything to these.
+/// Returns a world configured with both servers, where the sync is watched and initially copied to `servers`.
 async fn watched_on(servers: &[&str]) -> World {
     let world = World::new(&BOTH);
     world.create(servers, true).await.unwrap();
@@ -15,7 +15,8 @@ async fn watched_on(servers: &[&str]) -> World {
     world
 }
 
-/// Adds the server that is missing, deletes the sync, or removes the server with this name.
+/// Runs an operation on the sync: `"add"` adds the missing server, `"delete"` deletes the sync, and any other
+/// string removes that server.
 async fn change(world: &World, what: &str) -> Result<(), CliError> {
     let servers = match what {
         "add" => return world.create(&BOTH, true).await.map(drop),
@@ -28,7 +29,7 @@ async fn change(world: &World, what: &str) -> Result<(), CliError> {
     deleted.await.map(drop)
 }
 
-/// Creates the sync again with another path of its directory.
+/// Calls `create` with the new local directory and `buildbox` as the only server.
 async fn rename_to(world: &World, directory: &str, is_watched: bool) -> Result<(), CliError> {
     let (directory, servers) = (world.network.path(directory), [server("buildbox")].into());
     let name = name("my-project");
@@ -38,10 +39,10 @@ async fn rename_to(world: &World, directory: &str, is_watched: bool) -> Result<(
     renamed.await.map(drop)
 }
 
-/// Expects that in the end, the sync is on the servers that the registry names, and on no other one. Returns
-/// them.
+/// Waits for pending work to settle, asserts the copies on disk and in `list` match the registry, and returns
+/// the remaining servers.
 async fn expect_settled(world: &World) -> Vec<&'static str> {
-    // The daemon connects by itself only after a command.
+    // Trigger a command so the daemon connects to any servers with pending work.
     world.syncs.list().await.unwrap();
     sleep(HOUR).await;
     let registry = world.syncs.registry.lock().await.syncs().clone();
@@ -59,14 +60,14 @@ async fn expect_settled(world: &World) -> Vec<&'static str> {
     servers
 }
 
-/// Expects that `buildbox` has the sync, and that `devbox` still has to delete it.
+/// Asserts that `buildbox` is `Connected` and `devbox` is `Deleting`.
 async fn expect_deleting(world: &World) {
     let reports = world.syncs.list().await.unwrap();
     let states: Vec<_> = states(&reports).iter().map(|(.., state)| *state).collect();
     assert_eq!(states, [State::Connected, State::Deleting]);
 }
 
-/// Returns the servers that a sync on these ones is on after a change.
+/// Returns the expected server set after applying `what` to `servers`.
 fn after(servers: &[&'static str], what: &str) -> Vec<&'static str> {
     let left = servers.iter().copied().filter(|on| *on != what);
     match what {
@@ -119,7 +120,7 @@ async fn a_change_is_finished_after_the_daemon_was_killed() {
             let is_killed = wait_times(pin!(change(&world, what)), count).await;
             world.restart().await;
             if what == "add" {
-                // The user repeats the command that has not answered.
+                // The user retries the interrupted `add` command.
                 change(&world, what).await.unwrap();
             }
             let settled = expect_settled(&world).await;
@@ -190,7 +191,12 @@ mod removal {
                 world.syncs.delete_on(name, servers, true, is_confirmed)
             };
             let error = expect_error(delete(false).await, "confirmation-required");
-            assert!(error.hint.unwrap().contains("as soon as it is back"));
+            assert!(
+                error
+                    .hint
+                    .unwrap()
+                    .contains("as soon as it is reachable again")
+            );
             let deletion = delete(true).await.unwrap();
             assert_eq!(deletion.skipped, [server("devbox")]);
             assert_eq!(deletion.owing, [server("devbox")]);
@@ -224,7 +230,7 @@ mod removal {
         assert_eq!(deletion.owing, []);
         assert!(world.on("devbox", "file").is_some());
 
-        // The copy is an orphan like any other when the server is back.
+        // Once the server returns to the configuration, its copy shows up as an orphan.
         world.network.configure(&BOTH);
         let reports = world.syncs.list().await.unwrap();
         assert!(states(&reports).contains(&("my-project", "devbox", State::Orphan)));
@@ -236,7 +242,7 @@ mod removal {
         assert_eq!(expect_settled(&world).await, BOTH);
     }
 
-    /// The copy that the server gets when it is added again has no base and nothing restored.
+    /// Removing a server clears its base sync, unseen restored paths and automatic-flush history.
     #[tokio::test(start_paused = true)]
     async fn forgets_what_belonged_to_the_copy() {
         let world = watched_on(&BOTH).await;
@@ -257,7 +263,8 @@ mod removal {
         assert!(sync.base.is_empty() && sync.unseen.is_empty(), "{sync:?}");
     }
 
-    /// Each copy has an ID of its own, so a server never deletes the copy that another name meant.
+    /// Each server copy has its own ID, so removing a server whose destination now points to another server
+    /// leaves that other copy intact.
     #[tokio::test(start_paused = true)]
     async fn leaves_the_copy_of_another_server_alone_that_got_the_name() {
         let mut world = watched_on(&BOTH).await;
@@ -271,7 +278,8 @@ mod removal {
         assert_eq!(world.registered().await.servers.len(), 1);
     }
 
-    /// The daemon logs in to a server by itself only after a command for it, and this one is for the whole sync.
+    /// Removing one server counts as a command for the sync's remaining servers, so the daemon connects to
+    /// them automatically.
     #[tokio::test(start_paused = true)]
     async fn goes_on_with_a_server_that_no_command_has_tried() {
         let mut world = watched_on(&BOTH).await;
@@ -283,7 +291,7 @@ mod removal {
         assert_eq!(world.on("buildbox", "file").as_deref(), Some("new"));
     }
 
-    /// The configuration has exchanged the two data roots.
+    /// When the configuration swaps the two servers, neither server holds the copy ID expected for its name.
     #[tokio::test(start_paused = true)]
     async fn names_the_servers_that_did_not_have_the_copy() {
         let mut world = watched_on(&BOTH).await;
@@ -315,14 +323,14 @@ mod removal {
     async fn leaves_a_copy_alone_that_was_added_meanwhile() {
         let world = watched_on(&["buildbox"]).await;
         change(&world, "add").await.unwrap();
-        // The command has looked at the servers of the sync when it asks whether the server is there.
+        // Pause the first removal once it has checked the sync's servers and is probing `devbox`.
         let is_check = |request: &Request| matches!(request, Request::OpenRoot { .. });
         let (ask, asked) = tokio::sync::oneshot::channel();
         let ask = move || ask.send(()).unwrap();
         world.network.before("devbox", is_check, ask);
         let mut command = pin!(change(&world, "devbox"));
         tokio::select! {
-            // The command must not go on after its question.
+            // Stop polling `command` as soon as the probe fires.
             biased;
             asked = asked => asked.unwrap(),
             result = &mut command => panic!("{result:?}"),
@@ -375,7 +383,7 @@ mod addition {
         assert_eq!(repeated.added, []);
     }
 
-    /// Creates the sync again with both servers.
+    /// Calls `create` with both servers at `directory` and optional `base`.
     async fn add_from(world: &World, directory: &str, base: Option<&str>) -> Result<(), CliError> {
         let (directory, servers) = (world.network.path(directory), BOTH.map(server).into());
         let (name, base) = (name("my-project"), base.map(name));
@@ -408,7 +416,7 @@ mod addition {
         }
     }
 
-    /// The user asks for no watch with the command that fails, so the advice has to keep that.
+    /// The command that fails was given `--no-watch`, so the advice has to include it.
     #[tokio::test(start_paused = true)]
     async fn keeps_no_watch_in_the_advice_after_a_rename() {
         let world = watched_on(&["buildbox"]).await;
@@ -447,7 +455,8 @@ mod addition {
         }
     }
 
-    /// The watch of a large directory can take a while to start, here until the new server makes its directory.
+    /// Starting a watch on a large directory can be slow, here finishing while the new server creates its
+    /// copy.
     #[tokio::test(start_paused = true)]
     async fn copies_to_the_new_server_when_the_watch_was_just_starting() {
         let network = network(&BOTH);
@@ -466,7 +475,7 @@ mod addition {
         let is_meant = |request: &Request| matches!(request, Request::CreateSync(_));
         world.network.before("devbox", is_meant, move || {
             drop(start);
-            // The thread that starts the watch goes on meanwhile.
+            // Give the blocking watch-startup thread time to finish while `CreateSync` is in progress.
             std::thread::sleep(Duration::from_millis(200));
         });
         change(&world, "add").await.unwrap();
@@ -489,7 +498,8 @@ mod addition {
         }
     }
 
-    /// Removing one of two names of a server would delete the copy of the other one.
+    /// Reject adding a server if a directory already exists at that sync name, or if another configured name
+    /// already points to the same server.
     #[tokio::test(start_paused = true)]
     async fn is_refused_when_the_server_has_the_name_already() {
         let mut world = watched_on(&["buildbox"]).await;
@@ -517,7 +527,7 @@ mod rename {
         let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
         fs::rename(old, &renamed).unwrap();
         fs::write(renamed.join("file"), "new").unwrap();
-        // The new path is only for this machine.
+        // Renaming a local directory does not need to contact any server.
         world.network.set("buildbox", Condition::Down);
         world.network.cut("buildbox").await;
         rename_to(&world, "renamed", false).await.unwrap();
@@ -550,7 +560,8 @@ mod rename {
         }
     }
 
-    /// Running the same command again would only fail again.
+    /// When something else occupies the old path, the hint explains why instead of suggesting
+    /// `yonder sync create`.
     #[tokio::test(start_paused = true)]
     async fn names_the_reason_when_something_has_the_old_path() {
         let world = watched_on(&["buildbox"]).await;

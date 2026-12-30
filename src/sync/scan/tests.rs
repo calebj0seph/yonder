@@ -34,7 +34,7 @@ fn read_ignore_file(root: &Arc<Dir>) -> Result<Option<IgnoreFile>, ScanError> {
 struct Place(TestDirectory);
 
 impl Place {
-    /// Creates the directory with these files, whose content is their own path.
+    /// Creates the synced directory with `files`, each containing its own relative path.
     fn new(files: &[&str]) -> Self {
         let place = Self(TestDirectory::new());
         fs::create_dir(place.root()).unwrap();
@@ -188,7 +188,7 @@ mod repeated {
         file.unwrap().set_modified(long_ago).unwrap();
     }
 
-    /// A file that keeps its size and time shows whether the scan read it.
+    /// Keeping the same size and modification time tests whether the scan re-reads the file.
     #[test]
     fn does_not_read_a_file_that_looks_the_same() {
         let place = Place::new(&[]);
@@ -207,7 +207,7 @@ mod repeated {
         assert_ne!(place.scan().index, first.index);
     }
 
-    /// A second write can leave the same time when it follows quickly.
+    /// A quick second write can keep the same modification time, so recently modified files are re-read.
     #[test]
     fn reads_a_file_again_that_was_new() {
         let place = Place::new(&["file"]);
@@ -220,7 +220,7 @@ mod repeated {
         assert_ne!(place.scan().index, first.index);
     }
 
-    /// The size and the time stay the same.
+    /// Changing permissions leaves size and modification time unchanged.
     #[cfg(unix)]
     #[test]
     fn has_a_new_executable_bit_of_a_file_that_it_does_not_read_again() {
@@ -231,7 +231,8 @@ mod repeated {
         let place = Place::new(&[]);
         write_old(&place, "old");
         for (mode, expected) in [(0o644, Executable::No), (0o755, Executable::Yes)] {
-            // One that could be read again would have the bit from there.
+            // Include a non-readable mode (`mode & 0o311`) so the scan cannot re-read the file to get its
+            // bit.
             for mode in [mode, mode & 0o311] {
                 let permissions = fs::Permissions::from_mode(mode);
                 fs::set_permissions(place.root().join("file"), permissions).unwrap();
@@ -253,7 +254,7 @@ mod repeated {
         assert_ne!(place.scan().index, first.index);
     }
 
-    /// On Windows, the listing can describe another file than the one that the scan then opens.
+    /// On Windows, directory listing metadata can describe an older file than the one the scan opens.
     #[test]
     fn reads_a_file_that_came_back_after_another_was_read_in_its_place() {
         let place = Place::new(&[]);
@@ -297,7 +298,8 @@ mod a_file_that_changes_while_it_is_read {
     use super::*;
     use std::io::Write;
 
-    /// Scans the file `log` with the content `old`. `change` gets the file each time that the scan has read it.
+    /// Scans `log` (initially `"old"`), calling `change` with its path each time the scan finishes reading
+    /// it.
     fn scan_while_changing(
         change: impl Fn(&Path) + Send + std::marker::Sync + 'static,
     ) -> (Place, Scan) {
@@ -320,14 +322,14 @@ mod a_file_that_changes_while_it_is_read {
         file.write_all(b" new").unwrap();
     }
 
-    /// A program can add to a log all the time.
+    /// Another program may append to a log file continuously.
     #[test]
     fn counts_as_it_was_at_the_start_when_it_only_grows() {
         let (place, scan) = scan_while_changing(append);
         let content = |scan: &Scan| scan.index[&path("log")];
         assert!(content(&scan).has_content_of(&Entry::file(ContentId::of(b"old"))));
         assert_eq!(left_out(&scan), []);
-        // The next scan does not take it for the same file.
+        // The next scan does not mistake it for the same file.
         let now = fs::read(place.root().join("log")).unwrap();
         assert!(content(&place.scan()).has_content_of(&Entry::file(ContentId::of(&now))));
     }
@@ -395,7 +397,7 @@ mod left_out {
         assert_eq!(left_out(&scan), [("locked", Reason::Unreadable)]);
         assert_eq!(absence(&scan, "locked"), Absence::Unread);
 
-        // The pattern is about the directory that a server still has, and not about the file.
+        // The directory-only pattern matches the server's directory, not the unreadable local file.
         place.write(".yonderignore", "locked/\n");
         let locked = options.open(place.root().join("locked"));
         let scan = place.scan();
@@ -405,7 +407,7 @@ mod left_out {
         assert_eq!(absence(&scan, "locked/file"), Absence::Unread);
     }
 
-    /// macOS has no such names.
+    /// macOS rejects non-UTF-8 file names, so this test runs only on Linux.
     #[cfg(target_os = "linux")]
     #[test]
     fn has_names_that_cannot_be_synced() {
@@ -430,7 +432,7 @@ mod left_out {
         assert_eq!(absence(&scan, "socket"), Absence::Gone);
     }
 
-    /// `root` can read everything, so it cannot run this test.
+    /// `root` bypasses permission checks, so skip this test when running as root.
     #[cfg(unix)]
     #[test]
     fn has_a_directory_that_cannot_be_read() {
@@ -455,8 +457,8 @@ mod left_out {
 mod a_directory_that_a_link_replaces {
     use super::*;
 
-    /// Lists `directory/a`, puts a link to `target` in the place of `directory`, and then lets the scan
-    /// visit what was listed. Expects that the scan learns nothing about what is there now.
+    /// Lists `directory/a`, replaces `directory` with a link to `target`, and visits the previously listed
+    /// entry, checking that the scan refuses to follow the link.
     fn expect_changing(place: &Place, target: &Path) {
         let root = place.root();
         let directory = root.join("directory");
@@ -498,7 +500,7 @@ mod a_directory_that_a_link_replaces {
         expect_changing(&place, &place.0.path().join("secret"));
     }
 
-    /// `.yonderignore` can leave out the directory to which the link leads.
+    /// `.yonderignore` may exclude the directory the link points to.
     #[test]
     fn gives_away_no_file_inside() {
         let place = Place::new(&["directory/a", "secret/a"]);
@@ -520,7 +522,7 @@ mod a_directory_that_a_link_replaces {
 mod changing_patterns {
     use super::*;
 
-    /// Scans the directory, and gives `.yonderignore` the next content after each walk.
+    /// Scans `place`, writing the next entry in `contents` to `.yonderignore` after each walk.
     fn scan_while_changing(place: &Place, contents: &[&str]) -> Result<Scan, ScanError> {
         let mut contents = contents.iter();
         let path = place.root();
@@ -564,7 +566,8 @@ mod changing_patterns {
 mod failure {
     use super::*;
 
-    /// Yonder would otherwise copy what the file is meant to leave out.
+    /// Without failing on an invalid pattern, Yonder would copy files `.yonderignore` was meant to
+    /// exclude.
     #[test]
     fn comes_from_a_wrong_pattern() {
         let place = Place::new(&["file"]);
@@ -574,14 +577,14 @@ mod failure {
     }
 }
 
-/// Some file systems leave a file out of a listing while another one takes its place. The tests cannot
-/// choose the file system, so they only look at what follows from a listing.
+/// Some file systems omit a file from a directory listing while another replaces it. Tests cannot choose
+/// the file system, so they check how the scan handles a file that appears after the listing.
 #[cfg(unix)]
 mod incomplete_listing {
     use super::*;
 
-    /// Whether the scan accepts what it found in a directory in which `file` appeared during the scan
-    /// without being found. The change is over long before the check.
+    /// Returns whether the scan treats `directory` as complete when `file` appears after the listing. The
+    /// first sleep precedes the scan and the second precedes the check.
     fn is_complete(directory: &str, patterns: Option<&Patterns>) -> bool {
         let place = Place::new(&["nested/other"]);
         std::thread::sleep(Duration::from_millis(30));
@@ -617,7 +620,7 @@ mod incomplete_listing {
         assert!(is_complete("", Some(&patterns)));
     }
 
-    /// Runs `check` while another thread creates and deletes files with these names all the time.
+    /// Runs `check` while a background thread continuously creates and deletes files named by `names`.
     fn while_changing(names: fn(usize) -> String, check: impl FnOnce(&Place)) {
         let place = Place::new(&["file", "nested/file"]);
         place.write(".yonderignore", "*.tmp\n");
@@ -655,7 +658,8 @@ mod incomplete_listing {
         );
     }
 
-    /// The thread pauses now and then on a busy machine, and the scan can then be complete.
+    /// On a busy machine the writer thread pauses occasionally, allowing a single scan to see a steady
+    /// directory, so retry up to 500 scans.
     #[test]
     fn names_a_directory_that_never_settles() {
         while_changing(
@@ -689,7 +693,7 @@ fn reads_a_file_that_shows_no_change_only_when_it_reads_all() {
     let stop = CancellationToken::new();
     let all = place.scan_with(Reads::All, &stop).unwrap();
     assert_ne!(all.index, old.index);
-    // What it learned replaces what the earlier scans believed.
+    // The `Reads::All` scan updates the cache so later scans see the new content.
     assert_eq!(place.scan().index, all.index);
 }
 
@@ -702,7 +706,7 @@ fn ends_when_nobody_waits_for_it() {
     assert!(matches!(scan, Err(ScanError::Stopped)));
 }
 
-/// Windows refuses to rename a directory while one inside it is open.
+/// Windows refuses to rename a directory while any subdirectory inside it is open.
 #[cfg(windows)]
 #[test]
 fn closes_only_the_directories_of_idle_threads() {
@@ -724,7 +728,7 @@ fn closes_only_the_directories_of_idle_threads() {
             assert!(started.elapsed() < Duration::from_secs(30), "{error}");
             thread::yield_now();
         }
-        // The busy one comes first, so its turn is over.
+        // `busy` is earlier in the list than `idle`, so `close_idle` has already passed over `busy`.
         fs::rename(place.root().join("renamed"), place.root().join("idle")).unwrap();
         rename("busy").unwrap_err();
     });

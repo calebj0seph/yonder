@@ -1,4 +1,4 @@
-//! The hello, which is the first thing each side sends on a connection.
+//! The hello message sent first by each side on a connection.
 //!
 //! A hello is laid out as follows.
 //!
@@ -8,12 +8,12 @@
 //! | 2 | The length of the rest, big-endian |
 //! | The rest | The sender's [`Versions`] and then its details, both encoded with `postcard` 1 |
 //!
-//! Everything up to the end of [`Versions`] must stay the same in every protocol version, so
-//! that two sides with different versions can still name both. The details may change with
+//! Everything up to the end of [`Versions`] must stay the same in every protocol version, so that two sides
+//! running different versions can still report both versions. The details may change with
 //! [`PROTOCOL_VERSION`], because they are decoded only when the protocol versions are equal.
 //!
-//! The banner of `yonder exec-helper` has the same layout, other fixed bytes and no details. The client
-//! sends no hello to the helper.
+//! The `yonder exec-helper` banner uses the same layout with different fixed bytes (`\0yonder-exec\n`) and
+//! no details (`()`). The client sends no hello to the helper.
 
 use std::{io, marker::PhantomData};
 
@@ -30,21 +30,21 @@ use super::{decode_exact, frame::FrameCodec};
 #[cfg(test)]
 mod tests;
 
-/// The version of everything that both sides must agree on. From the first release on, raise it when the
-/// encoding or the meaning of any message changes. Nobody has two versions of Yonder before that.
+/// Protocol version that both sides must match. From the first release onwards, bump this whenever the
+/// encoding or meaning of any message changes. Before the first release, no two versions exist in use.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Marks the start of a hello. Text never starts with a NUL byte, and the newline exposes a
 /// connection that rewrites line endings.
 const MAGIC: &[u8] = b"\0yonder\n";
 
-/// Marks the start of the helper's banner. The client can therefore tell the helper from a server that a
-/// forced command starts in its place.
+/// Marks the start of the helper's banner, so the client can distinguish the helper from a server started
+/// instead by an SSH forced command.
 const HELPER_MAGIC: &[u8] = b"\0yonder-exec\n";
 
 const MAX_SAMPLE_LENGTH: usize = 256;
 
-/// The versions that one side runs.
+/// Protocol and software versions reported by one side.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Versions {
     pub protocol: u32,
@@ -60,14 +60,14 @@ impl Versions {
     }
 }
 
-/// What a client says about a connection when it opens one.
+/// Connection metadata sent by the client in its hello.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDetails {
     pub role: Role,
     pub session: SessionId,
 }
 
-/// The job of one connection within a session.
+/// Role of a connection within a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
     /// Carries every decision and acknowledgement. A session has one primary connection.
@@ -76,7 +76,7 @@ pub enum Role {
     Bulk,
 }
 
-/// Identifies the connections that belong together. The client chooses it at random.
+/// Random identifier grouping all connections that belong to one client session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionId(pub [u8; 16]);
 
@@ -88,21 +88,21 @@ impl SessionId {
     }
 }
 
-/// What a server says about itself when it accepts a connection.
+/// Server metadata sent in the server's hello.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerDetails {
-    /// The absolute path of the data root that the server uses, which a forced command can fix.
+    /// Absolute path of the data root the server uses, which an SSH forced command can fix.
     pub root: String,
-    /// The home directory of the server's user, with which the client expands a leading `~/`. It
-    /// is missing when the user has none, or when the path is not valid Unicode.
+    /// Home directory of the server's user, used by the client to expand a leading `~/`. `None` if the user
+    /// has no home directory or its path is not valid Unicode.
     pub home: Option<String>,
     pub is_sandboxed: bool,
-    /// The random ID of this start of the machine. It is missing when the server hides it, as
-    /// a service with its own `/proc` can.
+    /// Random ID of the server's current boot. `None` when the system hides it, as a service with its own
+    /// `/proc` can.
     pub boot_id: Option<String>,
 }
 
-/// The reason that a server does not serve a client, which it sends in place of its details.
+/// Reason a server refuses to serve a client, sent instead of [`ServerDetails`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum Refusal {
     #[error("{0}")]
@@ -113,54 +113,56 @@ pub enum Refusal {
     RootUnusable(String),
 }
 
-/// The result of exchanging hellos with a side that runs the same protocol version.
+/// Result of a completed hello exchange with a peer running the same protocol version.
 #[derive(Debug)]
 pub struct Greeting<D, R, M> {
     pub software_version: String,
     pub details: D,
-    /// Reads the frames after the hello, including any that arrived together with it.
+    /// Reader for the frames that follow the hello, including any bytes already buffered with the hello.
     pub frames: FramedRead<R, FrameCodec<M>>,
 }
 
-/// The reason that exchanging hellos failed.
+/// Failure during the hello exchange.
 #[derive(Debug, thiserror::Error)]
 pub enum HelloError {
-    /// Reading or writing failed, or the connection closed inside the other side's hello.
+    /// Reading or writing failed, or the connection closed mid-hello.
     #[error("could not exchange hellos: {0}")]
     Io(#[from] io::Error),
     #[error("the connection closed before the other side sent a hello")]
     Closed,
-    /// The other side sent something else first, such as text that a shell startup file prints.
-    #[error("expected a hello and received \"{}\"", .sample.escape_ascii())]
+    /// The peer sent unexpected bytes before the hello, such as output from a shell startup file.
+    #[error("expected a hello, received \"{}\"", .sample.escape_ascii())]
     NotHello {
         /// The first bytes received, at most 256.
         sample: Vec<u8>,
     },
     #[error(
-        "the protocol versions differ: this side has {} (yonder {}), and the other side has {} (yonder {})",
+        "protocol version mismatch: this side uses version {} (yonder {}), and the other side \
+         uses version {} (yonder {})",
         .ours.protocol, .ours.software, .theirs.protocol, .theirs.software.escape_debug()
     )]
     VersionMismatch { ours: Versions, theirs: Versions },
-    /// The server runs the same protocol version, and cannot serve the client.
+    /// The server matches our protocol version but refused to serve this client.
     #[error(transparent)]
     Refused(Refusal),
-    /// Every message and log line with such a path would let the server write to the user's terminal.
-    #[error("the path of the server's data root or home directory has a control character")]
+    /// The server's data root or home path contains a control character, which would let messages or logs
+    /// carrying that path write escape sequences to the user's terminal.
+    #[error("the server's data root or home directory path contains a control character")]
     ControlCharacter,
     #[error("could not encode or decode a hello: {0}")]
     Encoding(#[from] postcard::Error),
 }
 
 impl HelloError {
-    /// Whether a server answered where the client expected the helper's banner.
+    /// Returns whether a sync server answered where the client expected the helper's banner.
     pub fn is_from_server(&self) -> bool {
         matches!(self, Self::NotHello { sample } if sample.starts_with(MAGIC))
     }
 }
 
-/// Exchanges hellos with a server, as the client.
+/// Exchanges hellos with a server from the client side.
 ///
-/// The wait for the server's hello has no time limit, so the caller sets one.
+/// Does not apply a timeout while waiting for the server's hello, so the caller must set one.
 pub async fn greet_server<R, W, M>(
     reader: R,
     writer: &mut W,
@@ -183,9 +185,9 @@ where
     })
 }
 
-/// Exchanges hellos with a client, as the server.
+/// Exchanges hellos with a client from the server side.
 ///
-/// The wait for the client's hello has no time limit, so the caller sets one.
+/// Does not apply a timeout while waiting for the client's hello, so the caller must set one.
 pub async fn greet_client<R, W, M>(
     reader: R,
     writer: &mut W,
@@ -198,7 +200,7 @@ where
     exchange(reader, writer, &Ok::<_, Refusal>(details)).await
 }
 
-/// Sends a hello that refuses the client, without reading anything from it.
+/// Sends a refusal hello to the client without reading the client's hello.
 pub async fn refuse_client<W>(writer: &mut W, refusal: &Refusal) -> Result<(), HelloError>
 where
     W: AsyncWrite + Unpin,
@@ -206,7 +208,7 @@ where
     send(writer, MAGIC, &Err::<ServerDetails, _>(refusal)).await
 }
 
-/// Sends the banner of the helper.
+/// Sends the `yonder exec-helper` banner.
 pub async fn send_banner<W>(writer: &mut W) -> Result<(), HelloError>
 where
     W: AsyncWrite + Unpin,
@@ -214,7 +216,7 @@ where
     send(writer, HELPER_MAGIC, &()).await
 }
 
-/// Receives the banner of the helper. The wait has no time limit, so the caller sets one.
+/// Receives the `yonder exec-helper` banner. Does not apply a timeout, so the caller must set one.
 pub async fn receive_banner<R, M>(reader: R) -> Result<Greeting<(), R, M>, HelloError>
 where
     R: AsyncRead + Unpin,
@@ -233,7 +235,7 @@ where
     Ours: Serialize,
     Theirs: DeserializeOwned,
 {
-    // Our hello goes out before we judge theirs, so that both sides can report a mismatch.
+    // Send our hello before validating theirs so both sides can report a version mismatch.
     send(writer, MAGIC, our_details).await?;
     receive(reader, MAGIC).await
 }
@@ -285,7 +287,8 @@ impl<D: DeserializeOwned> Decoder for HelloDecoder<D> {
     type Error = HelloError;
 
     fn decode(&mut self, buffer: &mut BytesMut) -> Result<Option<(String, D)>, HelloError> {
-        // Comparing a partial magic reports short text at once, even when nothing follows it.
+        // Check the prefix of `magic` immediately so short unexpected output fails right away instead of
+        // waiting for more bytes that may never arrive.
         let (magic, rest) = buffer.split_at(buffer.len().min(self.magic.len()));
         if !self.magic.starts_with(magic) {
             let sample = buffer[..buffer.len().min(MAX_SAMPLE_LENGTH)].to_vec();

@@ -1,10 +1,12 @@
-//! The executable bits of a synced directory according to git, for a client whose file system has none.
+//! Executable bits of a synced directory according to git, for clients whose file system does not store
+//! them.
 //!
-//! Git's index has the mode of each file that git tracks. We read the index ourselves, because a repository can
-//! come from someone else, and `git` runs programs that its configuration names. Reading it again for each scan
-//! takes about as long as finding out what has changed, so we keep nothing.
+//! Git's index records the mode of each tracked file. We read the index ourselves rather than running
+//! `git`, because a repository can come from someone else and `git` executes programs named in its
+//! configuration. Re-reading the index on each scan takes about as long as checking what has changed, so
+//! we do not cache it.
 //!
-//! Only what the scan found counts, whatever else the index names.
+//! Only entries found by the scan count, regardless of what else git's index lists.
 
 use std::{
     collections::HashMap,
@@ -28,35 +30,37 @@ mod repository;
 #[cfg(test)]
 mod tests;
 
-/// How long the index files of a synced directory can take together.
+/// Soft time limit for reading git index files in a synced directory. Checked before starting each working
+/// tree, so a read already in progress finishes.
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 
-/// The reason that some bits are unknown.
+/// Reason some executable bits are unknown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
     pub message: String,
     pub hint: Option<String>,
-    /// Whether git has the bits. It does not when only a repository is missing to which something points.
+    /// Whether git has the executable bits. This is `false` when the referenced repository is missing.
     pub hides_bits: bool,
 }
 
-/// What reading the bits gave besides the bits themselves.
+/// Problems and git index paths discovered while reading executable bits.
 #[derive(Clone, Debug, Default)]
 pub struct Findings {
-    /// The first problem, or the first that hides bits.
+    /// The first problem that hides executable bits, or the first problem overall if none does.
     pub problem: Option<Problem>,
-    /// The directories in which a problem hides bits, with a `/` at the end. The root is an empty path.
+    /// Directories where a problem prevented reading executable bits, each with a trailing `/` (or empty for
+    /// the root).
     unknown: Vec<String>,
-    /// Every index file that counts, for a watcher. One that git has not created yet is among them.
+    /// Paths of every relevant git index file, for a watcher, including ones git has not created yet.
     ///
-    /// Git replaces the file, so watch the directory that holds it. The list changes when a repository or a
-    /// submodule comes or goes.
+    /// Git replaces the index file rather than editing it in place, so watch its parent directory. This list
+    /// changes whenever a repository or submodule is added or removed.
     pub index_files: Vec<PathBuf>,
 }
 
 impl Findings {
-    /// Sets the bits that a problem hides to those that a server has, because we have nothing new to say about
-    /// them.
+    /// Copies the server's executable bit for any unspecified file in a directory where a problem left
+    /// executable bits unknown, because we have no new information about those files.
     pub fn keep_unknown(&self, index: &mut Index, server: &Index) {
         for directory in &self.unknown {
             for (path, bit) in files_in(index, directory) {
@@ -70,7 +74,7 @@ impl Findings {
         }
     }
 
-    /// Whether [`keep_unknown`](Self::keep_unknown) can change something.
+    /// Returns whether [`keep_unknown`](Self::keep_unknown) can change any entries.
     pub fn has_unknown(&self) -> bool {
         !self.unknown.is_empty()
     }
@@ -84,20 +88,21 @@ impl Findings {
     }
 }
 
-/// Sets the bits of all files in the index of a scan of `root`, in which they are not specified.
+/// Populates the executable bits of `index` from git for a scan of `root` whose file entries start with
+/// unspecified executable bits.
 pub fn read(root: &Path, index: &mut Index) -> Findings {
     let deadline = Instant::now() + TIME_LIMIT;
     let mut findings = Findings::default();
     let mut directories = Directories::default();
-    // The working trees by their place in the scan, as in `Findings::unknown`.
+    // Working tree paths relative to `root`, using the same trailing-`/` format as `Findings::unknown`.
     let mut places = vec![String::new()];
     while let Some(place) = places.pop() {
         if files_in(index, &place).next().is_none() {
             continue;
         }
         if Instant::now() > deadline {
-            let message = "reading git's index files takes too long";
-            let hint = "Leave submodules out with `.yonderignore` if the servers do not need them.";
+            let message = "reading git's index files took too long";
+            let hint = "Exclude submodules with `.yonderignore` if the servers do not need them.";
             findings.add(Problem::new(message, hint), place);
             continue;
         }
@@ -112,7 +117,7 @@ pub fn read(root: &Path, index: &mut Index) -> Findings {
         tree.index.for_each(|path, tracked| {
             let directory = match tracked {
                 Tracked::File(_) => return,
-                // The synced directory itself is in the collapsed one.
+                // The synced directory itself lies inside the collapsed sparse directory.
                 Tracked::Collapsed if strip_directory(&tree.prefix, path).is_some() => {
                     Some(place.clone())
                 }
@@ -133,7 +138,8 @@ pub fn read(root: &Path, index: &mut Index) -> Findings {
     findings
 }
 
-/// Returns the files in a directory of a scan, with their paths from there and their bits.
+/// Returns the files under `directory` in `index`, with each path relative to `directory` and a mutable
+/// reference to its executable bit.
 fn files_in<'a>(index: &'a mut Index, directory: &'a str) -> impl Iterator<Item = FileOnDisk<'a>> {
     let from = match WirePath::try_from(directory.trim_end_matches('/').to_owned()) {
         Ok(directory) => Bound::Excluded(directory),
@@ -142,7 +148,7 @@ fn files_in<'a>(index: &'a mut Index, directory: &'a str) -> impl Iterator<Item 
     };
     let entries = index
         .range_mut((from, Bound::Unbounded))
-        // Something like `library-2` comes before what is in `library/`.
+        // Sibling names such as `library-2` sort before entries inside `library/`.
         .skip_while(move |(path, _)| path.as_str() < directory)
         .map_while(move |(path, entry)| Some((path.as_str().strip_prefix(directory)?, entry)));
     entries.filter_map(|(path, entry)| match entry {
@@ -151,13 +157,13 @@ fn files_in<'a>(index: &'a mut Index, directory: &'a str) -> impl Iterator<Item 
     })
 }
 
-/// The directories of a scan under their paths in lower case, or `None` where several differ only in that.
+/// Scan directories indexed by lower-case path, mapping to `None` when several differ only in case.
 #[derive(Default)]
 struct Directories(Option<HashMap<String, Option<String>>>);
 
 impl Directories {
-    /// Returns the path that a directory has in the scan, with a `/` at the end. Its capitalisation can differ
-    /// from that in git's index.
+    /// Returns the path of a directory as it appears in `index`, with a trailing `/`. Its capitalisation can
+    /// differ from the path in git's index.
     fn find(&mut self, index: &Index, path: &str) -> Option<String> {
         let exact = WirePath::try_from(path.to_owned()).ok()?;
         if index.get(&exact) == Some(&Entry::Directory) {
@@ -178,19 +184,19 @@ impl Directories {
     }
 }
 
-/// A file of the scan with its path from the working tree and its bit.
+/// A scanned file paired with its path relative to the working tree and its executable bit.
 type FileOnDisk<'a> = (&'a str, &'a mut Executable);
 
 struct WorkingTree {
     top: PathBuf,
-    /// The path of the synced directory from the top, with a `/` at its end. It is empty for a submodule, and
-    /// for a directory that is the top.
+    /// Path from `top` to the synced directory, with a trailing `/`. Empty for a submodule or when the synced
+    /// directory is `top`.
     prefix: String,
     index: IndexFile,
 }
 
 impl WorkingTree {
-    /// Reads the index of the working tree at a place in the synced directory, and adds the file to
+    /// Reads the git index of the working tree at `place` within `root`, and records its index path in
     /// `index_files`. Returns `None` when git tracks nothing there.
     fn read(
         root: &Path,
@@ -208,7 +214,7 @@ impl WorkingTree {
         index_files.push(path.clone());
         let content = open(&path, root).and_then(|(_, file)| Ok(index_file::read(file)?));
         let content = match content {
-            // As in a repository without a first `git add`.
+            // A new repository has no index file before its first `git add`.
             Err(Refused::Io(error)) if is_missing(&error) => return Ok(None),
             content => content.map_err(|refused| explain(&top, refused))?,
         };
@@ -226,7 +232,7 @@ impl WorkingTree {
         }))
     }
 
-    /// Sets the bits of the files that git tracks.
+    /// Sets the executable bits of the tracked files under `place`.
     fn apply(&self, place: &str, index: &mut Index) {
         let mut files: Vec<_> = files_in(index, place).collect();
         let mut is_one_missing = false;
@@ -238,9 +244,9 @@ impl WorkingTree {
             return;
         }
 
-        // The spelling on the disk can differ from the one in git's index, as after a rename that changes only
-        // the capitalisation. We do not need `core.ignorecase` for this, because a file system that tells the two
-        // apart shows both files when both exist.
+        // A file's capitalisation on disk can differ from git's index, for example after a case-only rename.
+        // We do not need `core.ignorecase`, because a case-sensitive file system shows both files when both
+        // exist.
         let mut names = HashMap::new();
         for (number, (path, bit)) in files.iter().enumerate() {
             if **bit == Executable::NotSpecified {
@@ -258,7 +264,8 @@ impl WorkingTree {
                 && let Some(path) = strip_directory(path, &self.prefix)
                 && let Some((number, is_taken)) = names.get_mut(&path.to_lowercase())
             {
-                // Several files that differ only in this can have different bits.
+                // Multiple entries differing only in case can have different executable bits, so leave
+                // ambiguous matches unspecified.
                 *files[*number].1 = if *is_taken {
                     Executable::NotSpecified
                 } else {
@@ -269,8 +276,8 @@ impl WorkingTree {
         });
     }
 
-    /// Visits the files that git tracks, with their paths from the top and the number of the file in `files` that
-    /// has exactly the same path. Both have the order of the paths.
+    /// Visits every file tracked by git, passing its path relative to `top` and its index in `files` if an
+    /// exact path match exists. Both git's index and `files` are in path order.
     fn for_each_file<'a>(
         &self,
         files: &mut [FileOnDisk<'a>],
@@ -293,8 +300,8 @@ impl WorkingTree {
     }
 }
 
-/// Returns the rest of a path below a directory, whose capitalisation does not matter. The directory ends with a
-/// `/`, or is empty for the top.
+/// Strips a leading `directory` prefix from `path`, ignoring capitalisation. `directory` ends with `/`, or
+/// is empty for the repository root.
 fn strip_directory<'a>(path: &'a str, directory: &str) -> Option<&'a str> {
     let mut rest = path.chars();
     for expected in directory.chars() {
@@ -307,7 +314,7 @@ fn strip_directory<'a>(path: &'a str, directory: &str) -> Option<&'a str> {
 }
 
 impl Problem {
-    /// The texts can name files of someone else.
+    /// Escapes control characters in `message` and `hint`, because they can contain untrusted file names.
     fn new(message: &str, hint: &str) -> Self {
         Self {
             message: escape_controls(message),
@@ -320,37 +327,36 @@ impl Problem {
 fn collapsed(top: &Path, directory: &str) -> Problem {
     let top = top.display();
     Problem::new(
-        &format!("git's sparse index does not say which files in `{directory}` are executable"),
-        // A name can have characters that a shell takes for something else, so we show no complete command.
+        &format!("git's sparse index does not record which files in `{directory}` are executable"),
+        // A directory name can contain characters that a shell interprets specially, so we do not show a
+        // full command.
         &format!(
             "Add `{directory}` to the sparse checkout in `{top}`, with `git sparse-checkout add`."
         ),
     )
 }
 
-/// Explains why the repository of a working tree was not read.
+/// Explains why a working tree's repository could not be read.
 fn explain(top: &Path, refused: Refused) -> Problem {
     let top = top.display();
     match refused {
         Refused::Share(share) => {
             let share = share.display();
             let message = format!(
-                "the repository of `{top}` is on another machine, at `{share}`, and Yonder does not open it \
-                 because that would log in there"
+                "the repository for `{top}` is on another machine (`{share}`), and Yonder does \
+                 not open it to avoid logging in to that machine"
             );
             let hint = "Sync a directory on the same share, or move the repository.";
             Problem::new(&message, hint)
         }
         Refused::Io(error) if is_missing(&error) => Problem {
-            message: escape_controls(&format!(
-                "the repository to which `{top}` belongs is missing"
-            )),
+            message: escape_controls(&format!("the repository for `{top}` is missing")),
             hint: None,
             hides_bits: false,
         },
         Refused::Io(error) => Problem::new(
-            &format!("could not read the repository of `{top}`: {error}"),
-            "Correct this, and run the command again.",
+            &format!("Yonder could not read the repository for `{top}`: {error}"),
+            "Fix the problem and run the command again.",
         ),
     }
 }
@@ -358,22 +364,22 @@ fn explain(top: &Path, refused: Refused) -> Problem {
 fn unusable(index: &Path, error: Unusable) -> Problem {
     let (reason, hint) = match error {
         Unusable::Damaged => (
-            "it is damaged".to_owned(),
-            "Run `git status` there to see whether git can read it.",
+            "the file is damaged".to_owned(),
+            "Run `git status` in the repository to see whether git can read the index.",
         ),
         Unusable::Split => (
-            "git keeps a part of it in another file".to_owned(),
-            "Run `git update-index --no-split-index` there. If git splits it again, also run `git config \
-             core.splitIndex false`.",
+            "git stores part of the index in another file".to_owned(),
+            "Run `git update-index --no-split-index` in the repository. If git splits the index \
+             again, run `git config core.splitIndex false` as well.",
         ),
         Unusable::Unknown(what) => (
-            format!("it has {what}, which Yonder does not know"),
-            "A newer version of Yonder may know it.",
+            format!("the index uses {what}, which this version of Yonder does not support"),
+            "A newer version of Yonder may support this format.",
         ),
     };
     let index = index.display();
     Problem::new(
-        &format!("could not read git's index `{index}`: {reason}"),
+        &format!("Yonder could not read git's index `{index}`: {reason}"),
         hint,
     )
 }

@@ -1,4 +1,4 @@
-//! A connection after the hello, which both sides keep alive with pings.
+//! Framed connection kept alive with periodic pings after the hello handshake.
 
 use std::{
     io,
@@ -27,41 +27,42 @@ mod tests;
 
 pub const PING_INTERVAL: Duration = Duration::from_secs(5);
 
-/// The silence after which a side treats the connection as dead.
+/// Period of silence after which either side treats the connection as dead.
 pub const SILENCE_LIMIT: Duration = Duration::from_secs(15);
 
-/// The number of frames that can wait in each direction. A small change waits behind those of another sync's upload.
+/// Maximum frames buffered in each direction. A small change waits behind queued frames from another sync's
+/// upload.
 pub const QUEUE_LENGTH: usize = 4;
 
-/// As [`QUEUE_LENGTH`], for the answers of a server. One of 1 MiB can take up more than 40 MiB when it holds many
-/// short paths, and the client never waits long before it takes the next one.
+/// Incoming buffer size for server replies. A single 1 MiB reply can expand to over 40 MiB in memory when it
+/// contains many short paths, and the client drains replies promptly.
 pub const ANSWER_QUEUE_LENGTH: usize = 1;
 
-/// A reader that [`link`] can give a time limit. It has none before that.
+/// Reader whose timeout [`link`] configures once the connection starts. Has no timeout before then.
 pub type LimitedReader<R> = Pin<Box<TimeoutReader<R>>>;
 
-/// The queues of a connection. This side sends messages of type `Ours` and receives `Theirs`.
+/// Channels for a live connection sending `Ours` messages and receiving `Theirs` messages.
 pub struct Link<Ours, Theirs> {
     pub outgoing: mpsc::Sender<Frame<Ours>>,
-    /// Take messages from here even while `outgoing` is full. Two sides that both wait to send and do
-    /// not receive would block each other for ever.
+    /// Incoming frames. Callers must keep draining this even when `outgoing` is full, because two sides that
+    /// both block on writing without reading would deadlock.
     pub incoming: mpsc::Receiver<Frame<Theirs>>,
-    /// The time that the last answered ping took, or `None` before the first answer.
+    /// Round-trip duration of the last answered ping, or `None` before the first reply.
     pub round_trip: watch::Receiver<Option<Duration>>,
     pub probe: Probe,
 }
 
-/// Finds out whether the other side still answers, long before [`SILENCE_LIMIT`] shows it.
+/// On-demand liveness check to detect a dead peer without waiting for [`SILENCE_LIMIT`].
 pub struct Probe {
-    /// The time to which the IDs of the pings refer.
+    /// Reference instant from which ping IDs are measured.
     started: Instant,
     asked: Arc<Notify>,
-    /// The ID of the last answered ping.
+    /// ID of the most recently answered ping.
     answered: watch::Receiver<Option<u64>>,
 }
 
 impl Probe {
-    /// Returns a probe with what the connection needs for it.
+    /// Creates a probe along with the notifier and answer channel used by the link driver.
     pub fn new() -> (Self, Arc<Notify>, watch::Sender<Option<u64>>) {
         let (answers, answered) = watch::channel(None);
         let asked = Arc::<Notify>::default();
@@ -73,9 +74,10 @@ impl Probe {
         (probe, asked, answers)
     }
 
-    /// Sends a ping at once. Returns whether the answer to it came before the connection ended.
+    /// Sends a ping immediately and returns whether a reply arrives before the connection ends.
     pub async fn is_answered(&mut self) -> bool {
-        // An answer to an earlier ping can have waited here while the daemon was suspended.
+        // Require a ping ID at least as new as now, because a reply to an earlier ping can still be queued
+        // after the daemon wakes from suspend.
         let now = ping_id(self.started);
         self.asked.notify_one();
         let is_answer = |id: &Option<u64>| id.is_some_and(|id| id >= now);
@@ -83,12 +85,13 @@ impl Probe {
     }
 }
 
-/// Returns the ID of a ping that is sent now. It is the time, so that the answer says when we sent the ping.
+/// Returns a ping ID encoding elapsed microseconds since `started`, so the pong tells us when the ping was
+/// sent.
 fn ping_id(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-/// The reason that a connection ended before either side closed it.
+/// Reason a connection ended unexpectedly before either side closed it.
 #[derive(Debug, thiserror::Error)]
 pub enum LinkError {
     #[error("the connection was silent for {} seconds", SILENCE_LIMIT.as_secs())]
@@ -106,11 +109,11 @@ impl From<FrameError> for LinkError {
     }
 }
 
-/// Returns the queues of a connection, and the future that moves messages between them and the
-/// connection. `incoming_length` is the number of frames from the other side that can wait.
+/// Builds the [`Link`] channels and the driver future that moves frames between those channels and the
+/// underlying connection. `incoming_length` sets how many incoming frames can buffer.
 ///
-/// The future also sends pings and answers the other side's. It ends when the other side closes the
-/// connection, or when `outgoing` is dropped and everything in the queue is sent.
+/// The driver also sends pings and answers the peer's pings. It finishes when the peer closes the
+/// connection, or when `outgoing` is dropped and every queued frame has been sent.
 pub fn link<R, W, Ours, Theirs>(
     mut frames: FramedRead<LimitedReader<R>, FrameCodec<Message<Theirs>>>,
     writer: W,
@@ -128,19 +131,18 @@ where
     let (outgoing, mut to_send) = mpsc::channel(QUEUE_LENGTH);
     let (received, incoming) = mpsc::channel(incoming_length);
     let (measured, round_trip) = watch::channel(None);
-    // Holds only the last ping. With a queue, two sides that both wait for space to send could
-    // block each other for ever.
+    // Keep only the latest ping. Buffering pings in a queue would let two sides blocking on writes deadlock.
     let (pinged, mut unanswered) = watch::channel(0);
     let (probe, asked, answers) = Probe::new();
     let started = probe.started;
-    // The time since which the reader has waited for space in `received`.
+    // Timestamp when the reader started waiting for space in `received`.
     let deaf_since = Arc::new(Mutex::new(None::<Instant>));
     let reader_deaf_since = Arc::clone(&deaf_since);
 
     let read = async move {
-        // The limit applies to bytes and not to whole frames, because a large frame can take longer
-        // on a slow connection. No time counts while `received` is full, because we do not listen
-        // then. The limit on writing covers that time.
+        // Timeout applies per read rather than per whole frame, because a large frame can take longer on a
+        // slow link. Time spent blocked while `received` is full does not count here, because we are not
+        // reading, and the write timeout covers that interval instead.
         let reader = frames.get_mut().as_mut();
         reader.set_timeout_pinned(Some(SILENCE_LIMIT));
         while let Some(frame) = frames.next().await {
@@ -152,7 +154,7 @@ where
                 Message::Ping => {
                     pinged.send_replace(request_id);
                 }
-                // The other side can only answer a ping that we have sent, and no ping has a later time as its ID.
+                // Ignore bogus pongs whose ID is in the future, since every ping ID is a past timestamp.
                 Message::Pong if request_id > ping_id(started) => {}
                 Message::Pong => {
                     let sent = Duration::from_micros(request_id);
@@ -164,7 +166,8 @@ where
                         request_id,
                         message,
                     };
-                    // This side can stop listening while its last messages are on their way.
+                    // Ignore send errors because this side can drop `incoming` while its last outgoing
+                    // messages are still in flight.
                     *reader_deaf_since.lock().unwrap() = Some(Instant::now());
                     let _ = received.send(frame).await;
                     *reader_deaf_since.lock().unwrap() = None;
@@ -195,9 +198,10 @@ where
                 message,
             };
             let mut sent = writer.send(frame).await.map_err(LinkError::from);
-            // The other side can be alive and take its messages late, for example because of a slow
-            // disk. While we listen, the limit on reading tells that from a dead connection. After
-            // that, the last message shows for a while that the other side was alive.
+            // A slow peer (for example on a busy disk) can stall reads while staying alive. As long as our
+            // reader is still listening, its read timeout distinguishes a stalled peer from a dead link.
+            // Once `received` is full, we keep retrying writes until we have been unable to read for
+            // `SILENCE_LIMIT`.
             let is_deaf = || {
                 let since = *deaf_since.lock().unwrap();
                 since.is_some_and(|since| since.elapsed() >= SILENCE_LIMIT)
@@ -220,8 +224,8 @@ where
         tokio::select! {
             result = &mut read => result,
             result = write => match result {
-                // The other side has closed the connection. What it sent before that, such as the
-                // reason, can still be on its way.
+                // The peer closed the connection, so drain the reader to receive any final frames (such as
+                // an error reply) that were already in flight.
                 Err(LinkError::Frame(FrameError::Io(error)))
                     if error.kind() == io::ErrorKind::BrokenPipe =>
                 {

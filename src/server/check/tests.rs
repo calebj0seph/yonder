@@ -13,7 +13,7 @@ const FILES: &[(&str, Wanted<'_>)] = &[
     ("c", File("content")),
 ];
 
-/// Checks the files, saves what that learned, and returns the paths that drifted.
+/// Runs [`check`], persists the confirmed and disproved records it learned, and returns the drifted paths.
 fn drifted(place: &Place, reads_all: bool) -> Vec<String> {
     let mut drifted = Vec::new();
     let mut learned = Learned::default();
@@ -69,7 +69,7 @@ mod drift {
         let place = Place::with(FILES);
         place.write("a/b", "CONTENT");
         assert_eq!(drifted(&place, false), ["a/b"]);
-        // The file stays a difference until the client sends it again.
+        // The file continues to report as drifted until the client updates it.
         assert_eq!(drifted(&place, false), ["a/b"]);
     }
 
@@ -158,7 +158,7 @@ mod reading {
         set_time(&place, "c", SystemTime::UNIX_EPOCH + Duration::from_secs(1));
         assert_eq!(drifted(&place, false), [""; 0]);
         assert_eq!(drifted(&place, true), ["c"]);
-        // Now we know that the size and the time prove nothing.
+        // Having disproved the file once, subsequent checks no longer trust its unchanged size and mtime.
         assert_eq!(drifted(&place, false), ["c"]);
     }
 

@@ -62,13 +62,13 @@ SERVER  STATE      DIFFERENT              PATH
 devbox  connected  13 files, 1 directory  /srv/yonder/my-project
 
 On devbox:
-{}  create  (3 more, which --json lists)
+{}  create  (3 more, shown with --json)
   remove  old\\n
   keep    ignored
 
-`yonder flush my-project` makes the servers equal.
+Run `yonder flush my-project` to bring the servers up to date.
 
-Left out on this machine:
+Skipped on this machine:
   socket: it is a socket",
         new.concat()
     );
@@ -112,5 +112,5 @@ fn says_why_it_does_not_know_which_files_are_executable() {
         hint: Some("Repair it.".to_owned()),
         hides_bits: true,
     });
-    assert!(status_text(&report).ends_with("The reason is:\n  it is damaged\n  Repair it."));
+    assert!(status_text(&report).ends_with("from the last copy:\n  it is damaged\n  Repair it."));
 }

@@ -1,4 +1,4 @@
-//! What `ssh` prints on standard error.
+//! Capturing and formatting `ssh` standard error output.
 
 use std::{
     fmt,
@@ -18,12 +18,12 @@ mod tests;
 const MAX_KEPT_BYTES: usize = 8 * 1024;
 const MAX_SHOWN_LINES: usize = 5;
 
-/// The longest wait for the end of the output after `ssh` exits. A program that `ssh` started,
+/// Maximum time to wait for `ssh` stderr to reach EOF after `ssh` exits. A child process started by `ssh`,
 /// such as a `ProxyCommand`, can keep the pipe open.
 const END_TIME_LIMIT: Duration = Duration::from_secs(1);
 
-/// Reads the output of `ssh` in the background, so that `ssh` never waits for a full pipe, and
-/// keeps the end of it.
+/// Drains `ssh` stderr in the background so `ssh` never blocks on a full pipe, keeping the tail of its
+/// output.
 pub struct OutputReader {
     kept: Arc<Mutex<Vec<u8>>>,
     task: JoinHandle<()>,
@@ -47,16 +47,16 @@ impl OutputReader {
         Self { kept, task }
     }
 
-    /// Returns the end of the output once `ssh` has exited.
+    /// Waits briefly for remaining stderr after `ssh` has exited and returns the kept output.
     pub async fn finish(self) -> SshOutput {
-        // After the time limit, what has arrived so far is still useful.
+        // If the pipe stays open past the limit, return whatever arrived so far.
         let _ = timeout(END_TIME_LIMIT, self.task).await;
         SshOutput(String::from_utf8_lossy(&self.kept.lock().unwrap()).into_owned())
     }
 }
 
-/// The end of what `ssh` printed. Displaying it gives the last lines, each indented on a line of
-/// its own, with control characters escaped.
+/// Tail of `ssh` stderr. Its [`Display`](fmt::Display) output formats the last few lines indented on their
+/// own lines with control characters escaped.
 #[derive(Debug, Default)]
 pub struct SshOutput(pub(super) String);
 
@@ -89,14 +89,14 @@ impl fmt::Display for SshOutput {
     }
 }
 
-/// Escapes the characters with which text from a server could control the user's terminal, change the order of what it
-/// shows or hide something. Other text stays as it is, because scripts use the paths that we print.
+/// Escapes characters with which text from a server could control the user's terminal, reorder the text or
+/// hide part of it. All other text stays as it is, because scripts use the paths that we print.
 pub fn escape_controls(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
-            // Marks for the direction of text, and invisible characters. The two that join or separate letters
-            // (U+200C and U+200D) are part of ordinary words.
+            // Text direction marks and invisible characters, except U+200C and U+200D, which join or separate
+            // letters in ordinary words.
             '\u{ad}'
             | '\u{34f}'
             | '\u{61c}'

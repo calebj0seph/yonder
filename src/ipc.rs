@@ -1,35 +1,36 @@
-//! The control socket, through which commands talk to the client daemon.
+//! Control socket through which commands talk to the client daemon.
 //!
 //! It is a named pipe on Windows and a Unix socket elsewhere. Both sides send lines of JSON:
 //!
 //! 1. The command sends a random challenge.
-//! 2. The daemon answers with a [`Greeting`], which has a challenge of its own and a proof.
-//! 3. The command checks the proof, and sends its own.
-//! 4. The daemon checks the proof, and confirms it with an empty answer (`null`).
-//! 5. The command sends one [`Request`] after another, and the daemon answers each.
+//! 2. The daemon replies with a [`Greeting`] containing its own challenge and a proof.
+//! 3. The command checks that proof and sends its own.
+//! 4. The daemon checks the command's proof and confirms it with an empty reply (`null`).
+//! 5. The command sends [`Request`] messages one after another, and the daemon replies to each.
 //!
-//! The daemon can give up on a slow command before the proof arrives. Without the confirmation, the command
-//! would not notice and would lose its request.
+//! The daemon can time out a slow command before the command's proof arrives. Without the confirmation in
+//! step 4, the command would not notice and would lose its request.
 //!
-//! The endpoint file, these first messages and [`Request::Stop`] must stay the same in every build, so
-//! that a command can replace a daemon from any other build.
+//! The endpoint file, this handshake and [`Request::Stop`] must stay the same in every build, so that a
+//! command can replace a daemon from any other build.
 //!
-//! Only the current user can connect to the daemon. That is not enough, because a sandbox can keep a program
-//! of the same user away from the private files of Yonder and still let it connect. Another program could also
-//! wait for the daemon to crash and then listen at the same address. The daemon therefore writes a new random
-//! key to the endpoint file, which is private, and each side proves that it knows the key.
+//! Only the current user can connect to the daemon, but that is not enough on its own. A sandbox can block
+//! another program running as the same user from reading Yonder's private files while still letting it
+//! connect, and another program could wait for the daemon to crash and then listen at the same address. The
+//! daemon therefore writes a fresh random key to the private endpoint file, and each side proves that it
+//! knows the key.
 //!
-//! The key never goes over the connection. A proof is a hash with the key over both challenges and the side
-//! that makes the proof, so it is of no use on another connection or to the other side.
+//! The key is never sent over the connection. Each proof is a keyed hash over both challenges and the side
+//! producing the proof, so it cannot be reused on another connection or by the other side.
 //!
-//! A program between a command and the daemon could pass the proofs on and then use the connection itself. No
-//! other program can listen at the daemon's address while the daemon runs. The Unix socket is in the private
-//! state directory, and on Windows the daemon owns every instance of the pipe.
+//! A program sitting between a command and the daemon could relay the proofs and then take over the
+//! connection, so we prevent any other program from listening at the daemon's address while the daemon is
+//! running. The Unix socket lives in the private state directory, and on Windows the daemon owns every
+//! instance of the pipe.
 //!
-//! All of this relies on the other program being unable to read or change the state directory. On Unix, a
-//! program that can rename or delete files there could put its own socket in the place of the daemon's and
-//! pass everything on. We do not defend against that, because such a program could as well replace the list of
-//! syncs.
+//! All of this relies on other programs being unable to read or modify the state directory. On Unix, a
+//! program that can rename or delete files there could replace the daemon's socket with its own and relay
+//! everything. We do not defend against that, because such a program could equally replace the list of syncs.
 
 use std::{
     fs::{self, File},
@@ -62,15 +63,16 @@ mod tests;
 pub use platform::address;
 pub use platform::{ClientStream, Listener, ServerStream};
 
-/// Bounds the memory that a program which only pretends to be the daemon can make a command use, and
-/// the length of a request. The real daemon can send longer lines, such as the paths of many files.
+/// Maximum line length for client requests and for unauthenticated replies from a peer. This bounds the
+/// memory a program pretending to be the daemon can make a command allocate. Once authenticated, the real
+/// daemon can send longer lines, such as lists of many file paths.
 const MAX_LINE_LENGTH: usize = 1024 * 1024;
 
-/// The longest wait for the proof of a program that has connected. Such programs could otherwise use up the
-/// connections. A command that is too slow connects again.
+/// Maximum time the daemon waits for a connecting program to finish the handshake. Without this limit,
+/// stalled peers could use up the available connections. A command that is too slow reconnects.
 const PROOF_TIME_LIMIT: Duration = Duration::from_millis(250);
 
-/// Where the daemon listens, and the key that the daemon and the commands share.
+/// Address where the daemon listens and the secret key shared between the daemon and commands.
 #[derive(Serialize, Deserialize)]
 pub struct Endpoint {
     address: String,
@@ -79,7 +81,7 @@ pub struct Endpoint {
 
 type Challenge = [u8; 32];
 
-/// The daemon's answer to the challenge of a command.
+/// The daemon's reply to a command's initial challenge.
 #[derive(Serialize, Deserialize)]
 struct Greeting {
     challenge: Challenge,
@@ -88,7 +90,7 @@ struct Greeting {
     build: String,
 }
 
-/// Who makes a proof.
+/// Which side of the connection is producing a proof.
 #[derive(Clone, Copy)]
 enum Side {
     Daemon,
@@ -100,17 +102,18 @@ enum Side {
 pub enum Request {
     /// Asks for the daemon's [`Status`].
     Status,
-    /// Ends the daemon. The connection closes when the next daemon can start.
+    /// Stops the daemon. The daemon closes the connection once the next daemon can start.
     Stop,
     Sync(sync::SyncRequest),
-    /// Runs a program on a server. The connection then carries [frames](exec::Frames) and no more lines.
+    /// Runs a program on a server. After this request, the connection switches from JSON lines to
+    /// [frames](exec::Frames).
     Exec(exec::ExecRequest),
-    /// Says that the command has the answer to its last request. The daemon answers with nothing (`null`),
-    /// so that the command knows that this has arrived.
+    /// Confirms that the command received the reply to its last request. The daemon replies with `null` so
+    /// the command knows the confirmation arrived.
     Received,
 }
 
-/// What the daemon says about itself.
+/// Runtime status reported by the daemon.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
     pub process_id: u32,
@@ -118,7 +121,8 @@ pub struct Status {
 }
 
 impl Endpoint {
-    /// Chooses an address in the state directory, or a random one where addresses are global.
+    /// Creates an endpoint with a fresh key and a listening address in the state directory, or a random
+    /// address where addresses are global.
     pub fn new(state_directory: &Path) -> io::Result<Self> {
         Ok(Self {
             address: platform::address(state_directory)?,
@@ -126,29 +130,29 @@ impl Endpoint {
         })
     }
 
-    /// Reads the file that the last daemon wrote.
+    /// Reads the endpoint file written by the last daemon.
     pub fn read(path: &Path) -> io::Result<Self> {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
 
-    /// Writes the file, which must not exist yet. It must be in a directory that only the current
-    /// user can access.
+    /// Writes the endpoint file to `path`, which must not exist yet and must sit in a directory accessible
+    /// only to the current user.
     pub fn write(&self, path: &Path) -> io::Result<()> {
         let mut options = File::options();
-        // Another account could still have an older file open.
+        // Require a new file so we never write into an older file that another account still holds open.
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         options.open(path)?.write_all(&serde_json::to_vec(self)?)
     }
 
-    /// Starts to listen. Only the current user can connect.
+    /// Starts listening on this endpoint. Only the current user can connect.
     pub fn listen(&self) -> io::Result<Listener> {
         Listener::bind(&self.address)
     }
 
-    /// Proves to a program that has connected that this is the daemon, waits for the proof that the
-    /// program is a command of the current user, and confirms it.
+    /// Runs the daemon side of the handshake: proves we hold the key, verifies the connecting command's
+    /// proof, and sends the confirmation.
     pub async fn greet(&self, connection: &mut Connection<ServerStream>) -> io::Result<()> {
         timeout(PROOF_TIME_LIMIT, self.exchange_proofs(connection)).await??;
         connection.send(&()).await
@@ -173,14 +177,15 @@ impl Endpoint {
         }
     }
 
-    /// Connects to whatever listens at the address, without any proof.
+    /// Connects to the endpoint address without running the authentication handshake.
     pub async fn open(&self) -> io::Result<Connection<ClientStream>> {
         platform::connect(&self.address).await.map(Connection::new)
     }
 
-    /// Connects to the daemon that wrote the endpoint file, and returns the build in its greeting.
+    /// Connects to the daemon that wrote the endpoint file, authenticates both sides, and returns the
+    /// daemon's build string from its greeting.
     ///
-    /// The wait has no time limit, so the caller sets one.
+    /// This wait has no time limit, so the caller must apply one.
     pub async fn connect(&self) -> io::Result<(Connection<ClientStream>, String)> {
         let mut connection = self.open().await?;
         let ours = random_bytes()?;
@@ -199,8 +204,7 @@ impl Endpoint {
         Ok((connection, greeting.build))
     }
 
-    /// Returns the proof that a side of a connection knows the key. Comparing it takes the same time for every
-    /// wrong proof.
+    /// Computes a side's proof that it knows the key. Comparing the returned hash takes constant time.
     fn proof(&self, side: Side, command: &Challenge, daemon: &Challenge) -> blake3::Hash {
         let side: &[u8] = match side {
             Side::Daemon => b"daemon",
@@ -215,7 +219,7 @@ fn wrong_proof() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
-/// Waits for the next command.
+/// Accepts the next connecting command.
 pub async fn accept(listener: &mut Listener) -> io::Result<Connection<ServerStream>> {
     listener.accept().await.map(Connection::new)
 }
@@ -233,12 +237,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.send_line(serde_json::to_string(message)?).await
     }
 
-    /// Sends a message that is JSON already.
+    /// Sends a pre-serialised JSON line.
     pub async fn send_line(&mut self, line: String) -> io::Result<()> {
         self.0.send(line).await.map_err(io::Error::other)
     }
 
-    /// Waits for the next message. It returns `None` when the other side has closed the connection.
+    /// Waits for the next message, returning `None` if the peer has closed the connection.
     pub async fn receive<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
         let Some(line) = self.0.next().await else {
             return Ok(None);

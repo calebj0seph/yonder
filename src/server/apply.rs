@@ -1,18 +1,21 @@
-//! Changing the files of a sync and its index together.
+//! Applying changes to a sync's files and its index.
 //!
-//! A path in the index is Yonder's, and Yonder replaces or deletes what is there. Anything at another
-//! path belongs to someone else. An interruption or an error at any moment must keep that true, which
-//! the order of the steps does.
+//! A path in the index belongs to Yonder, so Yonder replaces or deletes the file, link or directory there.
+//! Any path not in the index belongs to someone else. The steps below run in this order so that this
+//! ownership rule stays true even if an error or an interruption stops the work halfway:
 //!
-//! 1. The new files are complete in the staging directory before [`apply`] starts.
+//! 1. The new files are already complete in the staging directory before [`apply`] starts.
 //! 2. We check whether each change is allowed.
-//! 3. We delete what has to go, and wait until that is on the disk. The index still has the paths
-//!    then, so an interruption never leaves one of our files without its record. We also create the new
-//!    directories, and change the modes of files that keep their content.
-//! 4. We write all changes to the index and wait until they are on the disk.
-//! 5. We move the new files into their places. When a file cannot be moved, its record has to go back to
-//!    what it was, which the caller does with [`Applied::corrections`]. After an interruption, the files that are
-//!    still in the staging directory have no place, and `Records::open_sync` takes back their records.
+//! 3. We delete the files and directories that have to be removed, and wait until the deletions are on
+//!    disk. The index on disk still holds those paths at this point, so an interruption never leaves one
+//!    of Yonder's files without its record. We also create new directories and change the modes of files
+//!    that keep their content.
+//! 4. We write all changes to the index, including which staged files are waiting to be moved, and wait
+//!    until the index update is on disk.
+//! 5. We move each staged file to its destination. If a move fails, the index already has the new record
+//!    for that path, so the caller has to correct the index with [`Applied::corrections`]. If an
+//!    interruption stops this step, the files that are still in the staging directory never reached their
+//!    destinations, and `Records::open_sync` corrects the records of their paths.
 
 use std::{
     collections::HashSet,
@@ -46,25 +49,26 @@ use std::path::Path;
 #[cfg(test)]
 pub mod tests;
 
-/// Yonder can have put it there itself, because macOS takes `file` and `File` for one name.
-const FILE_IN_THE_WAY: &str = "something else is in the way. Move it away on the server, or delete it \
-                               there if nobody needs it";
-const CHANGED_IN_THE_WAY: &str = "a file that a pattern in `.yonderignore` left out for a while has come \
-                                  back, and something has changed it on the server meanwhile. Move it away \
-                                  there, or delete it if nobody needs it";
-const DIRECTORY_IN_THE_WAY: &str = "a directory that Yonder did not make, or that holds something \
-                                    else, is in the way. Move it away on the server, or delete it \
-                                    there if nobody needs what is in it";
-const MOUNT_IN_THE_WAY: &str = "something is mounted there, and Yonder never changes what is \
-                                mounted. Unmount it on the server, or leave the path out with \
+/// Yonder may have created the blocking file itself, because macOS treats `file` and `File` as the same name.
+const FILE_IN_THE_WAY: &str = "something else is already at this path. Move it out of the way on \
+                               the server, or delete it if it is not needed";
+const CHANGED_IN_THE_WAY: &str = "this path is no longer excluded by `.yonderignore`, but it was \
+                                  modified on the server while it was. \
+                                  Move it out of the way on the server, or delete it if it is not \
+                                  needed";
+const DIRECTORY_IN_THE_WAY: &str = "a directory that Yonder did not create, or that still contains \
+                                    something else, is in the way. Move it out of the way on the \
+                                    server, or delete it if its contents are not needed";
+const MOUNT_IN_THE_WAY: &str = "something is mounted at this path, and Yonder never modifies what \
+                                is mounted. Unmount it on the server, or exclude the path with \
                                 `.yonderignore`";
 
-/// A file, a link or a directory that the client wants to have at a path.
+/// A file, link or directory that the client wants at a path.
 #[derive(Debug)]
 pub struct New {
     pub path: WirePath,
     pub entry: Entry,
-    /// `None` for a directory, and for a file whose content is at the path already.
+    /// `None` for a directory, or for a file whose content is already at the path.
     pub staged: Option<Staged>,
 }
 
@@ -81,25 +85,26 @@ impl New {
 #[derive(Default)]
 pub struct Applied {
     pub failed: Vec<FailedPath>,
-    /// What the index must say about the paths where the last step failed. Until it does, it says that
-    /// someone else's file is ours.
+    /// Index corrections for paths where moving the staged file failed. Until the index has these
+    /// corrections, it marks those paths as Yonder's even when someone else's file is there.
     pub corrections: Vec<Correction>,
-    /// The staged files of these paths. They show that the paths need the corrections, so nobody may delete
-    /// them before the index has those.
+    /// Staged files for the paths in `corrections`. Their presence in the staging directory tells recovery
+    /// that the moves failed, so these files must stay until the index has the corrections.
     pub unused: Vec<Staged>,
 }
 
-/// A path with the record that it must have, or `None` when it must have none.
+/// A path paired with the index record to restore, or `None` to remove the path's record.
 pub type Correction = (WirePath, Option<Record>);
 
-/// A new entry that is allowed, and what to do with it after the index has it.
+/// An approved entry together with how to place it after recording it in the index.
 struct Planned {
     new: New,
     decision: Decision,
 }
 
 impl Planned {
-    /// What the index has to note until the staged file has its place, or `None` when nothing moves there.
+    /// Returns the pending move the index must store until the staged file is in place, or `None` when no
+    /// staged file is moved.
     fn unplaced(&self) -> Option<Unplaced> {
         let Decision {
             placement,
@@ -119,37 +124,41 @@ impl Planned {
 
 struct Decision {
     placement: Placement,
-    /// The record to go back to if the placement fails.
+    /// The index record to go back to if placement fails, or `None` to have no record then.
     previous: Option<Record>,
-    /// Whether the placement undoes what something else than Yonder did there.
+    /// Whether applying this change undoes an edit made outside Yonder.
     is_undoing: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Placement {
-    /// The path has the directory or the content already. The file keeps its times, so a build does not
-    /// take it for a new one.
+    /// Whatever is at the destination stays. Usually it already has the content we want, and keeping the
+    /// file preserves its timestamps, so a build does not mistake it for a new one. When the client only
+    /// changes the executable bit, other edits on the server stay as well.
     Keep {
-        /// The mode that the file gets, if it needs another one.
+        /// New mode to set on the file, if its permissions need to change.
         mode: Option<u32>,
-        /// How the file looks, if we know that it has the content.
+        /// Metadata from an earlier verified read of the file, if we have it.
         seen: Option<Seen>,
     },
-    /// The path has a file with the content, which becomes ours. Only a new file could have the executable bit,
-    /// so the record leaves that open.
+    /// The destination already has a file with the expected content, so Yonder adopts that file. Setting
+    /// its executable bit requires replacing the file, so the new record leaves the executable bit
+    /// unspecified.
     Adopt,
-    /// Nothing has the path, and it is not ours until our file is there.
+    /// Nothing exists at the destination yet, and the path is not Yonder's until our entry is in place.
     Create,
-    /// The path is ours. When both are files, the new one starts from the mode of the old one.
+    /// The path already belongs to Yonder. When both the existing entry and its replacement are files, the
+    /// replacement starts from the existing file's mode.
     Replace { mode: Option<u32> },
 }
 
-/// Makes the changes. `removals` come in descending order of the paths, and `new` in ascending order.
+/// Applies `removals` (in descending path order) and `new` (in ascending path order) to the sync directory
+/// and index.
 ///
-/// `overwritten` gets the paths at which this undid what something else than Yonder did, also before an
-/// error or a failure at another path.
+/// `overwritten` receives every path where we undid an edit made outside Yonder, including paths handled
+/// before an error or a failure elsewhere.
 ///
-/// An error means that the index cannot be used or that the disk fails. The index then has either all
+/// An error means that the index is unusable or that the disk failed. The index then contains either all
 /// of the changes or none.
 pub fn apply(
     directory: &SyncDirectory,
@@ -162,7 +171,7 @@ pub fn apply(
     let mut failures = Failures::default();
     let planned = index.change(|entries| {
         let mut deleted = Vec::new();
-        // A position keeps the directories on its way open, so each one ends before the next starts.
+        // Each `Position` keeps the directories along its path open, so drop it before starting the next.
         let mut position = directory.position();
         for removal in removals {
             match remove(&mut position, entries, removal, overwritten)? {
@@ -214,8 +223,9 @@ pub fn apply(
                 planned.push(one);
                 continue;
             }
-            // An interruption after this leaves a directory or a mode without its record, which the client then
-            // asks for again. Without a staged file, nothing would show that it did not happen.
+            // Without a staged file, nothing would show after an index commit that this directory creation
+            // or mode change did not happen. Applying it before the commit means an interruption leaves
+            // only the directory or mode without its record, which the client then asks for again.
             match place(&mut position, staging, &one) {
                 Ok(()) => finish(one, &mut failures, overwritten),
                 Err(failure) => {
@@ -263,7 +273,8 @@ pub fn reach(directory: &SyncDirectory, moment: Moment) {
     test_moments::reach(Path::new(directory.name.as_str()), moment);
 }
 
-/// Notes what else there is to say about a change that is in place.
+/// Records the side effects of a completed change: a follow-up failure when an adopted file still needs a
+/// replacement for its executable bit, and the path in `overwritten` when we undid an external edit.
 fn finish(one: Planned, failures: &mut Failures, overwritten: &mut Vec<WirePath>) {
     if let Placement::Adopt = one.decision.placement {
         failures.add(needs_new_file(&one.new.path));
@@ -286,7 +297,7 @@ impl Failures {
         }
     }
 
-    /// Whether the path or a directory that holds it has failed.
+    /// Returns whether `path` or any of its parent directories has already failed.
     fn cover(&self, path: &WirePath) -> bool {
         !self.paths.is_empty() && path.with_parents().any(|part| self.paths.contains(part))
     }
@@ -298,8 +309,8 @@ fn discard(staging: &Staging, staged: Option<&Staged>) {
     }
 }
 
-/// Deletes what is at a path, unless it only has to be forgotten, and then its record. Returns whether
-/// this deleted something.
+/// Deletes the file, link or empty directory at `removal`'s path unless the path is only being forgotten,
+/// then removes the path's record from the index. Returns `true` if anything was deleted from disk.
 fn remove(
     position: &mut Position<'_>,
     entries: &mut Entries<'_>,
@@ -308,11 +319,11 @@ fn remove(
 ) -> Result<Result<bool, FailedPath>, IndexError> {
     let path = removal.path();
     let Some(record) = entries.get(path)? else {
-        // What is there, if anything, is not ours.
+        // Without a record, any file at this path belongs to someone else.
         return Ok(Ok(false));
     };
     if entries.has_any_in(path)? {
-        let reason = "the directory still holds files of the sync";
+        let reason = "the directory still contains synced entries";
         return Ok(Err(failed(path, reason.to_owned())));
     }
     let deleted = match removal {
@@ -327,8 +338,8 @@ fn remove(
     Ok(deleted)
 }
 
-/// Deletes what is at one of our paths. A directory stays when something is in it or mounted on it.
-/// Returns whether this deleted something.
+/// Deletes the file, link or directory at a path Yonder owns, leaving a directory in place if it is not
+/// empty or is a mount point. Returns `true` if a file, link or directory was removed from disk.
 fn delete(
     position: &mut Position<'_>,
     path: &WirePath,
@@ -337,7 +348,7 @@ fn delete(
 ) -> Result<bool, FailedPath> {
     let place = match position.find(path) {
         Ok(place) => place,
-        // Whoever replaced the directory of the path has also taken away what was in it.
+        // If an ancestor directory is missing or was replaced, our target inside it is already gone.
         Err(Obstacle {
             kind: ObstacleKind::Missing | ObstacleKind::NotADirectory,
             ..
@@ -369,25 +380,27 @@ fn delete(
 fn delete_file(parent: &Dir, path: &WirePath) -> Result<(), FailedPath> {
     match parent.remove_file(path.name()) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
-            Err(failed(path, format!("could not delete it: {error}")))
+            Err(failed(path, format!("could not delete the entry: {error}")))
         }
         _ => Ok(()),
     }
 }
 
-/// Deletes a directory if nothing is in it, and returns whether it did.
 fn delete_empty(parent: &Dir, path: &WirePath) -> Result<bool, FailedPath> {
     match parent.remove_dir(path.name()) {
         Ok(()) => Ok(true),
         Err(error) => match error.kind() {
             ErrorKind::DirectoryNotEmpty | ErrorKind::ResourceBusy => Ok(false),
-            _ => Err(failed(path, format!("could not delete it: {error}"))),
+            _ => Err(failed(
+                path,
+                format!("could not delete the directory: {error}"),
+            )),
         },
     }
 }
 
-/// Writes to the disk that files were deleted. After a power cut, a file could otherwise come back that
-/// the index does not have any more.
+/// Flushes the parent directories of deleted paths to disk so the deletions survive a power cut. Otherwise
+/// a deleted file could reappear after its record has been removed from the index.
 fn flush_deletions(directory: &SyncDirectory, deleted: &[WirePath]) -> io::Result<()> {
     let mut flushed = HashSet::new();
     let mut position = directory.position();
@@ -401,15 +414,15 @@ fn flush_deletions(directory: &SyncDirectory, deleted: &[WirePath]) -> io::Resul
                 kind: ObstacleKind::Error(error),
                 ..
             }) => return Err(error),
-            // The directory was deleted too, and is in the list.
+            // The parent directory was deleted too, so it is also in `deleted`.
             Err(_) => {}
         }
     }
     Ok(())
 }
 
-/// Checks whether a path can get a new entry, and deletes what the last step could not replace.
-/// Returns what the last step has to do, and the record to go back to if it fails.
+/// Checks whether `new` can be placed at its path, clearing an existing file or empty directory when
+/// `place` cannot replace it directly. Returns the placement decision and the record to restore on failure.
 fn plan(
     position: &mut Position<'_>,
     entries: &mut Entries<'_>,
@@ -474,7 +487,7 @@ fn plan(
     }
     let executable = entry.executable();
     let are_files = found.kind == Kind::File && matches!(entry, Entry::File { .. });
-    // Yonder has to read the file later, to see whether something changed it.
+    // Yonder needs read permission later to detect external changes to the file.
     let mode = found
         .mode
         .filter(|_| are_files)
@@ -482,7 +495,7 @@ fn plan(
     let changed_mode = found.changed_mode(executable);
     let can_keep = changed_mode.is_none() || found.has_own_mode;
     let Some(record) = previous else {
-        // An empty directory of someone else can be in the place of a file that was forgotten.
+        // Someone else's empty directory can now sit at the path of a forgotten file.
         let forgotten = entries
             .get_forgotten(path)?
             .filter(|record| (record.entry == Entry::Directory) == is_directory);
@@ -510,7 +523,7 @@ fn plan(
                 Ok(Decision {
                     placement,
                     previous: None,
-                    // Otherwise only the next attempt sets the mode, with a new file.
+                    // With `Adopt`, the mode only changes when a later attempt replaces the file.
                     is_undoing: is_undoing && can_keep,
                 })
             }
@@ -543,7 +556,8 @@ fn plan(
     };
     let has_content = record.entry.has_content_of(entry);
     let known = if has_content && !can_keep {
-        // This replaces the file only for its mode, and has to name an edit that kept the size and the time.
+        // We are replacing the file only to change its mode, so force a content check to report any edit
+        // that preserved the file's size and modification time.
         Record::unread(record.entry)
     } else {
         record
@@ -557,7 +571,7 @@ fn plan(
                 mode: changed_mode,
                 seen: record.seen,
             },
-            // If the mode cannot be changed, we have to look at the content again before the next attempt.
+            // If the mode cannot be changed, we have to check the content again before the next attempt.
             previous: Some(Record::unread(record.entry)),
             is_undoing: is_undoing_mode,
         }));
@@ -576,7 +590,7 @@ fn plan(
         if is_undoing {
             overwritten.push(path.clone());
         }
-        // Nothing of ours is there any more.
+        // The old entry is gone, so there is no previous record to restore if creation fails.
         Decision {
             placement: Placement::Create,
             previous: None,
@@ -585,8 +599,8 @@ fn plan(
     }))
 }
 
-/// Deletes a file or an empty directory of ours. A rename cannot put a file in the place of a directory, or a
-/// directory in the place of a file.
+/// Deletes a file or empty directory that Yonder owns, because a rename cannot replace a file with a
+/// directory or a directory with a file.
 fn clear(parent: &Dir, path: &WirePath, is_directory: bool) -> Result<(), FailedPath> {
     if !is_directory {
         return delete_file(parent, path);
@@ -598,10 +612,10 @@ fn clear(parent: &Dir, path: &WirePath, is_directory: bool) -> Result<(), Failed
     }
 }
 
-/// Finds out how a file gets only another executable bit.
+/// Plans an in-place change to a file's executable bit when the client sends no new content.
 ///
-/// Whatever else someone did at the path stays, because nothing on the client asks for more. The record keeps
-/// how the file looked, so the next check still finds that.
+/// Any other edits on the server stay untouched, because the client only asked to change executability. The
+/// record keeps the file's earlier `Seen` metadata so the next check still detects those edits.
 fn plan_mode(
     position: &mut Position<'_>,
     new: &New,
@@ -609,8 +623,12 @@ fn plan_mode(
 ) -> Result<Decision, FailedPath> {
     let New { path, entry, .. } = new;
     let record = previous.filter(|record| record.entry.has_content_of(entry));
-    let record =
-        record.ok_or_else(|| failed(path, "the server does not have the content".to_owned()))?;
+    let record = record.ok_or_else(|| {
+        failed(
+            path,
+            "the server does not have the file's content".to_owned(),
+        )
+    })?;
     let place = match position.find(path) {
         Ok(place) => Some(place).filter(|place| !place.is_mount_point),
         Err(Obstacle {
@@ -630,16 +648,17 @@ fn plan_mode(
             mode,
             seen: record.seen,
         },
-        // If the mode cannot be changed, we have to look at the content again before the next attempt.
+        // If the mode cannot be changed, we have to check the content again before the next attempt.
         previous: Some(Record::unread(record.entry)),
         is_undoing: found.is_some_and(|found| undoes_mode(&found, &record, entry.executable())),
     })
 }
 
-/// Whether a file loses an executable bit that something else than Yonder has set, or gets one back, when it
-/// becomes as the client wants it.
+/// Returns whether applying the client's executable setting would undo an external change to the file's
+/// executable bit.
 fn undoes_mode(found: &Status, record: &Record, wanted: Executable) -> bool {
-    // Yonder makes a file without the bit when the client cannot tell, unless it copies one from another sync.
+    // When the client does not specify executability, Yonder creates the file without the executable bit,
+    // unless Yonder copied the file from another sync.
     let expected = match record.entry.executable() {
         Executable::NotSpecified => Executable::No,
         known => known,
@@ -649,8 +668,9 @@ fn undoes_mode(found: &Status, record: &Record, wanted: Executable) -> bool {
         && !found.is_executable_as(expected)
 }
 
-/// Whether something else than Yonder has changed what is at one of our paths, as far as we can tell. This
-/// reads a file only when its size, time or inode is not the one that the last check saw.
+/// Returns whether the file, link or directory at an owned path appears to have changed outside Yonder.
+/// Reads a file only when the record has no metadata from an earlier check, or when its size, modification
+/// time or inode differs from that.
 fn has_changed(place: &Place<'_>, path: &WirePath, found: &Status, record: &Record) -> bool {
     let is_kind = match record.entry {
         Entry::File { .. } => found.kind == Kind::File,
@@ -664,8 +684,9 @@ fn has_changed(place: &Place<'_>, path: &WirePath, found: &Status, record: &Reco
     !read.is_ok_and(|read| read.is_some_and(|(entry, _)| entry.has_content_of(&record.entry)))
 }
 
-/// Reads what is at a path that is not ours, or that we have `forgotten`. The size and the time cannot show
-/// that a forgotten file is still the same, because a program can keep both when it changes a file.
+/// Reads the file or link at a path Yonder does not own, optionally given its `forgotten` record. Size and
+/// modification time alone cannot prove a forgotten file is unchanged, because another program can preserve
+/// both when editing it.
 fn read_unowned(
     place: &Place<'_>,
     path: &WirePath,
@@ -674,15 +695,19 @@ fn read_unowned(
 ) -> Result<Option<Entry>, FailedPath> {
     match place.read(path.name(), found.kind) {
         Ok(read) => Ok(read.map(|(entry, _)| entry)),
-        // Without reading it, only our record of it can tell what it is.
+        // If we cannot read the file, trust the forgotten record only when its recorded metadata matches.
         Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(forgotten
             .filter(|record| record.seen == Some(found.into()))
             .map(|record| record.entry)),
-        Err(error) => Err(failed(path, format!("could not read it: {error}"))),
+        Err(error) => Err(failed(
+            path,
+            format!("could not read the existing entry: {error}"),
+        )),
     }
 }
 
-/// Puts a new entry into its place.
+/// Applies a planned placement on disk by creating a directory, updating a kept file's mode, or moving a
+/// staged file into place.
 fn place(
     position: &mut Position<'_>,
     staging: &Staging,
@@ -704,14 +729,15 @@ fn place(
     {
         let changed = system::set_mode(parent, name, *mode);
         return changed.map_err(|error| {
-            disk_full(path, &error)
-                .unwrap_or_else(|| failed(path, format!("could not change its mode: {error}")))
+            disk_full(path, &error).unwrap_or_else(|| {
+                failed(path, format!("could not change the file's mode: {error}"))
+            })
         });
     }
     let placed = match (staged, placement) {
         (None, _) => match parent.create_dir(name) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                // Another program can have made it, for example a build.
+                // Another program, such as a build, may have created the directory in the meantime.
                 system::open_directory(parent, name).map(drop)
             }
             created => created,
@@ -735,11 +761,12 @@ fn place(
         ErrorKind::IsADirectory => blocked(path, DIRECTORY_IN_THE_WAY),
         ErrorKind::CrossesDevices | ErrorKind::ResourceBusy => blocked(path, MOUNT_IN_THE_WAY),
         _ => disk_full(path, &error)
-            .unwrap_or_else(|| failed(path, format!("could not create it: {error}"))),
+            .unwrap_or_else(|| failed(path, format!("could not put the entry in place: {error}"))),
     })
 }
 
-/// Gives a new file its mode. Without a `mode`, it starts from the one that the user's umask gave it.
+/// Sets the permissions of a staged file. When `mode` is `None`, the file starts from the permissions it has, which
+/// come from the user's umask, or from the original if the server copied the file.
 fn set_staged_mode(
     staging: &Dir,
     name: &str,
@@ -756,8 +783,8 @@ fn set_staged_mode(
     mode.map_or(Ok(()), |mode| system::set_mode(staging, name, mode))
 }
 
-/// Finds out before a large file arrives whether something is in its way. Someone else's file of the
-/// same size is not, because it can have the same content.
+/// Checks before a large file arrives whether an existing file, directory or mount point blocks its path.
+/// Someone else's file of the same size does not block the transfer, because it can have the same content.
 pub fn find_blocked(
     directory: &SyncDirectory,
     index: &ServerIndex,
@@ -815,12 +842,12 @@ fn blocked(path: &WirePath, reason: &str) -> FailedPath {
     }
 }
 
-/// Returns the failure of one file if the error says that the disk has no space for it. Smaller files can
-/// still have a place.
+/// Returns a per-file failure when `error` reports that the disk has no space for `path`. The disk can
+/// still have enough room for smaller files, so only this file fails.
 pub fn disk_full(path: &WirePath, error: &io::Error) -> Option<FailedPath> {
     is_disk_full(error).then(|| FailedPath {
         path: path.clone(),
-        reason: FailureReason::DiskFull(Failure(format!("could not write it: {error}"))),
+        reason: FailureReason::DiskFull(Failure(format!("could not write the entry: {error}"))),
     })
 }
 
@@ -836,11 +863,13 @@ impl From<Obstacle> for FailedPath {
         match kind {
             ObstacleKind::Missing => failed(&path, "the directory is missing".to_owned()),
             ObstacleKind::NotADirectory => {
-                let reason = "something else has taken the place of the directory";
+                let reason = "expected a directory, but found something else";
                 failed(&path, reason.to_owned())
             }
             ObstacleKind::MountPoint => blocked(&path, MOUNT_IN_THE_WAY),
-            ObstacleKind::Error(error) => failed(&path, format!("could not look at it: {error}")),
+            ObstacleKind::Error(error) => {
+                failed(&path, format!("could not inspect the path: {error}"))
+            }
         }
     }
 }

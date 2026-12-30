@@ -1,35 +1,36 @@
-//! Finding out whether the listing of a directory can lack something that was there all the time.
+//! Detecting when a directory listing can miss an entry that existed throughout the scan.
 //!
-//! Many programs save a file by moving a new one into its place. On some file systems, such as `btrfs`, a
-//! listing at that moment has neither the old file nor the new one. We would then take the file for
-//! deleted, and delete it on the servers.
+//! Many programs save a file by renaming a new file over it. On some file systems, such as `btrfs`, a
+//! directory listing taken during that rename can omit both the old and new files. Without checking for
+//! this, we would mistake the file for deleted and delete it on the servers.
 
 use std::{ffi::OsString, fs, io, path::Path, time::Duration};
 
 use crate::sync::source::nanoseconds;
 
-/// Longer than the step between two times of a local Linux file system. A change within the same step
-/// does not show.
+/// Margin longer than the timestamp granularity of local Linux file systems, because changes within the same
+/// timestamp step do not advance `ctime`.
 pub const TIME_STEP: Duration = Duration::from_millis(20);
 
-/// The names in a directory.
+/// Entry names read from a directory.
 pub struct Listing {
     pub names: Vec<OsString>,
-    /// Whether nothing changed in the directory meanwhile, so that the list has every name.
+    /// Whether the directory had settled before listing and did not change during it, so `names` includes
+    /// every entry.
     pub is_complete: bool,
 }
 
-/// Returns the time at which something in a directory changed last.
+/// Returns the directory's last status-change time (`ctime`) in nanoseconds since 1970.
 #[cfg(unix)]
 pub fn changed(directory: &Path) -> io::Result<i128> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = fs::metadata(directory)?;
-    // Unlike the modification time, no program can set this one.
+    // Unlike modification time, programs cannot forge `ctime`.
     Ok(i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()))
 }
 
-/// `NTFS` also lists a file that another one replaces, so nothing asks for the time on Windows.
+/// Always returns `0` on non-Unix systems, because NTFS does not omit a file while another replaces it.
 #[cfg(not(unix))]
 pub fn changed(_directory: &Path) -> io::Result<i128> {
     Ok(0)
@@ -42,7 +43,8 @@ pub fn list(directory: &Path) -> io::Result<Listing> {
     let names = names.collect::<io::Result<_>>()?;
     Ok(Listing {
         names,
-        // Someone can have set the clock back, so a time in the future is an old one.
+        // Use `unsigned_abs` so a timestamp left in the future by a clock step backwards still counts as
+        // settled.
         is_complete: age.unsigned_abs() >= TIME_STEP.as_nanos() && changed(directory)? == before,
     })
 }

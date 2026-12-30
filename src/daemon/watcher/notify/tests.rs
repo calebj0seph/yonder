@@ -5,7 +5,7 @@ use notify::event::{DataChange, RemoveKind};
 use super::*;
 use crate::test_directory::TestDirectory;
 
-/// The events that `notify` makes of one combined report, in its order.
+/// Sequence of `notify` events produced from one combined report, in order.
 const COMBINED: [EventKind; 4] = [
     EventKind::Create(CreateKind::File),
     EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
@@ -13,7 +13,7 @@ const COMBINED: [EventKind; 4] = [
     EventKind::Remove(RemoveKind::File),
 ];
 
-/// Returns what we make of these events about the file `file`, which can exist.
+/// Translates `COMBINED` events for `file` into [`ChangeKind`]s, optionally creating `file` first.
 fn kinds(exists: bool, are_combined: bool) -> Vec<ChangeKind> {
     let directory = TestDirectory::new();
     let place = directory.path().join("file");

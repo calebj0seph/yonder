@@ -1,8 +1,8 @@
 use super::*;
 use crate::sync::index::ContentId;
 
-/// The comparison agrees with whatever we expect, so a path that has no name would make the flush succeed
-/// while the server has something else.
+/// Index comparison can succeed while out of sync unless an unread path accounts for every entry kept from
+/// the server.
 #[test]
 fn every_entry_that_an_expectation_takes_from_the_server_has_a_name() {
     let path = |path: &str| WirePath::try_from(path.to_owned()).unwrap();

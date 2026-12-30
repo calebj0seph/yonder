@@ -67,11 +67,11 @@ pub fn status_text(sync: &SyncReport) -> String {
         let name = &sync.name;
         text += &if servers.any(|on| on.state == State::Stopped) {
             format!(
-                "\n\nThe sync is stopped. {} After that, `yonder flush {name}` makes the servers equal.",
+                "\n\nThe sync is stopped. {} After that, run `yonder flush {name}` to bring the servers up to date.",
                 how_to_start(name)
             )
         } else {
-            format!("\n\n`yonder flush {name}` makes the servers equal.")
+            format!("\n\nRun `yonder flush {name}` to bring the servers up to date.")
         };
     }
     text += &automatic_text(sync);
@@ -82,7 +82,7 @@ pub fn status_text(sync: &SyncReport) -> String {
     text
 }
 
-/// Counts the files and the directories that copying would create, change or remove.
+/// Counts the files and directories that a flush would create, change or remove.
 fn difference_count(differences: &DifferentPaths) -> (usize, usize) {
     let DifferentPaths {
         create,

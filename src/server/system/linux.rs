@@ -1,4 +1,4 @@
-//! What only Linux does in this way.
+//! Linux-specific server system operations.
 
 use std::{fs, io, os::fd::AsFd};
 
@@ -18,7 +18,7 @@ pub fn boot_id() -> Option<String> {
     fs::read_to_string(BOOT_ID)
         .ok()
         .map(|id| id.trim_end().to_owned())
-        // A container can cover the file with an empty one.
+        // A container can replace this file with an empty one.
         .filter(|id| !id.is_empty())
 }
 
@@ -31,7 +31,8 @@ pub fn directory_id(directory: &Dir) -> io::Result<DirectoryId> {
     })
 }
 
-/// Reads what the system says about a name in a directory, or about the open file itself when the name is empty.
+/// Reads raw metadata for `name` inside `directory`, or for the open descriptor `directory` itself when
+/// `name` is empty.
 pub fn read_raw(directory: impl AsFd, name: impl Arg) -> io::Result<Raw> {
     let flags = AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
     let wanted = StatxFlags::BASIC_STATS | StatxFlags::MNT_ID;
@@ -41,7 +42,8 @@ pub fn read_raw(directory: impl AsFd, name: impl Arg) -> io::Result<Raw> {
         Ok(_) | Err(Errno::NOSYS) => {
             let version = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
             let message = format!(
-                "Yonder needs Linux 5.8 or later, and this server has {}, which does not say what is mounted",
+                "Yonder needs Linux 5.8 or later, but this server runs {}, which does not report \
+                 mount points",
                 version.trim_end()
             );
             return Err(io::Error::new(io::ErrorKind::Unsupported, message));
@@ -58,14 +60,14 @@ pub fn read_raw(directory: impl AsFd, name: impl Arg) -> io::Result<Raw> {
         modified: nanoseconds(status.stx_mtime),
         changed: nanoseconds(status.stx_ctime),
         inode: status.stx_ino,
-        // The device number would not do, because a bind mount can come from the same file system.
+        // The device number is not enough, because a bind mount can come from the same file system.
         mount: status.stx_mnt_id,
     })
 }
 
-/// Whether we can run a file of another user.
+/// Returns whether this process can execute a file owned by another user.
 pub fn can_run(directory: impl AsFd, name: impl Arg, _raw: &Raw) -> bool {
-    // Access control lists decide too, which only the kernel knows for certain.
+    // Access control lists also apply, which only the kernel knows for certain.
     let flags = AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW;
     accessat(directory, name, Access::EXEC_OK, flags).is_ok()
 }

@@ -20,22 +20,22 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The longest wait for the daemon to start, to greet a command, to report its status or to stop.
+/// Maximum wait for the daemon to start, complete the handshake, report its status or stop.
 const TIME_LIMIT: Duration = Duration::from_secs(10);
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
-/// A running daemon of any build, which a command can only stop.
+/// Connection to a running daemon of any build. Can only be stopped until checked with
+/// [`require_our_build`](Self::require_our_build).
 pub struct AnyDaemon {
     connection: Connection<ClientStream>,
     build: String,
 }
 
-/// A running daemon of our own build.
+/// Connection to a running daemon of our own build.
 pub struct Daemon(Connection<ClientStream>);
 
-/// Connects to the daemon, or returns `None` when none is running. It waits for a daemon that is
-/// starting.
+/// Connects to the running daemon, waiting if one is still starting, or returns `None` if none is running.
 pub async fn connect(directory: &StateDirectory) -> Result<Option<AnyDaemon>, DaemonError> {
     let deadline = Instant::now() + TIME_LIMIT;
     while directory.has_daemon()? {
@@ -61,13 +61,14 @@ async fn try_connect(
     }
 }
 
-/// Connects to the daemon, and starts one when none is running.
+/// Connects to the daemon, starting one if none is running.
 ///
-/// Several commands can do this at once. Each starts a process, and the lock lets one of them
-/// become the daemon. The others exit with success. When such a process has exited and there is no
-/// daemon, the process that held the lock was a daemon that was about to stop, so we start another.
+/// Several commands can call this concurrently. Each launches a daemon process, and the state directory lock
+/// lets only one become the daemon while the others exit with status 0. If the process we launched exits with
+/// status 0 and no daemon is running, the lock was held by a daemon that was stopping, so we launch another.
 ///
-/// The second value says whether this started it in a job object of Windows, which can end it at any time.
+/// The returned boolean is `true` if this call launched the daemon inside a Windows job object, which can
+/// terminate the daemon at any time.
 pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), DaemonError> {
     let deadline = Instant::now() + TIME_LIMIT;
     let (mut launched, mut is_in_job) = (None, false);
@@ -84,7 +85,7 @@ pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), Daem
                 None => false,
                 Some(0) => true,
                 Some(code) => {
-                    let message = format!("its process ended with exit code {code}");
+                    let message = format!("the process exited with code {code}");
                     return Err(DaemonError::Start(io::Error::other(message)));
                 }
             },
@@ -115,11 +116,11 @@ impl AnyDaemon {
         }
     }
 
-    /// Stops the daemon, and returns when another one can start.
+    /// Stops the daemon and returns once another daemon can start.
     async fn stop(mut self) -> Result<(), DaemonError> {
         let closed = async {
-            // The daemon has accepted this connection and closes it only when it ends, so an error also means
-            // that it has gone.
+            // The daemon closes this connection only once it has stopped, so either EOF or an error means it
+            // has stopped.
             let _ = self.connection.send(&Request::Stop).await;
             let _ = self.connection.receive::<()>().await;
         };
@@ -140,17 +141,17 @@ impl Daemon {
         reply.ok().flatten().ok_or(DaemonError::Stopped)
     }
 
-    /// Tells the daemon that this command has the answer to its request.
+    /// Confirms to the daemon that this command received the reply to its last request.
     pub async fn confirm(&mut self) {
         let confirmed = async {
             self.0.send(&Request::Received).await?;
             self.0.receive::<()>().await
         };
-        // Without it, the next flush only repeats what this one says.
+        // If the daemon misses this confirmation, the next flush can report the same restored paths again.
         let _ = timeout(TIME_LIMIT, confirmed).await;
     }
 
-    /// Asks for a program to run on a server, and returns the connection that then belongs to it.
+    /// Sends an `exec` request and returns the framed connection dedicated to that remote program.
     pub async fn exec(
         mut self,
         request: ExecRequest,
@@ -160,8 +161,8 @@ impl Daemon {
         Ok(self.0.into_frames())
     }
 
-    /// Returns the answer to a request about syncs. The wait has no time limit, because deleting many
-    /// files can take long. It ends when the daemon does.
+    /// Sends a sync request and returns the daemon's reply. There is no time limit because deleting many
+    /// files can take a long time. The wait ends if the daemon stops.
     pub async fn ask<T: DeserializeOwned>(&mut self, request: SyncRequest) -> Result<T, CliError> {
         let reply = async {
             self.0.send(&Request::Sync(request)).await?;

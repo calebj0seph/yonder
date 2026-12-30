@@ -12,7 +12,7 @@ use crate::{
     sync::{id::Id, index::Digest},
 };
 
-/// The client's side of a connection, and the queue that leads to the server.
+/// The client side of a connection together with the outgoing queue to the server.
 struct Line {
     requests: Arc<Requests>,
     outgoing: mpsc::Sender<Frame<Request>>,
@@ -51,7 +51,7 @@ impl Line {
     }
 
     fn receive(&self, reply: Frame<Reply>) {
-        // The error is also that of every request.
+        // Any error returned here is also delivered to every pending request.
         let _ = self.requests.receive(reply);
     }
 }
@@ -76,7 +76,7 @@ fn paths() -> Vec<WirePath> {
     many_files(1000).into_keys().collect()
 }
 
-/// Returns a part of a file that takes up at least 200 KiB of a limit.
+/// Returns a `FileData` request that uses at least 200 KiB of the unanswered-request limit.
 fn part(name: &str) -> Request {
     static CONTENT: LazyLock<Compressed> = LazyLock::new(|| {
         let mut content = vec![0; 200 * 1024];
@@ -115,7 +115,7 @@ mod answer {
         assert!(index.eq(files));
     }
 
-    /// A server could otherwise fill the memory of this machine.
+    /// Otherwise a misbehaving server could exhaust this machine's memory.
     #[tokio::test]
     async fn with_an_index_that_never_ends_is_refused() {
         let line = Line::new();
@@ -132,7 +132,7 @@ mod answer {
         assert!(waiting.asker.is_none(), "the parts are still there");
     }
 
-    /// A server could otherwise send them for ever.
+    /// Otherwise a misbehaving server could send empty parts indefinitely.
     #[tokio::test]
     async fn with_an_empty_part_is_refused() {
         for empty in [
@@ -147,7 +147,7 @@ mod answer {
         }
     }
 
-    /// The part would take up memory, although nobody asked for it.
+    /// An unexpected multi-part reply would consume memory even though the request did not ask for it.
     #[tokio::test]
     async fn with_a_part_of_another_answer_ends_the_connection() {
         let without_check = Request::CompareIndex {
@@ -222,7 +222,7 @@ mod answer {
 mod memory {
     use super::*;
 
-    /// All answers together take up more than the budget in tests, which is 48 MiB. Each one takes up 4 MiB.
+    /// Together all answers exceed the 48 MiB test budget, with each answer taking 4 MiB.
     const REQUEST_COUNT: usize = 16;
     const PARTS_EACH: usize = 4;
 
@@ -272,7 +272,8 @@ mod memory {
         }
         assert_eq!(code(large.answer().await), "server-answer-too-large");
 
-        // The room of the refused answer is free, although the server has not finished it.
+        // The refused answer's budget is released immediately, even though the server has not finished
+        // sending it.
         for _ in 0..REQUEST_COUNT {
             line.reply(&small, Reply::Drifted(paths()));
         }
@@ -292,7 +293,7 @@ mod memory {
         }
     }
 
-    /// The server can stop in the middle of an answer, and keep the connection open.
+    /// The server can abandon an answer midway while keeping the connection open.
     #[tokio::test]
     async fn is_free_again_when_nobody_waits_for_the_rest() {
         let line = Line::new();
@@ -303,7 +304,7 @@ mod memory {
         assert_eq!(line.requests.budget.used(), 0);
     }
 
-    /// A flush that is cancelled leaves its requests behind.
+    /// A cancelled flush drops its pending handles while the server's replies are still in flight.
     #[tokio::test]
     async fn is_not_used_for_an_answer_that_nobody_waits_for() {
         // Two such answers do not fit into the budget together.
@@ -328,11 +329,11 @@ mod memory {
     }
 }
 
-/// The server ends the connection when a client sends more than this without an answer.
+/// Tests of the unanswered-request limits, because the server closes the connection if a client exceeds them.
 mod room {
     use super::*;
 
-    /// Sends parts of files to a sync until there is no room.
+    /// Sends `FileData` requests for `name` until the unanswered-request limit is full.
     async fn fill(line: &Line, name: &str) -> Vec<Pending> {
         let mut requests = Vec::new();
         loop {
@@ -357,7 +358,7 @@ mod room {
         assert!(sent <= MAX_UNANSWERED);
         assert!(sent + part("a").weight() > MAX_UNANSWERED);
 
-        // Another sync still has room, and an answer makes some.
+        // Another sync still has capacity, and a reply frees capacity for sync `a`.
         line.send(part("b")).await.unwrap();
         line.reply(
             &requests[0],
@@ -378,11 +379,12 @@ mod room {
         let sent = weight(&mut line.sent);
         assert!(sent <= MAX_ALL_UNANSWERED);
         assert!(sent + part("a").weight() > MAX_ALL_UNANSWERED);
-        // The server does not count these.
+        // The server does not count `ListSyncs` against the unanswered-request limit.
         line.send(Request::ListSyncs).await.unwrap();
     }
 
-    /// It makes the room for the others.
+    /// `GiveUpFile` must bypass the limit because cancelling a file transfer frees capacity for other
+    /// requests.
     #[tokio::test(start_paused = true)]
     async fn is_always_there_to_give_up_a_file() {
         let line = Line::with_capacity(10_000);
@@ -390,7 +392,7 @@ mod room {
         for number in 0..10 {
             let sync = format!("sync-{number}");
             waiting.extend(fill(&line, &sync).await);
-            // Smaller requests take what is left.
+            // Fill any remaining capacity with smaller requests.
             let compare = compare(&sync);
             while let Ok(sent) = timeout_at(Instant::now(), line.send(compare.clone())).await {
                 waiting.push(sent.unwrap());
@@ -406,7 +408,7 @@ mod room {
         }
     }
 
-    /// The server still has the request, whatever happened to the command.
+    /// A request still counts against the limit after the caller stops waiting for its reply.
     #[tokio::test(start_paused = true)]
     async fn stays_taken_when_nobody_waits_for_the_answer() {
         let line = Line::new();
@@ -427,7 +429,7 @@ mod room {
     }
 }
 
-/// The line still works in all of these, so only the lack of progress can end a wait.
+/// Tests of the response timeout while the connection stays open, so only a lack of progress ends a wait.
 mod time_limit {
     use super::*;
 
@@ -464,8 +466,8 @@ mod time_limit {
         assert_eq!(answered.unwrap().0, Reply::IndexEqual);
     }
 
-    /// A slow line carries the requests of all syncs one after the other. The last one can arrive long
-    /// after we sent it.
+    /// A slow connection delivers requests from all syncs in sequence, so the last request can reach the
+    /// server long after we sent it.
     #[tokio::test(start_paused = true)]
     async fn does_not_run_while_earlier_requests_are_still_answered() {
         let line = Line::new();
@@ -496,7 +498,7 @@ mod time_limit {
         assert_eq!(answered.unwrap().0, Reply::IndexEqual);
     }
 
-    /// Another sync that works must not keep a stuck one alive for ever.
+    /// Progress on another sync must not keep a stuck request waiting forever.
     #[tokio::test(start_paused = true)]
     async fn runs_while_the_server_answers_only_later_requests() {
         let line = Line::new();
@@ -517,7 +519,8 @@ mod time_limit {
         assert!(started.elapsed() < 2 * RESPONSE_LIMIT);
     }
 
-    /// The server has a request for which it has sent any reply, so the line needs no more time.
+    /// Once the server has sent any reply for a request, it has already received that request, so another
+    /// sync's progress no longer extends its timeout.
     #[tokio::test(start_paused = true)]
     async fn is_not_extended_by_a_busy_sync_after_a_first_reply() {
         let line = Line::new();
@@ -553,7 +556,8 @@ mod time_limit {
         assert_eq!(error.code, "server-not-responding");
     }
 
-    /// The server would otherwise keep the file. The line can take long for what is in the queue before.
+    /// Otherwise the server would keep the abandoned staged file, and earlier queued requests can delay
+    /// sending `GiveUpFile`.
     #[tokio::test(start_paused = true)]
     async fn does_not_exist_for_a_file_that_is_given_up() {
         let mut line = Line::with_capacity(1);
@@ -593,7 +597,7 @@ mod time_limit {
     }
 }
 
-/// The server only prepares a large file until its end arrives.
+/// Until `EndFile` arrives, the server is only staging the large file and has not changed the sync.
 #[tokio::test]
 async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
     let line = Line::new();

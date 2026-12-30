@@ -18,7 +18,7 @@ fn private() -> (Dir, TestDirectory) {
 mod incoming {
     use super::*;
 
-    /// Receives these parts of a file, and returns the result of the check.
+    /// Streams `parts` into a staged file of announced `size` and returns the verification result.
     fn receive(size: usize, parts: &[&[u8]]) -> Result<(), &'static str> {
         let (private, _directory) = private();
         let mut staging = Staging::open(&private, &Id::random()).unwrap();
@@ -56,7 +56,7 @@ mod incoming {
         incoming.add(CONTENT, &staging).unwrap_err();
     }
 
-    /// The space was there when the file started.
+    /// Space was available when the transfer started, then ran out before the remaining part arrived.
     #[test]
     fn stops_when_another_upload_has_taken_the_space() {
         let (private, _directory) = private();

@@ -1,4 +1,4 @@
-//! Tests that changes arrive at a server without a command.
+//! Tests of automatic copying while watching a synced directory.
 
 use std::{env::consts::OS, time::Instant};
 
@@ -59,13 +59,13 @@ fn copies_changes_until_the_sync_is_stopped() {
     assert_eq!(sync["watching"]["state"], "off", "{sync:#}");
 }
 
-/// A command would connect too, so this uses none.
+/// Running a CLI command would reconnect on its own, so wait for the watch to reconnect alone.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
 fn connects_again_after_a_cut_although_nothing_was_reported() {
     let client = Client::with_data_root("reconnected");
     let file = client.directory.path().join("my-project/file");
-    // A change through a name in another directory is not reported.
+    // Writing through a hard link outside the synced directory triggers no watch event.
     let unwatched = client.directory.path().join("file");
     fs::write(&file, "first").unwrap();
     fs::hard_link(&file, &unwatched).unwrap();
@@ -82,7 +82,7 @@ fn connects_again_after_a_cut_although_nothing_was_reported() {
         assert!(started.elapsed() < LIMIT, "it does not log in");
         thread::sleep(Duration::from_millis(100));
     }
-    // Windows lists the file with its old size, until something opens it by this name.
+    // Windows directory listings show the old size for a hard-linked file until it is opened by that path.
     if cfg!(unix) {
         expect_on_server(&client, "reconnected", "file", "second");
     }
@@ -123,7 +123,7 @@ fn copies_a_new_executable_bit() {
     ));
 }
 
-/// The program on the client watches with the real system, and the server deletes in its sandbox.
+/// End-to-end test using the real OS file watcher on the client and the sandboxed server.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
 fn deletes_the_sync_with_its_directory() {
@@ -158,7 +158,7 @@ fn deletes_the_sync_with_its_directory() {
     assert!(message.contains("was deleted"), "{document:#}");
 }
 
-/// Without a report, only the end of the daemon can notice the deletion.
+/// If the watcher does not report the deletion before `daemon stop`, daemon shutdown must still notice it.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
 fn deletes_the_sync_with_its_directory_although_the_daemon_stops_at_once() {
@@ -178,13 +178,14 @@ fn deletes_the_sync_with_its_directory_although_the_daemon_stops_at_once() {
     assert_eq!(left, "");
 }
 
-/// Tests that end the server while it puts files into place. It writes their names into its index before that,
-/// and an automatic flush relies on the index. The tests on Linux run on the server.
+/// Tests that interrupt the daemon or server while files are moved into place. The server records paths in
+/// its index before moving them, and automatic flushes rely on that index. On Linux these tests run on the
+/// same host as the server.
 #[cfg(target_os = "linux")]
 mod interruption {
     use super::*;
 
-    /// They take several messages.
+    /// Enough files to span several protocol messages.
     const FILE_COUNT: usize = 5_000;
 
     /// Interrupts the upload of many files several times, and checks that the automatic flushes then still
@@ -195,7 +196,7 @@ mod interruption {
         let copy = format!("/home/tester/{name}-{OS}/my-project");
         for round in 1..=5 {
             let directory = client.directory.path().join("my-project");
-            // They all arrive in the directory at once.
+            // Move the populated directory in so all files appear at once.
             let staged = client.directory.path().join("staged");
             fs::create_dir(&staged).unwrap();
             for number in 0..FILE_COUNT {
@@ -245,7 +246,7 @@ mod interruption {
         });
     }
 
-    /// Returns the process that serves a client. The lock on the data root names it.
+    /// Returns the server PID recorded in the data root's lock file.
     fn server(name: &str) -> String {
         let lock = format!("/home/tester/{name}-{OS}/.yonder/lock");
         read(Path::new(&lock))
@@ -267,7 +268,7 @@ mod interruption {
             kill("-TERM", &server);
             let signalled = Instant::now();
             while Path::new("/proc").join(&server).exists() {
-                // It has 3 seconds to end, and then needs a moment.
+                // The server has 3 seconds to shut down cleanly, plus a short margin to exit.
                 let is_late = signalled.elapsed() > Duration::from_secs(4);
                 assert!(!is_late, "the server goes on after the signal");
                 thread::sleep(Duration::from_millis(5));

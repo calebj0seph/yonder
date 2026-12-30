@@ -25,7 +25,7 @@ fn server_details() -> ServerDetails {
     }
 }
 
-/// Returns what a server sends after its versions when it accepts a client.
+/// Encodes the `ServerDetails` payload a server sends after its version header when accepting a client.
 fn accepted() -> Vec<u8> {
     postcard::to_stdvec(&Ok::<_, Refusal>(server_details())).unwrap()
 }
@@ -34,10 +34,10 @@ fn accepted() -> Vec<u8> {
 const OURS: u8 = PROTOCOL_VERSION as u8;
 const OTHER: u8 = OURS + 1;
 
-/// Ends a test whose two sides wait for each other. The paused clock makes this immediate.
+/// Timeout to fail a test if the two sides deadlock. With a paused clock, it fires immediately.
 const TIME_LIMIT: Duration = Duration::from_secs(1);
 
-/// Gives a server's bytes to a client, and then ends the stream.
+/// Feeds `bytes` to `greet_server` as the server's output and then closes the stream.
 async fn greet_server_that_sends(
     bytes: &[u8],
 ) -> Result<Greeting<ServerDetails, &[u8], ()>, HelloError> {
@@ -117,7 +117,7 @@ mod exchange {
         assert!(matches!(error, HelloError::Refused(received) if received == refusal));
     }
 
-    /// They appear in messages and in the log.
+    /// Server paths appear in CLI messages and logs, so control characters must be rejected.
     #[tokio::test]
     async fn refuses_a_path_with_a_control_character() {
         let bad = || "/srv/\u{1b}[2J\nyonder".to_owned();
@@ -169,8 +169,8 @@ mod versions {
         assert_eq!(
             error.to_string(),
             format!(
-                "the protocol versions differ: this side has {OURS} (yonder {}), \
-                 and the other side has {OTHER} (yonder 9.0.0\\u{{1b}})",
+                "protocol version mismatch: this side uses version {OURS} (yonder {}), \
+                 and the other side uses version {OTHER} (yonder 9.0.0\\u{{1b}})",
                 env!("CARGO_PKG_VERSION")
             )
         );
@@ -202,7 +202,7 @@ mod other_output {
         .expect("the client waits for more output");
         assert_eq!(
             result.unwrap_err().to_string(),
-            r#"expected a hello and received "hi\n""#
+            r#"expected a hello, received "hi\n""#
         );
     }
 

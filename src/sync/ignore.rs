@@ -1,4 +1,4 @@
-//! The patterns in `.yonderignore`, which say what Yonder does not sync.
+//! Parsing and matching `.yonderignore` patterns, which exclude paths from syncing.
 
 use std::{
     borrow::Cow,
@@ -24,73 +24,76 @@ mod pattern;
 #[cfg(test)]
 mod tests;
 
-/// The name of the file, which counts only at the root of a synced directory.
+/// Ignore file name, recognised only at the root of a synced directory.
 pub const IGNORE_FILE: &str = ".yonderignore";
 
-/// The largest `.yonderignore` that we read, in bytes.
+/// Maximum `.yonderignore` file size we read, in bytes.
 const MAX_SIZE: u64 = 1024 * 1024;
 
-/// The largest number of `*`, `?` and `[` in all patterns. The time for one name can grow with it, up to about a
-/// millisecond. With 10,000 lines of ordinary patterns, a scan of 100,000 files took 19 s in one thread.
+/// Maximum total count of `*`, `?` and `[` across all non-comment lines. Matching one path can scale with
+/// this count up to about a millisecond. With 10,000 lines of ordinary patterns, scanning 100,000 files
+/// took 19 s on one thread.
 const MAX_WILDCARDS: usize = 10_000;
 
-/// The largest size of the compiled expression, in bytes. Building it takes a few times as much memory.
+/// Maximum size of the compiled pattern automaton, in bytes. Building it uses several times this much
+/// memory.
 const MAX_EXPRESSION: usize = 20 * 1024 * 1024;
 
-/// The memory in which each thread keeps what it has found out about the expression, in bytes. With 2 MiB
-/// and 10,000 patterns such as `*.a1`, one name took 25 ms instead of some microseconds.
+/// Per-thread regex DFA cache limit, in bytes. With 2 MiB and 10,000 patterns such as `*.a1`, matching one
+/// path took 25 ms instead of a few microseconds.
 const MAX_CACHE: usize = 16 * 1024 * 1024;
 
-/// The patterns, with the syntax and the meaning of a `.gitignore` file at the root.
+/// Compiled `.yonderignore` patterns, following the syntax and semantics of a root `.gitignore` file.
 ///
-/// Upper and lower case differ on every system, so that a pattern means the same for each client. An accent can be a
-/// part of its letter or a character after it. Both forms are the same here, because macOS takes them for one name.
+/// Matching is case-sensitive on every platform so a pattern means the same thing on every client.
+/// Precomposed and decomposed Unicode accents are treated as equal, because macOS treats them as the same
+/// file name.
 pub struct Patterns {
     names: HashMap<Vec<u8>, Vec<Rule>>,
     paths: HashMap<Vec<u8>, Vec<Rule>>,
-    /// Matches the lines with a wildcard. The number of each of its patterns is an index into `rules`.
+    /// Regex matching all lines that contain wildcards. Each pattern ID indexes into `rules`.
     expression: meta::Regex,
     rules: Vec<Rule>,
 }
 
-/// There are none.
 impl Default for Patterns {
     fn default() -> Self {
         Self::parse(b"").expect("an empty file is valid")
     }
 }
 
-/// The reason that the patterns cannot be used. Without all of them, Yonder could copy files that the
-/// user wants to keep on this machine.
+/// Reason `.yonderignore` cannot be used. Without all of its patterns, Yonder could copy files the user
+/// wants to exclude.
 #[derive(Debug, thiserror::Error)]
 pub enum IgnoreFileError {
     #[error("{0}")]
     Io(#[from] io::Error),
     #[error("it is a link, which Yonder does not follow")]
     Link,
-    #[error("it is not a file")]
+    #[error("the path is not a regular file")]
     NotAFile,
-    #[error("it is larger than {} MiB", MAX_SIZE / (1024 * 1024))]
+    #[error("the file is larger than {} MiB", MAX_SIZE / (1024 * 1024))]
     TooLarge,
-    #[error("it is not UTF-8 text")]
+    #[error("the file is not UTF-8 text")]
     Encoding,
     #[error("line {line}: {error}")]
     Pattern { line: usize, error: PatternError },
     #[error(
-        "it has more than {MAX_WILDCARDS} of the characters `*`, `?` and `[`, which would make each scan slow"
+        "the file contains more than {MAX_WILDCARDS} `*`, `?` and `[` characters, which would \
+         make each scan slow"
     )]
     TooManyWildcards,
-    #[error("its patterns with `*`, `?` or `[...]` are too long, and would need too much memory")]
+    #[error("the patterns using `*`, `?` or `[...]` are too long and would use too much memory")]
     TooLong,
-    #[error("it changed again and again while Yonder scanned the directory")]
+    #[error("the file kept changing while Yonder scanned the directory")]
     Changing,
 }
 
-/// A `.yonderignore` as it was at one moment. Two are equal only if nobody has written the file or put another
-/// one into its place in between, even if the content is the same again.
+/// Snapshot of `.yonderignore` at a point in time. Two snapshots compare equal only when the file has
+/// neither been modified nor replaced in between, even if its contents end up identical.
 ///
-/// Whoever reads a file and then finds the `.yonderignore` still equal knows that no pattern left the file
-/// out while it was read.
+/// If `.yonderignore` still compares equal after a file is read, no pattern excluded that file while it
+/// was being read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IgnoreFile {
     pub content: Vec<u8>,
@@ -98,7 +101,7 @@ pub struct IgnoreFile {
     identity: [i128; 2],
 }
 
-/// Returns numbers that differ after a change that leaves the size and the modification time alone.
+/// Returns inode and ctime values so edits that preserve file size and modification time still differ.
 #[cfg(unix)]
 fn identity(metadata: &Metadata) -> [i128; 2] {
     use std::os::unix::fs::MetadataExt;
@@ -107,7 +110,8 @@ fn identity(metadata: &Metadata) -> [i128; 2] {
     [metadata.ino().into(), changed]
 }
 
-/// Returns a number that differs for another file. Windows has no time that a program cannot set.
+/// Returns the file's creation time to distinguish a replacement file. Windows has no timestamp that
+/// programs cannot modify.
 #[cfg(windows)]
 fn identity(metadata: &Metadata) -> [i128; 2] {
     use std::os::windows::fs::MetadataExt;
@@ -115,11 +119,11 @@ fn identity(metadata: &Metadata) -> [i128; 2] {
     [metadata.creation_time().into(), 0]
 }
 
-/// Reads the `.yonderignore` of a synced directory, or returns `None` when there is none. Calls `on_found`
-/// first when there is something with this name, even if nobody can use it.
+/// Reads `.yonderignore` from `root`, or returns `None` if it does not exist. Calls `on_found` first
+/// whenever an entry with that name exists, even if it cannot be used.
 ///
-/// The directory can come from someone else, so the file may not lead to another one, to an endless
-/// device or to a pipe that nobody writes to.
+/// Because `root` can come from an untrusted source, we refuse symlinks and non-regular files so we cannot
+/// be directed to another file, an endless device or a blocking pipe.
 pub fn read<E: From<IgnoreFileError>>(
     root: &Arc<Dir>,
     on_found: impl FnOnce() -> Result<(), E>,
@@ -144,7 +148,7 @@ fn read_found(
     if !metadata.is_file() {
         return Err(IgnoreFileError::NotAFile);
     }
-    // Something else can have taken its place since then.
+    // Another entry can have replaced `.yonderignore` since the metadata check.
     let name = WirePath::try_from(IGNORE_FILE.to_owned()).expect("the name is a path");
     let (file, stat) = match Opener::new(root).open(&name)? {
         Opened::File(file, stat) => (file, stat),
@@ -165,10 +169,11 @@ fn read_found(
 }
 
 impl Patterns {
-    /// Parses the content of a `.yonderignore`.
+    /// Parses the contents of a `.yonderignore` file.
     pub fn parse(content: &[u8]) -> Result<Self, IgnoreFileError> {
         let text = str::from_utf8(content).map_err(|_| IgnoreFileError::Encoding)?;
-        // A file in UTF-16 can have such a character after each letter, and would leave out nothing.
+        // Reject NUL bytes, because a UTF-16 file can have them between ASCII characters and silently
+        // exclude nothing.
         if text.contains('\0') {
             return Err(IgnoreFileError::Encoding);
         }
@@ -217,8 +222,8 @@ impl Patterns {
         })
     }
 
-    /// Whether a pattern leaves out a path whose parent directories are not left out. The path is
-    /// relative to the root.
+    /// Returns whether the patterns exclude `path`, assuming none of its parent directories are excluded.
+    /// `path` is relative to the sync root.
     pub fn leaves_out_entry(&self, path: &Path, is_directory: bool) -> bool {
         let mut text = match path.to_str() {
             Some(text) if !text.is_ascii() => Cow::Owned(compose(text).into_bytes()),

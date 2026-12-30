@@ -22,7 +22,7 @@ use crate::{
     },
 };
 
-/// Splits a file as a client does.
+/// Splits `content` into chunks and builds their recipe the same way the client does.
 fn split(content: &[u8]) -> (Vec<Chunk>, Vec<Vec<u8>>) {
     let contents: Vec<_> = chunks::split(content).map(Result::unwrap).collect();
     let recipe = contents.iter().map(|content| Chunk::of(content));
@@ -60,7 +60,7 @@ fn add(place: &mut Place, content: &[u8]) -> Result<(), IndexError> {
     place.sync.add_to_file(&directory, &content).map(drop)
 }
 
-/// Ends the file, and returns whether the server has put it into its place.
+/// Finishes `file` with `content`'s hash and returns whether it was placed without per-path failures.
 fn end(place: &mut Place, content: &[u8]) -> Result<bool, IndexError> {
     let entry = Entry::file(ContentId::of(content));
     let directory = place.directory();
@@ -68,7 +68,7 @@ fn end(place: &mut Place, content: &[u8]) -> Result<bool, IndexError> {
     Ok(ended.failed.is_empty())
 }
 
-/// Sends a new version of the file, and returns the number of bytes that were missing.
+/// Transfers `new` to `file` using chunk comparison and returns the total missing bytes sent.
 fn send(place: &mut Place, new: &[u8]) -> usize {
     let (recipe, contents) = split(new);
     let missing = start(place, new.len() as u64, &recipe).unwrap();
@@ -83,7 +83,7 @@ fn send(place: &mut Place, new: &[u8]) -> usize {
     sent
 }
 
-/// Returns a place that has an older version of the file `file`.
+/// Creates a `Place` whose existing `file` on disk holds `old`.
 fn with_old(old: &[u8]) -> Place {
     let place = Place::with(&[("file", Wanted::File("older"))]);
     fs::write(place.path("file"), old).unwrap();
@@ -94,13 +94,13 @@ fn staged_count(place: &Place) -> usize {
     place.sync.staging.directory.entries().unwrap().count()
 }
 
-/// A change of a file. The numbers are taken within its length.
+/// Synthetic edit applied to a file buffer, with offsets wrapped to the file's length.
 #[derive(Clone, Debug)]
 enum Change {
     Overwrite(usize, usize),
     Insert(usize, usize),
     Delete(usize, usize),
-    /// Copies a part of the file to its end.
+    /// Appends a slice of the file to its end.
     Repeat(usize, usize),
 }
 
@@ -124,7 +124,7 @@ impl Change {
 }
 
 fn change() -> impl Strategy<Value = Change> {
-    // Both ends are more likely than any other place.
+    // Bias start positions towards the start and end of the file.
     let start = || prop_oneof![Just(0), Just(usize::MAX), 0..2 * MAX_LENGTH];
     let count = || prop_oneof![Just(1_usize), 0..MAX_LENGTH];
     prop_oneof![
@@ -135,7 +135,7 @@ fn change() -> impl Strategy<Value = Change> {
     ]
 }
 
-/// Returns sizes of files, many of which are near a limit of the chunks.
+/// Generates file sizes biased towards chunk size boundaries.
 fn size() -> impl Strategy<Value = usize> {
     let near = |limit: usize| limit - 2..limit + 3;
     prop_oneof![
@@ -158,7 +158,7 @@ proptest! {
         changes in vec(change(), 0..4),
     ) {
         thread_local! {
-            // Creating it takes longer than a case.
+            // Reuse one `Place` per thread because creating it is slower than running a single test case.
             static PLACE: RefCell<Place> = RefCell::new(with_old(b""));
         }
         let old = if is_sparse { vec![0; size] } else { noise(1, size) };
@@ -216,7 +216,7 @@ fn everything_is_missing_without_an_old_version_that_can_be_read() {
     }
 }
 
-/// The missing chunks would tell the client what is in the file.
+/// Reusing chunks from an unowned file would let the client learn what is in it.
 #[test]
 fn someone_elses_file_is_no_old_version() {
     let mut place = Place::new();
@@ -243,7 +243,8 @@ fn a_disk_that_fills_up_meanwhile_ends_the_file() {
     assert_eq!(staged_count(&place), 0);
 }
 
-/// The client gives up a request that seems stuck, and a file can have one chunk a million times.
+/// The client times out a request that reports no progress, and a file can repeat the same chunk a million
+/// times.
 #[test]
 fn each_place_of_a_chunk_counts_as_a_step() {
     let mut place = with_old(b"");
@@ -257,7 +258,7 @@ fn each_place_of_a_chunk_counts_as_a_step() {
     assert_eq!(steps.count(), 100);
 }
 
-/// Something truncates the old version, or its disk fails.
+/// Simulates the old file being truncated or hitting an I/O error partway through reading.
 #[test]
 fn an_old_version_that_cannot_be_read_to_its_end_gives_what_came_before() {
     struct Broken;
@@ -294,7 +295,7 @@ fn a_file_that_is_given_up_takes_up_no_space() {
     assert_eq!(staged_count(&place), 0);
 }
 
-/// The client can have sent the recipe before it learns that something is in the way.
+/// The client can have sent the recipe before learning that `StartFile` was blocked.
 #[test]
 fn a_file_that_is_blocked_can_still_arrive() {
     let mut place = Place::new();
@@ -354,7 +355,7 @@ mod a_client_that_breaks_the_rules {
         }
     }
 
-    /// A gap in a file reads as zeros.
+    /// Unwritten regions of a sparse staged file read as zeros, so missing chunks must fail verification.
     #[test]
     fn cannot_leave_a_gap() {
         let mut place = with_old(b"old");
@@ -366,7 +367,7 @@ mod a_client_that_breaks_the_rules {
         assert_eq!(staged_count(&place), 0);
     }
 
-    /// The hashes of the recipe are only what the client says.
+    /// Recipe chunk hashes are untrusted client claims, so the server must verify the assembled file's hash.
     #[test]
     fn cannot_put_other_content_into_the_place() {
         let mut place = with_old(b"old");
@@ -377,7 +378,8 @@ mod a_client_that_breaks_the_rules {
         assert_eq!(place.read("file"), "old");
     }
 
-    /// Such a chunk cannot travel in one message, so the file never becomes complete.
+    /// A chunk larger than `MAX_CONTENT_LENGTH` cannot fit in one `FileData` message, so the transfer can
+    /// never finish.
     #[test]
     fn cannot_make_the_server_wait_for_a_chunk_of_any_length() {
         let mut place = with_old(b"old");
@@ -387,7 +389,8 @@ mod a_client_that_breaks_the_rules {
     }
 }
 
-/// The other connections decide where they write, and the name of the file comes from the client.
+/// Bulk connections write directly to a client-chosen staging filename, so the server must prevent reuse and
+/// reject size mismatches.
 #[test]
 fn a_file_of_other_connections_needs_its_length_and_a_name_of_its_own() {
     let (mut place, name, steps) = (Place::new(), Id::random(), Steps::default());
@@ -403,6 +406,6 @@ fn a_file_of_other_connections_needs_its_length_and_a_name_of_its_own() {
     let entry = Entry::file(ContentId::of(b"new"));
     let checked = assembly.check(&entry, &place.sync.staging, &steps);
     assert!(checked.unwrap().is_err());
-    // Nobody has read the file.
+    // Size check failed before reading any bytes from the file.
     assert_eq!(steps.count(), 0);
 }

@@ -1,4 +1,4 @@
-//! What an index says about each file and directory of a sync.
+//! Index entries describing each file, symlink and directory of a sync.
 
 use std::collections::BTreeMap;
 
@@ -9,24 +9,24 @@ use super::path::WirePath;
 #[cfg(test)]
 mod tests;
 
-/// The files and directories of a sync on one side, without the root itself.
+/// Files, symlinks and directories of a sync on one side, excluding the root directory itself.
 pub type Index = BTreeMap<WirePath, Entry>;
 
-/// What both sides know about a path. Two files with equal entries are equal.
+/// Metadata both sides record for a path. Two files with equal entries are treated as equal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Entry {
     File {
         content: ContentId,
         executable: Executable,
     },
-    /// A symlink, whose content is the path to which it leads.
+    /// A symlink, whose hashed content is its target path.
     Symlink(ContentId),
-    /// A directory. What is in it has entries of its own.
+    /// A directory. Its children have separate entries in the index.
     Directory,
 }
 
 impl Entry {
-    /// Returns the entry of a file whose client does not know whether it is executable.
+    /// Builds a file entry with an unspecified executable bit.
     pub const fn file(content: ContentId) -> Self {
         Self::File {
             content,
@@ -34,7 +34,7 @@ impl Entry {
         }
     }
 
-    /// Returns whether a file can be run as a program. Nothing else has a bit that says so.
+    /// Returns the executable bit of a file, or [`Executable::NotSpecified`] for symlinks and directories.
     pub fn executable(&self) -> Executable {
         match self {
             Self::File { executable, .. } => *executable,
@@ -42,14 +42,15 @@ impl Entry {
         }
     }
 
-    /// Whether a user would see no difference. An executable bit that one side does not specify is none.
+    /// Returns whether two entries match from the user's point of view, treating an unspecified executable
+    /// bit on either side as no difference.
     pub fn looks_like(&self, other: &Self) -> bool {
         let bits = [self.executable(), other.executable()];
         self.has_content_of(other)
             && (bits[0] == bits[1] || bits.contains(&Executable::NotSpecified))
     }
 
-    /// Whether both are the same kind of thing with the same content.
+    /// Returns whether both entries have the same kind and content, ignoring executable bits.
     pub fn has_content_of(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::File { content, .. }, Self::File { content: other, .. })
@@ -60,20 +61,21 @@ impl Entry {
     }
 }
 
-/// Whether a file can be run as a program, as far as the client knows.
+/// Whether a file is executable, as far as the client knows.
 ///
-/// The server's index has what the client said last, and two entries are equal only when this is too. A
-/// client that has no opinion any more therefore tells the server, which then accepts every mode.
+/// The server's index records what the client last sent, and two entries are equal only when their
+/// executable field matches too. A client that no longer specifies the bit therefore updates the server,
+/// which then accepts any mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Executable {
     Yes,
     No,
-    /// The client cannot tell. A server then keeps the mode of the file that it has or that it copies from the
-    /// base of a sync, and any other new file cannot be run.
+    /// The client cannot determine executability. The server keeps the mode of an existing file or of a file
+    /// copied from the sync's base, and creates any other new file as non-executable.
     NotSpecified,
 }
 
-/// The BLAKE3 hash of a file's content.
+/// BLAKE3 hash of a file's content or a symlink's target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContentId(pub [u8; 32]);
 
@@ -83,7 +85,7 @@ impl ContentId {
     }
 }
 
-/// One hash over an index. Two indexes with equal digests are equal.
+/// Single hash over an entire index. Two indexes with equal digests are equal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Digest([u8; 32]);
 
@@ -97,14 +99,15 @@ impl Digest {
     }
 }
 
-/// Makes the digest of an index that is not in memory as a whole.
+/// Streaming builder for the [`Digest`] of an index that is not held in memory as a whole.
 #[derive(Default)]
 pub struct Digester(blake3::Hasher);
 
 impl Digester {
-    /// Adds an entry. The entries must come in the order of their paths.
+    /// Adds an entry to the digest. Entries must be added in path order.
     pub fn add(&mut self, path: &WirePath, entry: &Entry) {
-        // The encoding of a path starts with its length, so no two indexes give the same bytes.
+        // Postcard prefixes each path with its length, so two different indexes never encode to the same
+        // bytes.
         postcard::to_io(&(path, entry), &mut self.0).expect("a hasher accepts every write");
     }
 

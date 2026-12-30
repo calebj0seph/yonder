@@ -1,4 +1,4 @@
-//! The state directory, which holds what the daemon keeps between commands.
+//! The state directory holding the files the daemon keeps between commands.
 
 use std::{
     fs::{self, File, TryLockError},
@@ -20,15 +20,15 @@ use crate::windows::security::{
 #[cfg(test)]
 mod tests;
 
-/// The directory. Only the current user can access it while a daemon runs.
+/// State directory for the daemon. Only the current user can access it while a daemon is running.
 pub struct StateDirectory(PathBuf);
 
 impl StateDirectory {
-    /// Returns the user's state directory, and creates it when it is missing. It is
-    /// `%LOCALAPPDATA%\yonder` on Windows, and `yonder` in the XDG state directory elsewhere.
+    /// Returns the user's state directory, creating it if missing (`%LOCALAPPDATA%\yonder` on Windows, or
+    /// `yonder` in the XDG state directory elsewhere).
     pub fn prepare() -> Result<Self, DaemonError> {
         let strategy = etcetera::choose_base_strategy()?;
-        // Windows has no state directory. Its cache directory is the one that does not roam.
+        // Windows has no separate state directory, and its local cache directory does not roam.
         let parent = strategy.state_dir().unwrap_or_else(|| strategy.cache_dir());
         Self::at(parent.join("yonder"))
     }
@@ -41,7 +41,7 @@ impl StateDirectory {
         }
     }
 
-    /// Creates the directory, and refuses one that is not private.
+    /// Creates the directory and rejects an existing one that is not private to the current user.
     #[cfg(unix)]
     fn create(&self) -> io::Result<()> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -51,11 +51,12 @@ impl StateDirectory {
         let metadata = fs::metadata(&self.0)?;
         let user = rustix::process::geteuid().as_raw();
         if metadata.uid() != user || metadata.mode() & 0o077 != 0 {
-            let message = "it belongs to another user, or other users can access it";
+            let message = "the directory belongs to another user, or other users can access it";
             return Err(io::Error::other(message));
         }
-        // The mode does not limit such a list, which a directory above can pass on. Without one here, nobody else
-        // gets to an older file with a list of its own either.
+        // File modes do not override an ACL inherited from a parent directory. Removing any ACL on this
+        // directory also prevents other users from reaching older files inside it that still carry their own
+        // ACL.
         #[cfg(target_os = "macos")]
         crate::unix::remove_access_list(&File::open(&self.0)?)?;
         Ok(())
@@ -67,16 +68,16 @@ impl StateDirectory {
         fs::create_dir_all(&self.0)
     }
 
-    /// Gives access to the directory and to every file created in it from now on to the current user
-    /// only. Older files can keep rules of their own.
+    /// Restricts the directory and files created in it afterwards to the current user. Older files can still
+    /// keep their own access rules.
     ///
-    /// The directory would otherwise inherit the rules of the user's profile, and some programs let
-    /// other accounts read that.
+    /// Without this, the directory inherits the access rules of the user's profile, which some programs allow
+    /// other accounts to read.
     #[cfg(windows)]
     pub fn restrict(&self) -> io::Result<()> {
         let user = crate::windows::current_user()?;
-        // `OW` stands for the account that owns a file. Without its rule, that account could always change the
-        // file's rules.
+        // `OW` is whoever owns the file. Without an explicit `OW` entry, that user can always change the file's
+        // access rules.
         let rules = format!("D:(A;OICI;RC;;;OW)(A;OICI;FA;;;{user})");
         let descriptor = convert_string_security_descriptor_to_security_descriptor(&rules)?;
         set_security_info(&self.0, &get_security_descriptor_dacl(&descriptor)?)
@@ -103,23 +104,23 @@ impl StateDirectory {
         self.0.join("indexes")
     }
 
-    /// Takes the lock that a daemon holds from its start to its end, or returns `None` when there
-    /// is a daemon.
+    /// Acquires the exclusive lock a daemon holds for its lifetime, or returns `None` if a daemon is already
+    /// running.
     pub async fn lock(&self) -> Result<Option<File>, DaemonError> {
         let file = self.lock_file()?;
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(Some(file)),
                 Err(TryLockError::WouldBlock) if self.has_daemon()? => return Ok(None),
-                // A command was looking for a daemon at that moment.
+                // A command briefly held the shared lock while checking whether a daemon was running.
                 Err(TryLockError::WouldBlock) => sleep(Duration::from_millis(1)).await,
                 Err(TryLockError::Error(error)) => return Err(self.error(error)),
             }
         }
     }
 
-    /// Returns whether a daemon holds the lock. Several commands can look at the same time, because
-    /// they share the lock.
+    /// Returns whether a daemon holds the lock. Several commands can check concurrently because each takes a
+    /// shared lock.
     pub fn has_daemon(&self) -> Result<bool, DaemonError> {
         match self.lock_file()?.try_lock_shared() {
             Ok(()) => Ok(false),

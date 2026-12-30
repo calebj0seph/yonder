@@ -1,8 +1,8 @@
-//! The directory of a sync on the server, in which other programs also work.
+//! Safe traversal of a sync's directory on the server while other programs work in it concurrently.
 //!
-//! Any part of a path can have become a link, a file or a mount point since Yonder created it. We
-//! therefore open each directory by its name in its parent, and only use it when it is a real
-//! directory in the mount that holds the data root.
+//! Any path component can have become a link, a file or a mount point since Yonder created it. We therefore
+//! open each directory by name from its parent without following links, and only use it if it is a real
+//! directory on the same mount as the data root.
 
 use std::{
     fs::File,
@@ -22,8 +22,8 @@ use crate::sync::{
     path::WirePath,
 };
 
-/// Counts the steps of the work in a directory. As long as the number grows, a request that takes long
-/// is not stuck, for example on a disk that does not answer.
+/// Counts progress steps while working in a directory. As long as this counter increases, a slow request is
+/// making progress rather than stuck, for example on an unresponsive disk.
 #[derive(Default)]
 pub struct Steps(AtomicU64);
 
@@ -40,7 +40,7 @@ impl Steps {
 pub struct SyncDirectory {
     pub directory: Dir,
     pub steps: Arc<Steps>,
-    /// The mount that holds the data root.
+    /// Mount ID of the data root.
     mount: u64,
     #[cfg(test)]
     pub name: SyncName,
@@ -53,12 +53,12 @@ impl SyncDirectory {
             let message = match error.kind() {
                 io::ErrorKind::NotFound => format!(
                     "the directory `{name}` in the data root is missing. Run `yonder sync create` \
-                     again with the same directory, name and servers, which makes it again"
+                     again with the same directory, name and servers to recreate it"
                 ),
                 io::ErrorKind::NotADirectory => format!(
-                    "`{name}` in the data root is not a directory any more. Move it away on the \
-                     server, and run `yonder sync create` again with the same directory, name and \
-                     servers"
+                    "`{name}` in the data root is no longer a directory. Move it out of the way \
+                     on the server, then run `yonder sync create` again with the same directory, \
+                     name and servers"
                 ),
                 _ => format!("could not open the directory `{name}` in the data root: {error}"),
             };
@@ -66,8 +66,8 @@ impl SyncDirectory {
         })?;
         if system::mount_of(&directory)? != mount {
             return Err(io::Error::other(format!(
-                "something is mounted on the directory `{name}` in the data root, and Yonder never \
-                 changes what is mounted. Unmount it on the server, and run the same command again"
+                "something is mounted on `{name}` in the data root, and Yonder never modifies \
+                 what is mounted. Unmount it on the server and run the command again"
             )));
         }
         Ok(Self {
@@ -79,8 +79,7 @@ impl SyncDirectory {
         })
     }
 
-    /// Returns a position in the directory. One that visits the paths in order opens each directory
-    /// only once.
+    /// Returns a [`Position`] in this directory. Visiting paths in order opens each directory only once.
     pub fn position(&self) -> Position<'_> {
         Position {
             sync: self,
@@ -91,37 +90,37 @@ impl SyncDirectory {
 
 pub struct Position<'a> {
     sync: &'a SyncDirectory,
-    /// The directories from the root to the last path, with their names.
+    /// Open directories along the path to the last visited entry, paired with their names.
     open: Vec<(String, Dir)>,
 }
 
-/// What a path leads to.
+/// Result of looking up a path inside a [`SyncDirectory`].
 pub struct Place<'a> {
     pub parent: &'a Dir,
     steps: &'a Steps,
-    /// `None` when nothing has the name.
+    /// Metadata of the entry at the path, or `None` if nothing exists there.
     pub found: Option<Status>,
-    /// Whether something is mounted on what was found.
+    /// Whether something is mounted at the found entry.
     pub is_mount_point: bool,
 }
 
-/// The reason that the directory of a path cannot be used.
+/// Reason a path could not be reached or inspected.
 pub struct Obstacle {
-    /// The first directory on the way that cannot be used.
+    /// First ancestor directory that could not be entered, or the target path itself if inspecting it failed.
     pub path: WirePath,
     pub kind: ObstacleKind,
 }
 
 pub enum ObstacleKind {
     Missing,
-    /// There is a link, a file or something else that is no directory.
+    /// A symlink, a file or another non-directory entry is in the way.
     NotADirectory,
     MountPoint,
     Error(io::Error),
 }
 
 impl Position<'_> {
-    /// Finds out what is at a path, whose last part can be anything.
+    /// Looks up `path`, whose final component can be any kind of entry.
     pub fn find(&mut self, path: &WirePath) -> Result<Place<'_>, Obstacle> {
         let SyncDirectory { mount, steps, .. } = self.sync;
         steps.add();
@@ -138,7 +137,7 @@ impl Position<'_> {
         })
     }
 
-    /// Opens the directory that holds a path.
+    /// Opens the parent directory of `path`, reusing open handles along the shared prefix.
     fn enter_parent(&mut self, path: &WirePath) -> Result<&Dir, Obstacle> {
         let mut directories: Vec<_> = path.with_parents().collect();
         directories.pop();
@@ -178,9 +177,9 @@ impl Position<'_> {
 }
 
 impl Place<'_> {
-    /// Reads what is there as something of this kind, and returns its entry together with the status that
-    /// it had before that. `name` is the last part of the path. Returns `None` for something that Yonder
-    /// never makes, such as a socket.
+    /// Reads `name` (the final component of the path) as an entry of `kind`, returning the entry and its
+    /// status before reading. Returns `None` for directories, special files such as sockets, a missing
+    /// symlink, or a path that is no longer a regular file when opened.
     pub fn read(&self, name: &str, kind: Kind) -> io::Result<Option<(Entry, Status)>> {
         match kind {
             Kind::File => {
@@ -200,8 +199,8 @@ impl Place<'_> {
         }
     }
 
-    /// Opens what is there, and returns it with its status. Returns `None` when it is no file, which another
-    /// program can have changed since we found it.
+    /// Opens `name` for reading and returns it with its status, or `None` if it is not a regular file
+    /// (another program can have replaced it since `find`).
     pub fn open_file(&self, name: &str) -> io::Result<Option<(Counted<'_>, Status)>> {
         let file = system::open_file(self.parent, name)?;
         let status = system::status_of_open(&file)?;
@@ -213,7 +212,7 @@ impl Place<'_> {
     }
 }
 
-/// A file of which each part that is read counts as a step.
+/// A file whose reads each count as a progress step in [`Steps`].
 pub struct Counted<'a> {
     pub file: File,
     pub steps: &'a Steps,

@@ -1,5 +1,6 @@
-//! The executable bits of the files on both sides. On Linux, both have them in the file system. On Windows, only
-//! the client has them, in the index of a repository that holds the synced directory.
+//! Executable bits on the client and server. On Unix, files store them in the file system (on the server
+//! too when this build includes the server). On Windows, only the client has them, in the git index of a
+//! repository containing the synced directory.
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -12,15 +13,17 @@ fn files(root: &Path) -> Vec<WirePath> {
     files.into_keys().collect()
 }
 
-/// Sets the bit of the file with this number, or lets git forget the file.
+/// Sets the executable bit of the file selected by `number`, or untracks it from git on Windows when
+/// `is_executable` is `None`.
 pub fn set(root: &Path, number: usize, is_executable: Option<bool>) {
     if let Some(file) = find(root, number) {
         system::set(root, &file, is_executable);
     }
 }
 
-/// Returns the file with this number. A flush fails when `.yonderignore` gets another mode during each attempt of
-/// a scan, because a program can also have changed the patterns and undone that.
+/// Returns the file at `number` (wrapping around), skipping `.yonderignore`. Changing `.yonderignore`'s mode
+/// during each attempt of a scan makes a flush fail, because another program could also have changed the
+/// patterns and undone that change.
 pub fn find(root: &Path, number: usize) -> Option<WirePath> {
     let mut files = files(root);
     files.retain(|file| file.as_str() != IGNORE_FILE);
@@ -28,7 +31,7 @@ pub fn find(root: &Path, number: usize) -> Option<WirePath> {
     Some(files[number].clone())
 }
 
-/// Returns the bit of each file on the client.
+/// Returns the executable bit of each file on the client.
 pub fn on_client(root: &Path) -> BTreeMap<WirePath, Executable> {
     let bit = system::reader(root);
     let files = files(root).into_iter();
@@ -97,7 +100,7 @@ mod system {
         save(root, &BTreeMap::new());
     }
 
-    /// Reads which files are tracked, by their paths from the top of the repository in lower case.
+    /// Loads the tracked files, keyed by their lower-case paths relative to the repository root.
     fn load(root: &Path) -> BTreeMap<String, (String, bool)> {
         let text = fs::read_to_string(repository(root).join("tracked")).unwrap();
         let files = text.lines().map(|line| {
@@ -107,7 +110,7 @@ mod system {
         files.collect()
     }
 
-    /// Replaces the index as git does, so that nobody sees a part of it.
+    /// Replaces the git index as git does, so no reader sees a partial index.
     fn save(root: &Path, tracked: &BTreeMap<String, (String, bool)>) {
         let mut files: Vec<_> = tracked.values().collect();
         files.sort();
@@ -128,7 +131,7 @@ mod system {
 
     pub fn set(root: &Path, path: &WirePath, is_executable: Option<bool>) {
         if !repository(root).exists() {
-            // The server.
+            // The server copy has no git repository on Windows.
             return;
         }
         let path = format!("my-project/{}", path.as_str());

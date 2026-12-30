@@ -31,7 +31,7 @@ use crate::{
 
 mod ready_connections;
 
-/// Ends a test that waits for something that never comes.
+/// Upper bound so a test fails instead of waiting forever.
 const TIME_LIMIT: Duration = Duration::from_secs(10);
 
 /// The helper's side of a connection.
@@ -98,7 +98,7 @@ impl Daemon {
         .await;
     }
 
-    /// Returns the content of a file of the sync on the server.
+    /// Returns the content of a synced file on the server.
     fn on_server(&self, path: &str) -> Option<String> {
         fs::read_to_string(self.network.path("devbox/my-project").join(path)).ok()
     }
@@ -116,7 +116,7 @@ impl Daemon {
         (frames(near), run)
     }
 
-    /// Runs a program that has started.
+    /// Starts a command and advances it until the remote program has started.
     async fn exec_started(&mut self) -> (Command, JoinHandle<()>, Helper) {
         let (mut command, run) = self.exec();
         // The daemon can wait 15 seconds after an automatic login that failed.
@@ -136,7 +136,7 @@ impl Daemon {
     }
 }
 
-/// Returns a function that connects to helpers, and what receives their side.
+/// Returns a helper dial function and the receiver for the helper side of each connection.
 fn dial() -> (DialHelper, mpsc::UnboundedReceiver<Helper>) {
     let (connected, helpers) = mpsc::unbounded_channel();
     let dial: DialHelper = Box::new(move |_| {
@@ -146,7 +146,7 @@ fn dial() -> (DialHelper, mpsc::UnboundedReceiver<Helper>) {
     (dial, helpers)
 }
 
-/// Returns the daemon's side of a new connection, and gives the other side to the test.
+/// Creates a connected pair, returning the daemon's side and sending the helper's side to `connected`.
 fn connect(connected: &mpsc::UnboundedSender<Helper>) -> HelperConnection {
     let (near, far) = duplex(1024);
     connected.send(join(far).0).unwrap();
@@ -231,7 +231,7 @@ async fn error(command: &mut Command) -> CliError {
     }
 }
 
-/// Receives messages until the one that ends the program.
+/// Asserts that the next message sent to the helper is `ToHelper::End`.
 async fn expect_end(helper: &mut Helper) {
     let received = timeout(TIME_LIMIT, helper.incoming.recv()).await;
     let message = received.expect("nothing ends the program").unwrap().message;
@@ -257,12 +257,13 @@ mod before_the_start {
         assert!(start.has_input);
     }
 
-    /// The first upload would be a mixture of both contents, so the client gives it up.
+    /// The first upload would mix old and new content, so the client abandons it and sends the file again.
     #[tokio::test]
     async fn sends_a_large_file_again_that_the_user_saves_during_its_upload() {
         let mut daemon = Daemon::new().await;
         let file = daemon.network.path("my-project/large");
-        // This does not fit into the queue to the server, so the client still has to read the end.
+        // Larger than the outgoing queue to the server, so the client is still reading the file when it
+        // changes.
         let mut content = noise(1, 4_000_000);
         fs::write(&file, &content).unwrap();
         *content.last_mut().unwrap() ^= 1;
@@ -299,7 +300,8 @@ mod before_the_start {
         assert!(daemon.helpers.try_recv().is_err());
     }
 
-    /// The advice for an unknown server is to add it again, which would be wrong.
+    /// The hint for an unknown server tells the user to add it again, which would be wrong when the config
+    /// file is missing.
     #[tokio::test]
     async fn says_that_the_configuration_file_is_missing() {
         let daemon = Daemon::new().await;
@@ -308,7 +310,7 @@ mod before_the_start {
         assert_eq!(error(&mut command).await.code, "config-missing");
     }
 
-    /// An SSH server can block this machine after a few logins that it refused.
+    /// An SSH server can block this machine after a few refused logins.
     #[tokio::test]
     async fn does_not_log_in_again_when_the_server_refuses_the_login() {
         let mut daemon = Daemon::new().await;
@@ -321,7 +323,8 @@ mod before_the_start {
         assert!(daemon.helpers.try_recv().is_err());
     }
 
-    /// Returns a daemon whose logins to the helper take until the test allows them, and what tells of one.
+    /// Returns a daemon whose helper logins wait on the returned `Notify`, along with a channel that reports
+    /// each dial.
     pub(super) async fn with_slow_login() -> (Daemon, mpsc::UnboundedReceiver<()>, Arc<Notify>) {
         let (connected, helpers) = mpsc::unbounded_channel();
         let (dialled, dials) = mpsc::unbounded_channel();
@@ -353,9 +356,9 @@ mod before_the_start {
         for _ in 0..20 {
             let (command, run) = daemon.exec();
             dials.recv().await.unwrap();
-            // After this, only the login is missing.
+            // Wait for the flush to finish so only the helper login is still pending.
             tokio::time::sleep(Duration::from_secs(1)).await;
-            // Nothing runs in between, as while the daemon is suspended.
+            // No tasks run between these two lines, simulating the daemon being suspended.
             drop(command);
             login.notify_waiters();
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -370,7 +373,7 @@ mod before_the_start {
     #[tokio::test]
     async fn starts_nothing_after_the_command_has_gone_right_before_the_request() {
         let mut daemon = Daemon::new().await;
-        // The daemon could notice the end first by chance.
+        // Repeat because the daemon could notice the closed command first by chance.
         for _ in 0..20 {
             let (mut command, run) = daemon.exec();
             assert_eq!(next(&mut command.incoming).await, Some(Answer::Starting));
@@ -380,7 +383,7 @@ mod before_the_start {
         }
     }
 
-    /// The server can hang in its work, or do this on purpose.
+    /// The server can stall while working, or send `Reply::Working` indefinitely on purpose.
     #[tokio::test(start_paused = true)]
     async fn gives_way_to_a_stop_when_the_command_has_gone() {
         let daemon = Daemon::new().await;
@@ -398,11 +401,11 @@ mod before_the_start {
         stopped.expect("the flush did not give way");
     }
 
-    /// The logins of such commands would otherwise keep their places from other syncs.
+    /// Otherwise, in-flight logins for a stopped sync would hold login slots needed by other syncs.
     #[tokio::test(start_paused = true)]
     async fn gives_up_the_login_when_the_sync_is_stopped() {
         let (daemon, commands, mut dials) = with_full_logins().await;
-        // This one waits for a place.
+        // Waits for a free login slot.
         let (mut last, _run) = daemon.exec();
         tokio::time::sleep(Duration::from_secs(1)).await;
         daemon.ask(SyncRequest::Stop { name: name() }).await;
@@ -422,12 +425,13 @@ mod before_the_start {
         login.expect("the places are still taken").unwrap();
     }
 
-    /// The user can edit files between the two, which the command must not copy.
+    /// The user can edit files between stopping and starting the sync, and the earlier command must not copy
+    /// them.
     #[tokio::test(start_paused = true)]
     async fn copies_nothing_after_the_sync_was_stopped_and_started_during_the_connection() {
         let daemon = Daemon::new().await;
         daemon.network.cut("devbox").await;
-        // The daemon notices the end of the connection.
+        // Give the daemon time to notice the closed connection.
         tokio::time::sleep(Duration::from_secs(1)).await;
         daemon.network.set_delay("devbox", Duration::from_secs(5));
         let (mut command, _run) = daemon.exec();
@@ -440,7 +444,7 @@ mod before_the_start {
         assert_eq!(daemon.on_server("file"), None);
     }
 
-    /// The other two were there first, so they have their turns before the flush.
+    /// Stop and start queued ahead of `exec`, so they run before its flush gets a turn.
     #[tokio::test(start_paused = true)]
     async fn copies_nothing_after_the_sync_was_stopped_and_started_before_the_turn_of_the_flush() {
         let daemon = Daemon::new().await;
@@ -476,7 +480,7 @@ mod before_the_start {
         assert_eq!(error(&mut command).await.code, "sync-not-found");
     }
 
-    /// The connection stays open when the name of the server leads to another machine.
+    /// The primary connection can stay open even after the server's hostname points to another machine.
     #[tokio::test]
     async fn starts_nothing_in_another_directory_than_that_of_the_flush() {
         let mut daemon = Daemon::new().await;
@@ -520,7 +524,7 @@ mod before_the_start {
         assert_eq!(daemon.network.login_count("devbox"), login_count);
     }
 
-    /// Nobody could then notice that it is another machine.
+    /// Without a boot ID, the daemon could not detect that the helper reached a different machine.
     #[tokio::test]
     async fn starts_nothing_on_a_server_that_hides_its_boot_id() {
         let mut daemon = Daemon::new().await;
@@ -532,14 +536,14 @@ mod before_the_start {
         expect_no_request(&mut daemon).await;
     }
 
-    /// The queue to the helper does not take the request then.
+    /// The outgoing queue to the helper rejects the request once the connection is already closed.
     #[tokio::test(start_paused = true)]
     async fn says_that_nothing_has_run_when_the_connection_is_already_lost() {
         let (daemon, mut dials, login) = with_slow_login().await;
         let mut daemon = daemon;
         let (mut command, _run) = daemon.exec();
         dials.recv().await.unwrap();
-        // After this, only the login is missing.
+        // Wait for the flush to finish so only the helper login is still pending.
         tokio::time::sleep(Duration::from_secs(1)).await;
         let turn = daemon.syncs.lone_turn(&name()).await;
         login.notify_one();
@@ -552,8 +556,8 @@ mod before_the_start {
         assert!(error.hint.unwrap().contains("Nothing has run"));
     }
 
-    /// Returns a daemon whose logins to the helper never end, with commands that take every place for one, and
-    /// what tells of another login.
+    /// Returns a daemon whose helper logins hang forever, commands filling every login slot, and a channel
+    /// that reports each dial.
     async fn with_full_logins() -> (
         Daemon,
         Vec<(Command, JoinHandle<()>)>,
@@ -573,12 +577,12 @@ mod before_the_start {
         (daemon, commands, dials)
     }
 
-    /// An SSH server can block this machine after a few logins that it refused.
+    /// An SSH server can block this machine after a few refused logins.
     #[tokio::test(start_paused = true)]
     async fn does_not_log_in_after_a_wait_in_which_the_server_refused_another_login() {
         let (daemon, commands, mut dials) = with_full_logins().await;
         let (mut last, _run) = daemon.exec();
-        // After this, only a place for the login is missing.
+        // Wait for the flush to finish so this command is waiting only for a login slot.
         tokio::time::sleep(Duration::from_secs(1)).await;
         daemon.network.set("devbox", Condition::RefusesLogins);
         daemon.network.cut("devbox").await;
@@ -588,7 +592,7 @@ mod before_the_start {
             .primary(&server(), Caller::Command)
             .await;
         assert_eq!(refused.err().unwrap().code, "server-auth-failed");
-        // The logins of these commands are over then.
+        // Dropping these commands cancels their pending logins and frees the slots.
         drop(commands);
         assert_eq!(error(&mut last).await.code, "server-auth-failed");
         assert!(dials.try_recv().is_err(), "another login");
@@ -601,20 +605,20 @@ mod before_the_start {
         let early = timeout(Duration::from_secs(1), dials.recv()).await;
         assert!(early.is_err(), "too many logins");
 
-        // Its login is over then.
+        // Dropping one command cancels its pending login and frees a slot.
         commands.pop();
         let login = timeout(TIME_LIMIT, dials.recv()).await;
         login.expect("the last command does not log in").unwrap();
     }
 }
 
-/// Tests of helpers that the daemon cannot reach although the sync's own connection stays open.
+/// Tests where helper logins fail while the sync's primary connection stays open.
 mod failed_login {
     use tokio::time::advance;
 
     use super::*;
 
-    /// Returns a daemon, and what counts its logins to the helper.
+    /// Returns a daemon whose helper logins fail with `fail`, and a channel that records each dial.
     async fn failing(fail: fn() -> ConnectError) -> (Daemon, mpsc::UnboundedReceiver<()>) {
         let (_, helpers) = mpsc::unbounded_channel();
         let (dialled, dials) = mpsc::unbounded_channel();
@@ -647,7 +651,8 @@ mod failed_login {
         assert_eq!(dials.len(), 1);
     }
 
-    /// Two commands log in at once, and only the first learns of the refusal.
+    /// Two commands log in concurrently, and only the first login is refused while the second loses its
+    /// connection.
     #[tokio::test(start_paused = true)]
     async fn that_was_refused_counts_more_than_a_later_failure() {
         let (_, helpers) = mpsc::unbounded_channel();
@@ -756,7 +761,7 @@ mod while_it_runs {
             result.unwrap();
             sent += 1;
         }
-        // Those on their way between the two queues come on top.
+        // Messages already in flight between the two queues can also fit on top of the queue capacity.
         let queued = 2 * QUEUE_LENGTH;
         assert!((queued..queued + 8).contains(&sent), "{sent}");
 
@@ -766,7 +771,7 @@ mod while_it_runs {
         }
     }
 
-    /// A program would otherwise start after the command that stops the sync has returned.
+    /// Otherwise a remote program could start after `yonder sync stop` has already returned.
     #[tokio::test(start_paused = true)]
     async fn keeps_the_sync_from_being_stopped_until_the_server_has_answered() {
         let mut daemon = Daemon::new().await;
@@ -823,7 +828,7 @@ mod early_end {
             .unwrap();
     }
 
-    /// The server waits for that itself.
+    /// The server itself waits for running programs to exit before deleting the sync.
     #[tokio::test]
     async fn ends_the_program_when_the_sync_is_deleted() {
         let mut daemon = Daemon::new().await;
@@ -872,7 +877,7 @@ mod early_end {
     }
 }
 
-/// Tests of a sync that the daemon also copies by itself.
+/// Tests of a watched sync that the daemon flushes automatically.
 mod watched_sync {
     use tokio::time::{Instant, sleep};
 
@@ -905,14 +910,14 @@ mod watched_sync {
             watchers.report_change(path, ChangeKind::Modified);
         }
 
-        /// Ends the connection for the syncs.
+        /// Closes the primary connection to `devbox` after setting its simulated condition.
         async fn lose_connection(&self, condition: Condition) {
             self.network.set("devbox", condition);
             self.network.cut("devbox").await;
         }
     }
 
-    /// The daemon logs in by itself only to a server that a command has tried to reach.
+    /// The daemon opens automatic connections only to servers that a user command has tried to reach.
     #[tokio::test(start_paused = true)]
     async fn is_copied_again_after_a_program_has_used_the_server() {
         let mut daemon = Daemon::watched().await;
@@ -931,14 +936,16 @@ mod watched_sync {
         assert_eq!(daemon.on_server("file").as_deref(), Some("second"));
     }
 
-    /// The user could not know that yet, and could still want other servers or patterns for the new sync.
+    /// The user may still want different servers or ignore patterns for the new sync, so an `exec` from the
+    /// older sync must not flush it.
     #[tokio::test(start_paused = true)]
     async fn is_not_copied_for_a_program_of_an_older_one() {
         let daemon = Daemon::watched().await;
         daemon.lose_connection(Condition::Up).await;
         daemon.network.set_delay("devbox", Duration::from_secs(8));
         let (mut command, _run) = daemon.exec();
-        // `exec` waits for the login, so the others are before the flush.
+        // Wait until `exec` is blocked on the login, so the directory replacement and re-creation happen
+        // before the flush.
         sleep(Duration::from_secs(1)).await;
         let directory = daemon.network.path("my-project");
         fs::remove_dir_all(&directory).unwrap();
@@ -985,7 +992,7 @@ mod watched_sync {
         assert!(!daemon.network.path("devbox/my-project").exists());
     }
 
-    /// The error of an attempt that the user did not see would be a surprise.
+    /// Showing an error from an automatic background login the user did not trigger would be surprising.
     #[tokio::test(start_paused = true)]
     async fn does_not_show_the_failure_of_an_automatic_login() {
         let mut daemon = Daemon::watched().await;
@@ -1045,7 +1052,7 @@ mod watched_sync {
         let _running = daemon.exec_started().await;
     }
 
-    /// The server has every file.
+    /// Every file has been synced, even though executable bits could not be determined from git.
     #[cfg(windows)]
     #[tokio::test(start_paused = true)]
     async fn starts_the_program_after_a_warning_when_git_cannot_be_read() {
@@ -1064,8 +1071,8 @@ mod watched_sync {
         assert!(matches!(message, ToHelper::Start(_)), "{message:?}");
     }
 
-    /// Each of them waits for the changes that are on their way, but not for the program, nor for a time
-    /// limit.
+    /// Stopping or deleting the sync waits for in-flight changes, but does not wait for the running program
+    /// or hit a timeout.
     #[tokio::test(start_paused = true)]
     async fn can_end_while_a_program_and_an_automatic_flush_run() {
         for is_deleted in [false, true] {
@@ -1080,7 +1087,7 @@ mod watched_sync {
             } else {
                 SyncRequest::Stop { name: name() }
             };
-            // Another program is about to start at the same time.
+            // Start another `exec` concurrently while the stop or delete is in progress.
             let (mut late, _late_run) = daemon.exec();
             daemon.ask(request).await;
             assert!(started.elapsed() < Duration::from_secs(30), "{is_deleted}");

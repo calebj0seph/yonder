@@ -59,7 +59,7 @@ impl Place {
         }
     }
 
-    /// Returns a place in which Yonder has put these files.
+    /// Creates a `Place` and applies `new` to it.
     pub fn with(new: &[(&str, Wanted<'_>)]) -> Self {
         let mut place = Self::new();
         place.put(new);
@@ -89,7 +89,8 @@ impl Place {
         assert_eq!(self.apply(&[], new), []);
     }
 
-    /// Makes changes, and returns the paths that failed.
+    /// Applies `removals` and `new` entries, updating the index with corrections and returning any failed
+    /// paths.
     fn apply(&mut self, removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Vec<FailedPath> {
         let applied = self.sync.apply(
             &self.directory(),
@@ -102,7 +103,7 @@ impl Place {
         applied.failed
     }
 
-    /// Checks that only this path failed because something is in the way.
+    /// Asserts that `blocked` is the only failed path and failed with [`FailureReason::Blocked`].
     #[track_caller]
     fn expect_blocked(&mut self, removals: &[Removal], new: &[(&str, Wanted<'_>)], blocked: &str) {
         let failed = self.apply(removals, new);
@@ -219,7 +220,7 @@ mod our_paths {
         assert_eq!(place.indexed(), ["a", "c", "c/d"]);
     }
 
-    /// The path is the user's if someone puts a file there later.
+    /// Removing the path from the index means any file someone puts there later belongs to them.
     #[test]
     fn are_given_up_together_with_the_directory_that_someone_deleted() {
         let mut place = Place::with(&[("a", Directory), ("a/b", File("old"))]);
@@ -242,7 +243,7 @@ mod our_paths {
         place
     }
 
-    /// A pattern left them out for a while.
+    /// A `.yonderignore` pattern temporarily excluded the file.
     #[test]
     fn are_replaced_when_they_come_back_after_they_were_forgotten() {
         let mut place = forgotten();
@@ -259,7 +260,7 @@ mod our_paths {
         let FailureReason::Blocked(reason) = &failed[0].reason else {
             panic!("{failed:?}");
         };
-        assert!(reason.0.contains("changed it"), "{reason:?}");
+        assert!(reason.0.contains("modified on the server"), "{reason:?}");
         assert_eq!(place.read("file"), "someone's");
     }
 
@@ -270,7 +271,7 @@ mod our_paths {
         assert_eq!(place.read("file/nested"), "new");
         assert_eq!(place.indexed(), ["file", "file/nested"]);
 
-        // An edit stays.
+        // A file edited on the server after being forgotten must not be replaced by a directory.
         let mut place = forgotten();
         place.write("file", "someone's");
         let failed = place.apply(&[], &[("file", Directory), ("file/nested", File("new"))]);
@@ -281,7 +282,8 @@ mod our_paths {
         assert_eq!(place.read("file"), "someone's");
     }
 
-    /// Yonder has deleted it, so a file that comes later is someone's.
+    /// Yonder deleted the forgotten record when replacing the path with a directory, so a file created there
+    /// later belongs to someone else.
     #[test]
     fn are_not_known_any_more_after_a_directory_took_their_place() {
         let mut place = forgotten();
@@ -312,7 +314,8 @@ mod our_paths {
         }
     }
 
-    /// Yonder made the directory, so nobody has to move it away.
+    /// Yonder originally created the empty directory, so it can replace it without asking the user to move
+    /// it.
     #[test]
     fn can_take_the_place_of_an_empty_directory_that_was_forgotten() {
         let mut place = Place::with(&[("a", Directory)]);
@@ -331,7 +334,8 @@ mod our_paths {
         assert_eq!(place.read("a"), "new");
     }
 
-    /// Someone else made this one, so Yonder does not delete it, although it is empty.
+    /// Someone else created the directory in place of the forgotten file, so Yonder refuses to delete it
+    /// even though it is empty.
     #[test]
     fn are_blocked_by_a_directory_in_the_place_of_a_file_that_was_forgotten() {
         let mut place = forgotten();
@@ -341,7 +345,7 @@ mod our_paths {
         assert!(place.path("file").is_dir());
     }
 
-    /// It is not what Yonder has made there.
+    /// A file now sits where Yonder originally created a directory, so Yonder refuses to replace it.
     #[test]
     fn are_blocked_by_a_file_in_the_place_of_a_directory_that_was_forgotten() {
         let mut place = Place::with(&[("a", Directory)]);
@@ -354,7 +358,7 @@ mod our_paths {
         assert_eq!(place.read("a"), "someone's");
     }
 
-    /// The file has gone on the client, and Yonder does not delete a forgotten file because of that.
+    /// Replacing the forgotten directory `a` with a file must not delete the forgotten file `a/b` inside it.
     #[test]
     fn stay_in_their_directory_after_they_were_forgotten() {
         let mut place = Place::with(&[("a", Directory), ("a/b", File("content"))]);
@@ -366,7 +370,7 @@ mod our_paths {
         assert_eq!(place.read("a/b"), "content");
     }
 
-    /// An editor can keep the size, the time and the inode.
+    /// An editor can preserve the file's size, modification time and inode when modifying it.
     #[test]
     fn are_someones_when_only_their_content_changed_after_they_were_forgotten() {
         for new in ["another", "longer than the old one"] {
@@ -376,7 +380,7 @@ mod our_paths {
                 file.unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
             };
             set_time(&place);
-            // The record gets the size and the time from a check.
+            // Record the file's size and modification time in the index via a check.
             let mut learned = Learned::default();
             check(
                 &place.directory(),
@@ -402,7 +406,8 @@ mod our_paths {
         }
     }
 
-    /// Someone can put a file there later that happens to have the old content.
+    /// After Yonder deletes a file, a file someone else puts there later must not be mistaken for a
+    /// forgotten one even if it has the same content.
     #[test]
     fn are_someones_after_yonder_has_deleted_them() {
         let mut place = forgotten();
@@ -481,7 +486,7 @@ mod other_paths {
         assert_eq!(place.indexed(), ["a"]);
     }
 
-    /// Another program can make a file after the check.
+    /// Another program can create a file at the destination after the pre-placement check.
     #[test]
     fn are_not_replaced_when_the_file_appears_at_the_last_moment() {
         let mut place = Place::new();
@@ -510,7 +515,7 @@ mod other_paths {
         }
     }
 
-    /// The names are one file in the file system of Windows, which the check does not see.
+    /// Windows treats `FILE` and `file` as the same file, which the pre-placement check does not detect.
     #[cfg(windows)]
     #[test]
     fn leave_the_index_when_the_last_step_fails() {
@@ -611,7 +616,8 @@ mod failures {
     }
 }
 
-/// The client tells the user that these are gone.
+/// The client reports overwritten paths to the user as replaced edits, so failed replacements must not be
+/// listed.
 #[test]
 fn only_what_is_replaced_counts_as_overwritten() {
     let mut place = Place::with(&[("kept", File("ours")), ("replaced", File("ours"))]);
@@ -655,7 +661,7 @@ mod large_files {
         assert!(!is_blocked("ours", &mut place));
     }
 
-    /// The client can have sent them before it learns that the file is blocked.
+    /// The client can have sent `FileData` and `EndFile` before learning that `StartFile` was blocked.
     #[test]
     fn that_are_blocked_can_still_arrive() {
         let mut place = Place::new();
@@ -866,8 +872,8 @@ mod executable_bits {
     use Executable::{No, NotSpecified, Yes};
 
     impl Place {
-        /// Sends a file as executable or not, and returns the paths that failed and those that were
-        /// overwritten. Without a content, only the bit is new.
+        /// Applies `file` with the given executable bit, returning `(failed, overwritten)`. When
+        /// `has_content` is `false`, sends `ContentSource::InPlace` to update only the mode.
         fn send(
             &mut self,
             content: &str,
@@ -928,7 +934,7 @@ mod executable_bits {
         for (executable, bits) in [(Yes, 0o111), (No, 0), (NotSpecified, 0)] {
             let mut place = Place::new();
             place.expect_sent("one", executable, true);
-            // Everyone who may read it, which depends on the umask of the tests.
+            // For an executable file, everyone who can read it under the test process's umask can run it.
             assert_eq!(place.mode() & 0o111, (place.mode() >> 2) & bits);
             assert!(!place.has_drifted());
         }
@@ -995,7 +1001,7 @@ mod executable_bits {
         }
     }
 
-    /// The mode belongs to the file, so changing it would also change a file that is not in the sync.
+    /// Permissions live on the inode, so `chmod` in place would also change hard links outside the sync.
     #[test]
     fn do_not_reach_another_name_of_the_file() {
         for is_ours in [true, false] {
@@ -1017,20 +1023,21 @@ mod executable_bits {
             assert!(!place.has_drifted());
             assert_eq!(place.sync.staging.directory.entries().unwrap().count(), 0);
 
-            // The file is ours in any case, so now a new one can take its place.
+            // Now that the path is owned, replacing it with a new staged file breaks the hard link safely.
             place.expect_sent("one", Yes, true);
             assert_eq!(place.mode(), 0o755);
             assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o644);
         }
     }
 
-    /// A flush without a command sends the content of such a file too, and must not replace anything for a bit.
+    /// An automatic flush also sends content for a returning forgotten file, and must not replace it only to
+    /// change its executable bit.
     #[test]
     fn keep_a_file_that_comes_back_after_it_was_forgotten() {
         for mode in [0o644, 0] {
             let mut place = Place::new();
             place.expect_sent("one", No, true);
-            // The record has the size and the time only of a file that has not changed for a while.
+            // Backdate mtime so the check records the file's size and modification time.
             let file = fs::File::open(place.path("file")).unwrap();
             file.set_modified(std::time::UNIX_EPOCH).unwrap();
             assert!(!place.has_drifted());
@@ -1075,7 +1082,7 @@ mod executable_bits {
         assert_eq!(record.entry.executable(), NotSpecified);
     }
 
-    /// Yonder makes files without the bit, so someone else has set it.
+    /// Yonder created the file without the executable bit, so someone else on the server must have set it.
     #[test]
     fn that_someone_set_are_named_when_the_client_learns_that_the_file_has_none() {
         let mut place = Place::new();
@@ -1113,7 +1120,8 @@ mod executable_bits {
         }
     }
 
-    /// The first attempt only finds out that the file needs a new one.
+    /// The first attempt only reports `NeedsNewFile` without changing the file, so the overwrite is reported
+    /// only once the replacement succeeds.
     #[test]
     fn that_stay_until_a_new_file_comes_are_named_only_then() {
         let mut place = Place::new();
@@ -1128,7 +1136,8 @@ mod executable_bits {
         assert_eq!(sent, (Vec::new(), vec![path("file")]));
     }
 
-    /// The size and the time say that the file is the same.
+    /// Even when size and modification time look unchanged, replacing a hard-linked file must still report
+    /// an edited file as overwritten.
     #[test]
     fn name_an_edit_when_only_a_new_file_can_have_them() {
         let mut place = Place::new();
@@ -1160,7 +1169,8 @@ mod executable_bits {
         }
     }
 
-    /// The file is the same, so a build must not take it for a new one.
+    /// The content is unchanged, so updating the mode in place keeps the same inode and avoids triggering
+    /// rebuilds.
     #[test]
     fn are_restored_without_a_new_file() {
         let mut place = Place::new();
@@ -1185,7 +1195,8 @@ mod executable_bits {
         assert_eq!(place.mode(), 0o755);
     }
 
-    /// The next check finds what someone did there, and the client then restores the file.
+    /// A mode-only update leaves external changes untouched so the next check detects them and the client
+    /// restores the file.
     #[test]
     fn change_nothing_else_that_someone_did() {
         type Change = fn(&Place);

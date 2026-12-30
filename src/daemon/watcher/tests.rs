@@ -1,5 +1,6 @@
-//! Tests with real directories. Each one ends with a last change, so it waits for that and not for
-//! a time. Only on macOS, a report can still come after that one.
+//! Integration tests of the directory watcher against real directories. Most checks write a sentinel file
+//! and wait for its event instead of sleeping for a fixed time, though on macOS earlier events can still
+//! arrive afterwards.
 
 use std::{
     cell::Cell,
@@ -18,10 +19,10 @@ use crate::{
     test_directory::{TestDirectory, link_directory},
 };
 
-/// Only a report that never comes takes this long.
+/// Upper bound so a missing watch event fails the test.
 const LIMIT: Duration = Duration::from_secs(20);
 
-/// A watched directory with a file `file` and a directory `directory`, which has a file `file` too.
+/// Watched directory containing `file`, `directory/file` and a link to an outside directory.
 struct Place {
     directory: TestDirectory,
     notices: mpsc::Receiver<Notice>,
@@ -52,7 +53,7 @@ impl Place {
             last_count: Cell::default(),
         };
         if cfg!(target_os = "macos") {
-            // It can still report how the directory was made.
+            // macOS can still deliver events from creating the test directory.
             thread::sleep(Duration::from_secs(2));
             place.changes();
         }
@@ -63,11 +64,11 @@ impl Place {
         self.directory.path().join("my-project")
     }
 
-    /// Returns the changes that were reported until now, except those of known directories, which Windows
-    /// reports when something looks at them.
+    /// Returns paths reported so far, ignoring directory modification events that Windows emits when a
+    /// directory is inspected.
     #[track_caller]
     fn changes(&self) -> Vec<String> {
-        // Another file with the same content would not be a change.
+        // Use a fresh filename each time because rewriting an identical file might not trigger an event.
         let count = self.last_count.get();
         self.last_count.set(count + 1);
         let last = format!("last-{count}");
@@ -83,20 +84,21 @@ impl Place {
             if path == last {
                 return changes;
             }
-            // Those of the last call can still arrive.
+            // Ignore sentinel files from earlier calls whose events arrive late.
             if !path.starts_with("last-") && !(is_directory && kind == ChangeKind::Modified) {
                 changes.push(path);
             }
         }
     }
 
-    /// Checks that something was reported at each of these paths.
+    /// Asserts that at least one change event was reported for each path in `paths`.
     #[track_caller]
     fn expect_changes(&self, paths: &[&str]) {
         let started = Instant::now();
         let mut changes = self.changes();
         let has = |changes: &[String], path: &str| changes.iter().any(|one| one == path);
-        // The reports of macOS come in no order, so the last change says nothing about the ones before.
+        // macOS events are not strictly ordered, so seeing the sentinel file does not mean earlier events
+        // have arrived.
         while cfg!(target_os = "macos")
             && !paths.iter().all(|path| has(&changes, path))
             && started.elapsed() < LIMIT
@@ -108,32 +110,32 @@ impl Place {
         }
     }
 
-    /// Checks that nothing was reported.
+    /// Asserts that no change events were reported.
     #[track_caller]
     fn expect_no_changes(&self) {
         let mut changes = self.changes();
         if cfg!(target_os = "macos") {
-            // A report can still come after that of the last change.
+            // On macOS, an event can still arrive after the sentinel file's event.
             thread::sleep(Duration::from_secs(2));
             changes.extend(self.changes());
         }
         assert_eq!(changes, [""; 0]);
     }
 
-    /// Checks that changes in a directory are reported that has just come to its place. Linux watches it a
-    /// moment later, so the first ones can be missing.
+    /// Asserts that a newly created or moved directory is watched. Linux adds the watch asynchronously, so
+    /// the first few writes can be missed.
     #[track_caller]
     fn expect_watched(&self, directory: &str) {
         let files = format!("{directory}/later-");
         let is_reported = (0..1000).any(|number| {
             fs::write(self.root().join(format!("{files}{number}")), "new").unwrap();
-            // On macOS, the report of an earlier one can come only now.
+            // On macOS, an event for an earlier write may only arrive on a later iteration.
             self.changes().iter().any(|path| path.starts_with(&files))
         });
         assert!(is_reported, "{directory} is not watched");
     }
 
-    /// Checks that the watch ends because the root has gone.
+    /// Asserts that the watcher reports `Notice::Ended` after the root disappears.
     #[track_caller]
     fn expect_end(&self) {
         loop {
@@ -161,7 +163,7 @@ mod reports {
         let place = Place::new();
         fs::create_dir_all(place.root().join("new/deep")).unwrap();
         fs::write(place.root().join("new/deep/file"), "new").unwrap();
-        // The files can come before Linux watches the directory. The next scan finds them.
+        // Files created immediately can precede Linux's new watch, and the next scan will pick them up.
         place.expect_changes(&["new"]);
         place.expect_watched("new/deep");
     }
@@ -181,7 +183,7 @@ mod reports {
         place.expect_changes(&["directory/file"]);
     }
 
-    /// Most editors save a file like this.
+    /// Most editors save files this way, by renaming a new file over the existing one.
     #[test]
     fn a_file_that_replaces_another() {
         let place = Place::new();
@@ -191,7 +193,8 @@ mod reports {
         place.expect_changes(&["file"]);
     }
 
-    /// A program can write to a file through a memory mapping. Only the end of that is reported.
+    /// A program can write to a file through a memory mapping, in which case only closing the file is
+    /// reported.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_file_that_was_open_for_writing() {
@@ -201,7 +204,8 @@ mod reports {
         place.expect_changes(&["file"]);
     }
 
-    /// Whether the file mattered does not show in the directory.
+    /// Looking at the directory now on disk cannot show whether the replaced file mattered, so the removal
+    /// must be reported.
     #[test]
     fn a_file_that_a_directory_replaces_at_once() {
         let place = Place::new();
@@ -239,7 +243,7 @@ mod reports {
         place.expect_no_changes();
     }
 
-    /// Every flush would otherwise cause the next one.
+    /// Otherwise scanning for a flush would trigger another automatic flush.
     #[test]
     fn nothing_about_a_scan() {
         let place = Place::new();
@@ -258,7 +262,7 @@ mod reports {
         place.expect_end();
     }
 
-    /// Windows does not report this. The next flush notices it there.
+    /// Windows does not report renaming the watched root, so the next flush detects it there.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_end_when_the_root_is_renamed() {
@@ -288,14 +292,14 @@ mod reports {
     }
 }
 
-/// `yonder sync stop` would otherwise not let go of the directory.
+/// Otherwise `yonder sync stop` would keep holding the directory open.
 #[test]
 fn the_directory_above_can_be_renamed_after_the_end() {
     let directory = TestDirectory::new();
     let above = directory.path().join("above");
     let root = above.join("my-project");
     fs::create_dir_all(&root).unwrap();
-    // Once could be luck.
+    // Repeat because a single pass could succeed by timing luck.
     for _ in 0..20 {
         let watcher = watch_with_notify()(&root, Box::new(|_| {})).unwrap();
         let renamed = directory.path().join("renamed");

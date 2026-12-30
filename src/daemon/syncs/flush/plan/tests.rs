@@ -11,7 +11,7 @@ fn path(path: &str) -> WirePath {
     path.to_owned().try_into().unwrap()
 }
 
-/// Returns an index with these paths. That of a directory ends with `/`.
+/// Builds an [`Index`] from `(path, content)` pairs, treating paths ending in `/` as directories.
 fn index(paths: &[(&str, &str)]) -> Index {
     let entries = paths
         .iter()
@@ -27,7 +27,7 @@ fn index(paths: &[(&str, &str)]) -> Index {
 struct Now {
     existing: Vec<&'static str>,
     unreadable: Vec<&'static str>,
-    /// Whether the file system finds a file under every capitalisation of its name.
+    /// Whether the filesystem treats paths as case-insensitive.
     ignores_case: bool,
 }
 
@@ -128,8 +128,8 @@ fn sends_no_content_for_a_new_executable_bit() {
     assert_eq!(has_content, [true, false, false, false]);
 }
 
-/// The server deletes the old file with the last copy. On its disk, both names of
-/// `caf\u{e9}` can lead to the directory that has to go.
+/// The server deletes the source file with the last copy, and on a case- or normalisation-insensitive disk
+/// both spellings of `caf\u{e9}` can refer to the directory being removed.
 #[test]
 fn copies_a_large_file_unless_something_that_goes_is_in_its_way() {
     let files = [
@@ -156,7 +156,7 @@ fn copies_a_large_file_unless_something_that_goes_is_in_its_way() {
     assert_eq!(copies.collect::<Vec<_>>(), [("a", false), ("b", true)]);
 }
 
-/// The scan can have missed it while another file took its place.
+/// The scan can miss a path while another file is being moved into its place.
 #[test]
 fn removes_nothing_that_is_there_after_all() {
     let client = scan(index(&[("other", "")]));
@@ -171,7 +171,8 @@ fn removes_nothing_that_is_there_after_all() {
     assert_eq!(plan.kept, ["a", "a/x"].map(path));
 }
 
-/// The pattern leaves out only a directory, so nothing excuses the file on the server.
+/// The ignore pattern matches only a directory (`a/`), so the existing file `a` on the server should still
+/// be removed.
 #[test]
 fn removes_a_file_whose_place_an_ignored_directory_took() {
     let mut client = scan(Index::new());
@@ -185,8 +186,8 @@ fn removes_a_file_whose_place_an_ignored_directory_took() {
     assert_eq!(plan.unread, []);
 }
 
-/// Whoever renames a file only in its capitalisation still has it, so the server must not lose it before
-/// it gets the new one.
+/// Renaming a file only in case keeps the file locally, so the server must not remove the old name until it
+/// receives the new one.
 mod another_capitalisation {
     use super::*;
 
@@ -209,13 +210,13 @@ mod another_capitalisation {
         let reason = Unread::Unreadable("locked".to_owned());
         assert_eq!(plan.unread, [(path("file"), reason)]);
 
-        // Otherwise they are two files, and one of them is gone.
+        // On a case-sensitive filesystem, `file` and `FILE` are separate files, so `file` really is gone.
         now.ignores_case = false;
         let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
         assert_eq!(removed(&plan), ["gone", "file"]);
     }
 
-    /// The scan can know the content from before a program locked the file.
+    /// The scan can still know the file's content from before another program locked it.
     #[test]
     fn keeps_a_file_that_cannot_be_read_any_more() {
         let client = scan(index(&[("Docs/", ""), ("Docs/a", ""), ("Docs/b", "")]));

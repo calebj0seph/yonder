@@ -1,24 +1,24 @@
-//! The type for a path that crosses the connection.
+//! Validated relative paths sent over the connection.
 
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 mod tests;
 
-/// The longest path, in bytes. Linux accepts no longer one in a single call.
+/// Maximum path length in bytes. Linux does not accept longer paths in a single system call.
 pub const MAX_LENGTH: usize = 4095;
 
-/// The longest name in a path, in bytes, which is the limit of Linux.
+/// Maximum length of a single path component in bytes, matching Linux's limit.
 const MAX_NAME_LENGTH: usize = 255;
 
-/// A path relative to the root of a synced directory, with `/` between its components.
+/// Path relative to the root of a synced directory, with `/` separating its components.
 ///
-/// Every path from the other side is parsed by this type, and decoding one from a message
-/// validates it. No component is empty, `.` or `..`, the path has no NUL byte, and it is short enough
-/// for Linux. Paths have the order of their bytes.
+/// Every path received from the other side is parsed as a `WirePath`, and deserialising one from a message
+/// validates it. No component is empty, `.` or `..`, the path contains no NUL byte, and both the path and
+/// each component fit within Linux's byte limits. Paths compare in byte order.
 ///
-/// Every other name is allowed because Linux can store it, including names with a special
-/// meaning on Windows, such as `C:` or a name with a backslash.
+/// All other names are allowed because Linux can store them, including names with special meaning on Windows
+/// such as `C:` or names containing a backslash.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct WirePath(String);
@@ -32,13 +32,13 @@ impl WirePath {
         self.0
     }
 
-    /// Returns each directory that holds the path, from the top down, and then the path itself.
+    /// Yields each ancestor directory from the top down, followed by the path itself.
     pub fn with_parents(&self) -> impl Iterator<Item = &str> {
         let ends = self.0.match_indices('/').map(|(end, _)| end);
         ends.chain([self.0.len()]).map(|end| &self.0[..end])
     }
 
-    /// Returns the directory that holds the path, or `None` when that is the root.
+    /// Returns the parent directory, or `None` if this path is directly under the root.
     pub fn parent(&self) -> Option<Self> {
         let (parent, _) = self.0.rsplit_once('/')?;
         Some(Self(parent.to_owned()))
@@ -50,7 +50,7 @@ impl WirePath {
     }
 }
 
-/// The reason that a string is not a [`WirePath`].
+/// Reason a string is not a valid [`WirePath`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidPath {
     #[error("the path is empty")]
@@ -59,9 +59,9 @@ pub enum InvalidPath {
     Absolute,
     #[error("the path contains a NUL byte")]
     Nul,
-    #[error("the path has an empty component")]
+    #[error("the path contains an empty component")]
     EmptyComponent,
-    #[error("the path has a `.` or `..` component")]
+    #[error("the path contains a `.` or `..` component")]
     DotComponent,
     #[error(
         "the path is longer than {MAX_LENGTH} bytes, or a name in it is longer than \

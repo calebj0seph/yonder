@@ -1,7 +1,7 @@
-//! The worker of each sync, which handles every request about it, one after the other.
+//! Per-sync workers that handle requests for each sync sequentially.
 //!
-//! Only the worker uses the index and the directory of its sync. The workers of different syncs run at
-//! the same time.
+//! Once a connection has opened the data root, only a sync's worker modifies its index and directory.
+//! Workers for different syncs run concurrently.
 
 use std::{
     collections::BTreeMap,
@@ -43,21 +43,23 @@ use crate::test_moments::Moment;
 #[cfg(test)]
 mod tests;
 
-/// The time after which a worker without a request closes its sync, even if no other worker waits. A worker
-/// with a large file on its way waits longer, because other files can hold up the next part on a slow line.
+/// Idle time after which a worker with no queued requests closes its sync, even if no other worker is
+/// waiting for a slot. Does not apply while a large file transfer is active, because other files can
+/// delay the next part on a slow link.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
-/// The time after which a client learns that its request is still in progress.
+/// Interval between [`Reply::Working`] heartbeats while a request is making progress.
 const WORKING_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The most bytes of the paths that we keep from requests that failed. The next answer names them, and has
-/// to fit into a frame with the paths of its own request.
+/// Maximum total bytes of overwritten paths retained from failed requests. They are reported in the next
+/// [`Reply::Changed`], which must still fit in one frame alongside that request's own paths.
 const MAX_OVERWRITTEN_LENGTH: usize = 64 * 1024;
 
-/// The workers of a connection. Dropping it ends each one after its current request.
+/// Active sync workers for a connection. Dropping this aborts the worker tasks, though any in-flight
+/// blocking request finishes before its worker drops.
 ///
-/// A worker ends when it has no request and no open sync, so there are never more of them than syncs
-/// that the client uses at the moment.
+/// A worker exits once it has no queued requests, no open sync, and no pending corrections or overwritten
+/// paths to report.
 pub struct Workers {
     shared: Arc<Shared>,
     running: JoinSet<Result<(), ServeError>>,
@@ -66,22 +68,22 @@ pub struct Workers {
 struct Shared {
     root: Arc<OpenRoot>,
     replies: mpsc::Sender<Frame<Reply>>,
-    /// By name and not by ID, because two syncs that want the same directory must also take turns. A
-    /// worker removes its own queue, while it holds the lock and the queue is empty. A request is
-    /// therefore never lost, and never overtakes one before it.
+    /// Keyed by sync name rather than ID so two syncs targeting the same directory still run sequentially.
+    /// Each worker removes its own entry while holding the lock and only when its queue is empty, so no
+    /// request is lost or overtakes an earlier one.
     queues: Mutex<BTreeMap<SyncName, Queue>>,
-    /// The [weight](Request::weight) of the requests in all queues and of the current ones.
+    /// Total [weight](Request::weight) of all queued and in-flight requests across all syncs.
     unanswered: AtomicUsize,
-    /// Grows with each answer, and from time to time while a request gets further.
+    /// Incremented when a request finishes and periodically as in-flight requests make progress.
     progress_count: AtomicUsize,
     may_open: Semaphore,
-    /// The number of workers that wait for `may_open`.
+    /// Number of workers currently waiting for a `may_open` permit.
     waiting: watch::Sender<usize>,
 }
 
 struct Queue {
     requests: mpsc::UnboundedSender<Frame<Request>>,
-    /// The [weight](Request::weight) of the requests in the queue and of the current one.
+    /// Total [weight](Request::weight) of queued and in-flight requests for this sync.
     unanswered: Arc<AtomicUsize>,
 }
 
@@ -101,8 +103,8 @@ impl Workers {
         }
     }
 
-    /// Gives a request about the sync `name` to its worker. This never waits, so a slow sync does not
-    /// hold up the others. It fails when the client has sent too much without waiting for an answer.
+    /// Enqueues a request for `name` without waiting, so a slow sync never blocks others. Returns
+    /// [`ServeError::TooMuchUnanswered`] if the client exceeds the unanswered request weight limits.
     pub fn send(&mut self, name: &SyncName, request: Frame<Request>) -> Result<(), ServeError> {
         let mut queues = self.shared.queues.lock().unwrap();
         let queue = queues.entry(name.clone()).or_insert_with(|| {
@@ -128,7 +130,7 @@ impl Workers {
         if add_to(&queue.unanswered) > max_of_sync || add_to(&self.shared.unanswered) > max_of_all {
             return Err(ServeError::TooMuchUnanswered);
         }
-        // The worker ends before its queue only after an error, which `ended` returns.
+        // A worker drops its receiver before removing its queue only after an error, which `ended` reports.
         let _ = queue.requests.send(request);
         Ok(())
     }
@@ -137,14 +139,14 @@ impl Workers {
         self.running.len()
     }
 
-    /// Waits until a worker ends, and returns `None` when there is none.
+    /// Waits for the next worker to exit, returning `None` if no workers are running.
     pub async fn ended(&mut self) -> Option<Result<(), ServeError>> {
         let ended = self.running.join_next().await?;
         Some(ended.expect("a worker does not panic"))
     }
 }
 
-/// What a worker needs besides its sync.
+/// Async driver state for one sync worker.
 struct Run {
     name: SyncName,
     shared: Arc<Shared>,
@@ -158,7 +160,8 @@ impl Run {
             {
                 let shared = Arc::clone(&self.shared);
                 let permit = shared.wait_for_permit();
-                // The syncs that are open decide how long this takes.
+                // Wait time depends on the currently open syncs, so track overall progress across
+                // all syncs while waiting for a permit.
                 let mut last_count = shared.progress_count.load(Ordering::Relaxed);
                 let has_got_further = || {
                     let count = shared.progress_count.load(Ordering::Relaxed);
@@ -187,8 +190,8 @@ impl Run {
         Ok(())
     }
 
-    /// Waits for the next request while the worker can keep its sync open. Returns `None` when it has to
-    /// close it.
+    /// Waits for the next request while the sync can stay open, or returns `None` when the worker should
+    /// release its open-sync permit and close the sync.
     async fn next(&mut self, worker: &Worker) -> Option<Frame<Request>> {
         if let Ok(request) = self.requests.try_recv() {
             return Some(request);
@@ -213,7 +216,7 @@ impl Run {
     ) -> Result<Worker, ServeError> {
         let weight = request.weight();
         let parts = self.shared.replies.clone();
-        // Waits for a client that reads slowly, so that only a few parts are in memory.
+        // Back-pressure on a slow client so only a few reply parts stay buffered in memory.
         let send = move |message| {
             let part = Frame {
                 request_id,
@@ -228,7 +231,7 @@ impl Run {
         });
         let (worker, message) = self.report(request_id, answered, has_got_further).await;
         let is_replaced = message == Reply::RootReplaced;
-        // The client can send more as soon as it has the reply.
+        // Release the weight budget before sending the reply, because the client can send more immediately.
         self.unanswered.fetch_sub(weight, Ordering::Relaxed);
         self.shared.unanswered.fetch_sub(weight, Ordering::Relaxed);
         self.shared.progress_count.fetch_add(1, Ordering::Relaxed);
@@ -236,7 +239,7 @@ impl Run {
             request_id,
             message,
         };
-        // Sending fails only when the connection has ended, which `serve` notices.
+        // Sending fails only after the connection closes, which `serve` handles.
         let _ = self.shared.replies.send(reply).await;
         if is_replaced {
             return Err(ServeError::RootReplaced);
@@ -244,8 +247,8 @@ impl Run {
         Ok(worker)
     }
 
-    /// Returns what says whether the work on a request has got further since the last call. This also shows
-    /// the syncs that wait for a place that they do not wait in vain.
+    /// Returns a callback reporting whether this request has made progress since the last call. Also bumps
+    /// `progress_count` so workers waiting for an open-sync permit know work is still moving.
     fn follow(&self, steps: Arc<Steps>) -> impl FnMut() -> bool {
         let mut last_count = steps.count();
         move || {
@@ -258,7 +261,7 @@ impl Run {
         }
     }
 
-    /// Waits for work on a request, and tells the client from time to time when it has got further.
+    /// Awaits `work`, sending [`Reply::Working`] every [`WORKING_INTERVAL`] while progress continues.
     async fn report<T>(
         &self,
         request_id: u64,
@@ -277,7 +280,8 @@ impl Run {
                     request_id,
                     message: Reply::Working,
                 };
-                // A client that takes no replies must not stop the work.
+                // Drop the heartbeat if the reply queue is full so a client not reading replies
+                // cannot stall the work.
                 let _ = self.shared.replies.try_send(working);
             }
         }
@@ -285,7 +289,7 @@ impl Run {
 }
 
 impl Shared {
-    /// Waits until the worker may open its sync, and asks those without a request to close theirs.
+    /// Acquires an open-sync permit, signalling idle workers to close their syncs if none is free.
     async fn wait_for_permit(&self) -> SemaphorePermit<'_> {
         if let Ok(permit) = self.may_open.try_acquire() {
             return permit;
@@ -303,25 +307,26 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 }
 
 struct Worker {
-    /// `None` before the first request that needs it, and after an error.
+    /// Currently open sync, or `None` when closed.
     open: Option<OpenSync>,
     root: Arc<OpenRoot>,
-    /// What the index must say before we use it again, because writing that failed.
+    /// Pending index corrections from an earlier failure, applied before the index is used again.
     corrections: Vec<Correction>,
-    /// Paths that a request has overwritten before it failed. The next answer names them.
+    /// Overwritten paths recorded before a request failed, carried over to the next [`Reply::Changed`].
     overwritten: Vec<WirePath>,
     steps: Arc<Steps>,
 }
 
 impl Drop for Worker {
-    /// Closes the index on a thread of its own, because that writes to the disk and the event loop has to go on.
+    /// Closes the open sync on a blocking thread so flushing the index to disk does not stall the event
+    /// loop.
     fn drop(&mut self) {
         if let Some(open) = self.open.take() {
             let root = Arc::clone(&self.root);
             spawn_blocking(move || {
                 drop(open);
-                // This can release the lock on the data root. The next connection could not open the index before
-                // it is closed.
+                // Drop `root` after `open` because dropping `root` can release the data root lock,
+                // and the next connection could not open the index until it is closed.
                 drop(root);
             });
         }
@@ -339,13 +344,13 @@ impl Worker {
         }
     }
 
-    /// Whether nothing is lost with the worker that a later request needs.
+    /// Returns whether the worker holds no pending state that a later request needs.
     fn can_end(&self) -> bool {
         self.corrections.is_empty() && self.overwritten.is_empty()
     }
 
-    /// Returns the last reply to a request. Earlier ones go through `send`, which returns false when
-    /// the client has gone.
+    /// Handles one request and returns its final reply. Preceding multi-part replies are sent through
+    /// `send`, which returns false once the connection has closed.
     fn answer(&mut self, request: Request, send: &dyn Fn(Reply) -> bool) -> Reply {
         if !self.root.records.is_in_place() {
             return Reply::RootReplaced;
@@ -361,17 +366,17 @@ impl Worker {
                 unreachable!("the request is about a sync")
             }
             Request::CreateSync(_) => ("create", self.create(&key, None)),
-            Request::ListPaths { new, .. } => ("list the files of", self.list_paths(&key, &new)),
+            Request::ListPaths { new, .. } => ("list the files in", self.list_paths(&key, &new)),
             Request::CreateWithCopy { base, skipped, .. } => {
                 ("create", self.create(&key, Some((&base, &skipped))))
             }
             Request::DeleteSync(_) => ("delete", self.delete(&key)),
             Request::CompareIndex { digest, check, .. } => (
-                "compare the files of",
+                "compare the files in",
                 self.compare(&key, &digest, check, send),
             ),
             Request::Apply { base, changes, .. } => {
-                // Without a base that can be used, the client sends the files.
+                // If the base directory is unavailable, omit it and let the client send the files.
                 let base = base.and_then(|base| {
                     let records = &self.root.records;
                     records.existing_directory(&base, &self.steps).ok()
@@ -379,7 +384,7 @@ impl Worker {
                 let change = |sync: &mut OpenSync, directory: &_, overwritten: &mut _| {
                     sync.apply(directory, base.as_ref(), &changes, overwritten)
                 };
-                ("change the files of", self.change(&key, change))
+                ("update the files in", self.change(&key, change))
             }
             Request::StartFile {
                 number,
@@ -393,7 +398,7 @@ impl Worker {
                     sync.file_number = number;
                     sync.start_file(directory, path, size, transfer, &room)
                 };
-                ("receive a file of", self.change(&key, start))
+                ("receive a file for", self.change(&key, start))
             }
             Request::AddToRecipe { chunks, .. } => {
                 let add = |sync: &mut OpenSync, directory: &_, _: &mut _| {
@@ -403,19 +408,19 @@ impl Worker {
                     }
                     Ok(applied)
                 };
-                ("receive a file of", self.change(&key, add))
+                ("receive a file for", self.change(&key, add))
             }
             Request::FileData { content, .. } => {
                 let add = |sync: &mut OpenSync, directory: &_, _: &mut _| {
                     sync.add_to_file(directory, &content)
                 };
-                ("receive a file of", self.change(&key, add))
+                ("receive a file for", self.change(&key, add))
             }
             Request::EndFile { entry, .. } => {
                 let end = |sync: &mut OpenSync, directory: &_, overwritten: &mut _| {
                     sync.end_file(directory, entry, overwritten)
                 };
-                ("receive a file of", self.change(&key, end))
+                ("receive a file for", self.change(&key, end))
             }
             Request::GiveUpFile { number, .. } => {
                 if let Some(open) = &mut self.open
@@ -449,9 +454,10 @@ impl Worker {
         key: &SyncKey,
         copy: Option<(&SyncKey, &[WirePath])>,
     ) -> Result<Reply, IndexError> {
-        // It can replace the index of a directory that someone has deleted.
+        // `records.create` can replace the index if someone deleted the sync directory, so close it first.
         self.close();
-        // They are about the old index then. In one that stays, the next check finds the changed files again.
+        // Any pending corrections belonged to the old index. If the existing index is kept, the next check
+        // finds those changed files again.
         self.corrections.clear();
         let created = self.root.records.create(&self.root.client, key, copy)?;
         Ok(match created {
@@ -468,12 +474,13 @@ impl Worker {
 
     fn delete(&mut self, key: &SyncKey) -> Result<Reply, IndexError> {
         if !self.root.records.has(key)? {
-            // The sync that is open here is another one, and can have a file on its way.
+            // Any currently open sync has a different ID and may have a large file in flight, so do not
+            // close it.
             return Ok(Reply::SyncDeleted {
                 had_directory: false,
             });
         }
-        // An open file would take up space until we close it.
+        // Close the open index before deleting it so its unlinked file does not keep holding disk space.
         self.close();
         let deletion = self.root.records.delete(key)?;
         self.corrections.clear();
@@ -508,7 +515,7 @@ impl Worker {
                 check(&directory, index, reads_all, &mut learned, send)
             }
         };
-        // Without this, a later check could say that both sides are equal.
+        // Clear `seen` metadata on drifted paths so a later check cannot falsely report both sides equal.
         self.corrections = learned.disproved;
         self.correct()?;
         let ours = ours?;
@@ -517,7 +524,7 @@ impl Worker {
             Reply::IndexEqual
         } else {
             let directory = match file_check {
-                // Without the directory, no file has a mode.
+                // If the directory cannot be opened, leave unspecified executable bits unset.
                 FileCheck::Modes | FileCheck::All => root.records.directory(key, &steps).ok(),
                 FileCheck::None | FileCheck::Changed => None,
             };
@@ -530,15 +537,15 @@ impl Worker {
             })?;
             Reply::IndexEnd
         };
-        // These records only save time in the next check, so the answer is right without them, for
-        // example when the disk is full. The next request opens the index again.
+        // Saving confirmed `seen` metadata only speeds up future checks, so the reply is still valid if
+        // writing fails (for example on a full disk). Close the index so the next request reopens it.
         if index.set_all(&learned.confirmed).is_err() {
             self.close();
         }
         Ok(reply)
     }
 
-    /// Runs a request that changes files, and answers with the paths at which it failed.
+    /// Runs a file-changing request and replies with any failed and overwritten paths.
     fn change(
         &mut self,
         key: &SyncKey,
@@ -552,7 +559,7 @@ impl Worker {
         let steps = Arc::clone(&self.steps);
         let mut overwritten = std::mem::take(&mut self.overwritten);
         let changed = (|| {
-            // This finds out whether the directory belongs to the sync, so it comes first.
+            // Open the sync first so we verify `key` owns the sync directory before opening it.
             let sync = self.open(key)?;
             let directory = root.records.directory(key, &steps)?;
             let Applied {
@@ -599,8 +606,8 @@ impl Worker {
         Ok(self.open.as_mut().expect("we have just opened it"))
     }
 
-    /// Writes the corrections. After a failure they stay, and the next request tries it again before it
-    /// does anything else.
+    /// Applies pending index corrections. If writing fails, they remain queued for the next request to
+    /// retry before doing anything else.
     fn correct(&mut self) -> Result<(), IndexError> {
         if let Some(open) = &self.open {
             open.index.set_all(&self.corrections)?;
@@ -609,12 +616,12 @@ impl Worker {
         Ok(())
     }
 
-    /// Closes the index, which cannot be used after an error, and frees the space of the staged files.
+    /// Closes the open sync (required after an index error) and empties its staging directory to free space.
     fn close(&mut self) {
         if let Some(open) = self.open.take() {
             let id = open.key.id.clone();
             drop(open);
-            // `open_sync` tries again what fails here.
+            // Any failure here is retried on the next `open_sync`.
             let _ = self.root.records.empty_staging(&id);
         }
     }

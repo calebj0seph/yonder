@@ -1,4 +1,4 @@
-//! Reads git index files that can come from someone else.
+//! Fuzzes parsing of git index files, which can come from someone else.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

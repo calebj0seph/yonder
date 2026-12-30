@@ -1,4 +1,4 @@
-//! Tests of the copy of what Yonder did not put into the base of a new sync.
+//! Tests of copying untracked server-side files from a base sync into a new sync.
 
 use std::{fs, path::PathBuf, thread::sleep, time::SystemTime};
 
@@ -43,7 +43,7 @@ impl Place {
         self.directory.path().join(path)
     }
 
-    /// Writes a file that Yonder does not know, with its name as the content.
+    /// Writes an untracked file at `path`, using its filename as its content.
     fn write(&self, path: &str) {
         let path = self.path(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -51,7 +51,7 @@ impl Place {
     }
 
     fn list(&mut self) {
-        // The file system can give two moments that are close together the same time.
+        // Wait briefly so the listing timestamp does not share a filesystem tick with earlier writes.
         sleep(Duration::from_millis(20));
         let list = Request::ListPaths {
             key: self.base.clone(),
@@ -71,19 +71,19 @@ impl Place {
         self.worker.answer(create, &|_| true)
     }
 
-    /// Lists the base and copies it, and returns each unit that stays behind with the reason.
+    /// Lists `base`, creates `new` by copying it, and returns `(path, reason)` for every left-out unit.
     fn copy(&mut self, skipped: &[&str]) -> Vec<(String, String)> {
         self.list();
         left_out(self.create(skipped))
     }
 
-    /// Does something after each unit was copied, and before the server looks whether it has changed.
+    /// Runs `action` after each unit is copied and before the server checks whether that unit changed.
     fn after_each_unit(&self, action: impl Fn() + Send + Sync + 'static) {
         let id = self.new.id.as_str().as_ref();
         test_moments::set(id, Some(Arc::new(move |_| action())));
     }
 
-    /// Puts files with this content into a sync, as a flush does.
+    /// Applies `files` to `key` via `Request::Apply`, treating `"directory"` as a directory entry.
     fn put(worker: &mut Worker, key: &SyncKey, files: &[(&str, &str)]) -> Reply {
         let puts = files.iter().map(|(path, content)| Put {
             path: wire_path(path),
@@ -136,7 +136,7 @@ impl Place {
         fs::read_to_string(self.path(path)).ok()
     }
 
-    /// Checks that the new sync has what an ordinary creation leaves after a failure.
+    /// Asserts that `new` is left empty, its staging copy is gone, and its record stays `Creating`.
     #[track_caller]
     fn expect_empty(&self) {
         assert_eq!(fs::read_dir(self.path("new")).unwrap().count(), 0);
@@ -181,7 +181,7 @@ fn nothing_failed() -> Reply {
     }
 }
 
-/// A program that compares times would otherwise make everything again, or take something old for new.
+/// Otherwise a build tool comparing mtimes would rebuild everything or mistake old outputs for new ones.
 #[tokio::test]
 async fn keeps_the_time_of_each_file() {
     let mut place = Place::new().await;
@@ -198,7 +198,7 @@ async fn keeps_the_time_of_each_file() {
         let found = fs::metadata(place.path(&path)).unwrap();
         assert_eq!(found.modified().unwrap(), old, "{sync}");
     }
-    // Yonder does not know the files, so the first flush leaves them alone.
+    // Copied untracked files are absent from the index, so the first flush leaves them alone.
     let answer = place.worker.answer(compare(&place.new), &|_| true);
     assert_eq!(answer, Reply::IndexEqual);
 }
@@ -213,7 +213,7 @@ async fn leaves_the_files_of_yonder_to_the_first_flush() {
         ("src/main", "main"),
     ]);
     place.remove_from_base(vec![Removal::Forget(wire_path("secret"))]);
-    // Yonder has nothing in one of these directories.
+    // `empty` has no tracked children, while `src` does.
     place.write("base/src/cache/main");
     place.write("base/empty/cache");
 
@@ -225,7 +225,7 @@ async fn leaves_the_files_of_yonder_to_the_first_flush() {
     }
 }
 
-/// The base goes on during the copy, and its next flush can come in between.
+/// The base sync stays active during the copy, so a flush can write new files into it in the meantime.
 #[tokio::test]
 async fn leaves_out_what_yonder_puts_into_the_base_after_the_start() {
     let mut place = Place::new().await;
@@ -237,7 +237,7 @@ async fn leaves_out_what_yonder_puts_into_the_base_after_the_start() {
     assert!(place.path("new/cache").exists());
 }
 
-/// A log that a program always writes must not keep the rest from coming.
+/// A continuously written log file in a skipped path must not prevent the rest of the copy from succeeding.
 #[tokio::test]
 async fn passes_over_a_skipped_path_that_changes() {
     let mut place = Place::new().await;
@@ -260,7 +260,8 @@ async fn passes_over_a_skipped_path_that_changes() {
     }
 }
 
-/// A program that compares whole seconds would otherwise take a file of the first flush for as old as a copy.
+/// Otherwise a tool comparing whole-second mtimes could treat a file from the first flush as no newer than
+/// the copied build outputs.
 #[tokio::test]
 async fn ends_after_the_second_in_which_the_copy_started() {
     let mut place = Place::new().await;
@@ -294,7 +295,7 @@ mod failure {
         assert_eq!(place.read("new/a").as_deref(), Some("a"));
     }
 
-    /// The repeated command would otherwise find a sync that is created, and not copy anything.
+    /// Otherwise retrying `create` would see the sync as already created and skip the copy.
     #[tokio::test]
     async fn to_write_the_last_record_leaves_an_empty_directory() {
         let mut place = Place::new().await;
@@ -312,7 +313,7 @@ mod failure {
         assert_eq!(answer, Reply::SyncCreated(Vec::new()));
     }
 
-    /// Another sync can have the name of the base since then.
+    /// Another sync can have taken the base's name since `ListPaths` ran.
     #[tokio::test]
     async fn to_find_the_base_copies_nothing_from_another_sync() {
         let mut place = Place::new().await;
@@ -335,14 +336,15 @@ mod failure {
         assert!(!place.path("new/old").exists());
     }
 
-    /// The copy can take minutes, and the directory is there all the time.
+    /// Copying can take minutes while the empty `new` directory already exists, so someone can write to it
+    /// meanwhile.
     #[tokio::test]
     async fn to_find_the_directory_empty_changes_nothing_there() {
         let mut place = Place::new().await;
         place.write("base/cache");
         let new = place.path("new");
         place.after_each_unit(move || {
-            // Nobody sees a copy that is not complete.
+            // Staged copy results stay hidden until the copy is complete.
             assert_eq!(fs::read_dir(&new).unwrap().count(), 0);
             fs::write(new.join("file"), "someone's").unwrap();
         });
@@ -358,7 +360,8 @@ mod failure {
         assert_eq!(fs::read_dir(staging).unwrap().count(), 0);
     }
 
-    /// The user can have worked in it since then.
+    /// Once `new` is created, the user may have worked in it, so a repeated `CreateWithCopy` must not
+    /// overwrite it.
     #[tokio::test]
     async fn never_comes_from_a_directory_that_the_sync_has() {
         let mut place = Place::new().await;
@@ -370,7 +373,7 @@ mod failure {
     }
 }
 
-/// The new directory can have the same paths, for example those that a pattern of the base leaves out.
+/// The new sync can receive files at paths already copied from the base, such as paths ignored in the base.
 mod before_the_first_flush {
     use super::*;
 
@@ -404,7 +407,7 @@ mod before_the_first_flush {
     }
 }
 
-/// macOS finds a file under each form of an accent, and on most volumes under each capitalisation.
+/// macOS normalises accents in filenames and treats case as insensitive on most volumes.
 #[cfg(target_os = "macos")]
 mod with_other_spellings {
     use super::*;
@@ -419,8 +422,8 @@ mod with_other_spellings {
         ["caf\u{e9}", "cafe\u{301}"],
     ];
 
-    /// The directory stays under its old name while something is in it. A volume that tells capitalisations apart then
-    /// has two directories.
+    /// The directory keeps its old name while untracked files remain inside it. On a case-sensitive volume,
+    /// that leaves two separate directories.
     #[tokio::test]
     async fn of_a_directory_leaves_the_files_of_yonder_and_skipped_paths() {
         for [old, new] in SPELLINGS {
@@ -471,7 +474,8 @@ mod with_other_spellings {
         }
     }
 
-    /// Nothing says which of the two names Yonder gave the file.
+    /// On a case-insensitive volume, Yonder cannot tell which name belongs to the tracked file, so it leaves
+    /// out both hard links.
     #[tokio::test]
     async fn of_a_file_with_two_names_leave_out_both() {
         let mut place = Place::new().await;
@@ -486,7 +490,7 @@ mod with_other_spellings {
     }
 }
 
-/// Windows has no permissions, links and time of the last change.
+/// Tests relying on Unix permissions, status-change timestamps and server-only filesystem behaviour.
 #[cfg(has_server)]
 mod on_a_server {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -501,7 +505,7 @@ mod on_a_server {
         let mut place = Place::new().await;
         place.put_into_base(&[("src", "directory"), ("src/main", "ours")]);
         if place.path("base/SRC").exists() {
-            // Most volumes of macOS have only one of the two.
+            // Skip on case-insensitive volumes, where `src` and `SRC` are the same directory.
             return;
         }
         place.write("base/SRC/main");
@@ -546,12 +550,12 @@ mod on_a_server {
         }
         let link = fs::read_link(place.path("new/unit/link")).unwrap();
         assert_eq!(link.to_str(), Some("deep/program"));
-        // The test directory can only go with write access.
+        // Restore write permission so `TestDirectory` can delete the directory on drop.
         let writable = fs::Permissions::from_mode(0o700);
         fs::set_permissions(place.path("base/unit/deep"), writable).unwrap();
     }
 
-    /// It would be newer than every file of the first flush.
+    /// A file timestamped in the future would look newer than every file written by the first flush.
     #[tokio::test]
     async fn leaves_out_a_file_with_a_time_in_the_future() {
         let mut place = Place::new().await;
@@ -561,11 +565,12 @@ mod on_a_server {
             .open(place.path("base/late"));
         let tomorrow = SystemTime::now() + Duration::from_hours(24);
         late.unwrap().set_modified(tomorrow).unwrap();
-        let message = "`late` has a time in the future";
+        let message = "`late` has a modification time in the future";
         assert_eq!(place.copy(&[]), [("late".to_owned(), message.to_owned())]);
     }
 
-    /// Another program can take the right away during the copy. Nobody could delete the copy then.
+    /// Another program can strip directory permissions during the copy, which would leave an undeletable
+    /// directory unless the user's read, write and execute bits are preserved.
     #[test]
     fn keeps_the_access_of_the_user_to_a_directory() {
         let directory = TestDirectory::new();
@@ -578,12 +583,13 @@ mod on_a_server {
             .unwrap();
         system::copy_attributes(&from, &to, true).unwrap();
         assert_eq!(to.metadata().unwrap().mode() & 0o777, 0o711);
-        // The test directory can only go with access.
+        // Restore permissions so `TestDirectory` can delete the directory on drop.
         let access = fs::Permissions::from_mode(0o700);
         from.set_permissions(access).unwrap();
     }
 
-    /// A program that reads the directory would otherwise keep a result that names what was skipped.
+    /// Otherwise a tool caching directory listings by mtime would think the skipped subdirectory is still
+    /// there.
     #[tokio::test]
     async fn gives_a_directory_without_a_skipped_path_a_new_time() {
         let mut place = Place::new().await;
@@ -600,7 +606,8 @@ mod on_a_server {
         assert_eq!(time("new/unit"), old);
     }
 
-    /// A mixture of two moments could be taken for a result that is complete.
+    /// A copy mixing files from before and after a concurrent edit could be mistaken for a consistent build
+    /// output.
     #[tokio::test]
     async fn leaves_out_a_whole_unit_in_which_something_changes() {
         type Change = fn(PathBuf);
@@ -646,7 +653,8 @@ mod on_a_server {
         }
     }
 
-    /// Both names have the same text, in which the invalid bytes are replaced. macOS has no such names.
+    /// Lossy UTF-8 conversion maps invalid byte sequences to `\u{fffd}`, colliding with real `\u{fffd}`
+    /// names. macOS rejects non-UTF-8 names.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn leaves_out_names_that_are_not_valid_unicode() {
@@ -675,12 +683,12 @@ mod on_a_server {
         assert!(!place.path("new/unit").exists());
     }
 
-    /// One path has 3,500 bytes, and macOS allows 1,024.
+    /// Paths here reach 3,500 bytes, which exceeds macOS's 1,024-byte `PATH_MAX`.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn says_that_the_list_is_cut() {
         let names = vec!["x".repeat(250); 14];
-        // The first list has too many paths, and the second one too long ones for a frame.
+        // First case exceeds the entry-count limit, and the second exceeds the total path-length limit.
         for (count, depth) in [(101, 0), (100, 14)] {
             let mut place = Place::new().await;
             let ways: Vec<_> = (1..=depth).map(|depth| names[..depth].join("/")).collect();
@@ -692,7 +700,7 @@ mod on_a_server {
                 fs::write(directory.join(number.to_string()), "").unwrap();
             }
             let left_out = left_out(place.create(&[]));
-            let message = "more paths stay behind than this list has room for";
+            let message = "more paths were left out than this list can hold";
             assert_eq!(left_out[0], (".".to_owned(), message.to_owned()));
             assert!(left_out[1].0.ends_with("100"), "{left_out:?}");
             let lengths = left_out
@@ -702,7 +710,8 @@ mod on_a_server {
         }
     }
 
-    /// Each level takes up a part of the stack. The end of it would end the server.
+    /// Each directory level uses stack space, so unbounded recursion would overflow the stack and crash the
+    /// server.
     #[tokio::test]
     async fn leaves_out_what_is_too_deep() {
         let mut place = Place::new().await;
@@ -712,7 +721,7 @@ mod on_a_server {
         place.put_into_base(&ours);
         fs::create_dir_all(place.path("base").join(path("b", 150))).unwrap();
         let too_deep = |unit: String, name| {
-            let cause = format!("`{}` is too deep", path(name, 101));
+            let cause = format!("`{}` is nested too deeply", path(name, 101));
             (unit, cause)
         };
         let expected = [too_deep(path("a", 101), "a"), too_deep("b".to_owned(), "b")];
@@ -736,7 +745,7 @@ mod on_a_server {
         let expected = ["closed", "pipe"];
         assert_eq!(units, expected[usize::from(is_root)..]);
         let causes: Vec<_> = left_out.iter().map(|(_, cause)| cause.as_str()).collect();
-        let pipe = "`pipe/deep/pipe` is a socket, a pipe or a device";
+        let pipe = "`pipe/deep/pipe` is a socket, a named pipe or a device";
         assert!(causes.ends_with(&[pipe]), "{causes:?}");
         assert!(place.path("new/whole/deep/file").exists());
         assert!(!place.path("new/pipe").exists());

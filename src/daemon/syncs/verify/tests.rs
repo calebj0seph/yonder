@@ -10,8 +10,7 @@ use crate::{
     sync::index::{ContentId, Entry, Executable},
 };
 
-/// A network with the sync `my-project` on `devbox`, which has been flushed. Its directory has the files
-/// `a` and `b`.
+/// Creates a network with `my-project` flushed to `devbox`, containing files `a` and `b`.
 async fn flushed() -> (Network, Arc<Syncs>) {
     let network = network(&["devbox"]);
     for file in ["a", "b"] {
@@ -49,7 +48,7 @@ async fn names_the_side_on_which_a_file_changed() {
     assert_eq!(copy.changed_on_both, [""; 0]);
 }
 
-/// Git has stopped to track the file, so nobody here knows which bit is right.
+/// Git is no longer tracking the file, so the client cannot tell which executable bit is intended.
 #[test]
 fn ignores_a_changed_bit_only_where_the_client_does_not_specify_it() {
     let path = WirePath::try_from("script".to_owned()).unwrap();
@@ -83,8 +82,8 @@ fn ignores_a_changed_bit_only_where_the_client_does_not_specify_it() {
     assert_eq!(judge(Executable::NotSpecified, &drifted, &none), different);
 }
 
-/// Both files are equal in the end. Yonder compares each side only with its own list, so it must not say
-/// that they differ.
+/// Both sides end up equal, and because Yonder compares each side only against the last synced index, it
+/// must report them as unclear rather than different.
 #[tokio::test]
 async fn does_not_judge_what_changed_on_both_sides() {
     let (network, syncs) = flushed().await;
@@ -99,7 +98,7 @@ async fn does_not_judge_what_changed_on_both_sides() {
     assert_eq!(copy.changed_on_both, ["a", "b"]);
 }
 
-/// A path that the scan does not have can be the same as ever.
+/// A newly ignored file was omitted from the scan, so it may still be unchanged locally.
 #[tokio::test]
 async fn does_not_say_that_an_ignored_file_changed_here() {
     let (network, syncs) = flushed().await;

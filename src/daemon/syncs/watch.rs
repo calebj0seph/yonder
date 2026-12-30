@@ -1,7 +1,8 @@
-//! Copying the changes of a sync without a command.
+//! Watching a sync's local directory and flushing changes automatically without a command.
 //!
-//! A watcher only says that something may have changed. An ordinary flush then finds out what. `yonder flush`
-//! relies on neither of the two.
+//! A watcher only signals that something in the local directory may have changed, and a regular flush then
+//! scans the directory to find out what changed. Explicit `yonder flush` commands do not rely on the watcher
+//! or automatic flushes.
 
 use std::{
     future::pending,
@@ -43,11 +44,11 @@ mod tests;
 pub use schedule::FIRST_RETRY;
 pub use schedule::{CHECK_INTERVAL, LAST_RETRY, next_retry};
 
-/// What the daemon does for a watched sync. Dropping this ends it.
+/// Background watch and automatic-copying tasks for one watched sync. Dropping the set aborts them.
 pub type Tasks = JoinSet<()>;
 
 impl Syncs {
-    /// Watches every sync that is started, and goes on with the deletions that servers still owe.
+    /// Starts watches for all syncs in [`SyncState::Started`], and resumes deletions that servers still owe.
     pub async fn watch_all(self: &Arc<Self>) {
         let (keys, owed): (Vec<_>, _) = {
             let registry = self.registry.lock().await;
@@ -62,22 +63,22 @@ impl Syncs {
         }
     }
 
-    /// Ends the watch of a sync, so that [`update_watch`](Self::update_watch) starts another one with the directory
-    /// and the servers that the registry has now. Only the holder of the sync's
+    /// Stops the watch for `sync` so [`update_watch`](Self::update_watch) starts a fresh watch with the
+    /// directory and servers currently in the registry. Only the holder of the sync's
     /// [`LoneTurn`](super::turns::LoneTurn) may call this.
     pub(super) async fn end_watch(&self, sync: &Id) {
         let running = self.watches.lock().unwrap().remove(sync);
         if let Some(mut running) = running {
-            // Until this has ended, the directories above are in use on Windows. A start that is under way could also
-            // set `Watching::On` after the next line.
+            // Wait for the tasks to finish so ancestor directories are released on Windows, and so an
+            // in-progress startup cannot set `Watching::On` after we set `Watching::Off` below.
             running.shutdown().await;
         }
         self.turns.of(sync).watching.send_replace(Watching::Off);
     }
 
-    /// Starts or ends the watch of a sync, as the registry says, and tries one that failed again. If the sync is
-    /// gone, this also forgets its turns. Only the holder of the sync's [`LoneTurn`](super::turns::LoneTurn) may
-    /// call this.
+    /// Starts or stops the watch for `key` to match the registry, and retries a failed watch. If the sync is
+    /// no longer in the registry, also forgets its turns. Only the holder of the sync's
+    /// [`LoneTurn`](super::turns::LoneTurn) may call this.
     pub(super) async fn update_watch(self: &Arc<Self>, key: &LocalKey) {
         let turns = self.turns.of(&key.id);
         let sync = self.registry.lock().await.sync(key).cloned();
@@ -94,7 +95,8 @@ impl Syncs {
             if !exists {
                 self.turns.forget(&key.id);
             } else if self.is_directory_deleted(&key.id).await {
-                // The directory went right before the watch ended, which nobody else will notice.
+                // The local directory was deleted just before the watch ended, and no watch task will run to
+                // handle it.
                 self.start_deletion_with_directory(key.clone());
             }
             return;
@@ -114,7 +116,7 @@ impl Syncs {
         self.watches.lock().unwrap().insert(key.id.clone(), tasks);
     }
 
-    /// Waits until the watch of a sync has started or failed.
+    /// Waits until the watch for `sync` is no longer starting (it has started, failed or stopped).
     pub(super) async fn watching(&self, sync: &Id) -> Watching {
         let turns = self.turns.of(sync);
         let mut watching = turns.watching.subscribe();
@@ -123,7 +125,7 @@ impl Syncs {
     }
 }
 
-/// Watches the directory of a sync, and starts again when that ends.
+/// Watches a sync's local directory, restarting the watcher when it stops unless the directory was deleted.
 async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName, sync: Sync) {
     let mut retry = None;
     let mut last_repair = None;
@@ -154,13 +156,13 @@ async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName
             Err(error) => Some(error),
         };
         if let Some(mut error) = error {
-            // Windows can report the end of the directory as a missing right.
+            // Windows can report a deleted or moved directory as permission denied.
             let directory = sync.directory.clone();
             if !blocking(move || directory.is_in_place()).await {
                 error = WatchError::RootGone;
             }
             let Some(syncs) = syncs.upgrade() else { return };
-            // The user can want to unmount the drive.
+            // Close the directory handle while not watching so the user can unmount the drive.
             turns.root.close();
             let is_deleted = syncs.is_directory_deleted(&sync.id).await;
             turns.changes.stop();
@@ -179,23 +181,26 @@ async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName
     }
 }
 
-/// Keeps the directory open until the watch ends, unless it is open since the last start.
+/// Opens and keeps a handle to `directory` until the watch ends, unless [`WatchedRoot`](root::WatchedRoot)
+/// already holds a handle or a deletion.
 ///
-/// If the user deletes the directory between this and the start of the watcher, the sync is still deleted. If
-/// that happens before the first look at the open directory, nothing is, because the file system could be one
-/// that counts no links.
+/// If the user deletes the directory after [`WatchedRoot::keep`](root::WatchedRoot::keep) accepts the handle
+/// and before the watcher starts, the sync is still deleted. If the deletion happens before `keep` checks the
+/// new handle, the sync is not deleted, because a file system that does not track link counts reports every
+/// directory as deleted on that first check.
 async fn open_root(turns: &SyncTurns, directory: &LocalDirectory) -> Result<(), WatchError> {
     if turns.root.is_closed() {
         let directory = directory.clone();
         let opened = blocking(move || directory.open()).await;
         let opened = opened.map_err(|error| WatchError::Failed(error.to_string()))?;
-        // The thread above goes on when this task is aborted, and must not keep anything open then.
+        // Call `keep` after `.await` rather than inside `blocking`, because the blocking thread continues if
+        // this task is aborted and must not store an open handle after the watch has ended.
         turns.root.keep(opened.ok_or(WatchError::RootGone)?);
     }
     Ok(())
 }
 
-/// Starts to watch a directory. What the watch needs later goes to `needs`.
+/// Starts watching `directory`, sending conditions the watch task must handle to `needs`.
 async fn start(
     start_watcher: Arc<StartWatcher>,
     turns: &Arc<SyncTurns>,
@@ -215,23 +220,24 @@ async fn start(
         let changes = Arc::clone(&turns.changes);
         let on_notice = Box::new(move |notice| changes.report(notice));
         let watcher = start_watcher(directory.path(), on_notice)?;
-        // The watch can be one of another directory.
+        // `start_watcher` watches by path, so another directory could have taken the path meanwhile.
         let root = directory.open();
         let root = root.map_err(|error| WatchError::Failed(error.to_string()))?;
         let root = root.ok_or(WatchError::RootGone)?;
-        // The file can be older than the watch.
+        // `.yonderignore` may already have existed before the watch started.
         if let Err(error) = seen.look(&root) {
-            warn!("could not note whether there is a `.yonderignore`: {error}");
+            warn!("could not record whether there is a `.yonderignore`: {error}");
         }
-        // Everything can have changed before the watch.
+        // The directory may have changed before the watcher started.
         turns.changes.add();
         Ok(watcher)
     })
     .await
 }
 
-/// Does what a watch needs until it has to start again. Returns the reason if it does not work any more.
-/// `last_repair` is the last time that lost reports were the reason to start again.
+/// Handles [`Need`] requests for a running watcher until it must be restarted or fails. Returns `None` when
+/// the watcher should restart immediately, or `Some` with the error if watching failed. `last_repair` records
+/// the last time lost watcher events triggered a restart.
 async fn keep_running(
     mut watcher: Watcher,
     changes: &Changes,
@@ -260,7 +266,7 @@ async fn keep_running(
         let now = Instant::now();
         let wanted = match need {
             Some(Need::Ended(error)) => return Some(error),
-            None => return Some(WatchError::Failed("the watcher has ended".to_owned())),
+            None => return Some(WatchError::Failed("the file watcher stopped".to_owned())),
             Some(Need::Watches) => {
                 changes.take_new_watches();
                 watcher = blocking(move || {
@@ -268,7 +274,8 @@ async fn keep_running(
                     watcher
                 })
                 .await;
-                // Another scan finds what the watcher missed until now.
+                // Trigger a scan to pick up changes in the new directories before their watches were
+                // installed.
                 changes.add();
                 continue;
             }
@@ -276,14 +283,15 @@ async fn keep_running(
                 let seen = seen.clone();
                 let store = move || seen.registry.blocking_lock().store_sighting(&seen.key);
                 if let Err(error) = blocking(store).await {
-                    // It stays in memory, and the next change of the registry stores it.
-                    warn!("could not store that there is a `.yonderignore`: {error}");
+                    // The sighting stays in memory and will be written on the next registry update.
+                    warn!("could not record that there is a `.yonderignore`: {error}");
                 }
                 continue;
             }
-            // The user may allow access to the directory at any time, and only a new watch notices that.
+            // The user may grant access to the unreadable directory at any time, and only a new watcher
+            // notices that.
             Some(Need::Incomplete) => now + schedule::LAST_RETRY,
-            // A new directory may be missing in the watch.
+            // A new directory may have been missed and left unwatched.
             Some(Need::Lost) => {
                 has_lost = true;
                 last_repair.map_or(now, |last| now.max(last + schedule::REPAIR_INTERVAL))
@@ -293,58 +301,57 @@ async fn keep_running(
     }
 }
 
-/// Says why a sync is not watched, and what to do.
+/// Formats a [`CliError`] explaining why `sync` is not watched and what the user can do.
 pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> CliError {
     let again = format!(
-        "`{}` tries again at once, and until then `yonder flush {name}` copies the changes.",
+        "Run `{}` to retry watching immediately. Until then, run `yonder flush {name}` to copy \
+         changes.",
         start_command(name, true)
     );
     let (code, message, hint) = match error {
         WatchError::RootGone => return local_root_missing(name, sync),
         WatchError::NetworkDrive => (
             "watch-unsupported",
-            "it is on a network drive or in another system, whose changes this system may not report"
+            "the directory is on a network drive or another system, so this machine may not be \
+             notified of changes"
                 .to_owned(),
-            format!("Run `yonder flush {name}` after your changes, which copies them."),
+            format!("Run `yonder flush {name}` after editing files to copy your changes."),
         ),
-        // Both come from the limit of open files.
+        // Both come from the open file limit.
         WatchError::TooManyDirectories | WatchError::TooManyWatchers
             if cfg!(target_os = "macos") =>
         {
             (
                 "watch-limit",
-                "this system does not let Yonder watch more directories at the same time"
+                "this system does not allow Yonder to watch any more directories at the same time"
                     .to_owned(),
                 format!(
-                    "Stop a sync that nobody needs now, because the limit of open files (`ulimit \
-                     -n`) allows no more. {again}"
+                    "Stop a sync you do not need right now, because the open file limit (`ulimit \
+                     -n`) has been reached. {again}"
                 ),
             )
         }
         WatchError::TooManyDirectories => (
             "watch-limit",
-            "this system does not let you watch more directories, and ignored ones count too"
+            "the system limit on watched directories has been reached (ignored directories count \
+             too)"
                 .to_owned(),
             format!(
-                "Raise the limit `fs.inotify.max_user_watches`, for example with `sudo sysctl \
-                 fs.inotify.max_user_watches=1048576`, or stop a sync that nobody needs now. \
+                "Raise `fs.inotify.max_user_watches` (for example with `sudo sysctl \
+                 fs.inotify.max_user_watches=1048576`), or stop a sync you do not need right now. \
                  {again}"
             ),
         ),
         WatchError::TooManyWatchers => (
             "watch-limit",
-            "this system does not let you have more watchers or more open files".to_owned(),
+            "the system limit on file watchers or open files has been reached".to_owned(),
             format!(
-                "Raise the limit `fs.inotify.max_user_instances`, for example with `sudo \
-                 sysctl fs.inotify.max_user_instances=1024`, or stop a sync that nobody needs \
-                 now. {again}"
+                "Raise `fs.inotify.max_user_instances` (for example with `sudo sysctl \
+                 fs.inotify.max_user_instances=1024`), or stop a sync you do not need right now. \
+                 {again}"
             ),
         ),
-        WatchError::Failed(reason) => (
-            "watch-failed",
-            reason.clone(),
-            again,
-        ),
+        WatchError::Failed(reason) => ("watch-failed", reason.clone(), again),
     };
     let directory = &sync.directory;
     let message = format!("could not watch `{directory}`: {message}");

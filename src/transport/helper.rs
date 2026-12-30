@@ -1,4 +1,4 @@
-//! Connections to `yonder exec-helper`, each of which runs one program.
+//! Connections to `yonder exec-helper`, each running one remote program.
 
 use tokio::{process::Child, task::JoinHandle, time::Instant};
 
@@ -16,24 +16,24 @@ use crate::protocol::{
     hello::receive_banner,
 };
 
-/// A connection to a helper that waits for a program to start. Dropping it ends `ssh`, and the helper then
-/// ends the program.
+/// Connection to a helper waiting to start a program. Dropping it kills `ssh`, which causes the helper to
+/// terminate the program.
 ///
-/// The login is over, so whoever has this can start one program on the server, as the user of the login. The
-/// helper has opened nothing there before that.
+/// Because SSH login is already complete, anyone holding this connection can start one program on the server
+/// as the logged-in user. Until then, the helper has opened nothing on the server.
 pub struct HelperConnection {
     pub link: Link<ToHelper, FromHelper>,
-    /// Ends with the connection, and then says why.
+    /// Task handle that finishes when the connection ends and returns why.
     pub ended: JoinHandle<Result<(), LinkError>>,
-    /// The process that carries the connection. A test can join both sides without one.
+    /// Underlying `ssh` child process, or `None` in tests that connect both sides in memory.
     pub ssh: Option<Child>,
 }
 
-/// Starts `ssh`, and waits for the helper's banner.
+/// Starts `ssh` and waits for the helper's banner.
 ///
-/// On Windows a failure that the pipes could have caused leads to one more attempt, as in
-/// [`connect`](super::connect). This does not wait for a ping, because the program would then start a round
-/// trip later.
+/// On Windows, a failure that overlapped pipes could have caused triggers one retry using ordinary pipes, as
+/// in [`connect`](super::connect). Unlike [`connect`](super::connect), this does not wait for a ping,
+/// because doing so would delay starting the program by a round trip.
 pub async fn connect(ssh: &SshCommand) -> Result<HelperConnection, ConnectError> {
     #[cfg(windows)]
     match attempt(ssh, Pipes::Overlapped).await {

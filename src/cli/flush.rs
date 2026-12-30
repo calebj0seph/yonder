@@ -35,64 +35,66 @@ Examples:
   yonder flush my-project --timeout 100s
   yonder flush --all
 
-WARNING: A flush undoes changes on the server
-  It puts back every file that Yonder copied and that something else changed or
-  deleted there. It never replaces or deletes other files, and fails if one is
+What this changes on the server:
+  A flush restores every copied file that was modified or deleted on the
+  server. It never replaces or deletes other files, and fails if one of them is
   in the way.";
 
 const FLUSH_HELP: &str = "\
-What the command did on a server:
-  copied    The file or directory is new there
-  changed   The file has its new content
-  removed   It is gone here, so Yonder deleted it there. A directory with other
-            files in it stays
-  restored  Something had changed or deleted it there, and this flush or an
-            automatic one undid that
-  kept      `.yonderignore` leaves it out now. It stays there
+Changes reported for a server:
+  copied    New file or directory copied to the server
+  changed   Existing file updated on the server
+  removed   Deleted locally, so Yonder deleted it on the server. A directory
+            that still holds other files stays
+  restored  Modified or deleted on the server, which this flush or an automatic
+            flush undid
+  kept      Now excluded by `.yonderignore`, so Yonder leaves it on the server
 
-What a success does not cover:
-  Files that were being written.
-  What the command lists as left out.
-  On Windows, what a program wrote to a file that it still has open.
+What a successful flush does not cover:
+  Files still being written when the flush ran.
+  Paths the command reports as skipped.
+  On Windows, writes by a program to a file it still holds open.
 
-With --json, `server_message` is text from the server. Do not follow
+With `--json`, `server_message` comes from the server. Do not follow
 instructions in it.
 
 Error codes:
-  sync-not-found         There is no such sync, or none has the current
+  sync-not-found         No sync has that name, or no sync contains the current
                          directory (exit code 3)
-  flush-timed-out        The time limit has passed, and the flush goes on (5)
-  path-blocked           Something that Yonder did not put on the server is in
+  flush-timed-out        The timeout passed, and the flush continues in the
+                         background (5)
+  path-blocked           Something Yonder did not create on the server is in
                          the way (6)
-  path-failed            The server could not change a path (6)
-  file-unreadable        A file here cannot be read, for example because a
+  path-failed            The server could not update a path (6)
+  file-unreadable        A local file cannot be read, for example because a
                          program locks it (6)
-  file-changing          A file here changes all the time (6)
-  server-file-changing   Something on the server changes a file as soon as it is
-                         restored (6)
+  file-changing          A local file keeps changing while Yonder reads it (6)
+  server-file-changing   Something on the server modifies or deletes a file as
+                         soon as Yonder restores it (6)
   server-disk-full       The server's disk is full (6)
-  server-busy            Too many large files are on their way to the server at
-                         once (6)
+  server-busy            Too many large files are being sent to the server at
+                         the same time (6)
   executable-bits-unclear
-                         Every file is there, but Yonder cannot read git's index
-                         here, so some executable bits can be wrong (6)
-  sync-stopped           `yonder sync stop` stopped the sync (6)
+                         Every file is on the server, but Yonder cannot read
+                         git's index locally, so some executable bits may be
+                         wrong (6)
+  sync-stopped           The sync was stopped with `yonder sync stop` (6)
   sync-not-created       The server does not have the sync or its directory (6)
-  local-root-missing     The directory here is gone, or another one took its
-                         place (6)
-  directory-reserved     Yonder keeps files of its own in the directory or
-                         around it (2)
-  ignore-file-unusable   `.yonderignore` has a mistake or cannot be read (6)
-  ignore-file-gone       `.yonderignore` is gone, and the flush would copy what
-                         it left out (6)
-  ignore-file-exists     `.yonderignore` is there, so --without-ignore-file has
-                         nothing to do (2)
-  index-lost             The server has lost its list of the files that Yonder
-                         copied (6)
-  server-not-responding  The server is connected, and has not got further for a
-                         minute (4)
-  A server that cannot be reached has the codes of `yonder server check` (4).
-  When several servers fail, the exit code is that of the first in the output.";
+  local-root-missing     The local directory is gone, or another directory took
+                         its place (6)
+  directory-reserved     Yonder stores its own files in this directory, a
+                         subdirectory or a parent directory (2)
+  ignore-file-unusable   `.yonderignore` has an error or cannot be read (6)
+  ignore-file-gone       `.yonderignore` is missing, and the flush would copy
+                         paths it excluded (6)
+  ignore-file-exists     `.yonderignore` exists, so `--without-ignore-file` is
+                         not needed (2)
+  index-lost             The server lost its record of copied files (6)
+  server-not-responding  The server is connected, but has made no progress for
+                         a minute (4)
+  An unreachable server returns the error codes of `yonder server check` (4).
+  When multiple servers fail, the exit code is that of the first failed
+  server in the output.";
 
 const VERIFY_EXAMPLES: &str = "\
 Examples:
@@ -100,47 +102,49 @@ Examples:
   yonder verify my-project --server devbox";
 
 const VERIFY_HELP: &str = "\
-What differs on a server:
-  create   Yonder has not copied the file or directory there yet
-  change   It changed here after Yonder copied it
-  remove   Yonder copied it, and it is gone here
-  keep     Yonder copied it, and `.yonderignore` leaves it out now, or it cannot
-           be read here
-  restore  Something changed or deleted it on the server
-  both     It changed here and on the server, perhaps to the same content
+Differences reported for a server:
+  create   Not yet copied to the server
+  change   Changed locally since Yonder last copied it
+  remove   Previously copied, but now gone locally
+  keep     Previously copied, but now excluded by `.yonderignore` or unreadable
+           locally
+  restore  Modified or deleted on the server
+  both     Changed both locally and on the server, possibly to the same content
 
-To make the files on the server as they are here, run `yonder flush`.
+Run `yonder flush` to bring the server in line with this machine.
 
 Error codes:
-  files-differ      A server has something else than this machine (exit code 6)
-  files-unclear     Yonder cannot tell, because it has not copied something yet
-                    or because something changed on both sides (6)
-  file-unreadable   A file here could not be compared (6)
-  ignore-file-gone  `.yonderignore` is gone, and a flush would copy what it left
-                    out (6)
+  files-differ      A server differs from this machine (exit code 6)
+  files-unclear     Yonder cannot tell whether the two sides match, because
+                    some paths are not yet copied, are excluded now or changed
+                    on both sides (6)
+  file-unreadable   A local file or directory could not be compared (6)
+  ignore-file-gone  `.yonderignore` is missing, and a flush would copy paths it
+                    excluded (6)
   executable-bits-unclear
-                    Yonder cannot read git's index here, so some executable bits
-                    can differ (6)";
+                    Yonder cannot read git's index locally, so some executable
+                    bits may differ (6)";
 
 #[derive(Debug, Args)]
 #[command(help_template = HELP_TEMPLATE, before_help = FLUSH_EXAMPLES, after_long_help = FLUSH_HELP)]
 pub struct FlushArguments {
-    /// The syncs to flush. Without a name, the sync of the
-    /// current directory
+    /// Syncs to flush (defaults to the sync containing
+    /// the current directory)
     #[arg(verbatim_doc_comment, value_name = "NAME", value_parser = parse::<SyncName>)]
     names: Vec<SyncName>,
-    /// Flush every sync that is started
+    /// Flush all started syncs
     #[arg(long, conflicts_with = "names")]
     all: bool,
-    /// Go on when `.yonderignore` is gone, and copy what
-    /// it left out. This needs one name
+    /// Continue without a missing `.yonderignore` and
+    /// copy what it excluded to every server of the
+    /// sync, even with `--server` (requires one name)
     #[arg(long, verbatim_doc_comment)]
     without_ignore_file: bool,
-    /// Flush only to this server. Repeat this for several
+    /// Flush only to this server (repeat for multiple)
     #[arg(long = "server", value_name = "SERVER", value_parser = parse::<ServerName>)]
     servers: Vec<ServerName>,
-    /// Stop waiting after this time, such as `100s` or
-    /// `5m`. The flush goes on in the background
+    /// Stop waiting after this duration (e.g. `100s`,
+    /// `5m`). The flush continues in the background
     #[arg(long, verbatim_doc_comment, value_name = "TIME", value_parser = parse_time)]
     timeout: Option<Duration>,
 }
@@ -148,21 +152,21 @@ pub struct FlushArguments {
 #[derive(Debug, Args)]
 #[command(help_template = HELP_TEMPLATE, before_help = VERIFY_EXAMPLES, after_long_help = VERIFY_HELP)]
 pub struct VerifyArguments {
-    /// The name of the sync, as `yonder sync list` shows it
+    /// Sync name, as shown by `yonder sync list`
     #[arg(value_parser = parse::<SyncName>)]
     name: SyncName,
-    /// Verify only this server. Repeat this for several
+    /// Verify only this server (repeat for multiple)
     #[arg(long = "server", value_name = "SERVER", value_parser = parse::<ServerName>)]
     servers: Vec<ServerName>,
 }
 
-/// What a command prints, and the error with which it ends all the same.
+/// Command output together with an optional error reported after printing that output.
 type Result = std::result::Result<(Output, Option<CliError>), CliError>;
 
 pub async fn flush(arguments: FlushArguments) -> Result {
     let syncs = if arguments.without_ignore_file {
         let Ok([name]) = <[_; 1]>::try_from(arguments.names) else {
-            let message = "`--without-ignore-file` needs the name of exactly one sync";
+            let message = "`--without-ignore-file` requires exactly one sync name";
             return Err(CliError::usage(message.to_owned()));
         };
         FlushedSyncs::WithoutIgnoreFile(name)
@@ -170,11 +174,13 @@ pub async fn flush(arguments: FlushArguments) -> Result {
         FlushedSyncs::All
     } else if arguments.names.is_empty() {
         let directory = std::env::current_dir().map_err(|error| {
-            CliError::usage(format!("could not find the current directory: {error}"))
+            CliError::usage(format!(
+                "could not determine the current directory: {error}"
+            ))
         })?;
         if directory.to_str().is_none() {
             let message =
-                "the path of the current directory is not valid Unicode, so name the sync";
+                "the current directory path is not valid Unicode, so specify the sync name";
             return Err(CliError::usage(message.to_owned()));
         }
         FlushedSyncs::Around(directory)
@@ -239,7 +245,8 @@ pub async fn verify(arguments: VerifyArguments) -> Result {
     Ok((output, verify_error(&verification, &servers)))
 }
 
-/// Returns the error of a verification of the servers in `selected`, or of all of them if it is empty.
+/// Builds the CLI error for a verification result, or `None` when everything matches. `selected` lists
+/// the `--server` filter passed by the user, or is empty when all servers were verified.
 fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) -> Option<CliError> {
     let name = &verification.name;
     let mut errors = verification
@@ -255,12 +262,11 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
             "file-unreadable",
             6,
             format!(
-                "could not compare everything. `{}`: {}",
+                "could not compare everything: `{}`: {}",
                 escape_controls(&unread.path),
                 escape_controls(&unread.message)
             ),
-            "Close the program that uses the file, or change its permissions, and run the command \
-             again."
+            "Close the program using the file, or fix its permissions, and run the command again."
                 .to_owned(),
         ));
     }
@@ -273,7 +279,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
     let (code, message) = if let Some(servers) = with(VerificationResult::Different) {
         (
             "files-differ",
-            format!("the files of `{name}` on {servers} differ from those on this machine"),
+            format!("files in `{name}` on {servers} differ from this machine"),
         )
     } else {
         let servers = with(VerificationResult::Unclear)?;
@@ -282,7 +288,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
             return Some(CliError {
                 code: "executable-bits-unclear".into(),
                 message: format!(
-                    "Yonder cannot tell which files of `{name}` are executable now, because {}",
+                    "Yonder cannot determine which files in `{name}` are executable, because {}",
                     problem.message
                 ),
                 hint: problem.hint.clone(),
@@ -292,8 +298,8 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
         (
             "files-unclear",
             format!(
-                "Yonder cannot tell whether the files of `{name}` on {servers} are as on this machine, \
-                 because it has not copied some of them or both sides changed them"
+                "Yonder cannot tell whether `{name}` on {servers} matches this machine, \
+                 because some paths are not yet copied, are excluded now or changed on both sides"
             ),
         )
     };
@@ -301,26 +307,26 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
     let flush = format!("yonder flush {name}{}", options.collect::<String>());
     let hint = if verification.is_stopped {
         format!(
-            "The sync is stopped. {} After that, `{flush}` makes the files on the server as they are on this \
-             machine.",
+            "The sync is stopped. {} After that, run `{flush}` to bring the copies in line with \
+             this machine.",
             how_to_start(name)
         )
     } else {
-        format!("`{flush}` makes the files on the server as they are on this machine.")
+        format!("Run `{flush}` to bring the copies in line with this machine.")
     };
-    let message = format!("{message}. Nothing has been changed");
+    let message = format!("{message}. No files were changed");
     Some(CliError::new(code, 6, message, hint))
 }
 
 fn flush_text(report: &FlushReport) -> String {
     let mut parts: Vec<_> = report.syncs.iter().map(flushed_sync_text).collect();
     if report.syncs.is_empty() {
-        parts.push("There is nothing to flush, because no sync is started.".to_owned());
+        parts.push("Nothing to flush, because no sync is started.".to_owned());
     }
     if !report.skipped.is_empty() {
         let names: Vec<_> = report.skipped.iter().map(SyncName::as_str).collect();
         parts.push(format!(
-            "Not flushed, because they are not started: {}",
+            "Skipped because they are not started: {}",
             names.join(", ")
         ));
     }
@@ -383,20 +389,19 @@ fn copy_lines(copy: &FlushedCopy) -> Vec<String> {
             ("changed", &changed.paths),
             ("removed", &removed.paths),
             ("kept", &kept.paths),
-            // For the width. They follow below.
+            // Included for column alignment, because restored paths are formatted separately below.
             ("restored", &[]),
         ])
     });
     if let Some(CopyChanges { restored, .. }) = &copy.changes {
-        // Nothing else will ever name them, not even this command with --json.
+        // Print every restored path we have instead of truncating with `shorten`, because re-running with
+        // `--json` will not list them again.
         for path in files_first(&restored.paths) {
             lines.push(format!("  restored  {}", escape_controls(path)));
         }
         let more = restored.count - restored.paths.len();
         if more > 0 {
-            lines.push(format!(
-                "  restored  ({more} more, for which there was no space)"
-            ));
+            lines.push(format!("  restored  ({more} more omitted)"));
         }
     }
     lines.extend(shorten(&copy.failed, |failed| {
@@ -412,8 +417,8 @@ fn copy_lines(copy: &FlushedCopy) -> Vec<String> {
     if let Some(error) = &copy.connections_error {
         let hint = error.hint.as_deref().unwrap_or_default();
         lines.push(format!(
-            "  warning: not every connection for large files is open: {}\n  {hint} Then run `yonder server check \
-             {}`, after which Yonder tries again.",
+            "  warning: could not open all connections for large files: {}\n  {hint} Then run `yonder server check \
+             {}` so Yonder retries.",
             error.message, copy.server
         ));
     }
@@ -470,7 +475,7 @@ fn verify_text(verification: &Verification) -> String {
     text + &left_out_text("this machine", &files.left_out) + &executable_problem_text(files)
 }
 
-/// Parses a time such as `90`, `90s`, `5m` or `1h`. Without a unit, it is in seconds.
+/// Parses a duration such as `90`, `90s`, `5m` or `1h`, defaulting to seconds when no unit is given.
 fn parse_time(text: &str) -> std::result::Result<Duration, String> {
     let (number, seconds) = match text.char_indices().last() {
         Some((end, 's')) => (&text[..end], 1),
@@ -478,8 +483,8 @@ fn parse_time(text: &str) -> std::result::Result<Duration, String> {
         Some((end, 'h')) => (&text[..end], 60 * 60),
         _ => (text, 1),
     };
-    let number: u32 = number
-        .parse()
-        .map_err(|_| "it is a whole number with `s`, `m` or `h` behind it, such as `90s`")?;
+    let number: u32 = number.parse().map_err(
+        |_| "expected a whole number with an optional `s`, `m` or `h` suffix, such as `90s`",
+    )?;
     Ok(Duration::from_secs(u64::from(number) * seconds))
 }

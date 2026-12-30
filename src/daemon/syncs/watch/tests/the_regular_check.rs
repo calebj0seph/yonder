@@ -1,8 +1,8 @@
-//! What the daemon does for a watched sync when nothing has happened for a while.
+//! Periodic comparisons for a watched sync when no local changes have been reported.
 
 use super::{schedule::CHECK_INTERVAL, *};
 
-/// Every check of a sync comes before this.
+/// Longer than the maximum jittered `CHECK_INTERVAL` (12 minutes).
 const CHECKED: Duration = Duration::from_secs(12 * 60 + 5);
 
 async fn world() -> World {
@@ -38,7 +38,8 @@ async fn comes_at_another_moment_for_each_server() {
     assert!(apart > Duration::from_secs(1), "{apart:?}");
 }
 
-/// The configuration can lead to another machine now.
+/// After a configuration change, periodic checks wait for a command because the server may now point to
+/// another machine.
 #[tokio::test(start_paused = true)]
 async fn waits_for_a_command_after_a_change_of_the_configuration() {
     let world = world().await;
@@ -50,7 +51,8 @@ async fn waits_for_a_command_after_a_change_of_the_configuration() {
     assert_eq!(world.automatic().await.unwrap().error, None);
 }
 
-/// The status says when the next attempt comes.
+/// A failed periodic check switches to the failure retry schedule instead of waiting another full
+/// `CHECK_INTERVAL`.
 #[tokio::test(start_paused = true)]
 async fn is_repeated_after_a_failure_as_a_flush_after_a_change() {
     let world = world().await;
@@ -64,7 +66,7 @@ async fn is_repeated_after_a_failure_as_a_flush_after_a_change() {
     assert_eq!(world.on("devbox", "other").as_deref(), Some("ours"));
 }
 
-/// The status says that only a command copies the changes until the watch works.
+/// Periodic checks do not run while watching has failed, matching the status hint that only commands copy.
 #[tokio::test(start_paused = true)]
 async fn needs_a_watch() {
     let network = network(&["devbox"]);
@@ -78,7 +80,8 @@ async fn needs_a_watch() {
     assert_eq!(world.on("devbox", "file"), None);
 }
 
-/// The answers of a slow server can take longer than the interval.
+/// A periodic check waits for an in-flight flush to finish, even when the flush takes longer than the check
+/// interval.
 #[tokio::test(start_paused = true)]
 async fn waits_for_the_end_of_a_flush() {
     let network = network(&["devbox"]);
@@ -100,6 +103,6 @@ async fn waits_for_the_end_of_a_flush() {
     sleep(Duration::from_secs(4)).await;
     let copy = world.network.path("devbox/my-project/large");
     assert!(fs::read(copy).unwrap() == content);
-    // The interval starts again after the flush.
+    // The next check interval starts from when the flush finished.
     assert_eq!(world.automatic().await.unwrap().flush_count, before + 1);
 }

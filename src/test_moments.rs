@@ -1,4 +1,4 @@
-//! Moments inside a scan and a flush at which a test can do something, as another program could.
+//! Hooks inside scans and flushes where a test can interleave actions, simulating another program.
 
 use std::{
     collections::BTreeMap,
@@ -8,11 +8,11 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Moment {
-    /// A scan has found something with the name of `.yonderignore`.
+    /// A scan has found something named `.yonderignore`.
     IgnoreFileFound,
-    /// The content of a file has just been read, and the size and the time come next.
+    /// A file's content has just been read, before its size and modification time are checked again.
     FileRead,
-    /// The server is changing the files of a sync, and its index does not have the changes yet.
+    /// The server is applying changes to a sync's files, before its index records them.
     Uncommitted,
     /// Any other moment.
     Between,
@@ -20,7 +20,7 @@ pub enum Moment {
 
 type Action = Arc<dyn Fn(Moment) + Send + Sync>;
 
-/// What happens at each moment of the work in a synced directory, by the path of the directory.
+/// Callbacks registered for each synced directory path.
 static ACTIONS: Mutex<BTreeMap<PathBuf, Action>> = Mutex::new(BTreeMap::new());
 
 pub fn set(directory: &Path, action: Option<Action>) {
@@ -31,7 +31,7 @@ pub fn set(directory: &Path, action: Option<Action>) {
     };
 }
 
-/// Says that such a moment has come.
+/// Signals that `moment` has been reached for `directory`, running its registered callback if any.
 pub fn reach(directory: &Path, moment: Moment) {
     let action = ACTIONS.lock().unwrap().get(directory).cloned();
     if let Some(action) = action {

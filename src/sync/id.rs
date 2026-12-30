@@ -1,4 +1,4 @@
-//! The type for the random IDs of clients and syncs.
+//! Random IDs for clients and syncs.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,7 @@ impl Id {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("an ID has 32 lower-case hexadecimal digits")]
+#[error("an ID must be 32 lower-case hexadecimal digits")]
 pub struct InvalidId;
 
 impl TryFrom<String> for Id {

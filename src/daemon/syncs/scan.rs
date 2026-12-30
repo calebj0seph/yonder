@@ -29,30 +29,34 @@ use crate::{
     transport::escape_controls,
 };
 
-/// A scan with what every command needs of it. The time to work that out depends on the number of files.
+/// A completed scan paired with derived data shared across commands (index digest, change count and git
+/// findings), whose computation scales with the number of files.
 pub struct Scanned {
     pub scan: Scan,
     pub digest: Digest,
-    /// The number of [`Changes`](super::watch::changes::Changes) that the scan certainly found.
+    /// [`Changes`](super::watch::changes::Changes) count when the scan started, which the scan is guaranteed
+    /// to reflect.
     pub change_count: u64,
     pub git: git::Findings,
 }
 
-/// The last scan of a sync, as long as a command still uses it.
+/// Weak reference to the latest scan of a sync, kept while any caller still uses it.
 pub struct LastScan {
     started: Instant,
     reads: Reads,
     scanned: Weak<Scanned>,
 }
 
-/// The code of the error for a flush that would copy what a missing `.yonderignore` left out.
+/// Error code when `.yonderignore` is missing after previously existing, preventing Yonder from copying
+/// files it used to exclude.
 pub const IGNORE_FILE_GONE: &str = "ignore-file-gone";
 
 impl Syncs {
-    /// Scans the directory of a sync for a command. Returns `None` when the directory is not in its place.
+    /// Scans a sync's local directory for a command, returning `None` if the directory is no longer in place.
     ///
-    /// The result has every change that was complete before the call. Two calls at the same time share a
-    /// scan if it starts after both. The scan ends early when the caller goes away.
+    /// The result includes every change completed before the call. Concurrent calls can share a scan that
+    /// starts after both arrived, when its read mode satisfies both and its result is still in use. Dropping
+    /// the future cancels the scan early.
     pub(super) async fn scan(
         &self,
         name: &SyncName,
@@ -64,8 +68,8 @@ impl Syncs {
             .await
     }
 
-    /// As [`scan`](Self::scan), for an automatic flush. Only one such scan runs at a time. It gives way to
-    /// those of commands for the same sync, and then uses what they found.
+    /// Like [`scan`](Self::scan), but for an automatic flush. Only one automatic scan runs at a time across
+    /// all syncs, and it yields to command scans on the same sync before reusing their result.
     pub(super) async fn scan_automatically(
         &self,
         name: &SyncName,
@@ -88,7 +92,7 @@ impl Syncs {
         }
     }
 
-    /// Scans the directory, or returns a scan that started after `asked`.
+    /// Scans the directory, or reuses a live scan that started at or after `asked` with compatible `reads`.
     async fn scan_since(
         &self,
         asked: Instant,
@@ -98,7 +102,8 @@ impl Syncs {
         threads: Threads,
     ) -> Result<Option<Arc<Scanned>>, CliError> {
         let turns = self.turns.of(&sync.id);
-        // The thread that scans takes the lock along, because it can go on for a moment without us.
+        // Move the lock into the blocking thread, because a cancelled scan can still run briefly before
+        // stopping.
         let mut last = Arc::clone(&turns.scan).lock_owned().await;
         if let Some(last) = &*last
             && last.started >= asked
@@ -133,7 +138,7 @@ impl Syncs {
                 &stop,
                 || seen.read_ignore_file(&root),
             );
-            // A drive that went away during the scan would look like a directory without files.
+            // A drive that disconnected during the scan would look like an empty directory.
             if !root.is_in_place() {
                 turns.changes.report_missing_root();
                 return Ok(None);
@@ -174,10 +179,10 @@ impl Syncs {
         }
     }
 
-    /// Makes the next scan read these files, because their content is not what the last one said. A program can
-    /// put another content in the place of a file and keep the size and the time.
+    /// Evicts `files` from the scan cache so the next scan hashes them again, because another program can
+    /// replace a file's content without changing its size or modification time.
     pub(super) async fn forget_scanned(&self, sync: &Sync, files: Vec<WirePath>) {
-        // A scan uses the cache too, and would write back what it has read from it.
+        // Lock out concurrent scans so a running scan cannot overwrite the cache with stale entries.
         let scan = Arc::clone(&self.turns.of(&sync.id).scan).lock_owned().await;
         let cache = self.cache(sync);
         blocking(move || {
@@ -192,7 +197,7 @@ impl Syncs {
     }
 }
 
-/// What the registry says about the `.yonderignore` of a sync.
+/// Handle for recording and checking `.yonderignore` sightings for one sync in the registry.
 #[derive(Clone)]
 pub struct Seen {
     pub registry: Arc<tokio::sync::Mutex<Registry>>,
@@ -200,14 +205,14 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// Notes that there is something with the name of `.yonderignore`. Whoever learns that has to call this
-    /// at once, because the file can be gone before a scan comes to it.
+    /// Records in the registry that something named `.yonderignore` exists. Call this immediately upon seeing
+    /// it, because it can be removed before a scan reaches it.
     pub fn note(&self) -> Result<(), ScanError> {
         let noted = self.registry.blocking_lock().note_ignore_file(&self.key);
         noted.map_err(ScanError::NotNoted)
     }
 
-    /// Looks for the `.yonderignore`, and notes it. Returns whether it is there.
+    /// Checks whether `.yonderignore` exists in `root` and records it in the registry if so.
     pub fn look(&self, root: &OpenDirectory) -> Result<bool, ScanError> {
         match root.handle().symlink_metadata(IGNORE_FILE) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -216,9 +221,10 @@ impl Seen {
         }
     }
 
-    /// Reads the `.yonderignore`. If there is something with this name, this notes it in the registry first,
-    /// whoever asked for the scan and whether or not anybody still waits for it. If there has been one, a
-    /// missing file is an error, which comes before anybody reads what the file left out.
+    /// Reads `.yonderignore` from `root`. If anything with that name exists, records it in the registry
+    /// first regardless of who requested the scan or whether the caller is still waiting. If the file was
+    /// seen before and is now missing, returns [`ScanError::IgnoreFileGone`] before reading any excluded
+    /// files.
     pub fn read_ignore_file(&self, root: &OpenDirectory) -> Result<Option<IgnoreFile>, ScanError> {
         let found = ignore::read(root.handle(), || {
             #[cfg(test)]
@@ -237,9 +243,9 @@ impl Seen {
     }
 }
 
-/// The reason that there is no scan.
+/// Reason a directory could not be scanned.
 enum NotScanned {
-    /// Yonder keeps files of its own in this directory.
+    /// The sync overlaps a directory where Yonder stores its own files.
     Reserved(PathBuf),
     Failed(ScanError),
 }
@@ -251,8 +257,8 @@ impl<E: Into<ScanError>> From<E> for NotScanned {
 }
 
 impl Scanned {
-    /// Returns the scan as it is for a server with this index. Where a problem hides an executable bit, that is
-    /// the one that the server has.
+    /// Adapts this scan for a server with `server`'s index, keeping the server's executable bit wherever a
+    /// git problem hides the local one.
     pub fn for_server(self: &Arc<Self>, server: &Index) -> Arc<Self> {
         if !self.git.has_unknown() {
             return Arc::clone(self);
@@ -262,7 +268,7 @@ impl Scanned {
         self.git.keep_unknown(index, server);
         let digest = Digest::of(index);
         if digest == self.digest {
-            // Nobody needs another index with the same content.
+            // Reuse the shared scan if keeping the server's executable bits produced the same index.
             return Arc::clone(self);
         }
         Arc::new(Self {
@@ -293,10 +299,12 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
             6,
             format!("could not use `.yonderignore` in `{directory}`: {error}"),
             match error {
-                IgnoreFileError::Changing => "Try again when nothing writes to the file.",
+                IgnoreFileError::Changing => {
+                    "Try again when nothing is writing to `.yonderignore`."
+                }
                 _ => {
-                    "Correct the file. Yonder does not go on without it, because it could then copy \
-                     files that you want to leave out."
+                    "Fix `.yonderignore`. Yonder does not continue without it, because doing so \
+                     could copy files you want to exclude."
                 }
             }
             .to_owned(),
@@ -304,10 +312,10 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
         ScanError::Root(error) => CliError::new(
             "local-root-unreadable",
             6,
-            format!("could not read the directory `{directory}` of `{name}`: {error}"),
+            format!("could not read the directory `{directory}` for `{name}`: {error}"),
             match error.kind() {
                 io::ErrorKind::PermissionDenied => ACCESS_HINT,
-                _ => "Check that you can list the directory, and try again.",
+                _ => "Check that you can list the directory, then try again.",
             }
             .to_owned(),
         ),
@@ -315,13 +323,13 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
             IGNORE_FILE_GONE,
             6,
             format!(
-                "`.yonderignore` is gone from `{directory}`. Without it, Yonder would also copy the files \
-                 that it left out, so nothing is copied for now"
+                "`.yonderignore` is missing from `{directory}`, so Yonder has stopped copying to \
+                 avoid sending files it used to exclude"
             ),
             format!(
-                "Put the file back. If nobody needs it any more, run `yonder flush {name} \
-                 --without-ignore-file`, after which every server of the sync also gets the files that it \
-                 left out."
+                "Restore `.yonderignore`. If you no longer need it, run `yonder flush {name} \
+                 --without-ignore-file` to continue without it and copy the files it used to \
+                 exclude to every server."
             ),
         ),
         ScanError::NotNoted(error) => registry_unavailable(error),
@@ -329,18 +337,18 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
     }
 }
 
-/// Each scan changes a file of Yonder, so the next flush would send it again. The secret of the daemon and
-/// the names of the servers are nothing for a server either.
+/// Returns the error when a sync overlaps one of Yonder's own directories. Scans can update Yonder's cache
+/// files (which would trigger endless flushes), and the daemon secret and server list do not belong on
+/// remote servers.
 pub(super) fn reserved(directory: &LocalDirectory, own: &Path) -> CliError {
     let own = escape_controls(&own.display().to_string());
     CliError::new(
         "directory-reserved",
         2,
         format!(
-            "`{directory}` cannot be synced, because Yonder keeps files of its own in `{own}`, which is the \
-             same directory, in it or around it"
+            "`{directory}` cannot be synced because Yonder stores its own files in `{own}`, which \
+             overlaps with it"
         ),
-        "Choose a directory that has nothing to do with it, such as that of one project."
-            .to_owned(),
+        "Choose a separate directory, such as a single project directory.".to_owned(),
     )
 }

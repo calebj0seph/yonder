@@ -27,7 +27,7 @@ mod diagnosis {
     }
 
     #[test]
-    fn does_not_take_a_missing_file_permission_for_a_refused_login() {
+    fn does_not_mistake_a_missing_file_permission_for_a_refused_login() {
         let error = diagnose_text(126, "bash: line 1: /opt/yonder: Permission denied\n");
         assert!(matches!(error, ConnectError::Closed(_)), "{error}");
     }

@@ -2,7 +2,7 @@ use clap::Parser;
 
 use super::*;
 
-/// Writes the parts to a console of Windows, and returns what it gets.
+/// Writes `parts` through a Windows-console `Output` and returns the bytes written.
 async fn console(parts: &[&[u8]]) -> Vec<u8> {
     let mut output = Output {
         writer: Vec::new(),
@@ -47,7 +47,7 @@ async fn changes_nothing_anywhere_else() {
 mod command {
     use super::*;
 
-    /// Returns the command from what the user writes before and after `--`.
+    /// Builds a `ShellCommand` from arguments before and after `--`.
     fn command(before: &[&str], after: &[&str]) -> Result<ShellCommand, CliError> {
         let words = |words: &[&str]| words.iter().map(|word| word.as_bytes().to_vec()).collect();
         shell_command(words(before), words(after), false)
@@ -87,7 +87,7 @@ mod command {
     }
 
     #[test]
-    fn names_the_mistake_when_a_part_of_it_is_taken_for_a_program() {
+    fn names_the_mistake_for_invalid_arguments() {
         expect_error(&["make test", "--stdin"], &[], "before the command");
         expect_error(&["'make", "test'"], &[], "double quotes");
         expect_error(&["--sdtin", "make"], &[], "no such option");

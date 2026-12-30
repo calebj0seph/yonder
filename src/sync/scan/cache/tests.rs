@@ -11,7 +11,7 @@ const KNOWN: Known = Known {
     entry: Entry::file(ContentId([7; 32])),
 };
 
-/// Returns a cache file that knows one file, and its directory.
+/// Creates a temporary cache file recording one file, returning the directory and cache path.
 fn cache() -> (TestDirectory, PathBuf) {
     let directory = TestDirectory::new();
     let path = directory.path().join("cache");
@@ -34,7 +34,7 @@ fn remembers_a_file() {
 }
 
 #[test]
-fn does_not_take_a_link_for_a_file() {
+fn does_not_mistake_a_link_for_a_file() {
     let (_directory, path) = cache();
     let known = Cache::open(&path).get(&file(), KNOWN.stat, true);
     assert_eq!(known, None);

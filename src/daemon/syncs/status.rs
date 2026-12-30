@@ -41,10 +41,10 @@ impl Syncs {
         );
         let scanned = scan?;
         if scanned.is_none() {
-            // The directory can have been deleted meanwhile.
+            // The local directory may have been deleted meanwhile.
             self.sync(&key).await?;
         }
-        // Without a scan, the state is that of the missing directory.
+        // Without a scan, report the sync as having a missing local directory.
         let report = report_with(&name, &sync, &answers, scanned.is_some(), &turns);
         let mut reports = with_errors(vec![report], answers);
         let Some(scanned) = scanned else {
@@ -69,7 +69,8 @@ impl Syncs {
                     let mut differences = index.map_or_else(DifferentPaths::default, |index| {
                         different_paths(&scanned.for_server(&index).scan, &index)
                     });
-                    // What is gone here is to be removed, whatever something else did to it there.
+                    // Only report drifted paths that exist in our index as changes, because paths absent
+                    // locally are already listed as removed or kept regardless of edits on the server.
                     let ours = &scanned.scan.index;
                     let drifted = drifted.iter().filter(|path| ours.contains_key(path));
                     let change = &mut differences.change;
@@ -103,7 +104,7 @@ impl Syncs {
             }
         }
         report.local_files = Some(scanned.local_files());
-        // The user can have deleted the directory while the servers answered.
+        // The user may have deleted the local directory while the servers replied.
         self.sync(&key).await?;
         for on in &mut reports.syncs[0].servers {
             let is_watched = sync.state == SyncState::Started && on.state == State::Connected;
@@ -121,7 +122,7 @@ pub(super) fn different_paths(scan: &Scan, server: &Index) -> DifferentPaths {
     differences.change.retain(looks_different);
     let mut keep = differences.forget;
     keep.extend(differences.keep);
-    // Yonder cannot delete a directory in which something stays.
+    // Keep any directory that contains a path in `keep`, because Yonder cannot delete a non-empty directory.
     let occupied: HashSet<_> = keep.iter().flat_map(WirePath::with_parents).collect();
     let (stays, remove): (Vec<_>, _) = differences
         .remove

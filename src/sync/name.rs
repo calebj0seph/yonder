@@ -1,4 +1,4 @@
-//! The type for the name of a sync.
+//! Validated sync names.
 
 use std::{fmt, path::Path};
 
@@ -7,14 +7,14 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 mod tests;
 
-/// Leaves room for an extension within the 255 bytes that a file name can have.
+/// Maximum length in bytes, leaving room for a file extension within the 255-byte file name limit.
 const MAX_LENGTH: usize = 100;
 
-/// The name of a sync, which is also the name of its directory on every server.
+/// Name of a sync, also used as its directory name on every server.
 ///
-/// It has only lower-case letters, digits, `.`, `_` and `-`, so it cannot lead out of the data
-/// root. It does not start with a dot, so it can never be `.yonder`, nor with `-`, so that no
-/// command reads it as an option.
+/// Contains only lower-case ASCII letters, digits, `.`, `_` and `-`, so it cannot escape the data root.
+/// Cannot start with `.`, so it never collides with `.yonder`, nor with `-`, so no command parses it as an
+/// option.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct SyncName(String);
@@ -39,8 +39,8 @@ impl fmt::Display for SyncName {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "the name of a sync has only lower-case letters, digits, `.`, `_` and `-`, does not start with \
-     `.` or `-`, and has at most {MAX_LENGTH} characters"
+    "a sync name may contain only lower-case letters, digits, `.`, `_` and `-`, must not start \
+     with `.` or `-`, and can be at most {MAX_LENGTH} characters long"
 )]
 pub struct InvalidSyncName;
 

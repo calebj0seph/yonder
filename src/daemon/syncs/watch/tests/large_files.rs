@@ -1,4 +1,4 @@
-//! Files that are sent on their own, which can take much longer than a change of another file.
+//! Automatic-flush behaviour for large files transferred individually.
 
 use std::{
     cell::RefCell,
@@ -18,7 +18,7 @@ use crate::{
     test_moments::{self, Moment},
 };
 
-/// So large that the client sends only the changed chunks.
+/// Large enough to trigger chunked delta transfers.
 const LARGE: usize = 1_000_000;
 
 #[tokio::test(start_paused = true)]
@@ -46,14 +46,15 @@ async fn count_with_the_chunks_that_were_sent() {
     assert!(fs::read(copy).unwrap() == content);
 }
 
-/// Only the end of a file changes something that others see.
+/// A large file is only visible on the server after `EndFile`, so `stop` does not wait for an unfinished
+/// transfer.
 #[tokio::test]
 async fn do_not_hold_up_the_end_of_a_sync() {
     thread_local!(static HAS_CONTENT: RefCell<bool> = const { RefCell::new(false) });
 
     let world = World::new(&["devbox"]);
     world.create(&["devbox"], true).await.unwrap();
-    // The clock runs here, so no fixed time is enough for the first copy.
+    // Real time runs in this test, so wait for an explicit flush instead of sleeping a fixed duration.
     world.flush().await;
     let answer = |request: &Request| match request {
         Request::CompareIndex { .. } => vec![Reply::IndexEnd],
@@ -69,7 +70,7 @@ async fn do_not_hold_up_the_end_of_a_sync() {
     };
     world.network.set("devbox", Condition::Answers(answer));
     world.network.cut("devbox").await;
-    // The client waits for answers before it has sent all of this.
+    // Large enough that the client blocks waiting for replies before finishing the transfer.
     let large = noise(1, 10 * LARGE);
     fs::write(world.network.path("my-project/file"), large).unwrap();
     world.edit("other", "content");
@@ -81,7 +82,7 @@ async fn do_not_hold_up_the_end_of_a_sync() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
-/// The user has to learn that something is in the way of the directory, also after the next change.
+/// Keep reporting that something blocks the directory even after subsequent edits to other files.
 #[tokio::test(start_paused = true)]
 async fn do_not_hide_what_is_in_the_way_of_their_directory() {
     let world = World::watched(&["devbox"]).await;
@@ -97,7 +98,7 @@ async fn do_not_hide_what_is_in_the_way_of_their_directory() {
     world.edit("file", "one");
     sleep(SOON).await;
     let first = sent().await;
-    // Each of them can be on its way before the server says that the directory has failed.
+    // Several files inside `a` can be sent before the server reports that `a` is blocked.
     assert!((1..=12).contains(&(first - before)), "{}", first - before);
     for content in ["two", "three", "four"] {
         world.edit("file", content);
@@ -108,14 +109,14 @@ async fn do_not_hide_what_is_in_the_way_of_their_directory() {
     }
     assert_eq!(sent().await - first, 3);
 
-    // A command tries again at once.
+    // An explicit flush retries postponed paths immediately.
     assert_eq!(world.flush().await.error.unwrap().code, "path-blocked");
     fs::remove_file(world.network.path("devbox/my-project/a")).unwrap();
     assert!(world.flush().await.up_to_date);
     assert!(world.network.path("devbox/my-project/a/9").exists());
 }
 
-/// The next edit then goes to the server as well.
+/// Renaming a blocked directory away clears the error and copies the files at the new path.
 #[tokio::test(start_paused = true)]
 async fn are_sent_again_when_the_user_moves_what_is_blocked() {
     let world = World::watched(&["devbox"]).await;
@@ -142,11 +143,12 @@ async fn are_sent_again_when_the_user_moves_what_is_blocked() {
     assert_eq!(world.on("devbox", "b/large").as_deref(), Some("content"));
 }
 
-/// Reading a file of many gigabytes takes long, and so does sending it to a server whose disk is full.
+/// Once a large file fails (disk full or server busy), edits to other files do not resend it until its retry
+/// delay elapses.
 #[tokio::test(start_paused = true)]
 async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
     thread_local! {
-        /// The number of large files that were started, and of other changes.
+        /// Counts of `StartFile` requests and `Apply` requests received by the fake server.
         static COUNTS: RefCell<[usize; 2]> = const { RefCell::new([0; 2]) };
         static FULL: RefCell<bool> = const { RefCell::new(false) };
     }
@@ -215,7 +217,7 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
         assert_eq!(world.automatic().await.unwrap().error.unwrap().code, code);
         sleep(schedule::FIRST_RETRY).await;
         assert_eq!(COUNTS.with_borrow(|counts| counts[0]), 2);
-        // The waits grow, and none is longer than the status says.
+        // Retry intervals back off up to `LAST_RETRY`.
         sleep(HOUR).await;
         let count = COUNTS.with_borrow(|counts| counts[0]);
         assert!((14..=17).contains(&count), "{count} attempts in an hour");
@@ -229,7 +231,8 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
     }
 }
 
-/// The disk can have room for them all the same. The large one is more than can wait for an answer.
+/// Smaller files still copy when the disk has room for them, even while a large file exceeds the in-flight
+/// window and fails.
 #[tokio::test(start_paused = true)]
 async fn that_failed_do_not_hold_up_smaller_ones() {
     let world = World::watched(&["devbox"]).await;
@@ -253,7 +256,7 @@ async fn that_failed_do_not_hold_up_smaller_ones() {
     assert!(fs::read(copy).unwrap() == noise(1, 12 * LARGE));
 }
 
-/// What a program does to a file that the client reads.
+/// Registers a test hook that mutates `file` whenever the client hits a test moment while reading it.
 fn while_it_is_read(
     world: &World,
     file: &str,
@@ -266,7 +269,8 @@ fn while_it_is_read(
     test_moments::set(known.path(), Some(Arc::new(change)));
 }
 
-/// The server gets it as the scan saw it, and the next flush sends the rest.
+/// A continuously growing file (such as a log) copies up to the scanned length, and subsequent flushes send
+/// the appended bytes.
 #[tokio::test(start_paused = true)]
 async fn that_grow_all_the_time_arrive() {
     let world = World::watched(&["devbox"]).await;
@@ -294,7 +298,8 @@ async fn that_grow_all_the_time_arrive() {
     assert!(sent < 4 * LARGE as u64, "{sent} bytes");
 }
 
-/// A new attempt would probably fail too, and sends everything again.
+/// A large file rewritten mid-transfer is postponed so repeated edits to other files do not keep resending
+/// it.
 #[tokio::test(start_paused = true)]
 async fn that_are_rewritten_all_the_time_are_sent_less_and_less_often() {
     let world = World::watched(&["devbox"]).await;
@@ -305,7 +310,7 @@ async fn that_are_rewritten_all_the_time_are_sent_less_and_less_often() {
         if moment != Moment::Between {
             return;
         }
-        // Every tenth moment is in the middle of the file, whose end the client reads last.
+        // Rewrite the last eight bytes on every tenth `Moment::Between`.
         let number = count.fetch_add(1, Ordering::Relaxed);
         if number % 10 == 9 {
             let mut file = fs::File::options().write(true).open(file).unwrap();
@@ -316,7 +321,7 @@ async fn that_are_rewritten_all_the_time_are_sent_less_and_less_often() {
     let before = world.automatic().await.unwrap().sent_bytes;
     let watchers = &world.network.watchers;
     watchers.report_change("database", ChangeKind::Modified);
-    // The wait after the first attempt is not over.
+    // Postponement suppresses retries while edits to `other` flush.
     for number in 0..4 {
         world.edit("other", &number.to_string());
         sleep(SOON).await;

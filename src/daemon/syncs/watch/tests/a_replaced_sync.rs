@@ -1,4 +1,4 @@
-//! A command never works on another sync that gets the name while the command waits.
+//! A command waiting on a sync must never operate on a new sync created with the same name meanwhile.
 
 use std::{
     future::poll_fn,
@@ -12,7 +12,7 @@ use super::*;
 
 const SYNC: &str = "my-project";
 
-/// Deletes the directory if it is there, and creates another sync with the name and the path, which has a
+/// Deletes the existing directory if present and creates a new sync at the same name and path containing a
 /// `.yonderignore`.
 async fn replace(world: &World, servers: &[&str], is_watched: bool) -> Result<(), CliError> {
     let directory = world.network.path(SYNC);
@@ -27,7 +27,8 @@ async fn replace(world: &World, servers: &[&str], is_watched: bool) -> Result<()
     Ok(())
 }
 
-/// Runs a command until it has waited `count` times. Returns whether it goes on after that.
+/// Polls `command` until it returns `Poll::Pending` `count` times. Returns `true` if it is still pending
+/// afterwards.
 pub async fn wait_times<T>(mut command: Pin<&mut impl Future<Output = T>>, count: usize) -> bool {
     let mut waited = 0;
     poll_fn(|context| {
@@ -44,7 +45,7 @@ pub async fn wait_times<T>(mut command: Pin<&mut impl Future<Output = T>>, count
     .await
 }
 
-/// Runs a command again and again, and replaces the sync at another moment each time.
+/// Runs `run` repeatedly, replacing the sync after one more pending poll each time.
 async fn replace_at_every_moment<T>(
     run: impl AsyncFn(&World) -> T,
     is_watched: bool,
@@ -58,7 +59,7 @@ async fn replace_at_every_moment<T>(
             return;
         }
         let mut replaced = pin!(replace(&world, &["devbox"], is_watched));
-        // The command can hold up the new sync.
+        // If `command` holds a lock needed by `replace`, drive both concurrently.
         let replaced = match timeout(HOUR, &mut replaced).await {
             Ok(replaced) => {
                 command.await;
@@ -89,7 +90,7 @@ mod is_left_alone_by {
     async fn a_deletion() {
         let run = async |world: &World| {
             let deleted = world.syncs.delete(name(SYNC), true, true).await;
-            // The creation of the new sync can delete the old one on the server first.
+            // Creating the new sync can delete the old sync first, leaving `delete` with `sync-not-found`.
             if let Err(error) = deleted {
                 assert_eq!(error.code, "sync-not-found");
             }
@@ -125,7 +126,8 @@ mod is_left_alone_by {
         expect_left_alone(run).await;
     }
 
-    /// The list finds that the directory of the old sync is gone, and tells its watch.
+    /// `list` detects that the old sync's directory is gone and notifies its watch, which must not disturb
+    /// the new sync's watch.
     #[tokio::test(start_paused = true)]
     async fn a_list() {
         let run = async |world: &World| {
@@ -140,7 +142,8 @@ mod is_left_alone_by {
     }
 }
 
-/// The advice for an unreachable server would delete the new sync.
+/// If a sync is replaced while `delete` checks an unreachable server, `delete` must fail with
+/// `sync-not-found` instead of suggesting to rerun the command.
 #[tokio::test(start_paused = true)]
 async fn is_the_reason_that_a_deletion_fails() {
     let world = World::watched(&["buildbox", "devbox"]).await;
@@ -154,6 +157,9 @@ async fn is_the_reason_that_a_deletion_fails() {
     let (deleted, ()) = tokio::join!(deleted, replace);
     let error = expect_error(deleted, "sync-not-found");
     let error = format!("{error:?}");
-    assert!(error.contains("another sync has its name"), "{error}");
+    assert!(
+        error.contains("replaced by another sync with the same name"),
+        "{error}"
+    );
     assert!(!error.contains("Run the command again"), "{error}");
 }

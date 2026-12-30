@@ -1,8 +1,9 @@
-//! Connections that wait for the next `yonder exec`, so that a program starts without waiting for a login.
+//! Pre-opened helper connections waiting for the next `yonder exec`, so a program can start without waiting
+//! for an SSH login.
 //!
-//! Only commands lead to logins. Each command that gets its connection orders as many as are missing at that
-//! moment. A connection that ends is not replaced before the next command, so neither a lost network nor a
-//! server can cause more.
+//! Only commands trigger refill logins. Each command that obtains a helper connection orders enough logins to
+//! fill the configured pool. A connection that drops is not replaced until the next command, so neither a
+//! lost network nor a server can cause unbounded reconnects.
 
 use std::{collections::VecDeque, pin::pin, sync::Arc, time::Duration};
 
@@ -20,30 +21,32 @@ use crate::{
     transport::{helper::HelperConnection, remote::SshCommand},
 };
 
-/// How long a connection waits for a command. A program gets the account and the environment of the login, and
-/// both can have changed since, for example in `~/.ssh/config`.
+/// Maximum age of a ready connection before it is discarded. A remote program inherits the login's account
+/// and environment, either of which can change over time (for example via `~/.ssh/config`).
 const AGE_LIMIT: Duration = Duration::from_secs(10 * 60);
 
-/// How long a command waits for signs of life from ready connections in all, before it does without them.
+/// Total time a command spends probing ready connections for liveness before falling back to a fresh login.
 const ANSWER_LIMIT: Duration = Duration::from_secs(2);
 
-/// The ready connections to one server. Dropping this closes them, and ends the logins for others.
+/// Pool of ready helper connections to one server. Dropping it closes all ready connections and aborts
+/// in-flight refill logins.
 #[derive(Default)]
 pub(super) struct Ready {
-    /// The oldest one comes first, and the next command gets it.
+    /// FIFO queue of ready connections, so the oldest connection is handed to the next command.
     connections: VecDeque<Waiting>,
-    /// The number of logins that commands have ordered and that have not ended. `refill` runs while there are any.
+    /// Number of remaining refill logins ordered by commands. `refill` stays running while this is non-zero.
     ordered: usize,
     refill: JoinSet<()>,
 }
 
-/// A ready connection.
+/// One idle ready connection waiting in the pool.
 struct Waiting {
-    /// As in [`State`](super::State). A command uses the connection only while the configuration says the same.
+    /// Configured `ssh` command at login time (as in [`State`](super::State)). The connection is only used
+    /// while the configuration still matches.
     ssh: SshCommand,
     helper: HelperConnection,
     since: Instant,
-    /// Takes the connection out of the queue when it ends by itself, or after [`AGE_LIMIT`].
+    /// Background task that removes this connection from the queue if it closes or reaches [`AGE_LIMIT`].
     _end: JoinSet<()>,
 }
 
@@ -54,7 +57,8 @@ impl Waiting {
 }
 
 impl Ready {
-    /// Gives up what goes beyond this number, which the user can have lowered.
+    /// Drops ready connections and cancels ordered logins beyond `count`, in case the user lowered
+    /// `exec_ready`.
     pub(super) fn keep_at_most(&mut self, count: ReadyCount) {
         self.connections.truncate(count.get());
         self.ordered = self.ordered.min(count.get() - self.connections.len());
@@ -65,13 +69,15 @@ impl Ready {
 }
 
 impl Servers {
-    /// Returns a connection to the helper on a server, for one command. This is one that is ready, or that becomes
-    /// ready while the command waits for a place to log in itself.
+    /// Returns a helper connection to `name` for one command, reusing a ready connection (including one that
+    /// finishes opening while waiting for a login slot) or opening a fresh one. Orders refill logins
+    /// afterwards.
     pub async fn helper(self: &Arc<Self>, name: &ServerName) -> Result<HelperConnection, CliError> {
         let server = self.server(name);
         let helper = {
             let mut place = pin!(maybe_done(server.helper_logins.acquire()));
-            // Commands that start while this one asks for a sign of life would otherwise get a place first.
+            // Register for a login slot before probing ready connections so later commands cannot jump the
+            // queue.
             poll_immediate(place.as_mut()).await;
             let mut patience = ANSWER_LIMIT;
             loop {
@@ -79,7 +85,8 @@ impl Servers {
                     break helper;
                 }
                 select! {
-                    // A login could fail although the connection works.
+                    // Prefer a newly ready connection over starting a new login, which could fail even when
+                    // the ready one works.
                     biased;
                     () = server.became_ready.notified(), if !patience.is_zero() => {}
                     () = place.as_mut() => {
@@ -94,8 +101,9 @@ impl Servers {
         Ok(helper)
     }
 
-    /// Returns a connection that has just answered. Nothing has been asked of it, so a command can log in
-    /// instead of a dead one, and no program starts twice. `patience` is what is left of [`ANSWER_LIMIT`].
+    /// Pops and returns a ready connection that answers a liveness probe within the remaining `patience`
+    /// budget (from [`ANSWER_LIMIT`]). Because no start request has been sent, discarding a dead connection
+    /// and logging in fresh cannot run a program twice.
     async fn take_ready(
         &self,
         name: &ServerName,
@@ -112,7 +120,8 @@ impl Servers {
             *patience = patience.saturating_sub(asked.elapsed());
             match answer {
                 Ok(true) => {
-                    // The server's name can lead to another account or machine since the login.
+                    // Re-check configuration because `name` may point to a different account or machine since
+                    // login.
                     let config = self.existing_config().await.ok()?;
                     let configured = config.server(name).ok()?;
                     if config.serve_command(configured) == ssh {
@@ -121,7 +130,8 @@ impl Servers {
                 }
                 Ok(false) => {}
                 Err(_) => {
-                    // The network was probably gone, so the others from before are dead too.
+                    // A probe timeout suggests the network dropped, so discard any older ready connections
+                    // from before the probe.
                     let ready = &mut server.state.lock().unwrap().ready;
                     ready.connections.retain(|waiting| waiting.since > asked);
                     return None;
@@ -131,7 +141,7 @@ impl Servers {
         None
     }
 
-    /// Orders the logins that are missing, because a command has got its connection.
+    /// Orders enough refill logins to top up the ready pool after a command has obtained a connection.
     async fn order(self: &Arc<Self>, name: &ServerName) {
         let config = self.existing_config().await;
         let configured = config.as_ref().ok();
@@ -150,12 +160,13 @@ impl Servers {
         }
     }
 
-    /// Does the ordered logins, one after the other. A failure ends all of them, and no command learns of it
-    /// unless the server has refused the login.
+    /// Opens ordered ready connections sequentially. Any failure stops the remaining logins, and is hidden
+    /// from commands unless the server refused authentication.
     async fn refill(self: Arc<Self>, name: ServerName) {
         let server = self.server(&name);
         while server.state.lock().unwrap().ready.ordered > 0 {
-            // This takes none of the places, so that commands have as many as without ready connections.
+            // Do not take a `helper_logins` permit so commands keep the full login concurrency they have
+            // without ready connections.
             let login = self.log_in_to_helper(&name, Caller::Watcher);
             let Ok((ssh, helper)) = login.await else {
                 break;

@@ -17,7 +17,7 @@ async fn only_the_copies_that_were_flushed_last_keep_their_index() {
     let copies: Vec<_> = (0..=MAX_KNOWN)
         .map(|_| turns.of(&Id::random()).copy(&server))
         .collect();
-    // The first one is flushed again before there are too many.
+    // Touch `copies[0]` again so `copies[1]` becomes the least recently flushed and gets evicted.
     for copy in copies[..MAX_KNOWN]
         .iter()
         .chain([&copies[0], &copies[MAX_KNOWN]])
@@ -33,7 +33,7 @@ async fn only_the_copies_that_were_flushed_last_keep_their_index() {
     assert_eq!(is_known.iter().filter(|is_known| !**is_known).count(), 1);
 }
 
-/// A verification can keep the lock of a copy for long.
+/// A verification can hold a copy's lock for a long time.
 #[tokio::test]
 async fn a_copy_that_is_in_use_does_not_raise_the_limit() {
     let network = Network::new(&["devbox"]);
@@ -62,7 +62,7 @@ async fn a_copy_that_is_in_use_does_not_raise_the_limit() {
     assert_eq!(known.count(), MAX_KNOWN);
 }
 
-/// Without its index, each automatic flush would get it from the server again.
+/// Without caching its index, every automatic flush would have to fetch it from the server again.
 #[tokio::test]
 async fn every_copy_of_a_watched_sync_keeps_its_index() {
     let network = Network::new(&["devbox"]);
@@ -84,7 +84,8 @@ async fn every_copy_of_a_watched_sync_keeps_its_index() {
     assert!(!is_known(&syncs[0]));
 }
 
-/// The copy also has the paths that flushes restored.
+/// `ServerCopy` also holds per-copy state such as its cached index, automatic flush history and postponed
+/// files.
 #[tokio::test]
 async fn nothing_is_left_of_a_copy_after_the_deletion_of_its_sync() {
     let network = Network::new(&["devbox"]);

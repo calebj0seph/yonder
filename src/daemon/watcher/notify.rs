@@ -1,4 +1,4 @@
-//! Watching with the `notify` crate, which uses what the operating system offers.
+//! Directory watching backed by the `notify` crate and the operating system's native watcher API.
 
 use std::{
     io,
@@ -16,7 +16,7 @@ use super::{Change, ChangeKind, Notice, OnNotice, StartWatcher, Watch, WatchErro
 #[cfg(test)]
 mod tests;
 
-/// Returns the function that watches a real directory.
+/// Returns a [`StartWatcher`] that watches real directories with `notify`.
 pub fn watch_with_notify() -> StartWatcher {
     Box::new(|root, on_notice| {
         if is_on_network(root) {
@@ -26,8 +26,9 @@ pub fn watch_with_notify() -> StartWatcher {
     })
 }
 
-/// The default also has that a directory was opened, which each scan does. Linux reports a write through a
-/// memory mapping only as the end of an access that could write.
+/// Event kinds requested from `notify`. The crate's default mask includes directory-open events, which every
+/// scan triggers. On Linux, `ACCESS_CLOSE` is added because writes through a memory mapping are reported
+/// only when a file opened for writing is closed.
 const EVENT_KINDS: EventKindMask = if cfg!(target_os = "linux") {
     EventKindMask::CORE.union(EventKindMask::ACCESS_CLOSE)
 } else {
@@ -37,7 +38,7 @@ const EVENT_KINDS: EventKindMask = if cfg!(target_os = "linux") {
 fn start(root: &Path, on_notice: OnNotice) -> Result<Watcher, WatchError> {
     let config = Config::default()
         .with_event_kinds(EVENT_KINDS)
-        // A link can lead to a large directory outside.
+        // Do not follow symlinks, which can point to large directories outside the sync.
         .with_follow_symlinks(false);
     let on_event = {
         let root = root.to_owned();
@@ -71,9 +72,9 @@ struct Watching {
 impl Watch for Watching {
     fn finish_new_watches(&mut self) {
         if cfg!(target_os = "linux") {
-            // The thread of the watcher takes one call after another, and adds the watches for all the
-            // reports that it has passed on before the next one. This path is never watched, so the call
-            // does nothing and fails.
+            // The watcher thread handles commands sequentially after installing watches for all events it
+            // has already forwarded. Calling `unwatch` on an unwatched path acts as a barrier that does
+            // nothing and returns an error once those watches are in place.
             let _ = self.watcher.unwatch(Path::new("/dev/null/unwatched"));
         }
     }
@@ -81,19 +82,21 @@ impl Watch for Watching {
 
 impl Drop for Watching {
     fn drop(&mut self) {
-        // Unlike the end of the watcher, this waits until Windows can rename the directories above.
+        // Unlike dropping the watcher directly, calling `unwatch` waits until Windows releases the handle so
+        // ancestor directories can be renamed.
         if cfg!(windows) {
-            // The watcher has already done it when the root is gone.
+            // Ignore errors because the watcher has already unwatched the root if it disappeared.
             let _ = self.watcher.unwatch(&self.root);
         }
     }
 }
 
-/// Translates what `notify` reports about the directory `root`.
+/// Translates a `notify` event for `root` into Yonder [`Notice`] values.
 ///
-/// `are_combined` says whether the system combines several changes of a path into one report without their
-/// order, as macOS does. `notify` then makes an event of each of them, so a file that is gone can still seem to
-/// have appeared. We therefore look whether something is at the path.
+/// `are_combined` indicates whether the operating system coalesces multiple changes to one path into a
+/// single report without preserving their order, as macOS does. `notify` splits such a report into separate
+/// events, so a deleted entry can still arrive as an appearance. We therefore check whether anything still
+/// exists at the path.
 fn notices(root: &Path, event: notify::Result<Event>, are_combined: bool) -> Vec<Notice> {
     let event = match event {
         Ok(event) => event,
@@ -133,7 +136,7 @@ fn notices(root: &Path, event: notify::Result<Event>, are_combined: bool) -> Vec
             EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if index == 0 => {
                 ChangeKind::Removed
             }
-            // Only on Linux, a new directory is not watched at once.
+            // Only on Linux is a new directory not watched immediately.
             EventKind::Modify(ModifyKind::Name(_)) if cfg!(unix) && is_directory(place) => {
                 ChangeKind::NewDirectory
             }
@@ -160,7 +163,7 @@ fn describe(error: &notify::Error) -> WatchError {
     match &error.kind {
         ErrorKind::MaxFilesWatch => WatchError::TooManyDirectories,
         ErrorKind::PathNotFound => WatchError::RootGone,
-        // This text repeats no path, unlike that of the whole error.
+        // Format the inner `io::Error` directly so the message does not repeat the path.
         ErrorKind::Io(error) => WatchError::Failed(error.to_string()),
         _ => WatchError::Failed(error.to_string()),
     }
@@ -178,8 +181,8 @@ fn is_out_of_files(_error: &notify::Error) -> bool {
     false
 }
 
-/// Whether a directory is on a network drive or belongs to another system, such as `\\wsl$`. `root` has no
-/// links, so a drive letter of a network drive does not appear in it.
+/// Returns whether `root` is on a network drive or another system, such as `\\wsl$`. Because `root` is
+/// canonicalised without symlinks, a mapped network drive appears as a UNC path rather than a drive letter.
 #[cfg(windows)]
 pub(super) fn is_on_network(root: &Path) -> bool {
     use std::path::{Component, Prefix};
@@ -190,25 +193,25 @@ pub(super) fn is_on_network(root: &Path) -> bool {
     matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
 }
 
-/// Whether a directory is on a file system that another machine or another system can change.
+/// Returns whether `root` is on a network or shared file system that another machine or system can change.
 #[cfg(target_os = "linux")]
 pub(super) fn is_on_network(root: &Path) -> bool {
-    /// The numbers of these file systems, from `statfs(2)`.
+    /// File system magic numbers from `statfs(2)`.
     const SHARED: [u32; 8] = [
         0x6969,      // NFS
         0x517b,      // SMB 1, through `smbfs`
         0xff53_4d42, // SMB 1, through `cifs`
         0xfe53_4d42, // SMB 2 and later
-        0x0102_1997, // 9P, as for the drives of Windows in a Linux of its own
+        0x0102_1997, // 9P, such as Windows drives mounted in a separate Linux environment
         0x00c3_6400, // Ceph
         0x5346_414f, // AFS
-        0x6573_5546, // FUSE, as for `sshfs`
+        0x6573_5546, // FUSE, such as `sshfs`
     ];
-    // The type is a signed number of 32 bits on some systems, and one of 64 bits on others.
+    // `f_type` is signed 32-bit on some Linux targets and 64-bit on others.
     rustix::fs::statfs(root).is_ok_and(|found| SHARED.contains(&(found.f_type as u32)))
 }
 
-/// Whether a directory is on a volume that is not on a disk of this machine.
+/// Returns whether `root` is on a non-local volume.
 #[cfg(target_os = "macos")]
 pub(super) fn is_on_network(root: &Path) -> bool {
     /// `MNT_LOCAL` from `statfs(2)`.

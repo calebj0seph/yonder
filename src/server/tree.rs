@@ -1,4 +1,4 @@
-//! Deleting a directory with everything in it.
+//! Recursive deletion of a directory tree.
 
 use std::{io, path::Path};
 
@@ -9,10 +9,11 @@ mod tests;
 #[cfg(has_server)]
 mod walk;
 
-/// Deletes whatever has the name `name` in `parent`, and returns whether there was anything.
+/// Deletes whatever exists at `name` in `parent` (recursively for a directory), returning whether anything
+/// was there.
 ///
-/// A link is deleted and never followed. When something is mounted in the directory, or when the user
-/// cannot read a part of it, we find that before we delete anything.
+/// Symlinks are deleted rather than followed. On server platforms (`has_server`), the tree is checked for
+/// mount points and unreadable subdirectories before anything is deleted.
 pub fn remove(parent: &Dir, name: &Path) -> io::Result<bool> {
     let metadata = match parent.symlink_metadata(name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -21,7 +22,7 @@ pub fn remove(parent: &Dir, name: &Path) -> io::Result<bool> {
     if metadata.is_dir() {
         #[cfg(has_server)]
         walk::remove(parent, name)?;
-        // Only tests delete anything on such a system.
+        // On non-server platforms, only tests call this.
         #[cfg(not(has_server))]
         parent.remove_dir_all(name)?;
     } else {

@@ -1,12 +1,12 @@
-//! Tests of large files that the server copies from another path, so that nobody sends them again.
+//! Tests of large files that the server copies from another path so the client does not send them again.
 
 use super::*;
 use crate::{server::staging::ROOM, sync::chunks::tests::noise};
 
 const SIZE: usize = 100_000;
 
-/// Changes the client's directory, which has the large files `old/a`, `old/b` and `other` on both sides, and
-/// flushes it. Returns the server's copy, and the number of files that crossed the line.
+/// Creates a synced `my-project` containing the large files `old/a`, `old/b` and `other`, applies `change`,
+/// and flushes again. Returns the test network and how many `SIZE`-byte files were transferred.
 async fn flush_after(change: impl FnOnce(&Network, &Path)) -> (Network, u64) {
     let (network, syncs) = with_sync(&["devbox"]).await;
     let ours = network.path("my-project");
@@ -39,7 +39,7 @@ async fn sends_no_file_that_was_moved_or_copied() {
     })
     .await;
     assert_eq!(sent, 0);
-    // A build has to notice that `other` is another file now.
+    // A build has to notice that `other` is a different file now.
     let files = ["before", "devbox/my-project/other"].map(|file| network.path(file));
     let [before, copied] = files.map(|file| fs::metadata(file).unwrap().modified().unwrap());
     assert!(copied >= before);
@@ -71,7 +71,7 @@ async fn sends_a_file_whose_source_changes_on_the_server_meanwhile() {
     assert_eq!(sent, 1);
 }
 
-/// There is space again when the client starts to send it.
+/// Disk space is available again when the client starts sending the file.
 #[tokio::test]
 async fn sends_a_file_when_there_is_no_space_for_the_copy() {
     let (_, sent) = flush_after(|network, ours| {

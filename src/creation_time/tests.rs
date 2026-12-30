@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_directory::TestDirectory;
 
-/// A sync that one build has recorded has to be the same one for another build.
+/// A sync recorded by one build must match the creation time read by another build.
 #[test]
 fn is_what_the_standard_library_says() {
     let directory = TestDirectory::new();

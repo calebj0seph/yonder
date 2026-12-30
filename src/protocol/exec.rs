@@ -1,7 +1,7 @@
-//! What a client and `yonder exec-helper` say to each other.
+//! Protocol messages exchanged between a client and `yonder exec-helper`.
 //!
-//! The helper sends its [banner](super::hello), and waits for [`Start`]. After that, both sides send
-//! messages at any time, until the helper sends [`Ended`](FromProgram::Ended) or either side closes the
+//! The helper sends its [banner](super::hello) and waits for [`ToHelper::Start`]. After that, both sides can
+//! send messages at any time until the helper sends [`FromProgram::Ended`] or either side closes the
 //! connection.
 
 use serde::{Deserialize, Serialize};
@@ -12,99 +12,108 @@ use super::{
 };
 use crate::sync::id::Id;
 
-/// The most output or input that one message has, in bytes.
+/// Maximum bytes of stdin, stdout or stderr carried in a single message.
 pub const CHUNK_LENGTH: usize = 32 * 1024;
 
-/// The number of [`Input`](ToProgram::Input) messages that a client can send before the program has taken
-/// the first. The helper can therefore always read the next message, such as an interrupt, even when the
-/// program reads nothing.
+/// Maximum number of [`ToProgram::Input`] messages a client may have in flight ahead of
+/// [`FromProgram::InputTaken`] acknowledgements (sent once each chunk is written to the program's stdin
+/// pipe). Bounding this window lets the helper keep reading control messages, such as
+/// [`ToProgram::Interrupt`], even when the program stops reading stdin.
 pub const INPUT_WINDOW: usize = 64;
 
-/// The most that a command can take up, in bytes, with a zero byte at the end of each argument. Linux gives a program
-/// no argument above 128 KiB, and the helper adds something to the command. macOS allows more.
+/// Maximum command size in bytes, including a NUL byte at the end of each argument. Linux limits a single
+/// argument or environment variable to 128 KiB, and the helper prepends its directory setup to the command.
+/// macOS allows more.
 pub const MAX_COMMAND_LENGTH: usize = 127 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToHelper {
-    /// The first message, which comes only once.
+    /// First message, sent once to start the program.
     Start(Start),
     ToProgram(ToProgram),
-    /// Ends the program and everything else in its session. The connection closes when they are gone.
+    /// Terminates the program and every other process in its session. The helper closes the connection once
+    /// they have exited.
     End,
 }
 
-/// What the helper runs in the directory of a sync.
+/// Parameters for starting a program in a sync's directory.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Start {
-    /// The directory to which the client has flushed the sync.
+    /// Identity of the directory to which the client flushed the sync.
     pub directory: FlushedDirectory,
-    /// The client to which the data root has to belong.
+    /// Client ID that must own the data root.
     pub client: Id,
     pub sync: SyncKey,
     pub command: ShellCommand,
-    /// Whether the client sends input. The program's input is otherwise empty.
+    /// Whether the client will send standard input. If `false`, the program's stdin is empty.
     pub has_input: bool,
 }
 
-/// What a shell of the user runs, in bytes, because it need not be valid Unicode on Linux.
+/// Command for the user's shell to run, stored as raw bytes because paths and arguments need not be valid
+/// Unicode on Linux.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShellCommand {
     Text(Vec<u8>),
-    /// A program and its arguments, which reach it exactly as they are.
+    /// Program and arguments passed directly without further shell parsing.
     Words(Vec<Vec<u8>>),
 }
 
-/// Tells a directory from every other one on any machine. A copy of it is another one.
+/// Uniquely identifies a specific directory across machines. A copy of the directory has a different
+/// identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlushedDirectory {
-    /// The one of [`ServerDetails`](super::hello::ServerDetails).
+    /// Boot ID from [`ServerDetails::boot_id`](super::hello::ServerDetails::boot_id).
     pub boot_id: String,
     pub id: DirectoryId,
 }
 
-/// What `yonder exec` sends to the program.
+/// Messages forwarded from `yonder exec` to the running program.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToProgram {
-    /// At most [`CHUNK_LENGTH`] bytes, and at most [`INPUT_WINDOW`] messages that the program has not taken.
+    /// Standard input chunk of at most [`CHUNK_LENGTH`] bytes. At most [`INPUT_WINDOW`] messages may be sent
+    /// ahead of [`FromProgram::InputTaken`] acknowledgements.
     Input(Vec<u8>),
     EndInput,
-    /// Sends `SIGINT` to the program and everything else in its session.
+    /// Sends `SIGINT` to the program and every other process in its session.
     Interrupt,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FromHelper {
-    /// The last message, when no program has run.
+    /// Final message sent when the helper could not start the program.
     NotStarted(NotStarted),
     FromProgram(FromProgram),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NotStarted {
-    /// The directory of the sync is not [`Start::directory`].
+    /// The sync directory on disk does not match [`Start::directory`].
     OtherDirectory,
-    /// The helper cannot use the directory of the sync.
+    /// The helper could not use the sync directory.
     Directory(Failure),
-    /// The directory is there, but the login shell could not be started in it.
+    /// The sync directory opened, but the user's login shell could not be started in it.
     Shell(Failure),
 }
 
-/// What `yonder exec` receives from the program.
+/// Messages sent from the running program back to `yonder exec`.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FromProgram {
     Started,
     Output(Vec<u8>),
     Errors(Vec<u8>),
-    /// The program has taken one [`Input`](ToProgram::Input) message, so the client can send another.
+    /// Sent after one [`ToProgram::Input`] chunk has been written to the program's stdin, freeing a slot in
+    /// [`INPUT_WINDOW`].
     InputTaken,
-    /// The last message. The program has ended, and nobody has its output or errors open any more.
+    /// Final message, sent once the program has exited and every process holding its stdout or stderr pipe
+    /// open has closed it.
     Ended {
-        /// The program's exit code, or 128 plus the number of the signal that ended it.
+        /// Exit code, or 128 plus the signal number that terminated the program.
         status: u8,
     },
 }
 
-/// Puts a message in a frame. The ID is always zero, because no message answers another one.
+/// Wraps a helper message in a [`Frame`] with `request_id` 0, because helper messages are not paired as
+/// requests and replies.
 pub fn frame<M>(message: M) -> Frame<M> {
     Frame {
         request_id: 0,

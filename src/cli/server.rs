@@ -31,8 +31,9 @@ const OUR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const NO_SANDBOX_WARNING: &str = "
 
-warning: Yonder runs without a sandbox on this server, because a command there passes
-`--no-sandbox`. A flaw in Yonder could reach everything that the server's user can reach.";
+warning: Yonder runs without a sandbox on this server, because a command on the
+server passes `--no-sandbox`. A bug in Yonder could access everything the user
+account on the server can reach.";
 
 const ADD_EXAMPLES: &str = "\
 Examples:
@@ -45,24 +46,25 @@ Examples:
   yonder server check devbox";
 
 const CHECK_HELP: &str = "\
-Without the sandbox, the command prints a warning:
-  The sandbox keeps Yonder on the server from changing files outside the data
-  root, starting programs and opening network connections.
+If the server runs without a sandbox, this command prints a warning. The sandbox
+prevents Yonder on the server from modifying files outside the data root,
+starting programs or opening network connections.
 
 Error codes (exit code 4):
-  server-auth-failed          The SSH server refused the login. Do not retry it
+  server-auth-failed          The SSH server refused the login. Do not retry
                               unchanged
-  server-binary-missing       The server has no `yonder` command
-  server-version-mismatch     The two sides run different builds of Yonder
-  server-output-corrupt       Something else, such as a startup file, printed
-                              text first
-  server-kernel-too-old       The server runs a Linux before 5.8
-  server-sandbox-unavailable  The server's system cannot provide the sandbox
-  server-root-unusable        The server cannot use the data root, or refuses to
-  server-root-mismatch        The server uses another data root than the
-                              configured one
-  server-unreachable          Any other failure, with the last lines that `ssh`
-                              printed";
+  server-binary-missing       The server could not find the `yonder` command
+  server-version-mismatch     This machine and the server run different builds
+                              of Yonder
+  server-output-corrupt       Unexpected output, such as from a startup file,
+                              appeared before Yonder's first message
+  server-kernel-too-old       The server runs a Linux kernel older than 5.8
+  server-sandbox-unavailable  The server cannot provide the sandbox
+  server-root-unusable        The server cannot use the data root, or refused it
+  server-root-mismatch        The server uses a different data root than
+                              configured
+  server-unreachable          Any other failure, with the last lines printed by
+                              `ssh`";
 
 const REMOVE_EXAMPLES: &str = "\
 Examples:
@@ -70,26 +72,27 @@ Examples:
 
 #[derive(Debug, Subcommand)]
 pub enum ServerCommand {
-    /// Check a server, and add it to the configuration
+    /// Check a server and add it to the configuration
     ///
     /// The server needs Linux 6.2 or later on x86-64 or ARM64, or macOS on Apple
-    /// silicon. An older Linux is refused, and `yonder serve --help` there explains
-    /// --no-sandbox. Install the same build of `yonder` there, in the PATH or at
-    /// --remote-command.
+    /// silicon. Older Linux kernels can be refused if they lack sandbox support, and
+    /// `yonder serve --help` on the server explains `--no-sandbox`. Install the same
+    /// build of `yonder` on the server, in PATH or at `--remote-command`.
     ///
-    /// Two machines cannot share a data root. On the second one, use another --root.
+    /// Two machines cannot share a data root, so pass a different `--root` on each
+    /// machine.
     ///
-    /// Yonder uses your `ssh` program and its configuration. In a terminal, it asks
-    /// about an unknown host key. When the check fails, nothing is added.
+    /// Yonder uses your `ssh` program and its configuration. In a terminal, it prompts
+    /// you to approve an unknown host key. If the check fails, the server is not added.
     #[command(verbatim_doc_comment, help_template = HELP_TEMPLATE, before_help = ADD_EXAMPLES)]
     Add(AddArguments),
-    /// Connect to a server, and report its version and data root
+    /// Connect to a server and report its version and data root
     ///
-    /// This also works while another client uses the server. It creates the data root
-    /// when it is missing, and waits at most 15 seconds, or 30 on Windows.
+    /// This works even while another client is using the server. It creates the data
+    /// root if it is missing and waits at most 15 seconds, or 30 seconds on Windows.
     ///
-    /// After a failure, a successful check lets the daemon (Yonder's background
-    /// process) connect again at once.
+    /// After a connection failure, a successful check lets the daemon (Yonder's
+    /// background process) reconnect immediately.
     #[command(
         verbatim_doc_comment,
         help_template = HELP_TEMPLATE,
@@ -97,43 +100,45 @@ pub enum ServerCommand {
         after_long_help = CHECK_HELP
     )]
     Check(NameArgument),
-    /// List the servers in the configuration, without connecting to them
+    /// List configured servers without connecting to them
     List,
     /// Remove a server from the configuration
     ///
-    /// Nothing changes on the server itself. If it still had to delete a copy, that
-    /// stays. To delete the copies, run `yonder sync delete` for each sync first,
-    /// because Yonder cannot reach the server any more after this.
+    /// Nothing changes on the server itself. A copy that Yonder was still waiting to
+    /// delete there stays. Yonder can no longer reach the server afterwards, so to
+    /// delete its copies, first run `yonder sync delete <NAME> --server <SERVER>` for
+    /// each sync. Leave out `--server` only if the sync has no other server.
     ///
-    /// The command warns about syncs that still use the server. In JSON, "syncs" has
-    /// their names, or null if the daemon (Yonder's background process) cannot start.
+    /// This command warns about syncs that still use the server. With `--json`, `syncs`
+    /// lists their names, or is null if the daemon (Yonder's background process) cannot
+    /// start.
     #[command(verbatim_doc_comment, help_template = HELP_TEMPLATE, before_help = REMOVE_EXAMPLES)]
     Remove(NameArgument),
 }
 
 #[derive(Debug, Args)]
 pub struct AddArguments {
-    /// A name, with a-z, 0-9, `.`, `_` and `-`
+    /// Server name using a-z, 0-9, `.`, `_` and `-`
     #[arg(value_parser = parse::<ServerName>)]
     name: ServerName,
-    /// `user@host`, `ssh://user@host:port`, or an SSH host
-    /// alias
+    /// `user@host`, `ssh://user@host:port`, or an SSH
+    /// host alias
     #[arg(verbatim_doc_comment, value_parser = parse::<Destination>)]
     destination: Destination,
-    /// The directory on the server for all syncs, the
-    /// data root. Starts with `/` or `~/`
+    /// Data root directory on the server for syncs,
+    /// starting with `/` or `~/`
     #[arg(long, verbatim_doc_comment, value_name = "PATH", default_value = "~/yonder",
         value_parser = parse::<DataRoot>)]
     root: DataRoot,
-    /// The `yonder` command on the server
+    /// Path or name of `yonder` on the server
     #[arg(long, value_name = "COMMAND", default_value = "yonder", value_parser = parse::<RemoteCommand>)]
     remote_command: RemoteCommand,
-    /// Another `ssh` program, as an absolute path or a
-    /// name in the PATH
+    /// Alternative `ssh` program (absolute path or
+    /// command in PATH)
     #[arg(long, verbatim_doc_comment, value_name = "PROGRAM", value_parser = parse::<SshProgram>)]
     ssh: Option<SshProgram>,
-    /// How many connections carry a large file, up to 16.
-    /// See `yonder server --help`
+    /// Connections for large files, up to 16 (see
+    /// `yonder server --help`)
     #[arg(long, verbatim_doc_comment, value_name = "NUMBER", default_value = "1",
         value_parser = clap::value_parser!(u8).range(1..=16))]
     connections: u8,
@@ -141,7 +146,7 @@ pub struct AddArguments {
 
 #[derive(Debug, Args)]
 pub struct NameArgument {
-    /// The server's name, as `yonder server list` shows it
+    /// Server name, as shown by `yonder server list`
     #[arg(value_parser = parse::<ServerName>)]
     name: ServerName,
 }
@@ -179,7 +184,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
             }
             .map_err(|error| CliError::connect(&error, &server.destination))?;
             config::add_server(&path, &name, &server)?;
-            // The server is added, whether the daemon hears of it or not.
+            // The server is already added to the configuration, even if notifying the daemon fails.
             let _ = server_changed(&name).await;
             Ok(Output {
                 text: format!("Added {name}\n{}", check.text(&server)),
@@ -193,17 +198,17 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
                 .map_err(|error| CliError::connect(&error, &server.destination))?;
             server_changed(&name).await?;
             Ok(Output {
-                text: format!("{name} answered\n{}", check.text(server)),
+                text: format!("{name} responded\n{}", check.text(server)),
                 json: check.json(&name, server),
             })
         }
         ServerCommand::List => Ok(list(&config)),
         ServerCommand::Remove(NameArgument { name }) => {
             config::remove_server(&path, &name)?;
-            // The daemon ends the deletions that the server still owes, so this starts the daemon.
+            // Notify the daemon (starting it if needed) so it cancels any pending deletions for this server.
             let server = name.clone();
             let syncs: Result<Vec<SyncName>, _> = ask(SyncRequest::ServerChanged { server }).await;
-            let mut text = format!("Removed {name}. What is left on the server stays there.");
+            let mut text = format!("Removed {name}. Nothing on the server was changed.");
             match &syncs {
                 Ok(syncs) if syncs.is_empty() => {}
                 Ok(syncs) => {
@@ -215,8 +220,8 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
                 }
                 Err(error) => {
                     text = format!(
-                        "Removed {name}.\n\nwarning: the daemon does not know that yet: {}\nDo not add {name} again \
-                         before `yonder sync list` succeeds. Yonder could otherwise still delete copies there.",
+                        "Removed {name}.\n\nwarning: could not notify the daemon: {}\nDo not add {name} again \
+                         until `yonder sync list` succeeds, or Yonder could still delete copies on that server.",
                         error.message
                     );
                 }
@@ -230,7 +235,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
     }
 }
 
-/// What a successful connection says about a server.
+/// Details collected from a successful connection to a server.
 struct Check {
     server_version: String,
     server: ServerDetails,
@@ -287,12 +292,14 @@ impl Check {
     }
 }
 
-/// Returns the milliseconds with one decimal, because a server nearby answers within one.
+/// Returns `duration` in milliseconds rounded to one decimal place, because nearby servers can answer
+/// in under a millisecond.
 fn milliseconds(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 10_000.0).round() / 10.0
 }
 
-/// Tells the daemon that a server answers, if one runs. The daemon does not repeat a refused login by itself.
+/// Notifies the daemon, if it is running, that `name` responded. The daemon does not retry a refused
+/// login on its own.
 async fn server_changed(name: &ServerName) -> Result<(), CliError> {
     if let Some(daemon) = daemon::connect(&StateDirectory::prepare()?).await? {
         let server = name.clone();
@@ -302,9 +309,9 @@ async fn server_changed(name: &ServerName) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Lets `ssh` ask the user to approve the host key. `ssh` asks on the terminal, whatever its
-/// standard streams are. The next check reports the result, because `ssh` ends with a failed
-/// login even after the user approves.
+/// Runs `ssh` so it can prompt the user to approve an unknown host key. `ssh` prompts on the terminal
+/// regardless of its standard streams. A follow-up check reports the outcome, because `ssh` still exits
+/// with a failed login after the user approves the key.
 async fn approve_host_key(config: &Config, server: &Server) {
     let ssh = SshCommand::approve_host_key(&config.ssh_program(server), &server.destination);
     let _ = tokio::process::Command::new(&ssh.program)
@@ -330,7 +337,7 @@ fn list(config: &Config) -> Output {
 
 fn list_text(config: &Config) -> String {
     if config.servers.is_empty() {
-        return "There are no servers. Add one with `yonder server add <NAME> <DESTINATION>`."
+        return "No servers configured. Add one with `yonder server add <NAME> <DESTINATION>`."
             .to_owned();
     }
     let rows: Vec<_> = config

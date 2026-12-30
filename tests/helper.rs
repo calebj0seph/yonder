@@ -1,5 +1,5 @@
-//! Tests of `yonder exec-helper` as a real process, whose client speaks the protocol. The helper leads a
-//! session, so it cannot run inside the process of a test.
+//! Process-level tests of `yonder exec-helper`, speaking the helper protocol directly. The helper leads
+//! its own session, so it cannot run inside the test process.
 #![cfg(has_server)]
 
 use std::{
@@ -32,7 +32,8 @@ use yonder::{
     transport::link::{Link, LinkError, QUEUE_LENGTH, link},
 };
 
-/// The login shell of the tests, and its startup file. `sh` on macOS reads none when its name makes it a login shell.
+/// Login shell used by tests and its startup file. macOS `/bin/sh` reads no startup file even when
+/// invoked as a login shell.
 const SHELL: &str = if cfg!(target_os = "macos") {
     "/bin/zsh"
 } else {
@@ -47,7 +48,7 @@ const PROFILE: &str = if cfg!(target_os = "macos") {
 /// The longest wait for processes to end. A program that ignores `SIGTERM` takes 5 seconds.
 const TIME_LIMIT: Duration = Duration::from_secs(10);
 
-/// The longest time in which a test reads from one helper, however much arrives.
+/// Overall timeout for reading from a single helper, regardless of how much output arrives.
 const READING_TIME_LIMIT: Duration = Duration::from_secs(60);
 
 /// More than any test reads from one program, in bytes.
@@ -56,7 +57,8 @@ const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 /// A data root with the sync `my-project`.
 struct Root {
     directory: TempDir,
-    /// The home directory of the login. The startup files of whoever runs the tests could print something.
+    /// Isolated home directory for the login shell, so the test runner's own startup files cannot print
+    /// output.
     home: TempDir,
     client: Id,
     key: SyncKey,
@@ -126,13 +128,14 @@ impl Root {
         }
     }
 
-    /// Whether the server would have to wait before it deletes the sync.
+    /// Returns whether the sync's program lock is held, which would block the server from deleting the
+    /// sync.
     fn is_locked(&self) -> bool {
         let file = self.path(&format!(".yonder/programs/{}", self.key.id.as_str()));
         fs::File::open(file).unwrap().try_lock().is_err()
     }
 
-    /// Starts a helper and asks it for a program.
+    /// Starts a helper and sends `start` to launch the command.
     async fn ask(&self, start: Start) -> Helper {
         let helper = self
             .connect(Command::new(env!("CARGO_BIN_EXE_yonder")))
@@ -163,7 +166,8 @@ impl Root {
         }
     }
 
-    /// Starts a script that prints one line of process IDs, and returns them. It finds [`OWN_GROUP`] in `$0`.
+    /// Runs a shell script that prints a line of process IDs and returns them, passing [`OWN_GROUP`] as
+    /// `$0`.
     async fn run_script(&self, script: &str) -> (Helper, Vec<Pid>) {
         let mut helper = self.ask(self.start(&["sh", "-c", script, OWN_GROUP])).await;
         helper.expect_start().await;
@@ -172,8 +176,8 @@ impl Root {
     }
 }
 
-/// A script for `perl` that runs a program in a process group of its own. Once it is in that, it prints the IDs in the
-/// first argument, and then its own.
+/// Perl helper that moves the command into its own process group, prints the IDs from its first argument
+/// followed by its own PID, and `exec`s the remaining arguments.
 const OWN_GROUP: &str = r#"setpgrp; $| = 1; print shift, " $$\n"; exec @ARGV"#;
 
 async fn connect(
@@ -189,7 +193,7 @@ async fn connect(
     (link, tokio::spawn(carry))
 }
 
-/// A helper, whose client is the test.
+/// Running `exec-helper` process driven directly by the test.
 struct Helper {
     guard: Child,
     link: Link<ToHelper, FromHelper>,
@@ -201,7 +205,8 @@ struct Helper {
 }
 
 impl Helper {
-    /// Returns the next message. A test that calls this in a loop ends at one of the limits.
+    /// Returns the next message from the helper, failing if [`READING_TIME_LIMIT`] or [`MAX_OUTPUT`] is
+    /// exceeded.
     async fn receive(&mut self) -> Option<FromHelper> {
         let received = timeout_at(self.deadline, self.link.incoming.recv()).await;
         let message = received.expect("the helper takes too long")?.message;
@@ -219,7 +224,8 @@ impl Helper {
         assert_eq!(self.receive().await, Some(started));
     }
 
-    /// Reads the first line. What the program prints after it can arrive together with it, and is dropped.
+    /// Reads and parses the first line of process IDs. Any output after the first newline in the same
+    /// chunk is discarded.
     async fn read_ids(&mut self) -> Vec<Pid> {
         let mut line = Vec::new();
         while !line.contains(&b'\n') {
@@ -257,15 +263,15 @@ impl Helper {
         self.link.outgoing.send(frame(message)).await.unwrap();
     }
 
-    /// Closes the connection, as the end of `ssh` does.
+    /// Drops the connection to the helper, simulating `ssh` exiting.
     fn disconnect(self) -> Child {
         self.carried.abort();
         self.guard
     }
 }
 
-/// Starts a program while no other test does. macOS keeps a new pipe from other programs only in a second step. One
-/// that starts in between would hold the pipe open, and a helper would not notice that its client has gone.
+/// Serialises process spawning across tests. macOS sets close-on-exec on new pipes in a second step, so a
+/// concurrently spawned child could inherit a pipe and stop a helper from seeing EOF.
 fn one_at_a_time<T>(start: impl FnOnce() -> T) -> T {
     static STARTS: Mutex<()> = Mutex::new(());
     let _alone = STARTS.lock().unwrap();
@@ -277,9 +283,9 @@ fn output_of(program: &str, arguments: &[&str]) -> String {
     String::from_utf8(output.unwrap().stdout).unwrap()
 }
 
-/// Whether a process has not ended. One that has ended can stay in the list of processes, because its parent,
-/// such as the first process of a container, may never wait for it. macOS lists one for a moment with the state `E`,
-/// in which it runs no code any more.
+/// Returns whether process `id` is still running. Exited processes can remain as zombies when their
+/// parent (such as PID 1 in a container) never reaps them, and macOS briefly reports exiting processes
+/// with state `E` after they stop running code.
 fn is_running(id: Pid) -> bool {
     if cfg!(target_os = "macos") {
         let state = output_of("ps", &["-o", "stat=", "-p", &id.to_string()]);
@@ -298,7 +304,7 @@ async fn wait_for_end(id: Pid) {
     timeout(TIME_LIMIT, ended).await.expect("it still runs");
 }
 
-/// Waits for the guard, after which the processes must be gone.
+/// Waits for the guard to exit, then asserts that none of `ids` are still running.
 async fn expect_gone(guard: &mut Child, ids: &[Pid]) {
     timeout(TIME_LIMIT, guard.wait()).await.unwrap().unwrap();
     for id in ids {
@@ -369,7 +375,7 @@ mod start {
         assert_eq!(helper.finish().await, (Vec::new(), Vec::new(), 0));
     }
 
-    /// Asks for a command in a login shell, and returns what [`Helper::finish`] does.
+    /// Runs `text` in a login shell and returns UTF-8 stdout, stderr and exit status.
     async fn run_text(root: &Root, text: &str, yonder: Command) -> (String, String, u8) {
         let mut start = root.start(&[]);
         start.command = ShellCommand::Text(text.into());
@@ -381,7 +387,8 @@ mod start {
         (output, errors, status)
     }
 
-    /// Returns the command that starts Yonder with these variables, which [`Root::connect`] does not replace.
+    /// Builds a command that launches Yonder with `variables` set in the environment without
+    /// [`Root::connect`] overwriting them.
     fn yonder_with(variables: &str) -> Command {
         let mut yonder = Command::new("sh");
         let script = format!(r#"{variables} exec "$0" "$@""#);
@@ -448,7 +455,8 @@ mod start {
         }
     }
 
-    /// The one of Ubuntu fails without a terminal, and with `set -e` its exit code would count.
+    /// Ubuntu's default `.bash_logout` fails without a terminal, which would affect the exit status under
+    /// `set -e`.
     #[tokio::test]
     async fn runs_no_logout_file() {
         let root = Root::new();
@@ -460,7 +468,7 @@ mod start {
         }
     }
 
-    /// After a login through `ssh`, `bash` reads it in its first shell, also without a terminal.
+    /// Under `ssh`, `bash` reads `.bashrc` in a top-level shell even without a terminal.
     #[tokio::test]
     async fn reads_no_startup_file_for_a_terminal() {
         let root = Root::new();
@@ -524,7 +532,7 @@ mod refusal {
         expect_other_directory(&root, start).await;
     }
 
-    /// The rest can be the same there.
+    /// Device, inode and creation time can match on another machine.
     #[tokio::test]
     async fn refuses_the_directory_of_another_machine() {
         let root = Root::new();
@@ -546,14 +554,14 @@ mod refusal {
         let root = Root::new();
         let mut start = root.start(&["true"]);
         start.sync.id = Id::random();
-        expect_refusal(&root, start, "does not have the sync").await;
+        expect_refusal(&root, start, "does not have this sync").await;
     }
 
     #[tokio::test]
     async fn refuses_a_sync_that_is_being_deleted() {
         let root = Root::new();
         root.record("deleting");
-        expect_refusal(&root, root.start(&["true"]), "does not have the sync").await;
+        expect_refusal(&root, root.start(&["true"]), "does not have this sync").await;
     }
 
     #[tokio::test]
@@ -562,7 +570,7 @@ mod refusal {
         let outside = tempfile::tempdir().unwrap();
         fs::remove_dir(root.path("my-project")).unwrap();
         symlink(outside.path(), root.path("my-project")).unwrap();
-        expect_refusal(&root, root.start(&["true"]), "not a directory").await;
+        expect_refusal(&root, root.start(&["true"]), "no longer a directory").await;
     }
 
     #[tokio::test]
@@ -665,7 +673,7 @@ mod input {
         panic!("the program did not end");
     }
 
-    /// Starts a program that reads nothing, and sends it all the input that is allowed.
+    /// Starts a program that ignores stdin and fills the entire [`INPUT_WINDOW`] with input chunks.
     async fn with_full_window(root: &Root) -> Helper {
         // The shell of macOS loses an interrupt now and then.
         let script = r#"$SIG{INT} = sub { exit 42 }; $| = 1; print "\n"; sleep 1 while 1"#;
@@ -823,15 +831,16 @@ mod lock {
 mod early_end {
     use super::*;
 
-    /// The client may have told the user that nothing runs. When the whole server stood still, the lock and
-    /// the news from the client are there at the same moment.
+    /// The client may already have told the user that nothing ran. If the server froze, the lock and the
+    /// client's cancellation can arrive together.
     #[tokio::test]
     async fn starts_nothing_after_a_wait_for_the_lock() {
         for (is_cancelled, is_helper_stopped) in
             [(true, false), (false, false), (true, true), (false, true)]
         {
             let root = Root::new();
-            // Without this, the end of the session would hide the program most of the time.
+            // Ignore `SIGTERM` so the session ending does not kill the program before we observe whether
+            // it ran.
             let mut yonder = Command::new("sh");
             let script = r#"trap "" TERM; exec "$0" "$@""#;
             yonder.args(["-c", script, env!("CARGO_BIN_EXE_yonder")]);
@@ -918,7 +927,7 @@ mod early_end {
             .await
             .unwrap();
         expect_gone(&mut helper.guard, &ids).await;
-        // The end of the connection says that the program has gone.
+        // Closing the connection signals that the program has exited.
         assert_eq!(helper.receive().await, None);
     }
 
@@ -931,7 +940,7 @@ mod early_end {
         expect_gone(&mut helper.guard, &ids).await;
     }
 
-    /// The program's group is not the helper's.
+    /// The program runs in its own process group, separate from the helper's.
     #[tokio::test]
     async fn survives_a_script_that_ends_its_own_group() {
         let root = Root::new();
@@ -941,7 +950,8 @@ mod early_end {
     }
 }
 
-/// The server's end of the sync protocol, which a forced command starts in place of the helper.
+/// A forced command starts `yonder serve` instead of `yonder exec-helper`, so verify the client detects
+/// the wrong banner.
 #[tokio::test]
 async fn is_not_what_yonder_serve_answers_as() {
     let root = Root::new();

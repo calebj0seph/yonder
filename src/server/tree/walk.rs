@@ -1,7 +1,7 @@
-//! The walk through a directory that Yonder deletes.
+//! Safe recursive directory deletion on the server.
 //!
-//! Other processes can change the directory at the same time. We therefore open each directory by its
-//! name in its parent without following a link, and then use only that handle.
+//! Other processes can modify the directory concurrently, so we open each directory by name from its parent
+//! without following symlinks and operate only through that handle.
 
 use std::{
     ffi::OsString,
@@ -16,7 +16,8 @@ use rustix::fs::{Mode, OFlags, openat};
 
 use crate::server::system::mount_id;
 
-/// Deletes a directory. The first pass finds everything that would stop the second one halfway.
+/// Deletes `name` inside `parent` in two passes: the first checks for anything that would stop deletion
+/// halfway, and the second removes the entries.
 pub fn remove(parent: &Dir, name: &Path) -> io::Result<()> {
     let walk = Walk::new(parent).map_err(|error| explain(name, &error))?;
     walk.visit(parent, name, name, Pass::Check)?;
@@ -30,7 +31,7 @@ enum Pass {
 }
 
 pub(super) struct Walk {
-    /// The mount that holds the data root. Everything in another one belongs to someone else.
+    /// Mount ID of the data root. Anything on a different mount belongs to someone else.
     mount: u64,
 }
 
@@ -40,7 +41,7 @@ impl Walk {
         Ok(Self { mount })
     }
 
-    /// Visits a directory and everything in it. `path` is its place, for errors.
+    /// Visits a directory and its contents. `path` is its display path for error messages.
     fn visit(&self, parent: &Dir, name: &Path, path: &Path, pass: Pass) -> io::Result<()> {
         let directory = self.open(parent, name, path)?;
         for (name, is_directory) in entries(&directory).map_err(|error| explain(path, &error))? {
@@ -64,14 +65,15 @@ impl Walk {
         }
     }
 
-    /// Opens a directory that is no link and no mount point, and gives the user all access to it.
+    /// Opens a directory without following symlinks, rejects mount points, and ensures the user has `0o700`
+    /// permissions on it.
     pub(super) fn open(&self, parent: &Dir, name: &Path, path: &Path) -> io::Result<Dir> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let directory = openat(parent, name, flags, Mode::empty());
         let directory = File::from(directory.map_err(|error| explain(path, &error.into()))?);
         self.refuse_mount(&directory, Path::new(""), path)?;
 
-        // The sandbox allows a change of mode only through an open file.
+        // The Linux sandbox only allows changing permissions through an open descriptor.
         let mut permissions = directory.metadata()?.permissions();
         if permissions.mode() & 0o700 != 0o700 {
             permissions.set_mode(permissions.mode() | 0o700);
@@ -87,19 +89,20 @@ impl Walk {
             return Ok(());
         }
         Err(io::Error::other(format!(
-            "`{}` is a mount point. Yonder never deletes what is mounted there. Unmount it on the \
+            "`{}` is a mount point, and Yonder never deletes what is mounted. Unmount it on the \
              server",
             path.display()
         )))
     }
 }
 
-/// Reads a directory to its end, so that a deep tree needs only one open file for each level.
+/// Reads all entries of `directory` before recursing so a deep tree holds only one open descriptor per level.
 fn entries(directory: &Dir) -> io::Result<Vec<(OsString, bool)>> {
     let entries = directory.entries()?.map(|entry| {
         let entry = entry?;
         let kind = entry.file_type()?;
-        // Some file systems do not say in the list what an entry is, such as those that `sshfs` mounts.
+        // Some file systems, such as those mounted with `sshfs`, do not report the type of an entry in a
+        // listing.
         let is_directory = if kind == FileType::unknown() {
             entry.metadata()?.is_dir()
         } else {
@@ -110,8 +113,8 @@ fn entries(directory: &Dir) -> io::Result<Vec<(OsString, bool)>> {
     entries.collect()
 }
 
-/// Names the directory that holds `path` when the user may not delete it, because the rules of that
-/// directory decide it. Deleting `path` by hand would lead to the same error for the next file.
+/// Reports the parent directory on `PermissionDenied` when removing `path`, because the parent directory's
+/// permissions govern deletion and deleting `path` manually would fail again on the next entry.
 fn explain_removal(path: &Path, error: &io::Error) -> io::Error {
     let directory = path.parent().filter(|parent| *parent != Path::new(""));
     match directory {
@@ -125,12 +128,14 @@ fn explain_removal(path: &Path, error: &io::Error) -> io::Error {
 fn explain(path: &Path, error: &io::Error) -> io::Error {
     let advice = match error.kind() {
         io::ErrorKind::PermissionDenied => {
-            ". The user who runs Yonder on the server cannot delete it. Check that nothing is \
-             mounted in it, and delete it in the data root by hand, for example with `sudo rm -r`"
+            ". The user running Yonder on the server cannot delete it. Check that nothing is \
+             mounted inside it, then delete it from the data root manually, for example with \
+             `sudo rm -r`"
         }
-        // The kernel cannot tell us about mounts.
+        // The kernel does not support reporting mount IDs.
         io::ErrorKind::Unsupported => {
-            ". Check that nothing is mounted in the directory, and delete it on the server by hand"
+            ". Check that nothing is mounted in the directory, then delete it on the server \
+             manually"
         }
         _ => "",
     };

@@ -1,7 +1,7 @@
-//! Finding the repository of a directory, without opening anything on another machine.
+//! Finding a directory's git repository without opening paths on another machine.
 //!
-//! Opening a path like `\\server\share` logs in to that server, and tells it a hash of the user's password. A
-//! link or a `.git` file from someone else can have such a path, so we follow them ourselves.
+//! Opening a path such as `\\server\share` authenticates to that server and sends a hash of the user's
+//! password. Because an untrusted link or `.git` file can point to such a path, we follow them ourselves.
 
 use std::{
     ffi::OsStr,
@@ -19,25 +19,25 @@ use crate::sync::source::open_entry;
 #[cfg(test)]
 mod tests;
 
-/// The number of links on the way to one file that we follow. Linux has the same limit.
+/// Maximum number of links followed when resolving a path, matching Linux's limit.
 const MAX_LINKS: usize = 40;
 
-/// The most that we read of a `.git` file, in bytes. It holds only one path.
+/// Maximum number of bytes read from a `.git` file, which only contains a single path.
 const MAX_GIT_FILE_SIZE: u64 = 64 * 1024;
 
-/// The place of a repository's index.
+/// Location of a git repository's working tree and git directory.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Repository {
-    /// The top of the working tree.
+    /// Root directory of the working tree.
     pub top: PathBuf,
-    /// Git's directory for the working tree, which is elsewhere for a submodule and a linked worktree.
+    /// Git directory for this working tree, which lives elsewhere for a submodule or linked worktree.
     pub git_directory: PathBuf,
 }
 
-/// The reason that a path was not opened.
+/// Reason a repository path was not opened.
 #[derive(Debug)]
 pub enum Refused {
-    /// It leads to this place on another machine.
+    /// The path leads to this location on another machine.
     Share(PathBuf),
     Io(io::Error),
 }
@@ -49,8 +49,9 @@ impl From<io::Error> for Refused {
 }
 
 impl Repository {
-    /// Finds the repository that holds a directory. With `looks_above`, a directory above can be the top of its
-    /// working tree. `root` is the synced directory, and what is on the same share may be opened.
+    /// Finds the repository containing `directory`. When `looks_above` is set, ancestor directories are also
+    /// searched for the working tree root. Paths on the same network share as the synced directory `root`
+    /// may be opened.
     pub fn find(
         directory: &Path,
         looks_above: bool,
@@ -71,12 +72,13 @@ impl Repository {
     }
 }
 
-/// Returns git's directory for the working tree `top`. Gives [`NotFound`](io::ErrorKind::NotFound) when there
-/// is no `.git`, and `None` for one that git does not accept either.
+/// Returns the git directory for the working tree at `top`. Returns [`NotFound`](io::ErrorKind::NotFound)
+/// when there is no `.git` (or a `.git` directory has no `HEAD`), and `None` when a `.git` file has no
+/// `gitdir:` prefix.
 fn find_git_directory(top: &Path, root: &Path) -> Result<Option<PathBuf>, Refused> {
     let (place, found) = open(&top.join(".git"), root)?;
     if found.metadata()?.is_dir() {
-        // Git passes over a directory with that name that is no repository.
+        // Git ignores a `.git` directory that is not a repository.
         open_part(&Dir::from_std_file(found), "HEAD".as_ref(), false)?;
         return Ok(Some(place));
     }
@@ -87,11 +89,11 @@ fn find_git_directory(top: &Path, root: &Path) -> Result<Option<PathBuf>, Refuse
         .map(|target| top.join(target.trim())))
 }
 
-/// Opens a file or a directory, and returns it with its path without links. No part of the path, and no link on
-/// the way, leads to another machine, unless `root` is on the same share.
+/// Opens a file or directory and returns it together with its link-free path. Refuses any path or
+/// intermediate link pointing to another machine, unless `root` is on the same share.
 ///
-/// Each part is opened by its name in the directory before it, and not by the path. Someone who puts a link
-/// there meanwhile cannot lead us past the check.
+/// Each component is opened relative to its parent directory rather than by full path, so a concurrent
+/// link replacement cannot bypass the check.
 pub fn open(path: &Path, root: &Path) -> Result<(PathBuf, File), Refused> {
     let mut path = path.to_owned();
     for _ in 0..=MAX_LINKS {
@@ -103,7 +105,7 @@ pub fn open(path: &Path, root: &Path) -> Result<(PathBuf, File), Refused> {
             Err(other) => path = other,
         }
     }
-    Err(io::Error::other("too many links lead to it").into())
+    Err(io::Error::other("too many links in the path").into())
 }
 
 fn leaves_machine(path: &Path, root: &Path) -> bool {
@@ -111,9 +113,10 @@ fn leaves_machine(path: &Path, root: &Path) -> bool {
     share.is_some() && share != self::share(root)
 }
 
-/// Opens what is at a path. Returns the path at which to look instead when a link is on the way.
+/// Walks `path` component by component and opens the target. Returns `Ok(Err(next))` with the rewritten
+/// path if a link is encountered along the way.
 fn walk(path: &Path, root: &Path) -> io::Result<Result<(PathBuf, File), PathBuf>> {
-    // Nobody looks for links on the way to the synced directory, whose path has none.
+    // Start from the deepest ancestor shared with `root`, because `root`'s path contains no links.
     let mut starts = path.ancestors();
     let start = starts.find(|start| root.starts_with(start) || start.parent().is_none());
     let mut place = start.expect("the last one has no parent").to_owned();
@@ -124,12 +127,12 @@ fn walk(path: &Path, root: &Path) -> io::Result<Result<(PathBuf, File), PathBuf>
     let mut directories = vec![Dir::from_std_file(open_start(&place)?)];
     while let Some(part) = parts.next() {
         match part {
-            // Nothing before it is a link, so this is the directory above.
+            // No earlier component was a link, so `..` steps straight up to the parent directory.
             Component::ParentDir => {
                 place.pop();
                 directories.pop();
                 if directories.is_empty() {
-                    // No link leads to the start, so none leads to what is above it.
+                    // No link led to the starting directory, so no link leads to its ancestors either.
                     directories.push(Dir::from_std_file(open_start(&place)?));
                 }
             }
@@ -144,9 +147,8 @@ fn walk(path: &Path, root: &Path) -> io::Result<Result<(PathBuf, File), PathBuf>
                         place.push(name);
                         #[cfg(windows)]
                         if is_last && has_replaced_content(&file.metadata()?) {
-                            let message = "Windows keeps the content of a file in another place, for \
-                                           example because of deduplication, and Yonder cannot read it \
-                                           there";
+                            let message = "Windows stores a file's content externally, for \
+                                           example due to deduplication, and Yonder cannot read it";
                             return Err(io::Error::other(message));
                         }
                         if is_last {
@@ -163,7 +165,7 @@ fn walk(path: &Path, root: &Path) -> io::Result<Result<(PathBuf, File), PathBuf>
     Ok(Ok((place, last.into_std_file())))
 }
 
-/// Opens the directory at which a walk starts. The user may need no rights for it but those for what is in it.
+/// Opens the starting directory for a walk. On Windows, requests no access rights to the directory itself.
 fn open_start(place: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
@@ -178,7 +180,7 @@ fn open_start(place: &Path) -> io::Result<File> {
 }
 
 enum Part {
-    /// The path to which it leads.
+    /// Target path of the link.
     Link(PathBuf),
     Other(File),
 }
@@ -186,11 +188,11 @@ enum Part {
 fn open_part(directory: &Dir, name: &OsStr, reads: bool) -> io::Result<Part> {
     let text = name
         .to_str()
-        .ok_or_else(|| io::Error::other("a name on the way is not valid Unicode"))?;
+        .ok_or_else(|| io::Error::other("a name in the path is not valid Unicode"))?;
     let opened = open_entry(directory, text, reads);
     let is_link = match &opened {
         Ok(file) => file.metadata()?.is_symlink(),
-        // Linux opens no link.
+        // On Unix, `open_entry` passes `O_NOFOLLOW`, so opening a symlink fails.
         Err(_) => {
             cfg!(unix)
                 && directory
@@ -205,8 +207,8 @@ fn open_part(directory: &Dir, name: &OsStr, reads: bool) -> io::Result<Part> {
     })
 }
 
-/// Restores the start of a link's target on another volume or on a share. `cap-std` leaves it out, and the target
-/// then looks like a relative one.
+/// Restores the `\\?\` prefix on a Windows link target pointing to a share or volume. `cap-std` strips
+/// that prefix, which would otherwise make the target look like a relative path.
 fn with_prefix(target: PathBuf) -> PathBuf {
     let text = target.to_string_lossy();
     let lower = text.to_lowercase();
@@ -218,8 +220,8 @@ fn with_prefix(target: PathBuf) -> PathBuf {
     }
 }
 
-/// Returns the server and the name of the share if Windows takes a path for one on another machine. A form that
-/// we do not know counts as a share too.
+/// Returns the server and share name if Windows treats `path` as a network share. Unknown device-path
+/// forms are treated as shares too.
 fn share(path: &Path) -> Option<String> {
     let path = path.to_string_lossy().replace('/', "\\").to_lowercase();
     let devices = [r"\\?\", r"\\.\", r"\??\"];

@@ -72,7 +72,7 @@ mod overlap {
         expect(path("A"), path("a/B"), true);
     }
 
-    /// A volume can be set to create no short names, and then this test checks nothing.
+    /// Volumes can have 8.3 short names disabled, in which case this test skips the check.
     #[cfg(windows)]
     #[test]
     fn sees_through_a_short_name() {
@@ -131,7 +131,7 @@ mod place {
         fs::rename(path("a"), path("moved")).unwrap();
         let mut moved = find(path("moved"));
         assert!(directory.was_renamed_to(&moved));
-        // Two new volumes can give a directory the same number at the same moment.
+        // Two newly created volumes can assign a directory the same file ID at the same timestamp.
         moved.volume += 1;
         assert!(!directory.was_renamed_to(&moved));
         moved.volume -= 1;
@@ -206,7 +206,8 @@ mod an_open_directory {
         assert!(directory.is_deleted());
     }
 
-    /// Returns an open directory with a file, and the paths of its parent and of the directory.
+    /// Creates `parent/root/file` and returns the open `root` directory along with the paths to `parent` and
+    /// `root`.
     fn nested() -> (OpenDirectory, TestDirectory, [PathBuf; 2]) {
         let place = TestDirectory::new();
         let parent = place.path().join("parent");
@@ -242,7 +243,7 @@ mod an_open_directory {
         assert!(directory.is_deleted());
     }
 
-    /// Windows does not allow this.
+    /// Windows does not allow renaming a parent of an open directory.
     #[cfg(unix)]
     #[test]
     fn is_not_deleted_when_its_parent_is_renamed() {

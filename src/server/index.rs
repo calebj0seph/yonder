@@ -1,7 +1,7 @@
-//! The index of a sync on the server, which is the record of the files that Yonder wrote there.
+//! Server-side index of a sync, recording every entry Yonder owns in the sync directory.
 //!
-//! Nothing else tells those files from others in the same directory. We therefore never replace an
-//! index that is missing or damaged by an empty one.
+//! Nothing else distinguishes Yonder's entries from other entries in the same directory, so we never
+//! replace a missing or damaged index with an empty one.
 
 use std::{collections::BTreeSet, fmt::Display, io};
 
@@ -27,26 +27,27 @@ use std::path::Path;
 #[cfg(test)]
 pub mod tests;
 
-/// The directory in `.yonder` with a file for each sync.
+/// Subdirectory of `.yonder` holding one index file per sync.
 const DIRECTORY: &str = "indexes";
 
-/// Each path with its [`Record`], encoded with `postcard`. The table has another name than that in a
-/// client's cache, so that neither file can be taken for the other.
+/// Maps each path to its `postcard`-encoded [`Record`]. Uses a different table name from the client's
+/// cache so neither database can be mistaken for the other.
 const ENTRIES: TableDefinition<&str, &[u8]> = TableDefinition::new("entries");
 
-/// The paths that a pattern on the client leaves out now, with what the index said about them. They stay on the
-/// server, and Yonder may replace them if they come back. A comparison does not see them.
+/// Paths excluded by a pattern on the client, mapped to the [`Record`] they had before being forgotten.
+/// Those entries stay on the server, and Yonder may replace them if the paths are synced again. Index
+/// comparisons ignore this table.
 ///
-/// A path can also be here while the index has it. The index counts then.
+/// A path can remain here even while present in `ENTRIES`, in which case `ENTRIES` takes precedence.
 const FORGOTTEN: TableDefinition<&str, &[u8]> = TableDefinition::new("forgotten");
 
-/// The list of [`Unplaced`] files of the last change, encoded with `postcard`.
+/// `postcard`-encoded list of [`Unplaced`] files from the last index update.
 const UNPLACED: TableDefinition<(), &[u8]> = TableDefinition::new("unplaced");
 
-/// The memory that an open index can take, however large the index is.
+/// Maximum memory `redb` may use to cache an open index, regardless of index size.
 const CACHE_SIZE: usize = 16 * 1024 * 1024;
 
-/// The size after which a part is complete. It leaves room for one more path within
+/// Byte threshold for flushing a reply batch. Leaves room for one more path within
 /// [`MAX_FRAME_LENGTH`](crate::protocol::frame::MAX_FRAME_LENGTH).
 pub const PART_SIZE: usize = 256 * 1024;
 
@@ -54,19 +55,19 @@ pub const PART_SIZE: usize = 256 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub entry: Entry,
-    /// How a file or a link looked when we last read it and found what the entry says. `None` for a
-    /// directory, and when a change since then may not show.
+    /// Metadata observed when we last read this file or symlink and confirmed it matched `entry`. `None`
+    /// for directories, unread entries, or when a subsequent change might not show in metadata.
     pub seen: Option<Seen>,
 }
 
 impl Record {
-    /// Returns the record of something that nobody has read since Yonder wrote it.
+    /// Returns a record for an entry that has not been read back since Yonder wrote it.
     pub fn unread(entry: Entry) -> Self {
         Self { entry, seen: None }
     }
 }
 
-/// What changes when another program changes a file. A client never gets it.
+/// File metadata compared to detect external changes. Never sent to the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seen {
     pub size: u64,
@@ -85,22 +86,22 @@ impl From<&Status> for Seen {
     }
 }
 
-/// A new file or link that has a record, and that we then move into its place. While its staged file is there,
-/// this has not happened.
+/// A staged file or symlink already recorded in the index before being moved into place. While the
+/// staged file still exists in the staging directory, the move has not completed.
 #[derive(Serialize, Deserialize)]
 pub struct Unplaced {
     /// The name of the staged file.
     pub staged: String,
     pub path: WirePath,
-    /// The record to go back to if the file does not get its place.
+    /// Previous index record to restore if moving the staged file fails, or `None` to remove it.
     pub previous: Option<Record>,
 }
 
-/// An index that is open. Nobody else can open the file at the same time.
+/// Open handle to a sync's index database. Only one handle can open the file at a time.
 ///
-/// After an error, `redb` refuses every other operation. Drop the index then, and open it again.
+/// After an error, `redb` rejects all further operations, so drop this handle and open the index again.
 pub struct ServerIndex {
-    /// The place of the file in `.yonder`.
+    /// Relative path of the index file inside `.yonder`.
     place: String,
     inode: u64,
     database: Database,
@@ -108,7 +109,7 @@ pub struct ServerIndex {
 
 #[cfg(test)]
 impl Drop for ServerIndex {
-    /// The database closes after this.
+    /// Reaches the test moment before `database` is dropped and closed.
     fn drop(&mut self) {
         test_moments::reach(Path::new(&self.place), Moment::Between);
     }
@@ -122,7 +123,7 @@ pub enum IndexError {
     Io(#[from] io::Error),
 }
 
-/// Creates an empty index for a new sync, and replaces what an interrupted creation left.
+/// Creates an empty index for a new sync, replacing any leftover file from an interrupted creation.
 pub fn create(private: &Dir, id: &Id) -> io::Result<()> {
     private.create_dir_all(DIRECTORY)?;
     let mut options = OpenOptions::new();
@@ -144,7 +145,7 @@ pub fn create(private: &Dir, id: &Id) -> io::Result<()> {
     flush_directory(&private.open_dir(DIRECTORY)?)
 }
 
-/// Deletes the index of a sync that is being deleted.
+/// Deletes a sync's index file if it exists.
 pub fn remove(private: &Dir, id: &Id) -> io::Result<()> {
     match private.remove_file(path(id)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -159,11 +160,12 @@ pub(super) fn path(id: &Id) -> String {
     format!("{DIRECTORY}/{}.redb", id.as_str())
 }
 
-/// Starts a change that `redb` writes to the disk before it marks it as valid.
+/// Starts a write transaction with two-phase commit so `redb` flushes data to disk before marking it
+/// valid.
 ///
-/// By default `redb` does both at once. When it finds a damaged state later, it then takes that for a
-/// change that a crash interrupted, and goes back to the state before it without saying so. We would
-/// lose the records of files that Yonder wrote. This way it reports the damage.
+/// Without two-phase commit, `redb` writes both together and can mistake later corruption for a
+/// crash-interrupted write, silently rolling back to an earlier state and losing records of files Yonder
+/// already wrote. Two-phase commit makes `redb` report the damage instead.
 fn begin_write(database: &Database) -> Result<WriteTransaction, redb::Error> {
     let mut transaction = database.begin_write()?;
     transaction.set_two_phase_commit(true);
@@ -193,7 +195,7 @@ impl ServerIndex {
                 // Without the check, a damaged file can cause a panic.
                 .set_check_integrity_on_open(true)
                 .create_with_backend(FileBackend::new(file))?;
-            // `redb` makes a new database out of an empty file, which does not have the table.
+            // `redb` treats an empty file as a new database, which lacks the `ENTRIES` table.
             database.begin_read()?.open_table(ENTRIES)?;
             Ok(database)
         };
@@ -207,8 +209,8 @@ impl ServerIndex {
         }
     }
 
-    /// Whether the path still leads to the file that we opened. Records in a file that someone has
-    /// deleted would be gone with the connection.
+    /// Returns whether the index path still refers to the file we opened. Records written to an unlinked
+    /// file would be lost when the connection closes.
     pub fn is_in_place(&self, private: &Dir) -> bool {
         let (directory, name) = self.place.split_once('/').expect("it is in a directory");
         let directory = private.open_dir(directory);
@@ -216,10 +218,11 @@ impl ServerIndex {
         found.is_ok_and(|found| found.is_some_and(|found| found.inode == self.inode))
     }
 
-    /// Makes several changes in one step, and returns when they would survive a power cut. When
-    /// `change` fails, nothing changes.
+    /// Applies changes in a single transaction and returns once they are durable on disk. If `change` fails,
+    /// the index is unchanged.
     ///
-    /// This forgets the [`Unplaced`] files of the change before, because their earlier records could undo this one.
+    /// Clears any [`Unplaced`] list from the previous transaction, because restoring those earlier records
+    /// could undo this update.
     pub fn change<T>(
         &self,
         change: impl FnOnce(&mut Entries<'_>) -> Result<T, IndexError>,
@@ -249,13 +252,13 @@ impl ServerIndex {
         Ok(changed)
     }
 
-    /// Corrects the records of several paths, which come in their order.
+    /// Applies record corrections for paths passed in ascending order.
     pub fn set_all(&self, records: &[(WirePath, Option<Record>)]) -> Result<(), IndexError> {
         if records.is_empty() {
             return Ok(());
         }
         self.change(|entries| {
-            // From the end, what is in a directory comes before the directory.
+            // Iterate in reverse so entries inside a directory are updated before the directory itself.
             for (path, record) in records.iter().rev() {
                 entries.correct(path, record.as_ref())?;
             }
@@ -267,7 +270,7 @@ impl ServerIndex {
         self.get_from(ENTRIES, path)
     }
 
-    /// Returns what the index said about a path before it was forgotten.
+    /// Returns the record a path had in the index before it was forgotten.
     pub fn get_forgotten(&self, path: &WirePath) -> Result<Option<Record>, IndexError> {
         self.get_from(FORGOTTEN, path)
     }
@@ -289,7 +292,7 @@ impl ServerIndex {
             .transpose()
     }
 
-    /// Returns what [`Entries::set_unplaced`] has stored.
+    /// Returns the list stored by [`Entries::set_unplaced`], or an empty vector if none is stored.
     pub fn unplaced(&self) -> Result<Vec<Unplaced>, IndexError> {
         let read = || -> Result<_, redb::Error> {
             let table = self.database.begin_read()?.open_table(UNPLACED)?;
@@ -308,7 +311,7 @@ impl ServerIndex {
         Ok(digester.finish())
     }
 
-    /// Passes all entries on in parts that each fit into a frame, until `send` returns false.
+    /// Streams all entries to `send` in batches that each fit in a frame, stopping if `send` returns false.
     pub fn send_parts(
         &self,
         mut send: impl FnMut(Vec<(WirePath, Entry)>) -> bool,
@@ -330,7 +333,7 @@ impl ServerIndex {
         Ok(())
     }
 
-    /// Returns the paths of everything that Yonder has put there, also of what was forgotten.
+    /// Returns every path Yonder has recorded in the sync, including forgotten paths.
     pub fn all_paths(&self) -> Result<BTreeSet<String>, IndexError> {
         let read = || -> Result<_, redb::Error> {
             let transaction = self.database.begin_read()?;
@@ -345,7 +348,7 @@ impl ServerIndex {
         read().map_err(|error| unusable(&self.place, error))
     }
 
-    /// Visits the paths in their order, until `visit` returns false.
+    /// Visits all entries in ascending path order, stopping if `visit` returns false.
     pub fn for_each(
         &self,
         mut visit: impl FnMut(WirePath, Record) -> Result<bool, IndexError>,
@@ -366,7 +369,7 @@ impl ServerIndex {
     }
 }
 
-/// The records of an index during a change.
+/// Mutable view of an index inside a write transaction.
 pub struct Entries<'a> {
     place: &'a str,
     table: Table<'a, &'static str, &'static [u8]>,
@@ -379,7 +382,7 @@ impl Entries<'_> {
         self.get_from(&self.table, path)
     }
 
-    /// As [`ServerIndex::get_forgotten`].
+    /// Like [`ServerIndex::get_forgotten`], within the current transaction.
     pub fn get_forgotten(&self, path: &WirePath) -> Result<Option<Record>, IndexError> {
         self.get_from(&self.forgotten, path)
     }
@@ -396,8 +399,7 @@ impl Entries<'_> {
             .transpose()
     }
 
-    /// Keeps what the index says about a path that a pattern leaves out now, or with `None` nothing, because what
-    /// was there has gone.
+    /// Stores a path's [`Record`] in the forgotten table, or removes it when `record` is `None`.
     pub fn set_forgotten(
         &mut self,
         path: &WirePath,
@@ -406,14 +408,14 @@ impl Entries<'_> {
         set(self.place, &mut self.forgotten, path, record)
     }
 
-    /// Notes the files that get their places after this change.
+    /// Records the staged files to be moved into place after this transaction commits.
     pub fn set_unplaced(&mut self, unplaced: &[Unplaced]) -> Result<(), IndexError> {
         let unplaced = postcard::to_stdvec(unplaced).expect("the value has a fixed shape");
         let set = self.unplaced.insert((), unplaced.as_slice()).map(drop);
         set.map_err(|error| unusable(self.place, error.into()))
     }
 
-    /// Whether a directory holds a path that has a record.
+    /// Returns whether `directory` contains any recorded path.
     pub fn has_any_in(&self, directory: &WirePath) -> Result<bool, IndexError> {
         let [start, end] = inside(directory);
         let mut range = self
@@ -426,7 +428,7 @@ impl Entries<'_> {
             .is_some())
     }
 
-    /// Sets the record of a path. With `None`, the path loses its record and those of everything below it.
+    /// Updates a path's record. Passing `None` removes the path's record and every record below it.
     pub fn correct(&mut self, path: &WirePath, record: Option<&Record>) -> Result<(), IndexError> {
         self.set(path, record)?;
         if record.is_some() {
@@ -459,7 +461,7 @@ fn set(
     changed.map_err(|error| unusable(place, error.into()))
 }
 
-/// Returns the start and the end of the range that has every path in a directory.
+/// Returns the inclusive start and exclusive end keys covering all paths inside `directory`.
 fn inside(directory: &WirePath) -> [String; 2] {
     // `0` is the character after `/`.
     ["/", "0"].map(|next| format!("{}{next}", directory.as_str()))
@@ -469,7 +471,7 @@ fn decode<'a, T: Deserialize<'a>>(place: &str, value: &'a [u8]) -> Result<T, Ind
     postcard::from_bytes(value).map_err(|error| damaged(place, &error))
 }
 
-/// Tells an index that is lost from one that cannot be used now, for example because the disk is full.
+/// Distinguishes a damaged index from an I/O or usage error such as a full disk.
 fn unusable(place: &str, error: redb::Error) -> IndexError {
     match error {
         redb::Error::Io(error)

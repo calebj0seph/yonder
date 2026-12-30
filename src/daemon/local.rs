@@ -17,29 +17,29 @@ use crate::{creation_time, transport::escape_controls};
 #[cfg(test)]
 mod tests;
 
-/// The hint for a directory that the system does not let us read.
-// TODO: Compare the names of the settings with those on a Mac.
+/// Hint shown when the operating system denies permission to read a local directory.
 pub const ACCESS_HINT: &str = if cfg!(target_os = "macos") {
-    "Check that you may read the directory. For Documents, Desktop, Downloads and other volumes, macOS also \
-     has to allow it for your terminal in the System Settings, under Privacy & Security, before you run \
-     `yonder daemon restart`."
+    "Check that you have permission to read the directory. For Documents, Desktop, Downloads and \
+     other volumes, allow access for your terminal in System Settings under Privacy & Security, in \
+     Files & Folders or Full Disk Access. Then quit and reopen the terminal, and run `yonder daemon \
+     restart`, which also stops running flushes and every program started by `yonder exec`."
 } else {
-    "Check that you may read the directory, and try again."
+    "Check that you have permission to read the directory, then try again."
 };
 
-/// A directory that stays the same one however its path is spelled, and that differs from any
-/// directory that replaces it.
+/// Identity of a local directory that is independent of path spelling and distinguishes it from any
+/// replacement directory at the same path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalDirectory {
-    /// The path without links, and on Windows with the letter case and the long names on the disk.
+    /// Canonical path with symlinks resolved, and on Windows using on-disk letter case and long names.
     path: String,
-    /// The number of the volume when the sync was created. It counts only for a rename, because Linux can give a
-    /// disk another one after a restart.
+    /// Volume identifier recorded when the directory was found. Used only to detect renames, because Linux
+    /// can assign a disk a different device number after a reboot.
     volume: u64,
-    /// The number of the directory in its file system.
+    /// Inode or file index identifying the directory within its file system.
     file_id: u64,
-    /// A new directory can get the number of one that was deleted, and then differs in its time. Not
-    /// every file system records the time.
+    /// Creation time used to distinguish a new directory that reused a deleted directory's `file_id`. `None`
+    /// on file systems that do not record creation time.
     created: Option<SystemTime>,
 }
 
@@ -55,7 +55,7 @@ impl LocalDirectory {
         let path = path
             .into_os_string()
             .into_string()
-            .map_err(|_| io::Error::other("its path is not valid Unicode"))?;
+            .map_err(|_| io::Error::other("the directory path is not valid Unicode"))?;
         Ok(Self {
             path,
             volume,
@@ -64,16 +64,15 @@ impl LocalDirectory {
         })
     }
 
-    /// Whether the path still leads to this directory, and not to nothing or to another one.
+    /// Returns whether `self.path` still refers to this same directory rather than being missing or replaced.
     ///
-    /// The number of the volume does not count, because Linux can give a disk another one after a
-    /// restart.
+    /// Ignores `volume`, because Linux can assign a disk a different device number after a reboot.
     pub fn is_in_place(&self) -> bool {
         Self::find(self.path.as_ref())
             .is_ok_and(|now| (now.file_id, now.created) == (self.file_id, self.created))
     }
 
-    /// Opens the directory, or returns `None` when it is not in its place.
+    /// Opens this directory, or returns `None` if it is missing or something else has replaced it.
     pub fn open(&self) -> io::Result<Option<OpenDirectory>> {
         let handle = match open_handle(self.path()) {
             Err(error)
@@ -86,7 +85,8 @@ impl LocalDirectory {
             }
             handle => handle?,
         };
-        // The path can lead to another directory a moment later, so only the handle counts.
+        // Verify identity through the open handle, because the path could be replaced immediately after
+        // opening.
         let (_, file_id) = place_of(&handle)?;
         let created = creation_time::of(&handle);
         if (file_id, created) != (self.file_id, self.created) {
@@ -98,15 +98,15 @@ impl LocalDirectory {
         }))
     }
 
-    /// Whether both are one directory, which can have been renamed only in its capitalisation.
+    /// Returns whether `self` and `other` refer to the same directory (for example after a case-only rename).
     pub fn is_same(&self, other: &Self) -> bool {
         (self.file_id, self.created) == (other.file_id, other.created)
             && place(self.path())
                 .is_ok_and(|ours| place(other.path()).is_ok_and(|other| ours == other))
     }
 
-    /// Whether this directory now has the path of `new`, and nothing has its old path. Two new volumes can give a
-    /// directory the same number at the same moment, so the volume counts too.
+    /// Returns whether this directory has moved to `new`'s path and its old path no longer exists. Compares
+    /// `volume` as well, because two newly created volumes can assign the same `file_id` at the same instant.
     pub fn was_renamed_to(&self, new: &Self) -> bool {
         self.resembles(new)
             && self.volume == new.volume
@@ -114,8 +114,9 @@ impl LocalDirectory {
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
-    /// Whether both have the same number and creation time. Without the time, one could be a later directory that got
-    /// the same number.
+    /// Returns whether both directories have the same `file_id` and a known, equal creation time. Returns
+    /// `false` without a creation time, because a later directory could reuse a deleted directory's
+    /// `file_id`.
     pub fn resembles(&self, other: &Self) -> bool {
         self.created.is_some() && (self.file_id, self.created) == (other.file_id, other.created)
     }
@@ -125,25 +126,27 @@ impl LocalDirectory {
         self.path.as_ref()
     }
 
-    /// Whether the two are one directory, or one is inside the other. At most one of them can be
-    /// missing now.
+    /// Returns whether `self` and `other` are the same directory or one is inside the other. At most one of
+    /// them may currently be missing on disk.
     pub fn overlaps(&self, other: &Self) -> bool {
         contains(self.path.as_ref(), other.path.as_ref())
             || contains(other.path.as_ref(), self.path.as_ref())
     }
 
-    /// Returns the first of these paths that leads to this directory, into it or to a directory around it.
+    /// Returns the first path in `paths` that refers to this directory, a subdirectory of it, or an ancestor
+    /// of it.
     pub fn find_overlap<'a>(&self, paths: &'a [PathBuf]) -> Option<&'a Path> {
         let mut paths = paths.iter().map(PathBuf::as_path);
         paths.find(|path| Self::find(path).is_ok_and(|other| self.overlaps(&other)))
     }
 
-    /// Whether a path is this directory or inside it.
+    /// Returns whether `path` is this directory or inside it.
     pub fn holds(&self, path: &Path) -> bool {
         contains(self.path.as_ref(), path)
     }
 
-    /// Returns the path in the form that people and programs expect. A message shows the directory itself.
+    /// Returns the path without Windows verbatim (`\\?\`) prefixes, for people and external programs. Use
+    /// [`fmt::Display`] in messages so control characters are escaped.
     pub fn display_path(&self) -> String {
         match self.path.strip_prefix(r"\\?\UNC\") {
             Some(share) => format!(r"\\{share}"),
@@ -156,10 +159,11 @@ impl LocalDirectory {
     }
 }
 
-/// A synced directory that is open. Whatever takes the place of the directory, this leads to what is in the
-/// directory itself.
+/// Open handle to a synced directory. Continues to access the original directory even if something else takes
+/// its path.
 ///
-/// The user can rename or delete the directory meanwhile. On Windows, nobody can rename one that holds it.
+/// The user can still rename or delete the directory while it is open. On Windows, ancestor directories
+/// containing an open handle cannot be renamed.
 pub struct OpenDirectory {
     directory: LocalDirectory,
     handle: Arc<Dir>,
@@ -170,35 +174,35 @@ impl OpenDirectory {
         &self.handle
     }
 
-    /// Returns the path that led to the directory, which can lead to something else now.
+    /// Returns the path recorded when the directory was opened, which may now refer to something else.
     pub fn path(&self) -> &Path {
         self.directory.path()
     }
 
-    /// Whether the path still leads to this directory.
+    /// Returns whether the recorded path still refers to this directory.
     pub fn is_in_place(&self) -> bool {
         self.directory.is_in_place()
     }
 
-    /// Whether the directory was deleted. It was not when it only moved, also into the recycle bin, or when
-    /// the system does not say.
+    /// Returns whether the directory has been deleted. Returns `false` if it was only moved (including into
+    /// the recycle bin) or if the operating system cannot determine its state.
     pub fn is_deleted(&self) -> bool {
         let handle = self.handle.try_clone().map(Dir::into_std_file);
         handle.is_ok_and(|handle| has_no_name(&handle).unwrap_or(false))
     }
 }
 
-/// Writes the path on one line for a message, whatever its names have in them.
+/// Formats the display path on a single line for messages, escaping any control characters.
 impl fmt::Display for LocalDirectory {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&escape_controls(&self.display_path()))
     }
 }
 
-/// Whether `inner` is `outer` or inside it.
+/// Returns whether `inner` is `outer` or inside it.
 ///
-/// Two paths without links can still lead to one directory, for example through a bind mount, so we
-/// compare the directories themselves and not their paths.
+/// Two canonical paths can still refer to the same directory (for example through a bind mount), so we
+/// compare volume and file identifiers rather than path strings.
 fn contains(outer: &Path, inner: &Path) -> bool {
     place(outer).is_ok_and(|outer| {
         let mut places = inner.ancestors().map(place);
@@ -206,7 +210,7 @@ fn contains(outer: &Path, inner: &Path) -> bool {
     })
 }
 
-/// Returns the numbers of a directory's volume and of the directory in it.
+/// Returns the directory's volume identifier and file identifier within that volume.
 #[cfg(unix)]
 fn place(path: &Path) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -215,7 +219,7 @@ fn place(path: &Path) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-/// Returns the numbers of a directory's volume and of the directory in it.
+/// Returns the directory's volume identifier and file identifier within that volume.
 #[cfg(windows)]
 fn place(path: &Path) -> io::Result<(u64, u64)> {
     place_of(&open_handle(path)?)
@@ -235,8 +239,8 @@ fn place_of(directory: &File) -> io::Result<(u64, u64)> {
     Ok((information.volume_serial_number(), information.file_index()))
 }
 
-/// Whether a directory has no name in its file system any more. Each system counts the names in its own way, and
-/// only a deleted directory has none.
+/// Returns whether the open directory has no remaining link in its file system. Link counts vary by file
+/// system, but only a deleted directory has zero.
 #[cfg(target_os = "linux")]
 fn has_no_name(directory: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
@@ -244,7 +248,8 @@ fn has_no_name(directory: &File) -> io::Result<bool> {
     Ok(directory.metadata()?.nlink() == 0)
 }
 
-/// Whether a directory is gone from its volume. The count of its names stays the same when it is deleted.
+/// Returns whether the open directory has been removed from its volume. On macOS, `nlink` stays unchanged
+/// when a directory is deleted.
 #[cfg(target_os = "macos")]
 fn has_no_name(directory: &File) -> io::Result<bool> {
     crate::unix::is_gone(directory)
@@ -263,7 +268,8 @@ fn open_handle(path: &Path) -> io::Result<File> {
     Ok(open(path, flags, Mode::empty())?.into())
 }
 
-/// The standard library lets others rename and delete what it has open. `Dir::open_ambient_dir` does not.
+/// Opens a directory handle using `std::fs::File`, which shares delete and rename access on Windows unlike
+/// `Dir::open_ambient_dir`.
 #[cfg(windows)]
 fn open_handle(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;

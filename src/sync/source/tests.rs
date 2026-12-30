@@ -4,7 +4,7 @@ use super::*;
 use crate::sync::index::{ContentId, Entry};
 use crate::test_directory::{TestDirectory, link_directory, open};
 
-/// Returns the entry that a scan gives a file that nobody has made executable.
+/// Returns the `Entry` a scan produces for a non-executable regular file.
 pub fn plain_file(content: &[u8]) -> Entry {
     Entry::File {
         content: ContentId::of(content),
@@ -20,7 +20,8 @@ fn path(path: &str) -> WirePath {
     path.to_owned().try_into().unwrap()
 }
 
-/// Returns the content of a file, or `None` when the path does not lead to one.
+/// Opens `file` through `opener` and returns its text content, or `None` if it is missing or not a
+/// regular file.
 fn content(opener: &mut Opener, file: &str) -> Option<String> {
     match opener.open(&path(file)).unwrap() {
         Opened::File(file, _) => Some(io::read_to_string(file).unwrap()),
@@ -28,8 +29,8 @@ fn content(opener: &mut Opener, file: &str) -> Option<String> {
     }
 }
 
-/// Returns an opener that has the directory `a` open. Another one with `file` and `directory` in it has
-/// taken its place.
+/// Returns an opener holding an open handle to directory `a`, after another directory containing `file`
+/// and `directory` has replaced `a` on disk.
 fn replace_open_directory() -> (TestDirectory, Opener) {
     let place = TestDirectory::new();
     let directory = place.path().join("a");
@@ -91,7 +92,8 @@ fn opens_the_right_one_of_two_files_with_the_same_name() {
     }
 }
 
-/// Yonder would otherwise take what is in the new directory for deleted, and delete it on the servers.
+/// Otherwise Yonder would mistake files in the replacement directory for deleted and remove them on the
+/// servers.
 #[test]
 fn finds_a_file_in_a_directory_that_replaced_an_open_one() {
     let (_place, mut opener) = replace_open_directory();
@@ -109,7 +111,7 @@ fn finds_a_directory_in_one_that_replaced_an_open_one() {
 #[test]
 fn keeps_few_directories_open_in_a_deep_tree() {
     let place = TestDirectory::new();
-    // Windows allows such long paths only in this form.
+    // Windows allows paths longer than `MAX_PATH` only in canonical (`\\?\`) form.
     let root = fs::canonicalize(place.path()).unwrap();
     let deep = ["d"; 200].join("/");
     let paths = [
@@ -132,12 +134,12 @@ fn keeps_few_directories_open_in_a_deep_tree() {
     }
 }
 
-/// Yonder would take the file for deleted if `cap-std` reported it as missing.
+/// Yonder would mistake the file for deleted if `cap-std` reported a DOS device name as missing.
 #[cfg(windows)]
 #[test]
 fn opens_a_name_that_was_a_device_once() {
     let place = TestDirectory::new();
-    // Older versions of Windows create these names only with this form of the path.
+    // Older versions of Windows allow creating DOS device names only through `\\?\` paths.
     let root = fs::canonicalize(place.path()).unwrap();
     fs::create_dir(root.join("aux")).unwrap();
     for file in ["nul", r"aux\con.txt"] {
@@ -149,7 +151,7 @@ fn opens_a_name_that_was_a_device_once() {
     link_directory(&root.join("aux"), &root.join("com1"));
     assert_eq!(content(&mut opener, "com1/con.txt"), None);
     opener.close();
-    // The standard library cannot delete them through the usual path.
+    // Deleting DOS device names requires the canonicalised `\\?\` path.
     fs::remove_dir(root.join("com1")).unwrap();
     fs::remove_dir_all(root.join("aux")).unwrap();
     fs::remove_file(root.join("nul")).unwrap();
@@ -174,7 +176,7 @@ fn finds_a_directory_whose_name_was_a_device_once() {
     }
 }
 
-/// The names at the end of the new path are the same.
+/// The file moved to a path with the same trailing components (`d/file`).
 #[test]
 fn notices_a_file_that_moved_into_a_directory_with_the_same_names() {
     for is_behind_link in [false, true] {

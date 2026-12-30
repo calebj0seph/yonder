@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, env::consts::OS, process::Child};
 
 use super::*;
 
-/// The files, links and directories at each path. A directory has no content.
+/// Map from relative path to file content or symlink target, or `None` for directories.
 type Tree = BTreeMap<String, Option<Vec<u8>>>;
 
 /// A client with a sync `my-project`, whose data root is `~/<name>-<OS>`.
@@ -43,7 +43,7 @@ impl Copy {
         self.client.json(&["flush", "my-project"])
     }
 
-    /// Flushes with success, and returns the result for the server.
+    /// Flushes `my-project`, asserts success and returns the server's JSON entry.
     #[track_caller]
     fn expect_success(&self) -> Value {
         let (exit_code, document) = self.flush();
@@ -53,7 +53,8 @@ impl Copy {
         copy
     }
 
-    /// Checks that a flush fails like this, and returns the document.
+    /// Asserts that flushing fails with `code`, `expected_exit_code` and a hint containing `hint`, runs
+    /// any commands named in the hint, and returns the JSON document.
     #[track_caller]
     fn expect_failure(&self, code: &str, expected_exit_code: i32, hint: &str) -> Value {
         let (exit_code, document) = self.flush();
@@ -115,7 +116,7 @@ impl Copy {
     }
 }
 
-/// Takes the text before the next NUL.
+/// Consumes and returns the next NUL-terminated UTF-8 field from `rest`.
 fn next_field(rest: &mut &[u8]) -> String {
     let end = rest.iter().position(|byte| *byte == 0).unwrap();
     let field = String::from_utf8(rest[..end].to_vec()).unwrap();
@@ -259,7 +260,7 @@ fn finds_a_change_that_does_not_show_only_in_a_verification() {
     copy.expect_equal(&[]);
 }
 
-/// Yonder may put another file in its place, but not change its mode.
+/// Yonder can replace a file owned by another user by renaming over it, but cannot `chmod` it.
 #[cfg(unix)]
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
@@ -268,7 +269,7 @@ fn replaces_a_file_that_belongs_to_another_user() {
 
     let copy = Copy::new("not-ours");
     let place = format!("{}/my-project", copy.root);
-    // The other user can run both on the server, and we can run only the first one there.
+    // On the server, the other user can execute both files, while `tester` can execute only `script`.
     for name in ["script", "closed"] {
         copy.write(name, b"#!/bin/sh\necho it runs\n");
     }
@@ -288,7 +289,8 @@ fn replaces_a_file_that_belongs_to_another_user() {
     copy.client.succeed(&["verify", "my-project"]);
 }
 
-/// The server sets the times and modes of its copies, which the sandbox allows only through an open file.
+/// The server sets timestamps and modes on base-copied files, which the sandbox allows only via an open
+/// file descriptor.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
 fn makes_a_sync_from_another_one_in_the_sandbox() {
@@ -315,7 +317,7 @@ fn makes_a_sync_from_another_one_in_the_sandbox() {
     copy.client.succeed(&["verify", "my-feature"]);
 }
 
-/// Creates `my-feature` from `my-project` with what Yonder did not put there, and returns the exit code and the
+/// Creates `my-feature` from `my-project` with `--with-untracked`, returning the exit code and JSON
 /// document.
 fn copy_to_feature(copy: &Copy) -> (i32, Value) {
     let _ = fs::create_dir(copy.client.directory.path().join("my-feature"));
@@ -331,7 +333,8 @@ fn copy_to_feature(copy: &Copy) -> (i32, Value) {
     copy.client.json(&[&create[..], &from_base].concat())
 }
 
-/// `make` compares times. In the new sync it has to make again exactly what depends on something else there.
+/// `make` relies on timestamps, so in the new sync it should rebuild only the targets whose inputs
+/// changed.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
 fn copies_results_that_make_can_go_on_with() {
@@ -349,7 +352,7 @@ fn copies_results_that_make_can_go_on_with() {
     fs::write(feature.join("input"), "new").unwrap();
     copy.expect_success();
     let root = &copy.root;
-    // After the last build, a file goes from a directory that a rule reads.
+    // After the build finishes, remove a file from `data` so its mtime becomes newer than `listing`.
     copy.client.on_server(&format!(
         "cd {root}/my-project && mkdir data skipped && touch data/a data/b && make -s && rm made && sleep 0.1 && \
          rm data/b"
@@ -364,7 +367,7 @@ fn copies_results_that_make_can_go_on_with() {
     assert_eq!(result, "newsamea\nchanged\nlisting\n");
 }
 
-/// The next connection deletes what is left, and the same command starts again.
+/// The next connection cleans up the incomplete staging copy so re-running `sync create` succeeds.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
 fn copies_again_after_something_has_killed_the_server() {
@@ -399,7 +402,7 @@ fn copies_again_after_something_has_killed_the_server() {
     assert_eq!(copy.client.on_server(&count), "20000\n");
 }
 
-/// Only Linux has the bit in its file system. On Windows it comes from git.
+/// Unix stores the executable bit in the file system, while Windows reads it from git.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
 fn makes_a_script_executable_on_the_server() {
@@ -509,7 +512,7 @@ mod failure {
         copy.expect_success();
         let index = format!("rm {}/.yonder/indexes/*.redb", copy.root);
         copy.client.on_server(&index);
-        copy.expect_failure("index-lost", 6, "save the files");
+        copy.expect_failure("index-lost", 6, "copy any files you need");
     }
 
     /// A stopped process answers no ping, as after a lost network. The daemon tries once more, and the
@@ -533,7 +536,7 @@ mod failure {
         copy.expect_success();
     }
 
-    /// A flush goes on when its command stops waiting or is killed, and the next one waits for it.
+    /// A flush continues when its CLI command times out or is killed, and a subsequent flush waits for it.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn goes_on_after_the_time_limit() {
@@ -563,7 +566,7 @@ mod failure {
     }
 }
 
-/// Only `root` can mount, which the tests are in a container.
+/// Only `root` can mount file systems, which is how the container runs these tests.
 #[cfg(unix)]
 mod mounts {
     use super::*;
@@ -573,7 +576,7 @@ mod mounts {
         assert!(output.status.success(), "{output:?}");
     }
 
-    /// Something that is mounted until this is dropped.
+    /// Mount point that is lazily unmounted when dropped.
     struct Mount(String);
 
     impl Mount {
@@ -683,7 +686,7 @@ mod mounts {
         let from_base = ["--base", "my-project"];
         copy.client.succeed(&[&create[..], &from_base].concat());
         copy.client.succeed(&["flush", "my-feature"]);
-        // A file from the base would have its time.
+        // A file copied from the base would have preserved mtime 1000.
         let script = format!("stat -c %Y {}/my-feature/mounted/file", copy.root);
         assert_ne!(copy.client.on_server(&script), "1000\n");
     }
@@ -722,7 +725,7 @@ mod mounts {
         assert_eq!(copy.client.on_server(&listed), "");
     }
 
-    /// Mounts a small disk at the data root of a new sync. `limit` is an option of `tmpfs`.
+    /// Mounts a small `tmpfs` with mount option `limit` at the data root for a new sync.
     fn small_disk(name: &str, limit: &str) -> (Mount, String) {
         let root = format!("/home/tester/{name}-{OS}");
         run("mkdir", &[&root]);
@@ -732,7 +735,7 @@ mod mounts {
         (mount, root)
     }
 
-    /// Leaves this number of bytes on a disk, and returns the file that takes up the rest.
+    /// Fills `root` leaving `left` bytes free, returning the path to the filler file.
     fn fill(root: &str, left: u64) -> PathBuf {
         let path = Path::new(root).join("filler");
         let mut file = fs::File::create(&path).unwrap();
@@ -751,13 +754,13 @@ mod mounts {
         output.lines().last().unwrap().trim().parse().unwrap()
     }
 
-    /// The space that new files leave to the index.
+    /// Free space reserved for the index when writing new files.
     const RESERVE: u64 = 16 * 1024 * 1024;
 
     const DISK_FULL_HINT: &str = "Free some space";
 
-    /// Flushes changes with more and more space from `left` on, so that the disk is full at one step after
-    /// another. `change` makes the changes of a round. Returns the errors.
+    /// Flushes changes produced by `change` across 100 rounds with increasing free space starting at
+    /// `left`, hitting disk-full at successive steps, and returns the concatenated error messages.
     fn flush_on_full_disks(name: &str, left: u64, change: impl Fn(&Copy, u64)) -> String {
         let (_mount, root) = small_disk(name, "size=32m");
         let copy = Copy::new(name);
@@ -796,7 +799,7 @@ mod mounts {
             let old = ((round + 1) % 3).to_string();
             let _ = fs::remove_dir_all(copy.path(&old));
         });
-        assert!(errors.contains("could not write it"), "{errors}");
+        assert!(errors.contains("could not write the entry"), "{errors}");
         assert!(!errors.contains(".yonder/indexes/"), "{errors}");
     }
 
@@ -865,7 +868,7 @@ mod mounts {
             "{document:#}"
         );
         assert_eq!(exit_code, 6);
-        // Parts that both write at the same moment can take a little of it.
+        // Concurrent writes from both uploads can briefly dip into the reserve.
         assert!(least > RESERVE - 2 * 1024 * 1024, "{least}");
         fs::remove_file(filler).unwrap();
         copy.client.succeed(&["flush", "--all"]);
@@ -920,7 +923,7 @@ mod mounts {
         assert!(errors.contains(".yonder/indexes/"), "{errors}");
     }
 
-    /// Creating the index fails at the end of the space that the record still finds.
+    /// Creating the index fails when there is only enough space left to write the sync record.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn of_a_full_disk_say_how_to_create_a_sync() {
@@ -954,7 +957,7 @@ mod mounts {
         assert!(errors.contains(".yonder/indexes/"), "{errors}");
     }
 
-    /// The disk has space and no room for another file, so the directories are the first to fail.
+    /// The file system has free bytes but runs out of inodes, so creating directories fails first.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn without_room_for_a_directory_lead_to_a_repair_later() {
@@ -962,8 +965,8 @@ mod mounts {
         let copy = Copy::new("few-files");
         copy.write("z/file", b"content");
         copy.expect_success();
-        // A file is in the place of the directory. Yonder deletes it, and another directory takes its
-        // place on the disk first.
+        // Replace `z` with a file on the server. After Yonder deletes it, the `a-*` directories consume
+        // the freed inode first.
         let place = Path::new(&root).join("my-project/z");
         fs::remove_dir_all(&place).unwrap();
         fs::write(&place, "someone's").unwrap();
@@ -983,7 +986,7 @@ mod mounts {
         copy.expect_equal(&[]);
     }
 
-    /// The deletion would make room, so the server has to answer without a free block.
+    /// Deleting the sync frees space, so the server has to respond even when the disk has no free block.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn of_a_full_disk_do_not_stop_a_new_connection() {
@@ -992,7 +995,7 @@ mod mounts {
         copy.write("file", b"content");
         copy.expect_success();
         copy.client.succeed(&["daemon", "stop"]);
-        // Some file systems free the block of the old ID only later.
+        // Some file systems do not free the block of the old ID right away.
         fs::write(Path::new(&root).join(".yonder/lock"), "").unwrap();
         fill(&root, 0);
         copy.client

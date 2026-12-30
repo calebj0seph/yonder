@@ -1,4 +1,4 @@
-//! Sending only the chunks of a changed file that the server does not have.
+//! Sending a large file by recipe, transferring only the chunks the server does not have.
 
 use std::{
     collections::HashSet,
@@ -20,16 +20,15 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The number of chunks that one message with a part of a recipe has. It keeps the message far below the
-/// largest frame.
+/// Maximum number of chunks sent in one recipe message, kept well below the maximum frame size.
 const CHUNKS_PER_MESSAGE: usize = if cfg!(test) { 2 } else { 1000 };
 
-/// What reading a file for its recipe gave.
+/// Result of reading a file to build its recipe.
 pub(super) enum Reading {
     Complete(Recipe),
-    /// The file is not what the scan saw.
+    /// The file's content no longer matches what the scan saw.
     Changed,
-    /// The file has more chunks than a recipe can have.
+    /// The file has more chunks than a recipe can hold.
     TooMany,
 }
 
@@ -39,9 +38,11 @@ pub(super) struct Recipe {
 }
 
 impl Recipe {
-    /// Reads as much of the file as the scan saw, which can take long on a slow disk. Do it before the server
-    /// hears of the file, because the server then keeps room for the recipe. `is_wanted` says between two chunks
-    /// whether to go on.
+    /// Splits the first `size` bytes of `file` into chunks and checks them against the scan's hash.
+    ///
+    /// Run this before announcing the file to the server, because reading can take a long time on a slow
+    /// disk and the server reserves recipe room as soon as the file is announced. `is_wanted` is checked
+    /// after each chunk to decide whether to continue.
     pub(super) fn read(
         put: &PlannedPut,
         file: &mut File,
@@ -70,9 +71,11 @@ impl Recipe {
 }
 
 impl Sender {
-    /// Sends the recipe of a file, and then the chunks that the server says it needs. Returns the entry that
-    /// was sent, or `None` when the file has changed since its recipe was read. The chunks go over bulk connections
-    /// if there are `parts`. When one of those fails, all of it goes over the primary one instead.
+    /// Sends a file's recipe and then the chunks the server asks for. Returns the sent entry, or `None` if
+    /// rereading the requested chunks finds that the file changed or moved.
+    ///
+    /// When `parts` is `Some`, chunks go over bulk connections. If storing any part fails, the whole
+    /// transfer is retried over the primary connection instead.
     pub(super) fn send_parts(
         &mut self,
         put: &PlannedPut,
@@ -94,7 +97,7 @@ impl Sender {
         let last = parts.next_back().unwrap_or_default();
         for part in parts {
             if self.is_refused(number) {
-                // The answer to the start of the file has the reason.
+                // The reply to `StartFile` already carries the failure reason.
                 return Ok(Some(put.entry));
             }
             self.send_recipe(part, Step::FilePart)?;
@@ -125,8 +128,8 @@ impl Sender {
         self.queue(request, step)
     }
 
-    /// Reads the chunks again and sends them, until the server refuses the file. Returns whether the file still
-    /// has all that were read, and its path.
+    /// Reads the requested chunks again and sends them, stopping early if the server refuses the file.
+    /// Returns `false` if a changed chunk, moved file or failed bulk upload is detected while sending.
     fn send_chunks(
         &mut self,
         number: u64,
@@ -136,7 +139,9 @@ impl Sender {
         missing: &ChunkSet,
         mut upload: Option<&mut Upload>,
     ) -> Result<bool, Failure> {
-        // The server puts a chunk that comes over the primary connection into all of its places.
+        // `missing` lists each duplicate chunk only at its first position. On the primary connection the
+        // server writes that chunk to all of its offsets, whereas bulk uploads write to one offset at a
+        // time, so track missing chunks to send their later occurrences too.
         let mut everywhere = HashSet::new();
         let is_bulk = upload.is_some();
         let mut part = Vec::new();

@@ -34,10 +34,11 @@ use crate::{
 mod tests;
 
 impl Syncs {
-    /// Compares the content of every file. It waits for the flushes to these servers first.
+    /// Compares the full content of every file on both sides, waiting for in-flight flushes to the selected
+    /// servers first.
     ///
-    /// What the scan learns replaces what earlier scans believed, so a flush afterwards also copies a
-    /// file whose size and time did not change.
+    /// Scanning with [`Reads::All`] refreshes the scan cache, so a subsequent flush also copies any file
+    /// whose content changed without changing its size or modification time.
     pub(super) async fn verify(
         &self,
         name: &SyncName,
@@ -54,8 +55,8 @@ impl Syncs {
         } else {
             servers
         };
-        // Each server has its own turn and its own scan after that, so a slow one holds up only the
-        // flushes to itself. The scans that start together are one.
+        // Lock each copy and scan per server so one slow server does not hold up flushes to others. Servers
+        // whose scans start concurrently share a single scan.
         let verified = join_all(servers.iter().map(async |server| {
             let copy = turns.copy(server);
             let _flushes = copy.known.lock().await;
@@ -105,10 +106,11 @@ impl Syncs {
         }))
         .await;
         let verified = verified.into_iter().collect::<Result<Vec<_>, _>>()?;
-        // The user can have deleted the directory while the servers answered.
+        // The user may have deleted the local directory while the servers replied.
         self.sync(&key).await?;
         let (servers, local_files): (_, Vec<_>) = verified.into_iter().unzip();
-        // The scans can differ. The one that could read the least explains the most.
+        // Servers may have used different scans, so pick the one with the most left-out paths because it
+        // explains the most.
         let mut problems = local_files.iter().map(|one| &one.executable_problem);
         let problem = problems.find_map(Clone::clone);
         let local_files = local_files.into_iter().max_by_key(|one| one.left_out.len());
@@ -125,8 +127,8 @@ impl Syncs {
     }
 }
 
-/// What the two comparisons with the server's index say about the two sides. Both are `None` for a server
-/// that did not answer.
+/// Verification outcome derived from comparing both sides against the server's index. `result` and
+/// `differences` are `None` when the server did not answer.
 #[derive(Default)]
 struct Judgement {
     result: Option<VerificationResult>,
@@ -136,8 +138,9 @@ struct Judgement {
 }
 
 impl Judgement {
-    /// `index` is the server's. `drifted` has the paths where the server has something else than that, and
-    /// `other_modes` those where only the executable bit is another one.
+    /// Combines the local `scan` with the server's `index` and disk check results. `drifted` holds paths
+    /// where the server's files differ from `index`, and `other_modes` holds paths where only the executable
+    /// bit differs.
     fn new(
         scan: &Scan,
         index: &Index,
@@ -150,14 +153,16 @@ impl Judgement {
         };
         let other_modes = other_modes.iter().filter(is_specified);
         let drifted: BTreeSet<_> = drifted.iter().chain(other_modes).collect();
-        // Without an entry in the scan, the client can still have what the index says.
+        // If a path was skipped or unreadable during the scan, the client may still match `index`, so keep
+        // it out of `on_both`.
         let (known, unknown): (Vec<_>, Vec<_>) = drifted.into_iter().partition(|path| {
             scan.index.contains_key(path)
                 || index
                     .get(path)
                     .is_none_or(|entry| scan.absence(path, entry) == Absence::Gone)
         });
-        // Neither side is as in the index there, and nobody has compared them with each other.
+        // Paths where both sides differ from the server's index have not been compared directly against each
+        // other.
         let (on_both, mut on_server): (Vec<_>, Vec<_>) =
             known
                 .into_iter()

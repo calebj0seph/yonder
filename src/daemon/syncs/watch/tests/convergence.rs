@@ -1,6 +1,7 @@
-//! Tests that every watched sync gets to its servers without a command, whatever happened to the connections
-//! and to the commands before, that a sync that was stopped stays as it is, and that a copy goes exactly when
-//! the user deletes the directory of a watched sync, or the sync itself.
+//! Tests that watched syncs reach their servers without a command regardless of prior connection faults or
+//! commands, that stopped syncs stay unchanged on servers, and that a server copy is deleted when, and only
+//! when, the user deletes the sync itself, removes the server from the sync, or deletes the local directory
+//! of a watched sync.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -33,17 +34,17 @@ use crate::{
     transport::CONNECT_TIME_LIMIT,
 };
 
-/// Another machine, to which the configuration can lead for a while.
+/// Another host that a server entry in the configuration can temporarily point to.
 const SPARE: &str = "spare";
 
 const SYNCS: [&str; 2] = ["one", "two"];
 const SERVERS: [&str; 2] = ["buildbox", "devbox"];
 const FILES: [&str; 3] = ["a", "b", IGNORED];
 
-/// A name that a pattern leaves out if it is a directory.
+/// Name excluded by [`PATTERNS`] only when it is a directory.
 const IGNORED: &str = "c";
 
-/// A file that a pattern leaves out.
+/// File excluded by [`PATTERNS`].
 const SECRET: &str = "secret";
 
 const PATTERNS: &str = "c/\nsecret\n";
@@ -54,47 +55,49 @@ const NESTED: &str = "nested/file";
 enum Step {
     /// Writes a file, or deletes it.
     Edit(&'static str, &'static str, Option<u8>),
-    /// Puts a directory in the place of the file [`IGNORED`], if there is one.
+    /// Replaces the file [`IGNORED`] with a directory, if it currently exists as a file.
     Replace(&'static str),
-    /// Someone deletes the directory `nested` on a server, and then the user edits a file in it.
+    /// Deletes `nested` on a server, then edits a file inside it on the client.
     LoseDirectory(&'static str, &'static str),
-    /// Creates a sync, which can have the other one as its base. That one can be stopped, deleted or away.
+    /// Creates a sync, optionally using the other sync as its base (even if that base is stopped, deleted
+    /// or missing).
     Create(&'static str, bool, bool),
     Start(&'static str, bool),
     Stop(&'static str),
-    /// Writes a file, and stops the sync while an automatic flush sends the file.
+    /// Writes a file, then stops the sync while an automatic flush is sending it.
     StopFlush(&'static str, u8),
     Delete(&'static str),
-    /// Removes a server from a sync, which keeps its copy on the other one.
+    /// Removes one server from a sync while keeping its copy on the other server.
     RemoveServer(&'static str, &'static str),
-    /// Deletes the directory of a sync, and creates both again after this time. A watcher may report the end of
-    /// the directory itself, or only that of a file in it.
+    /// Deletes a sync's local directory, then recreates both the directory and the sync after the given
+    /// delay. The watcher reports either the directory's removal or only the removal of a file inside it.
     DeleteDirectory(&'static str, bool, Duration),
-    /// Renames the directory of a sync for this time.
+    /// Temporarily renames a sync's local directory away for the given duration.
     RenameDirectory(&'static str, bool, Duration),
     Flush(&'static str, &'static str),
     /// Flushes with `--without-ignore-file`.
     GoOnWithoutIgnoreFile(&'static str, &'static str),
-    /// Someone uses one server of a sync all the time.
+    /// Flushes repeatedly to one server of a sync.
     FlushOften(&'static str, &'static str),
-    /// Lists the syncs, and goes away after this time.
+    /// Starts `sync list` and cancels it if it takes longer than this.
     CancelledList(Duration),
-    /// The configuration leads to the server with another command, and the user checks the servers.
+    /// Changes a server's `remote_command` in the configuration and notifies the daemon of server changes.
     ChangeCommand(&'static str),
-    /// As [`ChangeCommand`](Self::ChangeCommand), while an older command waits for the other server.
+    /// Runs [`ChangeCommand`](Self::ChangeCommand) while a `status` command is waiting on the other server.
     ChangeDuringStatus(&'static str, &'static str),
     RemoveIgnoreFile(&'static str),
     RestoreIgnoreFile(&'static str),
-    /// Someone puts a file in the place of the directory `nested` on a server. The user edits a file in it,
-    /// and undoes that during the automatic flush.
+    /// Replaces the `nested` directory on a server with a file, edits a file inside `nested` on the client,
+    /// and reverts that edit while the automatic flush is in flight.
     UndoEdit(&'static str, &'static str),
-    /// Someone deletes the copy on a server before the user creates it again, or during that.
+    /// Deletes a sync's copy on a server either before or during recreating the sync.
     LoseCopy(&'static str, &'static str, bool),
-    /// Automatic flushes fail for a long time, until the user mends what is wrong.
+    /// Leaves automatic flushes failing for an hour until the user fixes the cause.
     Mend(&'static str, &'static str, Damage),
-    /// The configuration leads to another machine and back, while a slow command uses that machine.
+    /// Points a server's configuration at [`SPARE`] and back again while a slow `list` command is using it.
     Detour(&'static str, &'static str),
-    /// The same for the whole data root. It does nothing on Windows, where no server runs.
+    /// Moves a server's entire data root aside, creates an empty one, and recreates every sync. Does
+    /// nothing on Windows, where no server runs.
     ReplaceRoot(&'static str),
     Restart,
     /// Verifies a sync as the first command after a restart.
@@ -173,7 +176,7 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-/// The codes of errors that a command returns before it tries to reach a server.
+/// Error codes returned by commands that fail locally before trying to reach a server.
 const LOCAL_ERRORS: [&str; 5] = [
     "local-root-missing",
     "sync-exists",
@@ -191,22 +194,24 @@ struct World {
     /// The servers that a command has tried to reach since the daemon started.
     tried: BTreeSet<&'static str>,
     states: BTreeMap<&'static str, State>,
-    /// The number of changes that need a content or a name of their own.
+    /// Counter used to give edits and moved directories distinct contents or names.
     change_count: usize,
-    /// The syncs whose `.yonderignore` is gone, and whether the user has accepted that.
+    /// Syncs whose `.yonderignore` was removed, and whether the user has accepted continuing without it.
     without_patterns: BTreeMap<&'static str, bool>,
-    /// The syncs that the user flushed or created without the file, so that servers can have everything.
+    /// Syncs created or flushed without `.yonderignore`, so servers may hold [`SECRET`].
     exposed: BTreeSet<&'static str>,
-    /// What the servers had when `stop` returned without a warning about them.
+    /// Server file contents recorded when `stop` returned without warning of unfinished work on that
+    /// server.
     stopped: BTreeMap<(&'static str, &'static str), Files>,
-    /// The syncs that every server has, because nobody has deleted anything since `create` succeeded.
+    /// Syncs that every server must have, because nothing has deleted a copy since `create` succeeded.
     complete: BTreeSet<&'static str>,
-    /// The syncs that Yonder deleted with their directories, and the servers that have to do the same. Every
-    /// step that writes the configuration can change how it leads to each server, after which none has to.
+    /// Sync copies whose local directory was deleted while watched, paired with each server that must
+    /// delete its copy. Cleared whenever a step rewrites the configuration, since a server may now point
+    /// elsewhere.
     deleted: BTreeSet<(Id, &'static str)>,
 }
 
-/// Fills a new directory of a sync.
+/// Populates a new sync directory with its initial files and `.yonderignore`.
 fn fill(root: &Path) {
     fs::create_dir_all(root.join("nested/empty")).unwrap();
     fs::write(root.join("nested/file"), "").unwrap();
@@ -239,7 +244,7 @@ impl World {
         world
     }
 
-    /// Returns the files in a directory, except the secret one.
+    /// Returns the files in `directory` (including `nested/file`), excluding [`SECRET`].
     fn files(&self, directory: &str) -> Files {
         let root = self.network.path(directory);
         let Ok(entries) = fs::read_dir(&root) else {
@@ -258,7 +263,7 @@ impl World {
         self.files(&format!("{on}/{sync}"))
     }
 
-    /// Notes that a sync may change on its servers again.
+    /// Clears any stopped-state snapshots for `sync`, allowing its server copies to change again.
     fn release(&mut self, sync: &str) {
         self.stopped.retain(|(stopped, _), _| *stopped != sync);
     }
@@ -281,7 +286,8 @@ impl World {
         report.map_or(0, |report| report.flush_count)
     }
 
-    /// Notes that a command has tried to reach a server, unless it failed before that.
+    /// Records that a command tried to reach `on`, unless `error` indicates a local failure before
+    /// connecting.
     fn note_try(&mut self, on: &'static str, error: Option<&CliError>) {
         if error.is_none_or(|error| !LOCAL_ERRORS.contains(&&*error.code)) {
             self.tried.insert(on);
@@ -305,7 +311,7 @@ impl World {
     async fn go_on_without_ignore_file(&mut self, sync: &'static str, on: &'static str) {
         let wanted = FlushedSyncs::WithoutIgnoreFile(name(sync));
         let flushed = self.syncs.flush(wanted, [server(on)].into(), None).await;
-        // While the file is there, the option fails before it tries a server.
+        // While `.yonderignore` still exists, `--without-ignore-file` fails locally before reaching a server.
         if flushed.is_ok() {
             self.note_flush(on, &flushed);
             let is_accepted = self.without_patterns.get_mut(sync);
@@ -318,7 +324,7 @@ impl World {
         self.release(sync);
         let is_new = self.state(sync).await.is_none();
         if let (Some(is_accepted), true) = (self.without_patterns.get_mut(sync), is_new) {
-            // A new sync never had the file.
+            // A new sync has never had a `.yonderignore`, so it does not require `--without-ignore-file`.
             *is_accepted = true;
             self.exposed.insert(sync);
         }
@@ -332,8 +338,8 @@ impl World {
             syncs.create(name(sync), directory, servers, is_watched, base, None)
         };
         if !is_new && self.servers_of(sync).await != SERVERS {
-            // Adding a server does not touch the other one. Only the next command makes a copy again that is
-            // missing there.
+            // Adding a server does not touch the existing one, so only a second `create` recreates a copy
+            // missing from the existing server.
             let _ = create(None).await;
         }
         let before = self.servers_of(sync).await;
@@ -342,17 +348,18 @@ impl World {
             self.complete.insert(sync);
         }
         for on in SERVERS {
-            // An addition that has failed has not tried the other server.
+            // When adding a new server fails, the command never tried to reach the existing server.
             if is_new || before == SERVERS || !before.contains(&on) {
                 self.note_try(on, created.as_ref().err());
             }
         }
-        // This scans the directory, so the client has seen the patterns.
+        // Running `status` scans the directory so the daemon records that `.yonderignore` exists.
         let _ = self.syncs.status(name(sync)).await;
     }
 
-    /// Returns what deletes a directory on a server, and says whether it did. Windows refuses that while the
-    /// server uses a file in there, and half a deletion would be a change of single files.
+    /// Returns a closure that removes `directory` on server `on` and reports whether it succeeded. Renaming
+    /// first makes the removal atomic, because Windows refuses to remove a directory while the server has a
+    /// file open inside it and a partial removal would look like individual file deletions.
     fn lose(&self, on: &str, directory: &str) -> impl FnOnce() -> bool + Send + use<> {
         let (theirs, lost) = (
             self.network.path(on).join(directory),
@@ -360,7 +367,7 @@ impl World {
         );
         move || {
             let is_lost = fs::rename(theirs, &lost).is_ok();
-            // A request that has opened the directory before still puts files into it.
+            // A request that opened the directory before the rename may still be writing files into it.
             while lost.exists() {
                 let _ = fs::remove_dir_all(&lost);
             }
@@ -368,7 +375,7 @@ impl World {
         }
     }
 
-    /// Creates a sync again with the state that it has.
+    /// Recreates `sync` with its current watch state, if it still exists.
     async fn create_again(&mut self, sync: &'static str) {
         let state = self.state(sync).await;
         if state.is_some() {
@@ -388,7 +395,8 @@ impl World {
         }
     }
 
-    /// Makes the configuration lead to a machine for one server, and checks that server.
+    /// Rewrites the configuration so server `on` points to `machine` (with `command`), then notifies the
+    /// daemon.
     async fn lead(&self, on: &str, machine: &str, command: &str) {
         let servers = SERVERS.map(|name| {
             let (machine, command) = if name == on {
@@ -404,7 +412,7 @@ impl World {
         self.syncs.server_changed(&server(on)).await.unwrap();
     }
 
-    /// Deletes a sync as the command does.
+    /// Deletes `sync` as the CLI command does.
     async fn delete(&mut self, sync: &'static str) {
         self.release(sync);
         self.complete.remove(sync);
@@ -430,7 +438,8 @@ impl World {
         );
     }
 
-    /// Reports that the directory of a sync is not in its place, as Windows or as Linux does.
+    /// Reports that `sync`'s local directory is missing, using either the root-gone error or a nested file
+    /// removal (matching Windows and Linux watcher behaviour).
     fn report_missing(&self, sync: &str, is_reported: bool) {
         let watchers = &self.network.watchers;
         if is_reported {
@@ -449,14 +458,14 @@ impl World {
         named.collect()
     }
 
-    /// Returns the record that a server has of a sync.
+    /// Returns the server's JSON record for `sync` on `on`, if it exists.
     fn record(&self, sync: &str, on: &str) -> Option<String> {
         let record = format!("{on}/.yonder/syncs/{sync}.json");
         fs::read_to_string(self.network.path(&record)).ok()
     }
 
-    /// Whether the copy on a server is that of the sync. The server can still have an older sync with the name,
-    /// and then refuses this one.
+    /// Returns whether server `on` holds this sync's copy rather than an older sync with the same name
+    /// (which would cause the server to refuse this one).
     async fn has_copy(&self, sync: &str, on: &str) -> bool {
         let Some(ours) = self.sync(sync).await else {
             return false;
@@ -478,11 +487,11 @@ impl World {
     async fn delete_directory(&mut self, sync: &'static str, is_reported: bool, time: Duration) {
         let is_watched = self.is_watched(sync).await;
         if !is_watched && self.state(sync).await == Some(SyncState::Started) {
-            // The directory was away a moment ago.
+            // The directory was temporarily moved away recently and its watch is not active yet.
             return;
         }
         let root = self.network.path(sync);
-        // A scan can use a file for a moment, and Windows keeps its directory until then.
+        // A scan may briefly hold a file open, preventing Windows from removing the directory immediately.
         while root.exists() {
             let _ = fs::remove_dir_all(&root);
         }
@@ -500,7 +509,8 @@ impl World {
         }
         sleep(time).await;
         if !is_watched {
-            // Every copy is still there, or `check` finds that out.
+            // Unwatched syncs must keep their server copies when the local directory is deleted, which
+            // `check` verifies.
             self.check();
             self.delete(sync).await;
         }
@@ -511,7 +521,7 @@ impl World {
 
     async fn rename_directory(&mut self, sync: &'static str, is_reported: bool, time: Duration) {
         let (root, away) = (self.network.path(sync), self.network.path("away"));
-        // A scan can use a file in the directory, and Windows refuses this then.
+        // Windows refuses to rename the directory while a scan has a file open inside it.
         if fs::rename(&root, &away).is_err() {
             return;
         }
@@ -519,7 +529,7 @@ impl World {
         sleep(time).await;
         self.check();
         fs::rename(away, root).unwrap();
-        // The next watch finds the directory in its place.
+        // Wait long enough for the watch retry loop to find the directory back in place.
         sleep(schedule::LAST_RETRY).await;
     }
 
@@ -571,7 +581,7 @@ impl World {
                 self.tried.insert(on);
             }
         }
-        // The first retry after a failure would come later.
+        // Mending should trigger an immediate retry, sooner than the normal `FIRST_RETRY` backoff.
         sleep(schedule::FIRST_RETRY - Duration::from_secs(5)).await;
         if self.states[on] == State::Up {
             self.check_copy(sync, on).await;
@@ -580,7 +590,7 @@ impl World {
 
     async fn restart(&mut self) {
         for sync in SYNCS {
-            // No flush is left that would keep the old daemon.
+            // Wait for any in-flight flush to finish before tearing down the watch and old daemon.
             let Some(key) = key(&self.syncs, sync).await else {
                 continue;
             };
@@ -590,7 +600,7 @@ impl World {
         }
         let mut deletions = std::mem::take(&mut *self.syncs.deletions.lock().unwrap());
         deletions.shutdown().await;
-        // A thread can still write the registry.
+        // Wait for any background task still writing the registry.
         drop(self.syncs.registry.lock().await);
         self.syncs = self.network.syncs();
         self.syncs.watch_all().await;
@@ -616,7 +626,7 @@ impl World {
         let is_quiet = self.state(sync).await == Some(SyncState::Started)
             && self.states[on] == State::Up
             && self.tried.contains(on)
-            // The copy of a server that was removed can go at any moment.
+            // A copy on a removed server can be deleted at any moment.
             && self.has_copy(sync, on).await
             && self.copy(sync, on) == self.files(sync);
         let theirs = self.network.path(on).join(sync).join("nested");
@@ -635,7 +645,7 @@ impl World {
         watchers.report_change_in(sync, NESTED, ChangeKind::Modified);
         sleep(Duration::from_secs(60)).await;
         assert!(theirs.is_file(), "nothing needed the place of a file");
-        // As the client has it.
+        // Restore `nested` on the server to match the client.
         self.network.set_delay(on, Duration::ZERO);
         fs::remove_file(&theirs).unwrap();
         fs::create_dir_all(theirs.join("empty")).unwrap();
@@ -645,7 +655,7 @@ impl World {
     async fn verify_first(&mut self, sync: &'static str) {
         self.restart().await;
         for on in SERVERS {
-            // The copy of an older sync can go at any moment.
+            // A copy belonging to an older sync can be deleted at any moment.
             if !self.has_copy(sync, on).await {
                 continue;
             }
@@ -656,7 +666,7 @@ impl World {
             }
             self.edit(sync, FILES[0], Some(0));
             let name = name(sync);
-            // It can fail, for example because a server is off.
+            // Verification can fail, for example when a server is down.
             let _ = self.syncs.verify(&name, BTreeSet::new()).await;
             sleep(Duration::from_secs(60)).await;
             assert_eq!(
@@ -709,7 +719,7 @@ impl World {
     async fn lose_directory(&mut self, sync: &str, on: &str) {
         let nested = format!("{sync}/nested");
         let empty = self.network.path(on).join(&nested).join("empty");
-        // The first copy can still be under way, and then makes `empty` only later.
+        // The initial copy may still be in progress and create `empty` only later.
         let had_empty = empty.exists();
         if !self.lose(on, &nested)() {
             return;
@@ -730,7 +740,8 @@ impl World {
 
     async fn stop(&mut self, sync: &'static str) {
         self.release(sync);
-        // A server that was removed can still delete its copy.
+        // Only record servers still in the sync, because a previously removed server may still be deleting
+        // its copy.
         let servers = self.servers_of(sync).await;
         if let Ok(stopped) = self.syncs.stop(&name(sync)).await {
             for on in servers {
@@ -777,7 +788,7 @@ impl World {
             }
             Step::FlushOften(sync, on) => self.flush_often(sync, on).await,
             Step::CancelledList(time) => {
-                // An automatic login can hold it up until it goes away.
+                // An automatic login can hold `list` up until the timeout cancels it.
                 let _ = timeout(time, self.syncs.list()).await;
             }
             Step::ChangeCommand(on) => self.change_command(on).await,
@@ -809,7 +820,7 @@ impl World {
                     lose();
                 }
                 self.create_again(sync).await;
-                // The creation can fail before that request.
+                // Clear the hook in case `create_again` failed before sending `CreateSync`.
                 self.network.cancel_before(on);
             }
             Step::Mend(sync, on, damage) => self.mend(sync, on, damage).await,
@@ -853,8 +864,8 @@ impl World {
         }
     }
 
-    /// Flushes to one server again and again. The automatic flushes to another server that is off must not
-    /// follow each of these commands.
+    /// Flushes repeatedly to server `on` and checks that automatic flushes to the other server (if down)
+    /// do not retry after every command.
     async fn flush_often(&mut self, sync: &'static str, on: &'static str) {
         let is_started = self.state(sync).await.is_some_and(SyncState::is_started);
         if !is_started || self.states[on] != State::Up {
@@ -869,13 +880,13 @@ impl World {
         }
         if self.states[other] == State::Down {
             let count = self.attempts(sync, other).await - before;
-            // The first waits are shorter than the longest one.
+            // Allow extra attempts for the initial backoff waits, which are shorter than `LAST_RETRY`.
             let expected = 8 + started.elapsed().as_secs() / schedule::LAST_RETRY.as_secs();
             assert!(count <= expected, "{count} attempts to reach {other}");
         }
     }
 
-    /// Checks what must be true at every moment.
+    /// Checks the invariants that must hold after every step.
     #[track_caller]
     fn check(&self) {
         for sync in &self.complete {
@@ -899,13 +910,15 @@ impl World {
         }
     }
 
-    /// Checks that every watched sync gets to its servers without a command.
+    /// Brings all servers up with zero delay and checks that watched syncs and pending deletions converge
+    /// without a command.
     async fn check_quiet(&mut self) {
         for on in SERVERS {
             self.network.set(on, Condition::Up);
             self.network.set_delay(on, Duration::ZERO);
         }
-        // What is already on a slow line comes first, and an attempt that has started can still fail.
+        // Allow time for requests already in flight on a slow or hanging connection, plus a retry after an
+        // in-progress attempt fails.
         let slow = Duration::from_secs(80) + 2 * CONNECT_TIME_LIMIT;
         sleep(schedule::LAST_RETRY + slow).await;
         self.check();
@@ -925,12 +938,12 @@ impl World {
         self.check_list().await;
     }
 
-    /// Checks that the user learns which servers do not have a sync, and which ones still have an older one.
+    /// Checks that `sync list` reports missing copies and older copies on servers accurately.
     async fn check_list(&self) {
         let before = SYNCS.map(|sync| SERVERS.map(|on| self.record(sync, on)));
         let reports = self.syncs.list().await.unwrap();
-        // Returns the state of the copy whose ID is in a record. The list can have an ID twice, because one
-        // server owes a deletion and another one has an orphan.
+        // Returns the reported state of the copy whose ID appears in `record`. A sync ID can appear twice
+        // in `reports.syncs`, for example when one server owes a deletion and another holds an orphan.
         let state_of = |record: &str, on: &str| {
             let syncs = reports.syncs.iter();
             let same = syncs.filter(|report| record.contains(report.id.as_str()));
@@ -954,7 +967,7 @@ impl World {
                     let copy = ours.as_ref().and_then(|ours| ours.servers.get(&server(on)));
                     copy.is_some_and(|copy| record.contains(copy.as_str()))
                 };
-                // The list itself can lead to the deletion.
+                // Calling `list` can itself cause the older copy to be deleted, so check only if it remains.
                 if let Some(record) = record.filter(|record| !is_ours(record))
                     && self.record(sync, on).as_ref() == Some(&record)
                 {
@@ -966,9 +979,10 @@ impl World {
         }
     }
 
-    /// Checks that a server has what the client has, if the daemon can do that by itself.
+    /// Checks that server `on` matches the client for `sync`, when automatic flushes are able to update it.
     async fn check_copy(&self, sync: &str, on: &str) {
-        // Only the user can say that nobody needs the patterns any more.
+        // Automatic flushes pause after `.yonderignore` is removed, until the user restores the file or
+        // confirms with `--without-ignore-file`.
         let is_allowed = self.without_patterns.get(sync) != Some(&false);
         // Only `sync create` can make the copy.
         let has_copy = self.has_copy(sync, on).await;
@@ -978,7 +992,7 @@ impl World {
     }
 }
 
-/// `PROPTEST_CASES` sets another number of cases, for a long run.
+/// Builds the proptest configuration, defaulting to 12 cases unless `PROPTEST_CASES` overrides it.
 fn config() -> ProptestConfig {
     let mut config = ProptestConfig::default();
     if std::env::var_os("PROPTEST_CASES").is_none() {

@@ -9,8 +9,8 @@ fn path(path: &str) -> WirePath {
     path.to_owned().try_into().unwrap()
 }
 
-/// An index that a directory can have, over a few paths and contents, so that two of them have much in
-/// common.
+/// Generates valid directory indexes from a small set of paths and entries so two indexes overlap
+/// heavily.
 fn index() -> impl Strategy<Value = Index> {
     let paths = select(vec!["a", "a/b", "a/b/c", "a/d", "ab", "e", "e/f"]);
     let entries = select(vec![

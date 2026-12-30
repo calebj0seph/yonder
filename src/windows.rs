@@ -1,4 +1,4 @@
-//! Parts of the Windows API that the standard library does not have.
+//! Windows API wrappers not provided by the standard library.
 
 use std::io;
 
@@ -6,7 +6,7 @@ use winsafe::{HACCESSTOKEN, TokenInfo, co};
 
 pub mod security;
 
-/// Returns the security identifier of the user who runs this process.
+/// Returns the security identifier (SID) of the user running this process.
 pub fn current_user() -> io::Result<String> {
     let token = HACCESSTOKEN::GetCurrentProcessToken();
     match token.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::User) {

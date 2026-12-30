@@ -17,7 +17,7 @@ fn shows_only_the_start_of_a_long_reason() {
     assert_eq!(failure.text().len(), MAX_EXPLANATION_LENGTH);
 }
 
-/// A flush keeps up to 1,000 of them.
+/// A flush keeps up to 1,000 server failure explanations.
 #[test]
 fn keeps_only_the_start_of_a_long_reason_from_the_other_side() {
     let sent = Failure("ä".repeat(100_000));
@@ -43,7 +43,7 @@ fn a_recipe_weighs_at_least_what_it_takes_up() {
     assert!(recipe.weight() >= encoded.len());
 }
 
-/// A server could otherwise fill the memory of this machine with entries that take up one byte in the message.
+/// Without this limit, a server could exhaust the client's memory with tiny `LeftOut` entries.
 #[test]
 fn a_list_of_paths_that_stay_behind_has_a_limit() {
     let left_out = LeftOut {

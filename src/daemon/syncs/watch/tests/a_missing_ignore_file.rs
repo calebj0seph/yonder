@@ -1,5 +1,5 @@
-//! Without the file, a flush copies everything that it left out. That can be a mistake, for example after a
-//! switch to an older version of the project.
+//! Without `.yonderignore`, a flush would copy everything it used to exclude, which can happen by accident
+//! after switching to an older version of the project.
 
 use std::thread;
 
@@ -55,7 +55,8 @@ async fn ends_the_copying_until_it_is_back() {
     assert_eq!(world.automatic().await.unwrap().error, None);
 }
 
-/// The daemon then gets the index from the server.
+/// Even after a restart, when the daemon has no cached index, it still refuses to copy without
+/// `.yonderignore`.
 #[tokio::test(start_paused = true)]
 async fn ends_the_copying_after_a_restart() {
     let mut world = world().await;
@@ -81,7 +82,8 @@ async fn makes_every_command_say_so() {
     }
 }
 
-/// All servers get the same files, and the user has decided about the sync.
+/// Accepting a missing `.yonderignore` with `--server` applies to the whole sync, because all servers receive
+/// the same files.
 #[tokio::test(start_paused = true)]
 async fn is_accepted_with_the_option_for_all_servers() {
     let world = World::watched(&["buildbox", "devbox"]).await;
@@ -124,7 +126,8 @@ async fn stays_accepted_when_the_flush_fails() {
     assert!(world.on("devbox", "secret").is_some());
 }
 
-/// The task that stores the reports of the watcher can have something else to do first.
+/// The watch task that persists `.yonderignore` sightings may still have a queued sighting when
+/// `--without-ignore-file` runs.
 #[tokio::test(start_paused = true)]
 async fn stays_accepted_when_its_last_report_is_stored_later() {
     let world = world().await;
@@ -134,14 +137,14 @@ async fn stays_accepted_when_its_last_report_is_stored_later() {
     watchers.report_change(".yonderignore", ChangeKind::Modified);
     let accept = world.syncs.accept_missing_ignore_file(&key, &sync);
     let runtime = Handle::current();
-    // Meanwhile this thread cannot run that task.
+    // Run `accept` on another thread so the current runtime thread does not poll the watch task first.
     let accepted = thread::scope(|scope| scope.spawn(|| runtime.block_on(accept)).join().unwrap());
     accepted.unwrap();
     sleep(SOON).await;
     assert!(world.on("devbox", "secret").is_some());
 }
 
-/// On macOS, a report can come long after the change.
+/// On macOS, a removal notice can arrive well after the file was deleted.
 #[tokio::test(start_paused = true)]
 async fn stays_accepted_when_its_removal_is_reported_later() {
     let world = world().await;
@@ -152,7 +155,8 @@ async fn stays_accepted_when_its_removal_is_reported_later() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
 }
 
-/// The option would otherwise have an effect later, when nobody expects that.
+/// `--without-ignore-file` must fail while any file or directory named `.yonderignore` exists, so it does not
+/// take effect unexpectedly later.
 #[tokio::test(start_paused = true)]
 async fn cannot_be_accepted_while_something_has_its_name() {
     let world = world().await;
@@ -167,7 +171,7 @@ async fn cannot_be_accepted_while_something_has_its_name() {
     assert_eq!(refused.unwrap_err().code, "ignore-file-exists");
 }
 
-/// The user named a server that does not have the sync, so nothing is accepted.
+/// A rejected command (such as naming a server not in the sync) must not clear `has_seen_ignore_file`.
 #[tokio::test(start_paused = true)]
 async fn is_not_accepted_by_a_wrong_command() {
     let world = World::new(&["buildbox", "devbox"]);
@@ -181,7 +185,8 @@ async fn is_not_accepted_by_a_wrong_command() {
     expect_gone(&world.flush().await);
 }
 
-/// The option would otherwise have an effect when the sync starts again.
+/// `--without-ignore-file` must fail for a stopped sync rather than clearing the flag for when the sync
+/// starts later.
 #[tokio::test(start_paused = true)]
 async fn is_not_accepted_for_a_stopped_sync() {
     let world = world().await;
@@ -194,7 +199,7 @@ async fn is_not_accepted_for_a_stopped_sync() {
     expect_gone(&world.flush().await);
 }
 
-/// This is what most syncs are like.
+/// Syncs that never had a `.yonderignore` work normally across flushes, commands and restarts.
 #[tokio::test(start_paused = true)]
 async fn is_nothing_to_a_sync_that_never_had_it() {
     let mut world = World::watched(&["devbox"]).await;
@@ -222,7 +227,7 @@ async fn is_forgotten_with_the_sync() {
     assert!(world.on("devbox", "secret").is_some());
 }
 
-/// Its index never had the file.
+/// Even a server that was offline while `.yonderignore` existed must not receive the excluded files.
 #[tokio::test(start_paused = true)]
 async fn is_missed_for_a_server_that_was_off() {
     let world = World::watched(&["buildbox", "devbox"]).await;
@@ -241,21 +246,22 @@ async fn is_missed_for_a_server_that_was_off() {
     }
 }
 
-/// The flush then removes the file from the server.
+/// Deleting `.yonderignore` while a flush is already running must still stop copying excluded files.
 #[tokio::test(start_paused = true)]
 async fn is_missed_when_it_went_away_during_a_flush() {
     let world = World::watched(&["devbox"]).await;
     world.edit(".yonderignore", "secret\n");
     world.edit("secret", "secret");
     sleep(SOON).await;
-    // This comes before the file, and takes longer than a deletion.
+    // `!large` sorts before `.yonderignore` and takes long enough to send that we can delete `.yonderignore`
+    // mid-flush.
     let mut noise = vec![0; 24 * 1024 * 1024];
     getrandom::fill(&mut noise).unwrap();
     fs::write(world.network.path("my-project/!large"), noise).unwrap();
     let before = world.network.change_count("devbox");
     world.edit(".yonderignore", "secret\nother\n");
     sleep(schedule::PAUSE).await;
-    // The clock stands still while a thread reads files.
+    // Yield without advancing paused time while the blocking reader thread starts sending.
     while world.network.change_count("devbox") == before {
         tokio::task::yield_now().await;
     }
@@ -275,14 +281,14 @@ async fn is_missed_under_another_capitalisation() {
     let world = World::watched(&["devbox"]).await;
     world.edit(".YonderIgnore", "secret\n");
     world.edit("secret", "secret");
-    // No scan can find it, so only the report counts.
+    // Removed before any scan runs, so only the watcher report records the sighting.
     fs::remove_file(world.network.path("my-project/.YonderIgnore")).unwrap();
     report_removal(&world);
     sleep(HOUR).await;
     assert_eq!(world.on("devbox", "secret"), None);
 }
 
-/// No server ever gets it.
+/// Still detected even when `.yonderignore` ignores itself and is never sent to any server.
 #[tokio::test(start_paused = true)]
 async fn is_missed_when_it_left_out_itself() {
     for restarts in [false, true] {
@@ -314,13 +320,14 @@ async fn can_have_a_directory_in_its_place() {
     assert_eq!(error.code, "ignore-file-unusable");
 }
 
-/// It can be large, and nobody uses what a scan learns about it.
+/// Checking for the missing `.yonderignore` fails before walking the directory, avoiding a full scan of a
+/// large tree.
 #[tokio::test(start_paused = true)]
 async fn is_missed_without_a_look_at_other_files() {
     let world = world().await;
     report_removal(&world);
     sleep(SOON).await;
-    // Each scan of the whole directory writes this.
+    // A full directory scan recreates the index cache directory.
     let cache = world.network.path("client/indexes");
     fs::remove_dir_all(&cache).unwrap();
     for _ in 0..3 {
@@ -334,7 +341,8 @@ async fn is_missed_without_a_look_at_other_files() {
     );
 }
 
-/// The scan starts again without it.
+/// If `.yonderignore` disappears right after the first scan sees it, the sighting is already recorded and
+/// the scan fails with `ignore-file-gone`.
 #[tokio::test(start_paused = true)]
 async fn is_missed_after_it_went_away_during_the_first_scan() {
     let world = World::new(&["devbox"]);
@@ -353,7 +361,7 @@ async fn is_missed_after_it_went_away_during_the_first_scan() {
     assert_eq!(error.code, "ignore-file-gone");
 }
 
-/// Nobody could use the file, so the scan has no patterns that could tell.
+/// Even an unusable `.yonderignore` is recorded as seen, so deleting it afterwards stops copying.
 #[tokio::test(start_paused = true)]
 async fn is_missed_after_it_was_unusable() {
     let world = World::new(&["devbox"]);
@@ -372,13 +380,13 @@ async fn is_missed_after_it_was_unusable() {
     assert_eq!(world.on("devbox", "secret"), None);
 }
 
-/// The disk can be full. Without the note, nobody would miss the file later.
+/// If the registry cannot be written (for example on a full disk), the flush fails before copying anything.
 #[tokio::test(start_paused = true)]
 async fn has_to_be_noted_before_anything_is_copied() {
     let world = World::watched(&["devbox"]).await;
     let registry = world.network.path("client/syncs.json");
     let stored = fs::read(&registry).unwrap();
-    // Nothing can take the place of a directory with a file.
+    // Block atomic replacement of `syncs.json` by putting a non-empty directory in its place.
     fs::remove_file(&registry).unwrap();
     fs::create_dir_all(registry.join("in-the-way")).unwrap();
     world.edit(".yonderignore", "secret\n");
@@ -394,7 +402,8 @@ async fn has_to_be_noted_before_anything_is_copied() {
     expect_gone(&world.flush().await);
 }
 
-/// The next thing that changes the list of syncs stores it. No scan finds the file again.
+/// A sighting that could not be persisted initially stays in memory and is written on the next registry
+/// update.
 #[tokio::test(start_paused = true)]
 async fn is_missed_after_it_could_not_be_noted_at_first() {
     for stops in [false, true] {
@@ -421,7 +430,8 @@ async fn is_missed_after_it_could_not_be_noted_at_first() {
     }
 }
 
-/// Whoever finds the file notes it, although no server answers and no scan comes to it.
+/// Any code path that encounters `.yonderignore` records the sighting even when the server is unreachable and
+/// no scan completes.
 mod is_missed_without_a_server {
     use super::*;
 
@@ -447,7 +457,7 @@ mod is_missed_without_a_server {
         expect_gone(&world.flush().await);
     }
 
-    /// The user switches to a branch and back before anybody can look at the disk.
+    /// The file can appear and disappear (for example during a branch switch) before any scan reads the disk.
     #[tokio::test(start_paused = true)]
     async fn after_a_report() {
         for restarts in [false, true] {
@@ -513,7 +523,8 @@ mod is_missed_without_a_server {
     }
 }
 
-/// The user has run `yonder flush` while the file was there.
+/// If `.yonderignore` is removed while `yonder flush` waits for its turn, the flush fails instead of copying
+/// excluded files.
 #[tokio::test(start_paused = true)]
 async fn is_missed_when_it_goes_away_while_a_flush_waits_for_its_turn() {
     let world = World::watched(&["buildbox", "devbox"]).await;
@@ -537,7 +548,8 @@ async fn is_missed_when_it_goes_away_while_a_flush_waits_for_its_turn() {
     }
 }
 
-/// Nobody waits for the first scan any more when it has found the file.
+/// Even if the sync is stopped while the first scan is running, the scan still records `.yonderignore` before
+/// cancelling.
 #[tokio::test(start_paused = true)]
 async fn is_missed_after_a_stop_during_the_first_scan() {
     let mut world = World::new(&["buildbox", "devbox"]);
@@ -551,13 +563,13 @@ async fn is_missed_after_a_stop_during_the_first_scan() {
     let wait = move |moment| {
         if moment == test_moments::Moment::Between {
             let _ = has_started.send(());
-            // This ends when the test drops the other end.
+            // Unblocks when the test drops `goes_on`.
             let _ = go_on.lock().unwrap().recv();
         }
     };
     test_moments::set(known.path(), Some(Arc::new(wait)));
     world.create(&["buildbox", "devbox"], true).await.unwrap();
-    // The clock moves on by itself only until the thread waits.
+    // Advance paused time manually until the blocking scan thread reaches the test moment.
     while started.try_recv().is_err() {
         tokio::time::advance(Duration::from_millis(1)).await;
     }

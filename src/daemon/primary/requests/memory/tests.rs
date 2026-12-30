@@ -1,6 +1,6 @@
 use super::*;
 
-/// Its paths take up far more memory than their bytes.
+/// Short paths take up far more memory than their byte lengths because of allocator overhead.
 #[test]
 fn a_reply_with_short_paths_counts_with_all_its_allocations() {
     let mut paths = Vec::with_capacity(2000);

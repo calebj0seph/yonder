@@ -1,4 +1,4 @@
-//! The text about watched syncs and automatic flushes.
+//! Formatting for watched sync state, automatic flushes and related warnings.
 
 use crate::{
     advice::{how_to_start, start_command},
@@ -16,7 +16,7 @@ use super::status::size_text;
 #[cfg(test)]
 mod tests;
 
-/// Returns the cell that says whether a sync is watched.
+/// Formats the `WATCHED` column value for a sync.
 pub fn watched_text(watching: Option<&Watching>) -> String {
     let text = match watching {
         None => "-",
@@ -28,7 +28,7 @@ pub fn watched_text(watching: Option<&Watching>) -> String {
     text.to_owned()
 }
 
-/// Returns the cell about the last automatic flush.
+/// Formats the `LAST AUTOMATIC FLUSH` column value for a server copy.
 pub fn last_flush_text(flushes: Option<&AutomaticFlushes>) -> String {
     let last = flushes.and_then(|flushes| Some((flushes.last_seconds_ago?, &flushes.error)));
     match last {
@@ -48,7 +48,8 @@ fn age_text(seconds: u64) -> String {
     }
 }
 
-/// Returns what stands in the way of a deletion, unless the reports warn about the server already.
+/// Returns `on`'s deletion error, skipping connectivity errors (`UNAVAILABLE`) when `reports` already
+/// warns that the server is unavailable.
 pub fn deletion_error<'a>(on: &'a ServerReport, reports: &Reports) -> Option<&'a CliError> {
     let mut unavailable = reports.unavailable_servers.iter();
     let is_told = unavailable.any(|unavailable| unavailable.server == on.server);
@@ -56,7 +57,8 @@ pub fn deletion_error<'a>(on: &'a ServerReport, reports: &Reports) -> Option<&'a
     error.filter(|error| !(error.exit_code == UNAVAILABLE && is_told))
 }
 
-/// Whether Yonder goes on with a deletion only after the user has made the login work.
+/// Returns whether `on` has a refused SSH login error in `reports` or in its `deletion_error`, so Yonder
+/// will not retry until the login works.
 pub fn waits_for_login(on: &ServerReport, reports: &Reports) -> bool {
     let unavailable = reports.unavailable_servers.iter();
     let of_server = unavailable.filter(|unavailable| unavailable.server == on.server);
@@ -66,9 +68,8 @@ pub fn waits_for_login(on: &ServerReport, reports: &Reports) -> bool {
     errors.any(|error| error.code == LOGIN_REFUSED)
 }
 
-/// Returns a warning for each sync that is not watched although it should be, for each last automatic flush
-/// that failed, and for each deletion that something stands in the way of. The reports warn about a server
-/// that cannot be reached already.
+/// Collects `(subject, error)` warnings for failed watches, failed last automatic flushes and blocked
+/// deletions, skipping connectivity errors (`UNAVAILABLE`) for servers already in `unavailable_servers`.
 pub fn warnings(reports: &Reports) -> Vec<(String, CliError)> {
     let unavailable: Vec<_> = reports
         .unavailable_servers
@@ -92,7 +93,7 @@ pub fn warnings(reports: &Reports) -> Vec<(String, CliError)> {
                 warnings.push((what, error.clone()));
             }
             if let Some(error) = deletion_error(on, reports) {
-                let what = format!("{} is not deleted on {} yet", sync.name, on.server);
+                let what = format!("{} has not been deleted on {} yet", sync.name, on.server);
                 warnings.push((what, error.clone()));
             }
         }
@@ -100,7 +101,7 @@ pub fn warnings(reports: &Reports) -> Vec<(String, CliError)> {
     warnings
 }
 
-/// Returns the lines about what automatic flushes have sent, or nothing when there were none.
+/// Formats automatic flush statistics for each server that has them, or returns an empty string.
 pub fn automatic_text(sync: &SyncReport) -> String {
     let mut text = String::new();
     for on in &sync.servers {
@@ -109,8 +110,8 @@ pub fn automatic_text(sync: &SyncReport) -> String {
         };
         let last = last_flush_text(Some(flushes));
         text += &format!(
-            "\n\nAutomatic flushes to {} since the watch started:\n  count  {} (last: {last})\n  sent   \
-             {} files ({} of content after compression)",
+            "\n\nAutomatic flushes to {} since watching started:\n  count  {} (last: {last})\n  sent   \
+             {} files ({} after compression)",
             on.server,
             flushes.flush_count,
             flushes.sent_files,
@@ -125,8 +126,8 @@ pub fn automatic_text(sync: &SyncReport) -> String {
                 )
             });
             text += &format!(
-                "\n  sent most often, so leave them out with `.yonderignore` if the server does not \
-                 need them:\n  {}",
+                "\n  sent most often (exclude them in `.yonderignore` if the server does not \
+                 need them):\n  {}",
                 lines.join("\n  ")
             );
         }
@@ -138,53 +139,55 @@ pub fn automatic_text(sync: &SyncReport) -> String {
 pub fn unfinished_text(servers: &[ServerName]) -> String {
     let warnings = servers.iter().map(|server| {
         format!(
-            "\n\nwarning: {server} has not confirmed the last changes, so files can still change there for \
-             a while"
+            "\n\nwarning: {server} has not confirmed the last changes yet, so files on that server may \
+             still change for a while"
         )
     });
     warnings.collect()
 }
 
-/// Says after the creation of a sync how the files get to the servers. `is_watched` is what the command wants.
+/// Formats the guidance shown after `yonder sync create`, given whether the command requested watching
+/// (`is_watched`).
 pub fn after_creation(Creation { sync, is_new, .. }: &Creation, is_watched: bool) -> String {
     let name = &sync.name;
     if sync.servers.iter().any(|on| on.state == State::Stopped) {
         return if is_watched {
-            // Without `--no-watch`, the command does not say whether the user wants a watch.
+            // The command had no `--no-watch`, but the sync may have been stopped while it was not watched,
+            // so we name both ways to start it.
             format!(
-                "It is stopped, so nothing is copied. {}",
+                "This sync is stopped, so nothing is being copied. {}",
                 how_to_start(name)
             )
         } else {
             let start = start_command(name, false);
             format!(
-                "It is stopped, so nothing is copied. `{start}` starts it, and `yonder flush {name}` then \
-                 copies what its servers do not have."
+                "This sync is stopped, so nothing is being copied. Run `{start}` to start it, then \
+                 `yonder flush {name}` to copy missing changes to its servers."
             )
         };
     }
     let copied = after_start(name, sync.watching.as_ref().unwrap_or(&Watching::Off));
     if *is_new {
-        format!("Nothing has been sent yet. {copied}")
+        format!("No files have been sent yet. {copied}")
     } else {
         copied
     }
 }
 
-/// Says how the files of a sync that is started get to the servers.
+/// Formats the guidance shown for a started sync explaining how changes reach its servers.
 pub fn after_start(name: &SyncName, watching: &Watching) -> String {
     match watching {
         Watching::On | Watching::Starting => format!(
-            "Yonder now copies the files in the background, and then every change. `yonder flush {name}` \
-             waits until the servers have everything."
+            "Yonder is copying the files in the background and will copy future changes automatically. \
+             Run `yonder flush {name}` to wait until the servers have everything."
         ),
         Watching::Off => format!(
-            "Yonder does not watch this sync. `yonder flush {name}` copies what the servers do not have."
+            "Yonder is not watching this sync. Run `yonder flush {name}` to copy changes to the servers."
         ),
         Watching::Failed { error } => {
             let hint = error.hint.as_deref().unwrap_or_default();
             format!(
-                "Yonder cannot watch this sync, so `yonder flush {name}` has to copy the changes.\n\n\
+                "Yonder cannot watch this sync, so run `yonder flush {name}` to copy changes.\n\n\
                  warning: {}\nhint: {hint}",
                 error.message
             )

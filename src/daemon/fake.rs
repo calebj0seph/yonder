@@ -1,5 +1,4 @@
-//! Servers for tests, which run in the test's own process on temporary directories, and a watcher that
-//! reports what a test says.
+//! In-process test servers backed by temporary directories, and a fake watcher driven directly by tests.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -48,10 +47,10 @@ use crate::{
     },
 };
 
-/// A client's state and configuration, and the servers that it can reach.
+/// Test harness holding a client's state, configuration and reachable fake servers.
 ///
-/// Dropping this fails the test if a server's answer has panicked. Only the task of that server would otherwise
-/// end, which looks like a lost connection.
+/// Dropping this fails the test if a [`Condition::Answers`] handler panicked. Otherwise only that server task
+/// would abort, which looks like a lost connection.
 pub struct Network {
     directory: TestDirectory,
     hosts: Arc<Mutex<BTreeMap<String, Host>>>,
@@ -69,15 +68,16 @@ impl Drop for Network {
     }
 }
 
-/// The directories that are watched, and what the next attempt to watch one gives.
+/// Active fake watches and the error, if any, that the next watch attempt returns.
 #[derive(Clone, Default)]
 pub struct FakeWatchers(Arc<Mutex<Watched>>);
 
 #[derive(Default)]
 struct Watched {
-    /// By number, because the next daemon can watch a directory before the last one has stopped.
+    /// Keyed by start number, because a new daemon can start watching a directory before the previous one
+    /// stops.
     running: BTreeMap<usize, (PathBuf, OnNotice)>,
-    /// The number of times that a watch started.
+    /// Total number of watches started.
     start_count: usize,
     error: Option<WatchError>,
 }
@@ -85,31 +85,31 @@ struct Watched {
 /// Longer than any test.
 const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
-/// Says for which request to do something, and what.
+/// Predicate selecting a request and a one-shot hook to run before it is sent.
 type Before = (fn(&Request) -> bool, Box<dyn FnOnce() + Send>);
 
 struct Host {
     condition: Condition,
     root: PathBuf,
-    /// `None` when the server hides it.
+    /// Boot ID reported by the server, or `None` when hidden.
     boot_id: Option<String>,
     login_count: usize,
     served: Option<JoinHandle<Result<(), ServeError>>>,
     freeze: Arc<Notify>,
-    /// The number of bytes from the client after which each of the next connections breaks.
+    /// Byte limits from the client after which successive connections are cut.
     cuts: VecDeque<u64>,
-    /// What happens before a request of this kind leaves the client.
+    /// One-shot hook to run before a matching request leaves the client.
     before: Option<Before>,
-    /// What no file that goes to the server may contain, and the path of the first one that did.
+    /// Byte sequence that no outgoing path or file content may contain. `leak` records the first match.
     forbidden: Option<&'static [u8]>,
     leak: Arc<Mutex<Option<String>>>,
-    /// How long each request is on its way, also after the client has closed the connection.
+    /// Artificial delay applied to each outgoing request, even after the client closes the connection.
     delay: Duration,
-    /// Whether requests to delete a sync wait on their way, while later ones overtake them.
+    /// Whether outgoing `DeleteSync` requests are held back so later requests overtake them.
     holds_deletions: watch::Sender<bool>,
-    /// The number of requests that could change files, over all connections.
+    /// Count of `Apply` and `StartFile` requests sent across all connections.
     change_count: Arc<AtomicUsize>,
-    /// The number of bytes in both directions, over all connections.
+    /// Total bytes transferred in both directions across all connections.
     transferred: Arc<AtomicU64>,
 }
 
@@ -118,16 +118,16 @@ pub enum Condition {
     Up,
     Down,
     RefusesLogins,
-    /// A login ends without an answer after 15 seconds.
+    /// A login hangs for [`CONNECT_TIME_LIMIT`] (15 seconds) and then fails without answering.
     Hangs,
-    /// Up, with a server that opens the data root and then answers each request like this. After
-    /// [`Reply::Working`], it sends the same again and again. A check of the open data root succeeds, unless this
-    /// answers it with [`Reply::Working`].
+    /// Up, with a server that accepts the initial `OpenRoot` and passes later requests to the given handler.
+    /// After any [`Reply::Working`], the server keeps sending [`Reply::Working`] every 10 seconds. A later
+    /// `OpenRoot` check succeeds unless the handler answers it with `[Reply::Working]`.
     Answers(fn(&Request) -> Vec<Reply>),
 }
 
 impl Network {
-    /// Creates servers with these names, which are up and in the configuration.
+    /// Creates configured servers with `names`, all initially [`Condition::Up`].
     pub fn new(names: &[&str]) -> Self {
         let directory = TestDirectory::new();
         fs::create_dir(directory.path().join("client")).unwrap();
@@ -163,7 +163,7 @@ impl Network {
         network
     }
 
-    /// Writes a configuration that holds only these servers.
+    /// Writes a configuration file containing only `names`.
     pub fn configure(&self, names: &[&str]) {
         let servers = names.iter().map(|name| {
             format!("[servers.{name}]\ndestination = \"{name}\"\nroot = \"/srv/yonder\"\n")
@@ -171,7 +171,7 @@ impl Network {
         fs::write(self.config_path(), servers.collect::<String>()).unwrap();
     }
 
-    /// Lets every server in the configuration have this many connections for large files.
+    /// Sets the `connections` limit for bulk transfers on every configured server.
     pub fn allow_connections(&self, count: u8) {
         let config = fs::read_to_string(self.config_path()).unwrap();
         let with_count = format!("root = \"/srv/yonder\"\nconnections = {count}\n");
@@ -187,29 +187,28 @@ impl Network {
         Config::load(&self.config_path()).unwrap()
     }
 
-    /// Returns a path in a directory that ends with the test. A server's name leads to its data
-    /// root.
+    /// Returns a path inside the test's temporary directory. Each server's name is its data root directory.
     pub fn path(&self, path: &str) -> PathBuf {
         self.directory.path().join(path)
     }
 
-    /// Starts a daemon's part that manages syncs, with the registry that the last one left.
+    /// Creates a [`Syncs`] manager backed by the shared test registry.
     pub fn syncs(&self) -> Arc<Syncs> {
         self.syncs_with(self.watchers.start())
     }
 
-    /// As [`syncs`](Self::syncs), with the regular check, which would otherwise hide a change that nobody
-    /// noticed.
+    /// Like [`syncs`](Self::syncs), but enables periodic directory checks at `interval` (disabled by default
+    /// so tests catch missed watch events).
     pub fn syncs_with_check(&self, interval: Duration) -> Arc<Syncs> {
         self.start_syncs(self.watchers.start(), interval, no_helper())
     }
 
-    /// As [`syncs`](Self::syncs), with servers that have the helper of `yonder exec`.
+    /// Like [`syncs`](Self::syncs), using `dial_helper` to connect to the `yonder exec` helper.
     pub fn syncs_with_helper(&self, dial_helper: DialHelper) -> Arc<Syncs> {
         self.start_syncs(self.watchers.start(), NEVER, dial_helper)
     }
 
-    /// As [`syncs`](Self::syncs), with another watcher.
+    /// Like [`syncs`](Self::syncs), using a custom watcher factory.
     pub fn syncs_with(&self, start_watcher: StartWatcher) -> Arc<Syncs> {
         self.start_syncs(start_watcher, NEVER, no_helper())
     }
@@ -232,7 +231,7 @@ impl Network {
         ))
     }
 
-    /// Returns the servers of another client.
+    /// Returns a [`Servers`] instance with a separate client registry, simulating a second client.
     pub fn servers(&self) -> Servers {
         let registry = Registry::open(self.path("client/other-syncs.json")).unwrap();
         Servers::new(registry, self.config_path(), self.dial(), no_helper())
@@ -242,18 +241,18 @@ impl Network {
         self.hosts.lock().unwrap().get_mut(name).unwrap().condition = condition;
     }
 
-    /// Makes the later connections reach another machine, or one that hides its boot ID.
+    /// Sets the boot ID reported by future connections to `name`, or `None` to hide it.
     pub fn set_boot_id(&self, name: &str, boot_id: Option<&str>) {
         self.hosts.lock().unwrap().get_mut(name).unwrap().boot_id = boot_id.map(str::to_owned);
     }
 
-    /// Breaks each of the next connections after it has carried this number of bytes to the server.
+    /// Cuts each subsequent connection to `name` after the client sends the corresponding number of bytes.
     pub fn cut_after(&self, name: &str, cuts: &[u64]) {
         let mut hosts = self.hosts.lock().unwrap();
         hosts.get_mut(name).unwrap().cuts = cuts.iter().copied().collect();
     }
 
-    /// Does something once, right before the next request of a kind leaves the client.
+    /// Runs `action` once right before the next request matching `is_meant` leaves the client.
     pub fn before(
         &self,
         name: &str,
@@ -264,19 +263,19 @@ impl Network {
         hosts.get_mut(name).unwrap().before = Some((is_meant, Box::new(action)));
     }
 
-    /// Looks for this in the path and the content of every file that leaves the client.
+    /// Checks outgoing paths and file contents sent to `name` for `forbidden`, recording the first match.
     pub fn forbid(&self, name: &str, forbidden: &'static [u8]) {
         let mut hosts = self.hosts.lock().unwrap();
         hosts.get_mut(name).unwrap().forbidden = Some(forbidden);
     }
 
-    /// Returns where something forbidden was found.
+    /// Returns the first path (or `"a large file"`) where a forbidden byte sequence was sent to `name`.
     pub fn leak(&self, name: &str) -> Option<String> {
         let leak = Arc::clone(&self.hosts.lock().unwrap()[name].leak);
         leak.lock().unwrap().clone()
     }
 
-    /// Sets the size of the largest file for which the disk has room, or `None` for all.
+    /// Sets the simulated free-space limit for `name` (the largest file that fits), or `None` for no limit.
     pub fn set_room(&self, name: &str, room: Option<u64>) {
         let file = self.path(name).join(".yonder").join(ROOM);
         match room {
@@ -291,18 +290,19 @@ impl Network {
         !self.path(name).join(".yonder").join(ROOM).exists()
     }
 
-    /// Forgets the action of [`before`](Self::before), if it has not happened.
+    /// Clears any pending [`before`](Self::before) hook for `name`.
     pub fn cancel_before(&self, name: &str) {
         self.hosts.lock().unwrap().get_mut(name).unwrap().before = None;
     }
 
-    /// Holds up each request to delete a sync, until this is called with `false`.
+    /// Delays outgoing `DeleteSync` requests to `name` while `is_held` is `true`, releasing them once called
+    /// with `false`.
     pub fn hold_deletions(&self, name: &str, is_held: bool) {
         let hosts = self.hosts.lock().unwrap();
         hosts[name].holds_deletions.send_replace(is_held);
     }
 
-    /// Delays every request from now on.
+    /// Sets the delay applied to outgoing requests to `name`.
     pub fn set_delay(&self, name: &str, delay: Duration) {
         self.hosts.lock().unwrap().get_mut(name).unwrap().delay = delay;
     }
@@ -321,7 +321,7 @@ impl Network {
         self.hosts.lock().unwrap()[name].login_count
     }
 
-    /// Ends the server process, and returns when it has gone.
+    /// Aborts the primary server task for `name` and waits until it finishes.
     pub async fn cut(&self, name: &str) {
         let served = self
             .hosts
@@ -336,7 +336,7 @@ impl Network {
         let _ = served.await;
     }
 
-    /// Ends the server process if there is one.
+    /// Aborts the primary server task for `name` if one is currently running.
     pub async fn cut_if_connected(&self, name: &str) {
         let served = self.hosts.lock().unwrap()[name].served.is_some();
         if served {
@@ -344,7 +344,7 @@ impl Network {
         }
     }
 
-    /// Makes the server of the open connection silent, as a lost network does.
+    /// Freezes the current server task for `name` so it stops answering, simulating a dropped network.
     pub fn freeze(&self, name: &str) {
         self.hosts.lock().unwrap()[name].freeze.notify_one();
     }
@@ -500,7 +500,7 @@ impl FakeWatchers {
         })
     }
 
-    /// Makes every later attempt fail, or work again.
+    /// Sets the error returned by subsequent watch attempts, or `None` to let them succeed.
     pub fn set_error(&self, error: Option<WatchError>) {
         self.0.lock().unwrap().error = error;
     }
@@ -513,14 +513,14 @@ impl FakeWatchers {
         self.0.lock().unwrap().start_count
     }
 
-    /// Reports something to everyone who watches a directory.
+    /// Delivers a watch notice to every active fake watcher.
     pub fn report(&self, notice: impl Fn() -> Notice) {
         for (_, on_notice) in self.0.lock().unwrap().running.values() {
             on_notice(notice());
         }
     }
 
-    /// Reports something to who watches the directory with this name.
+    /// Delivers a watch notice to active watchers whose root ends with `directory`.
     pub fn report_in(&self, directory: &str, notice: impl Fn() -> Notice) {
         for (root, on_notice) in self.0.lock().unwrap().running.values() {
             if root.ends_with(directory) {
@@ -545,7 +545,8 @@ impl FakeWatchers {
     }
 }
 
-/// Returns where a request has something in a path or in a content.
+/// Checks whether `request` contains `forbidden` in a path or file content, returning the matching path or
+/// `"a large file"`.
 fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
     let is_in = |bytes: &[u8]| bytes.windows(forbidden.len()).any(|part| part == forbidden);
     match request {
@@ -575,7 +576,7 @@ fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
     }
 }
 
-/// Returns the function that connects to the helper on servers without one.
+/// Returns a [`DialHelper`] that always fails with [`ConnectError::NoHelper`].
 pub fn no_helper() -> DialHelper {
     Box::new(|_| Box::pin(async { Err(ConnectError::NoHelper) }))
 }

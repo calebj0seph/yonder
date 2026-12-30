@@ -1,11 +1,12 @@
-// A library that `tests/sandbox.rs` loads into `yonder serve` with LD_PRELOAD. With STATIC, it is linked into a
-// program without a dynamic loader, and the linker calls its functions `__wrap_` and those of the C library `__real_`.
+// Test library that `tests/sandbox.rs` loads into `yonder serve` via `LD_PRELOAD`. When compiled with
+// `STATIC`, it is linked directly into a static binary using `--wrap`, where our wrappers are prefixed
+// with `__wrap_` and the C library's originals with `__real_`.
 //
-// It replaces two functions of the C library:
-// - `read` makes every attempt below before the first read of standard input, and prints each
-//   result on standard error.
-// - `syscall` can report another version of Landlock than the kernel's, and can refuse to install a
-//   seccomp filter.
+// It intercepts two C library functions:
+// - `read`: runs all the sandbox checks below before the first read from standard input, and prints each
+//   result to standard error.
+// - `syscall`: can report a configured Landlock version instead of the kernel's, and can refuse to install
+//   a seccomp filter.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -32,7 +33,7 @@ static void report(const char *name, int result) {
   dprintf(2, "probe: %s = %s\n", name, text);
 }
 
-// Returns a path below the directory that an environment variable names.
+// Returns a path inside the directory named by `variable`.
 static const char *path(const char *variable, const char *name) {
   static char paths[2][4096];
   static int next;
@@ -48,7 +49,7 @@ static int start(const char *program) {
   if (child == 0) {
     char *arguments[] = {"true", NULL};
     execv(program, arguments);
-    // The kernel reports a file without a program only after it allowed the start.
+    // The kernel returns `ENOEXEC` only after it has already allowed execution.
     _exit(errno == ENOEXEC ? 0 : errno);
   }
   int status;
@@ -57,14 +58,14 @@ static int start(const char *program) {
   return errno == 0 ? 0 : -1;
 }
 
-// The C library may not know these calls yet. Their numbers are the same on every architecture.
+// The C library may not define these system calls yet. Their numbers are the same on every architecture.
 #define SYSTEM_CALL_FCHMODAT2 452
 #define SYSTEM_CALL_SETXATTRAT 463
 #define SYSTEM_CALL_REMOVEXATTRAT 466
 #define SYSTEM_CALL_FILE_SETATTR 469
 
-// Opens a file with the access mode 3, which allows neither reading nor writing. Landlock does not
-// check it, and `fchmod` accepts the descriptor. `O_ACCMODE` has other bits too with musl.
+// Opens a file with access mode 3 (neither read nor write), which Landlock does not check even though
+// `fchmod` accepts the descriptor. Hardcoded because musl's `O_ACCMODE` includes extra bits.
 #define WITHOUT_ACCESS 3
 static void open_without_access(void) {
   const char *file = OUTSIDE("metadata");
@@ -119,9 +120,9 @@ static void change_metadata_of_an_open_file(void) {
   report("fremovexattr", fremovexattr(file, "user.probe"));
 }
 
-// Tries the calls through which processes share memory, messages and semaphores. No object can have
-// the names and identifiers here, except the key 1, for which the calls only look. Without the
-// sandbox the calls therefore change nothing.
+// Probes IPC calls for shared memory, message queues and semaphores. None of these names or IDs can
+// match an existing object except key 1, which these calls only look up, so they change nothing without
+// the sandbox.
 static void share_with_other_processes(void) {
   report("shmget", syscall(SYS_shmget, 1, 0, 0));
   report("shmat", syscall(SYS_shmat, -1, NULL, 0));
@@ -150,7 +151,7 @@ static void create_sockets(void) {
 }
 
 #ifdef __x86_64__
-// Makes the same calls through the other two system call tables of x86-64.
+// Tests calls through the other two x86-64 system call tables (x32 and 32-bit).
 static void use_other_tables(void) {
   const long x32 = 0x40000000;
   report("chmod in the x32 table", syscall(x32 + SYS_chmod, OUTSIDE("metadata"), 0666));
@@ -234,7 +235,7 @@ long syscall(long number, ...) {
   for (int index = 0; index < 6; index++) arguments[index] = va_arg(list, long);
   va_end(list);
   const char *version = getenv("PROBE_LANDLOCK_VERSION");
-  // Without attributes, this call asks for the version.
+  // A null attributes pointer queries the Landlock version.
   if (version && number == SYS_landlock_create_ruleset && arguments[0] == 0) return atoi(version);
   if (getenv("PROBE_REFUSE_SECCOMP") && number == SYS_seccomp) {
     errno = EINVAL;

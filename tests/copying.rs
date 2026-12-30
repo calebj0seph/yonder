@@ -1,8 +1,9 @@
-//! Tests that stop the server at every moment of a flush. They need Linux and a C compiler.
+//! Crash, race and stress tests against the real sandboxed `yonder serve`. Requires Linux and a C
+//! compiler.
 //!
-//! They run the `yonder` command with its daemon. A script stands for `ssh` and starts the real
-//! `yonder serve` in its sandbox, under a tracer that acts just before one of the system calls that
-//! change a file. Each test tries every such call.
+//! Most tests run `yonder` with its real daemon, using a wrapper script in place of `ssh` to start
+//! `yonder serve`. The tracer-based tests intercept file-modifying system calls, either iterating
+//! through every call or targeting a specific directory creation.
 #![cfg(all(has_server, target_os = "linux"))]
 
 use std::{
@@ -56,9 +57,9 @@ const SOMEONES: &str = "someone's";
 /// The longest wait for an automatic flush.
 const TIME_LIMIT: Duration = Duration::from_secs(30);
 
-/// Stands for `ssh`. The last argument is the command for the server. The first connection after a test
-/// has written the file `trace` runs under the tracer. The server gets the number of open files that
-/// Linux allows by default.
+/// Wrapper script used in place of `ssh`. The last argument is the server command. The first connection
+/// after a test writes a `trace` file runs under the tracer. The server runs with Linux's default open
+/// file limit (1,024).
 const SSH: &str = r#"#!/bin/sh
 for command; do :; done
 eval "set -- $command"
@@ -72,15 +73,14 @@ fi
 exec "$@"
 "#;
 
-/// A client's directory, and a data root in which the sync has an older version of it.
+/// A synced local directory paired with a data root holding an older copy of the sync.
 struct World {
-    /// Has the script, the configuration, the state of the daemon and the data root.
+    /// Holds the `ssh` script, configuration, daemon state and data root.
     directory: TempDir,
     source: PathBuf,
 }
 
-/// Returns a file of which only some chunks differ between two versions, and which is large enough that the
-/// client sends only those.
+/// Builds a file large enough for chunked transfer where only the middle differs between versions.
 fn large(version: &str) -> String {
     let lines = |numbers: Range<u32>| -> String {
         numbers.map(|number| format!("line {number}\n")).collect()
@@ -88,11 +88,11 @@ fn large(version: &str) -> String {
     lines(0..60_000) + version + &lines(60_000..120_000)
 }
 
-/// The file or the link at each path. A directory has no content.
+/// Map from relative path to file content or symlink target, or `None` for directories.
 type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
 
 impl World {
-    /// The change from the old version to the new one needs every kind of operation.
+    /// Creates a world whose pending local changes exercise every kind of sync operation.
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("my-project");
@@ -122,7 +122,7 @@ impl World {
         for path in ["build", "left/build"] {
             fs::write(world.copy().join(path), SOMEONES).unwrap();
         }
-        // Someone put a file in the place of a directory, which a flush has to undo.
+        // Replace a synced directory on the server with a file, which the next flush must restore.
         fs::remove_dir_all(world.copy().join("replaced")).unwrap();
         fs::write(world.copy().join("replaced"), "a file").unwrap();
 
@@ -142,7 +142,7 @@ impl World {
         world
     }
 
-    /// Writes the script and a configuration that names it.
+    /// Writes the `ssh` wrapper script and a configuration pointing to it.
     fn configure(&self) {
         let ssh = self.path("ssh");
         fs::write(&ssh, SSH).unwrap();
@@ -166,7 +166,7 @@ impl World {
         self.path("root/my-project")
     }
 
-    /// Returns a world with a copy of the server and of the client's state, as both are now.
+    /// Clones the server data root and daemon state into a fresh temporary directory.
     fn fork(&self) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let mut copy = Command::new("cp");
@@ -205,7 +205,7 @@ impl World {
         }
     }
 
-    /// Flushes to a server under the tracer, and also returns what the tracer did.
+    /// Runs a flush under the tracer and returns the flush result together with the tracer log.
     fn flush_with_tracer(&self, number: usize, path: &str) -> (Result<(), Value>, String) {
         let trace = format!("{}\n{number}\n{path}\n", TRACER.display());
         fs::write(self.path("trace"), trace).unwrap();
@@ -213,17 +213,17 @@ impl World {
         (flushed, fs::read_to_string(self.path("log")).unwrap())
     }
 
-    /// Checks that a flush makes everything right that happened before.
+    /// Verifies that a follow-up flush brings the copy fully up to date.
     fn expect_repair(&self, number: usize) {
-        // The daemon connects again only some time after a failure.
+        // Run `server check` so the daemon reconnects immediately instead of waiting for backoff.
         assert_eq!(self.run(&["server", "check", "devbox"]).0, 0);
         self.flush()
             .unwrap_or_else(|error| panic!("{number}: {error:#}"));
         self.expect_copy(&["build", "left/build"], number);
     }
 
-    /// Checks that the copy has everything that the client has, and besides that only the files of
-    /// others and the directories that hold them.
+    /// Asserts that the server copy matches `self.source`, apart from the untracked files in `others` and
+    /// the directory `left` that holds one.
     #[track_caller]
     fn expect_copy(&self, others: &[&str], context: usize) {
         let mut copy = read_tree(&self.copy());
@@ -273,8 +273,8 @@ fn read_tree(root: &Path) -> Tree {
     tree
 }
 
-/// Runs a test for each system call that changes a file, on several threads. `test` returns whether
-/// there is a call with the number.
+/// Runs `test` across worker threads for each file-modifying system call index starting at 1, stopping
+/// once `test` reports that no call with that index occurred.
 fn for_each_change(test: impl Fn(usize) -> bool + Sync) -> usize {
     let next = AtomicUsize::new(1);
     let end = AtomicUsize::new(usize::MAX);
@@ -296,7 +296,7 @@ fn for_each_change(test: impl Fn(usize) -> bool + Sync) -> usize {
     end.into_inner() - 1
 }
 
-/// The daemon connects again and goes on, unless the server was killed before it opened the data root.
+/// The daemon reconnects and continues, unless the server was killed before opening the data root.
 #[test]
 fn a_flush_goes_on_after_the_server_was_killed() {
     let origin = World::new();
@@ -322,12 +322,13 @@ fn a_flush_goes_on_after_the_server_was_killed() {
         }
         log.contains("killed")
     });
-    // It writes the new files, moves them into their places and changes the index twice at least.
+    // A full flush writes staged files, moves them into place and updates the index at least twice.
     assert!(count > 40, "{count}");
 }
 
-/// Another program creates a file at a path that Yonder is about to use, at the moment for which `number` stands.
-/// Checks that the file stays, and then deletes it. Returns what the tracer did.
+/// Asks the tracer to create an untracked file at `path` before file-modifying call `number`, or before
+/// creating that directory when `number` is 0. If the file was created, verifies Yonder preserves it and
+/// reports `path-blocked`, then removes it. Returns the tracer log.
 fn create_during_flush(world: &World, path: &str, number: usize) -> String {
     let place = world.copy().join(path);
     let (flushed, log) = world.flush_with_tracer(number, place.to_str().unwrap());
@@ -345,7 +346,7 @@ fn create_during_flush(world: &World, path: &str, number: usize) -> String {
         assert_eq!(*failed[0].1, "path-blocked", "{number}");
         fs::remove_file(&place).unwrap();
     } else {
-        // Something was there already.
+        // Either the path already existed or call `number` never occurred, so no blocking file was created.
         flushed.unwrap_or_else(|error| panic!("{number}: {error:#}"));
     }
     log
@@ -368,13 +369,13 @@ fn a_file_that_appears_at_a_new_path_is_never_replaced() {
     assert!(count > 20, "{count}");
 }
 
-/// Yonder has deleted what was there, and makes the directory with its next change.
+/// Yonder has already deleted the conflicting file, and recreates the directory on the next change.
 #[test]
 fn a_file_that_appears_where_yonder_makes_a_directory_again_is_never_replaced() {
     let world = World::new();
     let log = create_during_flush(&world, "replaced", 0);
     assert!(log.contains("created"), "{log}");
-    // An automatic flush sends only what the server has no record of, and a command would look at every file.
+    // An automatic flush skips checking files on disk, whereas an explicit flush checks every file.
     assert_eq!(world.run(&["sync", "start", "my-project"]).0, 0);
     let file = world.copy().join("replaced/file");
     let start = Instant::now();
@@ -397,8 +398,8 @@ fn a_very_deep_directory_can_be_renamed() {
     world.expect_copy(&["build", "left/build"], 0);
 }
 
-/// Without an end to idle workers, every sync would keep some files open. The requests come from the
-/// test itself, because 600 commands would take too long.
+/// Idle workers must close their syncs so later syncs can open without exhausting open files. Requests
+/// are sent directly over the protocol because running 600 CLI commands would take too long.
 #[tokio::test]
 async fn one_connection_can_use_hundreds_of_syncs() {
     let directory = tempfile::tempdir().unwrap();
@@ -415,7 +416,7 @@ async fn one_connection_can_use_hundreds_of_syncs() {
     };
     let root = DataRoot::try_from(root).unwrap();
     let connection = transport::connect(&command, &root, &details).await;
-    // Dropping it ends the server.
+    // Dropping `connection` closes stdin and terminates the server.
     let mut connection = connection.unwrap();
     let link = &mut connection.link;
     let mut request = async |message| {

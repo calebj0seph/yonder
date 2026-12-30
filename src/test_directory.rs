@@ -1,8 +1,9 @@
-//! Temporary directories for tests with a server in their own process.
+//! Temporary directories for tests that run a server in the same process.
 //!
-//! Windows deletes a directory only after everyone has closed the files in it. The workers of a server and
-//! the scans of a client close theirs on other threads, for which the end of the test's runtime waits. We
-//! therefore delete the directories of a test when its thread ends, and not when the test drops them.
+//! Windows deletes a directory only after all open handles inside it are closed. Server workers and
+//! client scans close their handles on other threads, which finish when the test's async runtime shuts
+//! down. We therefore delete a test's directories when its thread exits rather than when `TestDirectory`
+//! is dropped.
 
 use std::{
     cell::RefCell,
@@ -36,7 +37,8 @@ impl TestDirectory {
         &self.0
     }
 
-    /// Deletes the directories of this thread now. No runtime may be left that uses them.
+    /// Deletes all temporary directories created on this thread. Call only after any runtime using them
+    /// has shut down.
     pub fn delete_all() {
         CREATED.with_borrow_mut(Created::delete);
     }
@@ -45,7 +47,7 @@ impl TestDirectory {
 impl Drop for TestDirectory {
     fn drop(&mut self) {
         if thread::panicking() {
-            // The test has failed, and another error would only hide the reason.
+            // The test is already panicking, so ignore cleanup errors that would hide the original failure.
             let _ = CREATED.try_with(|created| {
                 for path in created.borrow_mut().0.drain(..) {
                     let _ = fs::remove_dir_all(path);
@@ -59,9 +61,9 @@ impl Created {
     fn delete(&mut self) {
         let started = Instant::now();
         for path in self.0.drain(..) {
-            // A virus scanner can look at a new file for a moment.
+            // A virus scanner can briefly hold a handle to a newly created file.
             while let Err(error) = fs::remove_dir_all(&path) {
-                // Some tests delete it themselves.
+                // Some tests delete the directory themselves.
                 if error.kind() == io::ErrorKind::NotFound {
                     break;
                 }
@@ -76,19 +78,19 @@ impl Created {
     }
 }
 
-/// A panic here ends the whole run of the tests, after it has shown the path.
+/// A panic during thread teardown aborts the test run after printing the path still in use.
 impl Drop for Created {
     fn drop(&mut self) {
         self.delete();
     }
 }
 
-/// Makes a link that every user can make, which is a junction on Windows.
+/// Creates a directory link that any user can create without elevated privileges (a junction on Windows).
 #[cfg(windows)]
 pub fn link_directory(target: &Path, link: &Path) {
     let output = std::process::Command::new("cmd")
         .args(["/d", "/c", "mklink", "/J"])
-        // It takes a `/` for the start of an option.
+        // `mklink` treats `/` as the start of an option.
         .args([link, target].map(|path| path.to_str().unwrap().replace('/', r"\")))
         .output();
     assert!(output.unwrap().status.success());

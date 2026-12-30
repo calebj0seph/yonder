@@ -1,4 +1,4 @@
-//! Starting `ssh` with pipes for its input and output.
+//! Spawning `ssh` with piped standard streams.
 
 use std::{io, process::Stdio};
 
@@ -15,18 +15,18 @@ mod overlapped;
 pub type Reader = Box<dyn AsyncRead + Send + Unpin>;
 pub type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
-/// The kind of pipes that join us to `ssh`.
+/// Pipe implementation used for `ssh` standard I/O.
 #[derive(Clone, Copy, Debug)]
 pub enum Pipes {
-    /// The pipes that every program can use.
+    /// Standard OS pipes supported by every `ssh` build.
     Ordinary,
-    /// Pipes whose reads and writes finish in the background. Windows' `ssh.exe` reads ordinary
-    /// pipes in blocks of at most 2 KiB, which limits uploads to about 14 MiB/s.
+    /// Overlapped named pipes whose reads and writes complete asynchronously. Windows' `ssh.exe` reads
+    /// ordinary pipes in blocks of at most 2 KiB, capping uploads at about 14 MiB/s.
     #[cfg(windows)]
     Overlapped,
 }
 
-/// A running `ssh`, which is killed when `child` is dropped.
+/// Running `ssh` process, killed when `child` is dropped.
 pub struct SshProcess {
     pub child: Child,
     pub stdin: Writer,
@@ -35,11 +35,12 @@ pub struct SshProcess {
 }
 
 impl SshProcess {
-    /// Starts `ssh` so that nothing can ask the user a question.
+    /// Starts `ssh` configured so nothing can prompt the user interactively.
     ///
-    /// `BatchMode` does not reach the second `ssh` that a `ProxyJump` starts. These variables do. They
-    /// send its questions to a program that cannot run, which counts as a refusal, and not to a
-    /// terminal or a window.
+    /// `BatchMode` does not reach the jump `ssh` started by `ProxyJump`, whereas `SSH_ASKPASS` and
+    /// `SSH_ASKPASS_REQUIRE` do. Setting `SSH_ASKPASS` to `/dev/null` with `SSH_ASKPASS_REQUIRE=force`
+    /// directs prompts to a non-executable path, which counts as a refusal instead of opening a terminal or
+    /// GUI prompt.
     pub async fn start(ssh: &SshCommand, pipes: Pipes) -> io::Result<Self> {
         let mut command = Command::new(&ssh.program);
         command
@@ -55,7 +56,7 @@ impl SshProcess {
     }
 
     fn start_ordinary(mut command: Command) -> io::Result<Self> {
-        // With this variable in the user's environment, `ssh.exe` would fail on ordinary pipes.
+        // Remove `STDIO_MODE` inherited from the user's environment, or `ssh.exe` fails on ordinary pipes.
         #[cfg(windows)]
         command.env_remove(overlapped::STDIO_MODE);
         let mut child = command

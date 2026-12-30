@@ -1,4 +1,4 @@
-//! `yonder exec` in the daemon, which passes messages on between the command and the helper on a server.
+//! Running `yonder exec` in the daemon, relaying messages between the command and the helper on a server.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -36,19 +36,21 @@ mod tests;
 /// program ignores `SIGTERM`.
 const END_TIME_LIMIT: Duration = Duration::from_secs(10);
 
-/// The flushes that wait for their turn, and the commands that run a program on a server or are about to.
+/// Tracks queued flushes and `yonder exec` commands (starting or running) so they can be notified when a sync
+/// stops or is deleted.
 #[derive(Default)]
 pub struct Commands {
-    /// By the ID of the sync and the server. A message tells the flushes and the commands that have not started
-    /// their program yet to give up, and dropping the sender ends all of them.
+    /// Keyed by sync ID and server name. Sending on a channel cancels queued flushes and commands whose
+    /// program has not started yet, and dropping the sender ends running programs as well.
     ends: Mutex<BTreeMap<(Id, ServerName), watch::Sender<()>>>,
 }
 
-/// Tells a command or a flush about the end of its sync.
+/// Notification handle telling a command or flush when its sync is stopped or deleted.
 pub struct End(watch::Receiver<()>);
 
 impl End {
-    /// Whether the sync was stopped or deleted since this was added, even if it is started again.
+    /// Returns whether the sync has been stopped or deleted since this handle was registered, even if it was
+    /// later restarted.
     pub fn is_stopped(&self) -> bool {
         self.0.has_changed().unwrap_or(true)
     }
@@ -58,7 +60,7 @@ impl End {
         let _ = self.0.changed().await;
     }
 
-    /// Waits until the sync is deleted. A program goes on when its sync is stopped.
+    /// Waits until the sync is deleted. A running program continues when its sync is only stopped.
     async fn deleted(&mut self) {
         while self.0.changed().await.is_ok() {}
     }
@@ -71,9 +73,9 @@ impl Commands {
         End(end.or_default().subscribe())
     }
 
-    /// Tells the flushes of a sync that wait, and the commands that have not started their program yet, to give
-    /// up. Only the holder of the sync's [`LoneTurn`](super::syncs::turns::LoneTurn) may call this, because a
-    /// request to start a program could be on its way otherwise.
+    /// Cancels queued flushes for `sync` and any `yonder exec` commands whose program has not started yet.
+    /// Callers must hold the sync's [`LoneTurn`](super::syncs::turns::LoneTurn), because a start request
+    /// could otherwise be in flight.
     pub fn stop(&self, sync: &Id) {
         for ((other, _), sender) in self.ends.lock().unwrap().iter() {
             if other == sync {
@@ -82,30 +84,31 @@ impl Commands {
         }
     }
 
-    /// Tells the programs of a sync on these servers to end, and does not wait for them.
+    /// Signals commands and running programs for `sync` on `servers` to end, without waiting for them.
     pub fn end(&self, sync: &Id, servers: &BTreeSet<ServerName>) {
         let mut ends = self.ends.lock().unwrap();
         ends.retain(|(other, server), _| other != sync || !servers.contains(server));
     }
 }
 
-/// Flushes the sync, runs the program, and returns when it has ended or the command has gone.
+/// Flushes the sync, runs the requested program, and returns once the program ends or the command
+/// disconnects.
 pub async fn run<S: AsyncRead + AsyncWrite>(
     request: ExecRequest,
     mut command: Frames<S, ToProgram, Answer>,
     syncs: &Arc<Syncs>,
 ) {
-    // Fails without an error when the command has gone.
+    // Returns `Err(None)` when the command disconnects, and `Err(Some(error))` for a failure to report.
     let started = async {
         let (key, mut end) = syncs.add_exec(&request).await.map_err(Some)?;
         let start = async {
             let prepared = syncs.prepare_exec(&key, &request.server).await;
             let mut prepared = prepared.map_err(Some)?;
-            // If this fails, the next one does too.
+            // Ignore send errors here because sending `Answer::Starting` immediately below will fail as well.
             if let Some(warning) = prepared.warning.take() {
                 let _ = command.outgoing.send(frame(Answer::Warning(warning))).await;
             }
-            // The command has to know this before the request leaves.
+            // Tell the command that startup is beginning before sending the start request to the helper.
             let sent = command.outgoing.send(frame(Answer::Starting)).await;
             sent.map_err(|_| None)?;
             let started = syncs.start_program(&request, &key, prepared).await;
@@ -120,9 +123,9 @@ pub async fn run<S: AsyncRead + AsyncWrite>(
         Ok((started?, end))
     };
     let last = select! {
-        // When both are ready, a program must not start for a command that has gone.
+        // When both are ready, do not start a program for a command that has already disconnected.
         biased;
-        // The command sends nothing before the program has started, so it has gone.
+        // The command sends nothing before the program starts, so `next` finishing means it disconnected.
         _ = next(&mut command.incoming) => None,
         started = started => match started {
             Ok((starting, end)) => {
@@ -133,7 +136,7 @@ pub async fn run<S: AsyncRead + AsyncWrite>(
         },
     };
     if let Some(last) = last {
-        // The command closes the connection when it has the message, or goes away without reading it.
+        // Wait for the command to close the connection after reading the final message, or disconnect early.
         select! {
             () = async {
                 let _ = command.outgoing.send(frame(last)).await;
@@ -144,17 +147,17 @@ pub async fn run<S: AsyncRead + AsyncWrite>(
     }
 }
 
-/// How a program came to its end.
+/// How a running program session ended.
 enum Ending {
-    /// With the last message of the helper.
+    /// The helper sent its final message.
     Ended(Answer),
     ConnectionLost,
     CommandGone,
     SyncDeleted,
 }
 
-/// Passes messages on after the request to start the program. Returns the last message for the command, or
-/// `None` when it has gone.
+/// Relays messages between the command and the helper after the start request has been sent. Returns the
+/// final message for the command, or `None` if the command disconnected.
 async fn relay<S: AsyncRead + AsyncWrite>(
     starting: Starting,
     mut end: End,
@@ -182,7 +185,8 @@ async fn relay<S: AsyncRead + AsyncWrite>(
     };
     let to_command = async {
         while let Some(received) = incoming.recv().await {
-            // The helper has started the program or has not.
+            // Once the helper replies, the program has either started or failed to start, so release the sync
+            // turn.
             drop(turn.take());
             let message = match received.message {
                 FromHelper::NotStarted(reason) => {
@@ -190,8 +194,9 @@ async fn relay<S: AsyncRead + AsyncWrite>(
                         reason,
                         NotStarted::OtherDirectory | NotStarted::Directory(_)
                     ) {
-                        // The helper did not find what the flush did, so the open connection may lead to
-                        // another machine or data root. The next flush would otherwise use it.
+                        // The helper did not find the directory the flush used, so the open primary
+                        // connection may point to another machine or data root. Drop it so the next flush
+                        // does not reuse it.
                         syncs.servers.disconnect(&request.server, &primary);
                     }
                     return Ending::Ended(Answer::Failed(not_started(reason, request)));
@@ -218,7 +223,7 @@ async fn relay<S: AsyncRead + AsyncWrite>(
         Ending::ConnectionLost => {
             let reason = match ended.await {
                 Ok(Err(error)) => error.to_string(),
-                _ => "it was closed".to_owned(),
+                _ => "connection closed".to_owned(),
             };
             let cause = format!("lost the connection to {} ({reason})", request.server);
             return Some(Answer::Failed(outcome_unknown(&cause)));
@@ -228,10 +233,10 @@ async fn relay<S: AsyncRead + AsyncWrite>(
     };
     let ended = async {
         let _ = outgoing.send(frame(ToHelper::End)).await;
-        // The program could not end while the helper waits for space to send its output.
+        // Drain remaining output so the helper is not blocked writing while trying to end the program.
         while incoming.recv().await.is_some() {}
     };
-    // If the server does not answer any more, the helper ends the program by itself.
+    // If the server stops responding, the helper ends the program on its own.
     let _ = timeout(END_TIME_LIMIT, ended).await;
     drop(ssh);
     last
@@ -244,11 +249,12 @@ fn not_started(reason: NotStarted, request: &ExecRequest) -> CliError {
             "server-changed",
             4,
             format!(
-                "the directory of `{}` on {server} is not the one to which the command flushed the sync",
+                "the directory for `{}` on {server} does not match the directory Yonder just \
+                 flushed to",
                 request.sync
             ),
-            "Nothing has run. Run the command again, which flushes the sync to the \
-             directory that is there now."
+            "Nothing has run. Run the command again to flush the sync to the current directory on \
+             the server."
                 .to_owned(),
         ),
         NotStarted::Directory(failure) => CliError::new(
@@ -258,7 +264,7 @@ fn not_started(reason: NotStarted, request: &ExecRequest) -> CliError {
                 "{server} could not open the directory of the sync. {}",
                 failure.quoted()
             ),
-            "Correct the cause on the server, and run the command again.".to_owned(),
+            "Fix the problem on the server and run the command again.".to_owned(),
         ),
         NotStarted::Shell(failure) => CliError::new(
             "program-not-started",
@@ -267,8 +273,8 @@ fn not_started(reason: NotStarted, request: &ExecRequest) -> CliError {
                 "could not start the login shell on {server}. {}",
                 failure.quoted()
             ),
-            "Nothing has run. Look at the shell of your account on the server, which `echo $SHELL` shows \
-             there."
+            "Nothing has run. Check your account's login shell on the server, which `echo $SHELL` \
+             prints."
                 .to_owned(),
         ),
     }
@@ -278,7 +284,7 @@ fn deleted(sync: &SyncName) -> CliError {
     CliError::new(
         "sync-deleted",
         6,
-        format!("Yonder has ended the command, because it deletes `{sync}` on the server"),
-        "The program may have run, as a whole or in part.".to_owned(),
+        format!("Yonder ended the command because `{sync}` is being deleted on the server"),
+        "The program may have run in full or in part.".to_owned(),
     )
 }

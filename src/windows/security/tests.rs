@@ -27,7 +27,7 @@ fn descriptor(text: &str) -> SecurityDescriptor {
     convert_string_security_descriptor_to_security_descriptor(text).unwrap()
 }
 
-/// Windows would not see the rules after a zero.
+/// Windows truncates UTF-16 strings at a NUL character and would ignore any rules after it.
 #[test]
 fn refuses_a_text_that_is_no_descriptor() {
     for text in ["D:(A", "D:(A;;FA;;;nobody)", "D:(A;;FA;;;OW)\0(A;;FA;;;SY)"] {
@@ -36,7 +36,7 @@ fn refuses_a_text_that_is_no_descriptor() {
     }
 }
 
-/// The last one has a null list, which allows everything.
+/// `D:NO_ACCESS_CONTROL` produces a NULL DACL, which grants unrestricted access.
 #[test]
 fn refuses_a_descriptor_without_access_rules() {
     for text in ["", "O:SY", "D:NO_ACCESS_CONTROL"] {

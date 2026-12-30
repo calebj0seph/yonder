@@ -1,11 +1,11 @@
-//! Counting who needs something, so that others can wait until nobody or somebody does.
+//! Reference-counted claims that tasks can wait on to become empty or non-empty.
 
 use tokio::sync::watch;
 
 #[derive(Clone, Default)]
 pub struct Claims(watch::Sender<usize>);
 
-/// Counts until it is dropped.
+/// Active claim that decrements its [`Claims`] counter when dropped.
 pub struct Claim(watch::Sender<usize>);
 
 impl Claims {
@@ -14,12 +14,12 @@ impl Claims {
         Claim(self.0.clone())
     }
 
-    /// Waits until there is no claim.
+    /// Waits until no claims are held.
     pub async fn none(&self) {
         self.wait_for(|count| count == 0).await;
     }
 
-    /// Waits until there is a claim.
+    /// Waits until at least one claim is held.
     pub async fn any(&self) {
         self.wait_for(|count| count > 0).await;
     }

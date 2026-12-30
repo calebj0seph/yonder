@@ -37,25 +37,25 @@ mod syncs;
 mod tests;
 mod watcher;
 
-/// The reason that a command could not use the daemon, or that the daemon could not run.
+/// Reason a command could not use the daemon, or the daemon could not run.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
     #[error("could not find your home directory: {0}")]
     NoHomeDirectory(#[from] etcetera::HomeDirError),
     #[error("could not use the state directory `{}`: {source}", .path.display())]
     StateDirectory { path: PathBuf, source: io::Error },
-    #[error("a daemon is running, but its address in `{}` is unreadable: {source}", .path.display())]
+    #[error("a daemon is running, but Yonder could not read its address from `{}`: {source}", .path.display())]
     EndpointFile { path: PathBuf, source: io::Error },
     #[error("the daemon did not answer in time")]
     NotAnswering,
     #[error(
-        "the daemon is from another build of `yonder`. It is {theirs}, and this command is {}",
+        "the running daemon is from a different build of `yonder` (daemon: {theirs}, this command: {})",
         crate::BUILD
     )]
     OtherBuild { theirs: String },
     #[error("could not start the daemon: {0}")]
     Start(#[source] io::Error),
-    #[error("the daemon stopped before it answered")]
+    #[error("the daemon stopped before answering")]
     Stopped,
     #[error("could not read the list of syncs in `{}`: {source}", .path.display())]
     Registry { path: PathBuf, source: io::Error },
@@ -75,7 +75,7 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
     let Some(lock) = directory.lock().await? else {
         return Ok(Ending::AlreadyRunning);
     };
-    // The address in the file of a daemon that crashed can now belong to another program.
+    // An endpoint file left by a crashed daemon can point to an address another program now uses.
     let _ = fs::remove_file(directory.endpoint());
     #[cfg(windows)]
     directory
@@ -103,36 +103,37 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
         .map_err(|source| directory.error(source))?;
     info!("started {} as process {}", crate::BUILD, std::process::id());
 
-    // This can take a while, and the first command must not wait for it.
+    // Starting watches for all syncs can take a while, so do not block the first command on it.
     let watching = Arc::clone(&syncs);
     tokio::spawn(async move { watching.watch_all().await });
     let stopping = serve(&mut listener, endpoint, Arc::clone(&syncs)).await;
     if let Err(error) = syncs.store_deletions().await {
         warn!(
-            "could not store which directories were deleted: {}",
+            "could not record which synced directories were deleted: {}",
             error.message
         );
     }
-    // A file that stays behind only costs the next command an attempt to connect.
+    // Leaving the endpoint file behind only costs the next command one failed connection attempt.
     let _ = fs::remove_file(directory.endpoint());
     info!("stopped");
-    // The end of the connections tells the commands that the lock is free. On Windows, it ends with the listener.
+    // Dropping the stop connections tells waiting commands that the lock is free. On Windows, the pipe
+    // handles stay open until the listener is dropped too.
     drop(lock);
     drop((stopping, listener));
     Ok(Ending::Stopped)
 }
 
-/// The connections of the commands that wait for the end of the daemon.
+/// Connections from stop commands waiting for the daemon to exit.
 type Stopping = (
     Connection<ServerStream>,
     mpsc::UnboundedReceiver<Connection<ServerStream>>,
 );
 
-/// Answers commands until one asks the daemon to stop. The caller keeps the returned connections open until
-/// another daemon can start.
+/// Answers commands until one asks the daemon to stop. The caller must keep the returned connections open
+/// until another daemon can start.
 ///
-/// The caller keeps the listener until the daemon ends, because another program could otherwise take the
-/// address while the daemon still answers.
+/// The caller must also keep `listener` alive until the daemon exits, because another program could
+/// otherwise bind the same address while the daemon is still answering commands.
 async fn serve(listener: &mut Listener, endpoint: Endpoint, syncs: Arc<Syncs>) -> Stopping {
     let endpoint = Arc::new(endpoint);
     let started = Instant::now();
@@ -150,7 +151,7 @@ async fn serve(listener: &mut Listener, endpoint: Endpoint, syncs: Arc<Syncs>) -
                     });
                 }
                 Err(error) => {
-                    warn!("could not accept a command: {error}");
+                    warn!("could not accept a command connection: {error}");
                     // Accepting keeps failing while the process has too many open files.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -181,14 +182,15 @@ async fn answer(
             Request::Sync(request) if request.ends_with_command() => {
                 let answer = tokio::select! {
                     answer = syncs.answer(request) => answer,
-                    // The command sends nothing before the answer, so it has gone.
+                    // A command sends nothing while waiting for a reply, so `receive` finishing means it
+                    // disconnected.
                     _ = connection.receive::<Request>() => break,
                 };
                 flushed = answer.flushed;
                 connection.send_line(answer.text).await?;
             }
-            // Nothing cancels this when the command goes away, so a sync is never left half created
-            // or half deleted because of that.
+            // Let state-changing requests finish even if the command disconnects, so a sync is never left
+            // half created or half deleted.
             Request::Sync(request) => {
                 let answer = syncs.answer(request).await;
                 connection.send_line(answer.text).await?;
@@ -204,7 +206,7 @@ async fn answer(
                 connection.send(&()).await?;
             }
             Request::Stop => {
-                // Sending fails only when the daemon has ended already.
+                // Sending fails only once the daemon has already stopped.
                 let _ = stop.send(connection);
                 break;
             }

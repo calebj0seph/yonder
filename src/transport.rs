@@ -30,31 +30,32 @@ pub mod process;
 pub mod program;
 pub mod remote;
 
-/// The longest that either side waits for the other side's hello. On the client this includes the
-/// time that `ssh` takes to log in, and the first ping.
+/// Maximum time either side waits for the peer's hello. On the client this covers both SSH login and the
+/// first ping.
 pub const CONNECT_TIME_LIMIT: Duration = Duration::from_secs(15);
 
-/// The longest wait for `ssh` to exit after its output ends.
+/// Maximum time to wait for `ssh` to exit after its output ends.
 const EXIT_TIME_LIMIT: Duration = Duration::from_secs(2);
 
-/// A connection to a server that has answered the hello and a ping. Dropping it ends `ssh`.
+/// Live connection to a server that has completed the hello handshake and answered a ping. Dropping it kills
+/// `ssh`.
 pub struct Connection {
     pub software_version: String,
     pub server: ServerDetails,
-    /// The time that the first ping took.
+    /// Round-trip time of the first ping.
     pub round_trip: Duration,
     pub link: Link<Request, Reply>,
-    /// Ends with the connection, and then says why.
+    /// Task handle that finishes when the connection ends and returns why.
     pub ended: JoinHandle<Result<(), LinkError>>,
-    /// The process that carries the connection. A test can join both sides without one.
+    /// Underlying `ssh` child process, or `None` in tests that connect both sides in memory.
     pub ssh: Option<Child>,
 }
 
-/// Starts `ssh`, exchanges hellos with the server, checks that the server uses `root`, and waits
-/// for the answer to a ping.
+/// Starts `ssh`, exchanges hellos with the server, verifies that the server uses `root`, and waits for a
+/// ping reply.
 ///
-/// On Windows a failure that the pipes could have caused leads to one more attempt, over
-/// ordinary pipes. Those are about ten times slower for uploads, and every `ssh` can use them.
+/// On Windows, a failure that overlapped pipes could have caused triggers one retry using ordinary pipes,
+/// which are about ten times slower for uploads but work with every `ssh` build.
 pub async fn connect(
     ssh: &SshCommand,
     root: &DataRoot,
@@ -97,8 +98,7 @@ async fn attempt(
 
     let (mut link, carry) = link(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
     let carried = tokio::spawn(carry);
-    // The server's hello does not depend on ours, so only an answer shows that our side of the
-    // connection works.
+    // The server sends its hello without waiting for ours, so only a ping reply proves our write path works.
     let answer = timeout_at(deadline, link.round_trip.wait_for(Option::is_some)).await;
     let round_trip = answer.map(|answer| answer.ok().and_then(|round_trip| *round_trip));
     match round_trip {
@@ -135,7 +135,7 @@ fn limited(reader: Reader) -> LimitedReader<Reader> {
     Box::pin(TimeoutReader::new(reader))
 }
 
-/// Waits for the greeting of what `ssh` runs on the server, or finds the reason that there is none.
+/// Waits for the hello or banner from the remote command started by `ssh`, or diagnoses why none arrived.
 async fn greeted<G>(
     mut child: Child,
     stderr: OutputReader,
@@ -157,14 +157,14 @@ async fn greeted<G>(
             Err(diagnose_closed(child, stderr).await)
         }
         Err(_) => {
-            // The output ends only when `ssh` does. Killing fails only if `ssh` has already exited.
+            // Stderr only reaches EOF once `ssh` exits. Killing fails only if `ssh` has already exited.
             let _ = child.kill().await;
             Err(diagnose(Ending::TimedOut, stderr.finish().await))
         }
     }
 }
 
-/// Finds the reason that the connection closed.
+/// Diagnoses why the connection closed, waiting briefly for `ssh` to exit so we can inspect its exit code.
 async fn diagnose_closed(mut ssh: Child, stderr: OutputReader) -> ConnectError {
     let status = timeout(EXIT_TIME_LIMIT, ssh.wait()).await;
     let exit_code = status.ok().and_then(Result::ok).and_then(|s| s.code());

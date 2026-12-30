@@ -1,4 +1,4 @@
-//! What the user does while a flush runs, after it has made its plan.
+//! Tests of local changes made while a flush is running, mostly after the flush has made its plan.
 
 use std::{
     io::{Seek, SeekFrom, Write},
@@ -13,14 +13,14 @@ use crate::{
     test_moments,
 };
 
-/// The content of files that no server may get.
+/// Content for files that must never reach the server.
 const SECRET: &str = "secret";
 
-/// The size of a large file that does not fit into the queue to the server, so that the client still has to
-/// read the end of it when the server refuses it.
+/// Size of a large file that exceeds the outgoing queue, so the client is still reading the rest of the file
+/// when the server refuses it.
 const MANY_PARTS: usize = 4_000_000;
 
-/// Returns a client that has flushed these files, and then changed the large file `a`.
+/// Flushes `my-project` with `files` and a large file `a`, then overwrites `a` with new content.
 async fn with_large_change(files: &[&str]) -> (Network, Arc<Syncs>) {
     let (network, syncs) = with_sync(&["devbox"]).await;
     fs::write(network.path("my-project/a"), noise(1, 200_000)).unwrap();
@@ -32,15 +32,14 @@ async fn with_large_change(files: &[&str]) -> (Network, Arc<Syncs>) {
     (network, syncs)
 }
 
-/// Does something while the list of the chunks of `a` is on its way. The client reads nothing until the
-/// server has answered.
+/// Runs `action` while the recipe for `a` is in flight. The client reads nothing until the server replies.
 fn during_large_change(network: &Network, action: impl FnOnce(PathBuf) + Send + 'static) {
     let root = network.path("my-project");
     let is_meant = |request: &Request| matches!(request, Request::AddToRecipe { .. });
     network.before("devbox", is_meant, move || action(root));
 }
 
-/// Does something right before the server learns about the first large file that it does not have.
+/// Runs `action` right before the server receives `StartFile` for the first large file it does not have.
 fn before_large_file(network: &Network, action: impl FnOnce(PathBuf) + Send + 'static) {
     let root = network.path("my-project");
     let is_meant = |request: &Request| matches!(request, Request::StartFile { .. });
@@ -79,7 +78,7 @@ async fn that_leave_out_a_file_keep_what_is_written_then() {
     }
 }
 
-/// Windows finds a directory or a file under any capitalisation, and a pattern is only for one.
+/// Windows matches a directory or file under any capitalisation, whereas an ignore pattern matches only one.
 #[cfg(windows)]
 #[tokio::test]
 async fn that_only_change_the_capitalisation_give_away_nothing_that_is_left_out() {
@@ -110,7 +109,7 @@ async fn that_only_change_the_capitalisation_give_away_nothing_that_is_left_out(
     }
 }
 
-/// The user did not ask to have the files copied that it left out.
+/// The user did not ask to copy the files that `.yonderignore` excluded.
 #[tokio::test]
 async fn that_remove_the_ignore_file_end_the_flush() {
     for caller in CALLERS {
@@ -126,7 +125,7 @@ async fn that_remove_the_ignore_file_end_the_flush() {
     }
 }
 
-/// The flush has seen no file at its start and none at the end.
+/// The flush sees no `.yonderignore` at its start and none at the end.
 #[tokio::test]
 async fn that_add_an_ignore_file_for_a_moment_end_the_flush_after_another_scan() {
     for caller in CALLERS {
@@ -136,7 +135,7 @@ async fn that_add_an_ignore_file_for_a_moment_end_the_flush_after_another_scan()
         during_large_change(&network, move |root| {
             fs::write(root.join(".yonderignore"), "z\n").unwrap();
             fs::write(root.join("z"), SECRET).unwrap();
-            // The thread of the runtime cannot wait for this itself.
+            // Calling `block_on` directly on the runtime thread would panic.
             let scan = thread::spawn(move || {
                 runtime.block_on(async {
                     let key = others.find(&name("my-project")).await.unwrap();
@@ -153,7 +152,7 @@ async fn that_add_an_ignore_file_for_a_moment_end_the_flush_after_another_scan()
     }
 }
 
-/// No scan ever finds it.
+/// No scan ever sees the temporary `.yonderignore` file.
 #[tokio::test]
 async fn that_add_an_ignore_file_for_a_moment_end_the_flush_that_has_seen_it() {
     for caller in CALLERS {
@@ -175,8 +174,8 @@ async fn that_add_an_ignore_file_for_a_moment_end_the_flush_that_has_seen_it() {
     }
 }
 
-/// Someone has put a file in the place of a directory on the server. Only a file that has to go into the
-/// directory needs the place.
+/// Someone replaced a directory on the server with a file. Only a change that writes into that directory
+/// needs to replace the file.
 #[tokio::test]
 async fn that_undo_an_edit_keep_what_is_in_the_way_of_it() {
     for is_deleted in [true, false] {
@@ -202,7 +201,8 @@ async fn that_undo_an_edit_keep_what_is_in_the_way_of_it() {
     }
 }
 
-/// The reasons for the failures of the other files are all that the flush had space for.
+/// Failures for the ignored files filled the `MAX_FAILED` limit, which must not hide the failure of the
+/// remaining file.
 #[tokio::test]
 async fn that_leave_out_many_failures_do_not_hide_another_one() {
     for caller in CALLERS {
@@ -238,7 +238,7 @@ async fn that_leave_out_some_of_many_failures_change_their_number() {
         }
     }
     fs::write(network.path("my-project/z"), noise(1, MANY_PARTS)).unwrap();
-    // The server can refuse the large file before Yonder looks at the patterns again, which it does for this one.
+    // The server can refuse `z` before Yonder rechecks `.yonderignore`, so `zz` triggers that recheck.
     fs::write(network.path("my-project/zz"), "small").unwrap();
     before_large_file(&network, |root| {
         fs::write(root.join(".yonderignore"), "build/\n").unwrap();
@@ -251,7 +251,7 @@ async fn that_leave_out_some_of_many_failures_change_their_number() {
     assert!(copy.failed.iter().all(|one| one.path.starts_with("src/")));
 }
 
-/// The failure was one of the large file.
+/// The disk-full failure belonged to the old large file `a` rather than the directory that replaced it.
 #[tokio::test]
 async fn that_put_a_directory_in_the_place_of_a_large_file_copy_it_at_once() {
     for caller in CALLERS {
@@ -270,7 +270,7 @@ async fn that_put_a_directory_in_the_place_of_a_large_file_copy_it_at_once() {
     }
 }
 
-/// The plan of the first round only wanted to forget the file.
+/// The first round's plan only intended to forget `z`, not delete it.
 #[tokio::test]
 async fn that_delete_a_file_are_reported_as_a_deletion() {
     let (network, syncs) = with_large_change(&["z"]).await;
@@ -290,7 +290,7 @@ async fn that_delete_a_file_are_reported_as_a_deletion() {
     assert_eq!(changes.kept.count, 0);
 }
 
-/// Moves something, as soon as no thread uses a file in it. Windows allows it only then.
+/// Renames `from` to `to` once no thread holds an open handle inside it, as Windows requires.
 fn move_away(from: &Path, to: &Path) {
     let started = std::time::Instant::now();
     while let Err(error) = fs::rename(from, to) {
@@ -299,7 +299,7 @@ fn move_away(from: &Path, to: &Path) {
     }
 }
 
-/// The client has the file open and still reads it.
+/// The client already has the large file open and is still reading the file when it moves.
 #[tokio::test]
 async fn that_move_a_large_file_to_a_place_that_is_left_out_end_its_sending() {
     // Windows does not let anybody move a directory while a file in it is open.
@@ -332,7 +332,7 @@ async fn that_move_a_large_file_to_a_place_that_is_left_out_end_its_sending() {
     }
 }
 
-/// The directory that is there now has something else than the server.
+/// The replacement directory at `my-project` no longer matches what the server has.
 #[tokio::test]
 async fn that_replace_the_directory_after_the_last_message_are_noticed() {
     let (network, syncs) = with_sync(&["devbox"]).await;
@@ -346,12 +346,12 @@ async fn that_replace_the_directory_after_the_last_message_are_noticed() {
     });
     let copy = flush(&syncs).await;
     expect_failure(&copy, "local-root-missing", 6, "");
-    // The server had already got everything.
+    // The server had already received the change before the directory was replaced.
     assert_eq!(on_server(&network, "file").as_deref(), Some("new"));
 }
 
-/// Changes the end of the new file `large` during each of its first `count` uploads. Returns the result of the
-/// command, and the number of uploads.
+/// Modifies the end of the new file `large` during each of its first `count` uploads. Returns the network,
+/// the flush result and the number of uploads.
 async fn flush_while_large_file_changes(count: usize) -> (Arc<Network>, FlushedCopy, usize) {
     let (network, syncs) = with_sync(&["devbox"]).await;
     expect_success(&flush(&syncs).await);
@@ -397,7 +397,7 @@ async fn that_never_end_are_reported_after_an_upload_in_each_round() {
         &copy,
         "file-changing",
         6,
-        "Try again when nothing writes there",
+        "Try again when nothing is writing to that path",
     );
     assert_eq!(uploads, 3);
 }
@@ -409,8 +409,8 @@ enum Replacement {
     Link,
 }
 
-/// Another program can put something in the place of the directory, to get at files that it may not read itself.
-/// No later flush could correct what the user edits in the directory after the move.
+/// Another program can replace the synced directory to reach files it may not read itself. No later flush
+/// could correct edits made in the moved directory after the move.
 #[tokio::test]
 async fn that_move_the_directory_away_end_the_flush() {
     for replacement in [
@@ -454,7 +454,7 @@ async fn that_move_the_directory_away_end_the_flush() {
     }
 }
 
-/// The files whose bit has changed come after the large file, or before it.
+/// Tests where the file with a changed executable bit sorts either after or before the large file.
 #[cfg(has_server)]
 mod with_only_a_new_executable_bit {
     use std::os::unix::fs::PermissionsExt;
@@ -466,7 +466,7 @@ mod with_only_a_new_executable_bit {
         fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// The next round does not know which bits the server has already.
+    /// After the new scan, the next round does not know which executable bits the server already has.
     #[tokio::test]
     async fn undo_no_edit_on_the_server_after_a_new_scan() {
         let (network, syncs) = with_large_change(&["z"]).await;
@@ -481,7 +481,7 @@ mod with_only_a_new_executable_bit {
         assert_eq!(expect_success(&copy).restored.paths, ["z"]);
     }
 
-    /// The server cannot change the mode of the file, which has another name.
+    /// The server cannot change the mode of `0` in place because it has another hard link.
     #[tokio::test]
     async fn undo_no_edit_that_someone_makes_during_the_flush() {
         for (caller, content) in [(Caller::Watcher, "theirs"), (Caller::Command, "old")] {
@@ -489,7 +489,7 @@ mod with_only_a_new_executable_bit {
             let theirs = network.path("devbox/my-project/0");
             fs::hard_link(&theirs, network.path("elsewhere")).unwrap();
             make_executable(&network, "0");
-            // The server has answered about the bit by then.
+            // By `EndFile`, the server has already answered about `0`'s executable bit.
             let is_meant = |request: &Request| matches!(request, Request::EndFile { .. });
             network.before("devbox", is_meant, move || {
                 fs::write(theirs, "theirs").unwrap();
@@ -505,7 +505,7 @@ mod with_only_a_new_executable_bit {
                     6,
                     "`yonder flush my-project",
                 );
-                // Nothing says that the server has the bit.
+                // Status still reports `0` as changed because the server does not have the executable bit.
                 let status = syncs.status(name("my-project")).await.unwrap();
                 let differences = status.syncs[0].servers[0].differences.as_ref();
                 assert_eq!(differences.unwrap().change, ["0"]);

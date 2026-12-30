@@ -8,8 +8,8 @@ fn listening() -> (TestDirectory, Endpoint, Listener) {
     (directory, endpoint, listener)
 }
 
-/// Returns the ends of the daemon and of a command. The daemon waits without a limit, so a slow machine does
-/// not matter.
+/// Connects a daemon and a client command over `endpoint`. The daemon waits without a timeout, so a slow
+/// machine does not affect the test.
 async fn connected(
     endpoint: &Endpoint,
     listener: &mut Listener,
@@ -29,7 +29,8 @@ mod daemon {
 
     const CHALLENGE: Challenge = [7; 32];
 
-    /// Connects a program that answers the greeting with `proof`, and returns what the daemon makes of it.
+    /// Connects a client that replies to the daemon's greeting with `proof` and returns the daemon's
+    /// result.
     async fn exchange_proofs(
         endpoint: &Endpoint,
         listener: &mut Listener,
@@ -94,7 +95,7 @@ mod daemon {
 mod command {
     use super::*;
 
-    /// Answers the challenge of a command with `greeting`, and checks that the command then sends nothing.
+    /// Replies to a command's challenge with `greeting` and verifies that the command sends nothing next.
     async fn refuses(
         endpoint: &Endpoint,
         mut listener: Listener,
@@ -105,7 +106,7 @@ mod command {
             let challenge = connection.receive().await.unwrap().unwrap();
             connection.send(&greeting(challenge)).await.unwrap();
             let received = connection.receive::<serde_json::Value>().await;
-            // A command that sends something then waits for an answer, and must not wait for ever.
+            // If a command sends a message it will wait for a reply, so drop the listener to avoid hanging.
             drop((connection, listener));
             received
         };
@@ -127,7 +128,7 @@ mod command {
         }
     }
 
-    /// The daemon can have given up before it saw the proof, and a request would then be lost.
+    /// The daemon can give up before seeing the command's proof, which would drop any request sent early.
     #[tokio::test]
     async fn is_not_connected_before_the_daemon_accepts_its_proof() {
         let (_directory, endpoint, mut listener) = listening();
@@ -174,7 +175,7 @@ mod command {
     }
 }
 
-/// The names of many files take more than the limit before the greeting.
+/// A reply listing many file names exceeds the handshake line limit.
 #[tokio::test]
 async fn a_command_receives_a_long_answer_of_the_daemon() {
     let (_directory, endpoint, mut listener) = listening();
@@ -216,7 +217,7 @@ mod windows {
     use super::*;
     use crate::windows::security::tests::rules;
 
-    /// Windows lets another program give another limit than the daemon.
+    /// Windows lets another process request a different `max_instances` limit than the daemon used.
     #[tokio::test]
     async fn another_program_cannot_create_an_instance_of_the_pipe() {
         let (_directory, endpoint, mut listener) = listening();

@@ -46,7 +46,7 @@ mod copies;
 mod interrupted_server;
 use convergence::Locked;
 
-/// Ends a test that waits for something that never ends. A busy disk can make a flush take many seconds.
+/// Timeout for tests waiting on an operation that might hang. A busy disk can make a flush take many seconds.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 fn server(name: &str) -> ServerName {
@@ -57,7 +57,7 @@ fn named(names: &[&str]) -> FlushedSyncs {
     FlushedSyncs::Named(names.iter().map(|one| name(one)).collect())
 }
 
-/// A network with the sync `my-project` on these servers. Its directory has the file `file`.
+/// Creates a network with the sync `my-project` on `servers`, containing a single `file`.
 async fn with_sync(servers: &[&str]) -> (Network, Arc<Syncs>) {
     let network = network(servers);
     fs::write(network.path("my-project/file"), "content").unwrap();
@@ -100,8 +100,8 @@ async fn flush(syncs: &Arc<Syncs>) -> FlushedCopy {
     flush_all(syncs).await.remove(0)
 }
 
-/// Flushes `my-project` to a server that gives this answer to the first comparison, and then agrees with
-/// everything. The first comparison comes between the scan and the sending.
+/// Flushes `my-project` to a server that replies with `first` to the initial index comparison and accepts
+/// everything afterwards. The initial comparison runs between scanning and sending.
 async fn flush_after(
     network: &Network,
     first: impl FnOnce() -> Vec<Reply> + 'static,
@@ -134,7 +134,8 @@ fn expect_success(copy: &FlushedCopy) -> &CopyChanges {
     copy.changes.as_ref().unwrap()
 }
 
-/// Checks the error of a flush. `hint` is a part of the way out.
+/// Checks that a flush failed with `code` and `exit_code`, and that its hint contains `hint`. An empty
+/// `hint` also allows an error without one.
 #[track_caller]
 fn expect_failure(copy: &FlushedCopy, code: &str, exit_code: u8, hint: &str) -> CliError {
     assert!(!copy.up_to_date, "{copy:?}");
@@ -190,7 +191,8 @@ mod changes {
         assert_eq!(expect_success(&again), &CopyChanges::default());
     }
 
-    /// The daemon knows the server's index, so it sends the files before the server looks at its own.
+    /// Because the daemon already knows the server's index, it sends changes before the server inspects its
+    /// own files.
     #[tokio::test]
     async fn name_what_they_overwrite_on_the_server() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -216,7 +218,7 @@ mod changes {
         assert_eq!(expect_success(&copy).restored.paths, overwritten);
     }
 
-    /// Windows finds a file under every spelling of its name, and Linux tells them apart.
+    /// Windows matches a file under any capitalisation, whereas Linux distinguishes capitalisations.
     #[tokio::test]
     async fn can_be_only_in_the_capitalisation_of_a_name() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -274,7 +276,7 @@ mod changes {
         expect_success(&flush(&syncs).await);
     }
 
-    /// The edit is gone, whatever else keeps the server from being up to date.
+    /// The server-side edit is already gone, even when another path keeps the server from being up to date.
     #[tokio::test]
     async fn name_what_they_overwrite_before_they_fail() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -293,7 +295,7 @@ mod changes {
         assert_eq!(copy.changes.unwrap().restored.paths, ["src/a"]);
     }
 
-    /// The test server cannot store these names on Windows, so another one takes its place.
+    /// The real test server cannot store device names on Windows, so a fake server stands in for it.
     #[cfg(windows)]
     #[tokio::test]
     async fn can_be_a_directory_whose_name_was_a_device_once() {
@@ -320,7 +322,7 @@ mod changes {
         assert_eq!(changes.changed.paths, ["aux/"]);
     }
 
-    /// Nobody can sync a socket, so it must not make every flush fail.
+    /// Yonder cannot sync a socket, so one must not make every flush fail.
     #[cfg(unix)]
     #[tokio::test]
     async fn leave_out_what_cannot_be_synced() {
@@ -332,7 +334,7 @@ mod changes {
         assert_eq!(copy.left_out[0].path, "socket");
     }
 
-    /// The files would otherwise stay on the server for ever.
+    /// Without comparing against the server's index, deleted files would stay on the server forever.
     #[tokio::test]
     async fn reach_a_server_whose_index_the_daemon_does_not_know() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -344,7 +346,8 @@ mod changes {
         assert!(!network.path("devbox/my-project/file").exists());
     }
 
-    /// Each of them takes many messages, and the server accepts only so much without an answer.
+    /// Both the 10 MiB file and the 1500 long-named files span many messages, and only a bounded number can
+    /// be in flight without a reply.
     #[tokio::test]
     async fn can_be_larger_than_every_limit() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -362,8 +365,6 @@ mod changes {
     }
 }
 
-/// The bytes that cross the line for a new version of a file with 4 MiB that does not compress. The largest
-/// chunk has 256 KiB.
 #[cfg(any(windows, has_server))]
 mod executable_bits {
     use super::*;
@@ -375,8 +376,8 @@ mod executable_bits {
         assert_eq!(changes.restored.paths, restored);
     }
 
-    /// Flushes as the watcher does, and then as a command. Someone has edited `a` and `b` on the server since the
-    /// last flush, and here only the bit of `a` and the content of `c` have changed.
+    /// Flushes as the watcher and then as a command after someone edited `a` and `b` on the server, while
+    /// locally only `a`'s executable metadata and `c`'s content changed.
     async fn expect_edits_until_a_command(network: &Network, syncs: &Arc<Syncs>, new: &str) {
         let theirs = |path: &str| network.path("devbox/my-project").join(path);
         for path in ["a", "b"] {
@@ -388,7 +389,7 @@ mod executable_bits {
         let (copy, ..) = syncs
             .flush_copy(&key, &server, Caller::Watcher, &CancellationToken::new())
             .await;
-        // Whether git tracks a file is no difference for the user.
+        // On Windows, it does not count as a change of `a` that git tracks the file or stops tracking it.
         let changed = if cfg!(windows) {
             &["c"][..]
         } else {
@@ -447,7 +448,8 @@ mod executable_bits {
             }
         }
 
-        /// The server cannot change only the bit of these files, so the client has to send them.
+        /// The server cannot update the executable bit of these files in place, so the client has to send
+        /// them.
         #[tokio::test]
         async fn follow_a_change_when_the_server_needs_a_new_file() {
             type Change = fn(&Path, &Path);
@@ -491,7 +493,7 @@ mod executable_bits {
             expect_success(&flush(&syncs).await);
         }
 
-        /// The advice to run the same command again would not help.
+        /// Advising the user to run `yonder flush` again would not help when the directory is not writable.
         #[tokio::test]
         async fn that_need_a_new_file_fail_with_the_reason_that_there_can_be_none() {
             if rustix::process::geteuid().is_root() {
@@ -506,7 +508,7 @@ mod executable_bits {
             set_mode(&directory, 0o555);
             let copy = flush(&syncs).await;
             set_mode(&directory, 0o755);
-            expect_failure(&copy, "path-failed", 6, "who can write there");
+            expect_failure(&copy, "path-failed", 6, "who can write to that path");
             expect_success(&flush(&syncs).await);
         }
 
@@ -586,8 +588,8 @@ mod executable_bits {
             test_git::run(&network.path("my-project"), arguments);
         }
 
-        /// Creates a sync whose directory is a working tree, in which git tracks these files. Those called
-        /// `script` are executable.
+        /// Creates a sync in a git working tree tracking `files`. Paths ending in `script` are marked
+        /// executable.
         async fn with_repository(files: &[&str]) -> (Network, Arc<Syncs>) {
             let (network, syncs) = with_sync(&["devbox"]).await;
             fs::write(network.path("my-project/.yonderignore"), ".git\n").unwrap();
@@ -616,7 +618,7 @@ mod executable_bits {
             }
         }
 
-        /// Returns the bit that a scan finds.
+        /// Returns the executable bit that a scan finds for `path`.
         async fn bit(syncs: &Syncs, path: &str) -> Executable {
             let key = key(syncs, "my-project").await.unwrap();
             let sync = syncs.sync(&key).await.unwrap();
@@ -641,7 +643,7 @@ mod executable_bits {
         }
 
         #[tokio::test]
-        async fn do_not_undo_an_edit_on_the_server_when_git_starts_or_stops_to_track_the_file() {
+        async fn do_not_undo_an_edit_on_the_server_when_git_starts_or_stops_tracking_the_file() {
             let (network, syncs) = with_repository(&[]).await;
             for path in ["a", "b", "c"] {
                 fs::write(network.path("my-project").join(path), "old").unwrap();
@@ -656,7 +658,7 @@ mod executable_bits {
 
         /// Neither a byte nor a mode changes on the server.
         #[tokio::test]
-        async fn are_no_difference_when_git_starts_or_stops_to_track_a_file() {
+        async fn are_no_difference_when_git_starts_or_stops_tracking_a_file() {
             let (network, syncs) = with_repository(&[]).await;
             let sync = name("my-project");
             expect_success(&flush(&syncs).await);
@@ -673,7 +675,7 @@ mod executable_bits {
                 assert_eq!(*differences.unwrap(), DifferentPaths::default());
                 let verified = syncs.verify(&sync, BTreeSet::new()).await.unwrap();
                 assert_eq!(verified.servers[0].result, VerificationResult::Equal);
-                // The server still learns about it.
+                // The server still updates its index with the new executable state.
                 let change_count = network.change_count("devbox");
                 expect_changed(&flush(&syncs).await, &[], &[]);
                 assert_eq!(network.change_count("devbox"), change_count + 1);
@@ -709,7 +711,8 @@ mod executable_bits {
             expect_success(&flush(&syncs).await);
         }
 
-        /// The daemon has never been able to read the bits, but the server's list has them.
+        /// This daemon instance has never been able to read the executable bits, while the server's index
+        /// still has them.
         #[tokio::test]
         async fn that_cannot_be_read_stay_as_the_server_has_them() {
             let (network, syncs) = with_repository(&["script", "edited"]).await;
@@ -769,7 +772,7 @@ mod executable_bits {
             assert_eq!(bit(&syncs, "used/script").await, Executable::Yes);
         }
 
-        /// The index then has only the directory, and not what git tracks in it.
+        /// A sparse git index records only the directory, not the files git tracks inside it.
         #[tokio::test]
         async fn that_a_sparse_index_does_not_have_are_a_problem() {
             let (network, syncs) = with_repository(&["kept/file", "left/script"]).await;
@@ -787,7 +790,7 @@ mod executable_bits {
             assert_eq!(bit(&syncs, "left/script").await, Executable::Yes);
         }
 
-        /// Git cannot use such a directory either, so nobody can do anything about it.
+        /// Git cannot use this repository either, so there is nothing the user can do about it.
         #[tokio::test]
         async fn that_git_does_not_have_are_no_failure() {
             let (network, syncs) = with_sync(&["devbox"]).await;
@@ -797,6 +800,8 @@ mod executable_bits {
     }
 }
 
+/// Checks how many bytes are transferred for an updated 4 MiB incompressible file (maximum chunk size is
+/// 256 KiB).
 mod changed_large_file {
     use super::*;
     use crate::sync::chunks::{MAX_LENGTH, split, tests::noise};
@@ -837,7 +842,7 @@ mod changed_large_file {
         assert!(count < 100_000 + MAX_LENGTH, "{count}");
     }
 
-    /// A message has two chunks here.
+    /// In tests, each recipe message carries at most two chunks.
     #[tokio::test]
     async fn arrives_with_a_recipe_of_several_messages() {
         for (length, chunk_count) in [(700_000, 8), (500_000, 5)] {
@@ -854,8 +859,8 @@ mod changed_large_file {
         }
     }
 
-    /// The server refuses the file, because something took the place of its directory. The next round makes
-    /// the directory again.
+    /// The server refuses the file because a regular file replaced its parent directory, and the next round
+    /// recreates the directory.
     #[tokio::test]
     async fn arrives_after_its_recipe_was_given_up() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -872,7 +877,7 @@ mod changed_large_file {
         assert!(fs::read(theirs.join("file")).unwrap() == content);
     }
 
-    /// Something else can have changed or deleted the server's file since.
+    /// Something else can have modified, deleted or replaced the server's file since the last flush.
     #[tokio::test]
     async fn arrives_whatever_the_server_has_now() {
         let changes: [fn(&std::path::Path); 3] = [
@@ -903,7 +908,7 @@ mod changed_large_file {
     }
 }
 
-/// Ways in which a flush ends in the middle of a large file, while the connection still works.
+/// Ways a flush can end in the middle of a large file while the connection stays open.
 mod unfinished_file {
     use super::*;
     use crate::sync::chunks::tests::noise;
@@ -911,13 +916,13 @@ mod unfinished_file {
     type OnRecipe = Box<dyn Fn() -> Vec<Reply>>;
 
     thread_local! {
-        /// The numbers of the files that the server has started and given up.
+        /// File numbers that the server has started (`[0]`) and given up (`[1]`).
         static FILES: RefCell<[Vec<u64>; 2]> = RefCell::default();
-        /// What the server does when it gets the recipe.
+        /// What the server replies when it receives the recipe.
         static ON_RECIPE: RefCell<Option<OnRecipe>> = RefCell::default();
     }
 
-    /// Starts to flush a new version of the file to a server that does this when it gets the recipe.
+    /// Starts flushing a new version of `file` to a server that runs `on_recipe` when it receives the recipe.
     async fn start_flush(
         on_recipe: impl Fn(&std::path::Path) -> Vec<Reply> + 'static,
     ) -> tokio::task::JoinHandle<FlushedCopy> {
@@ -983,7 +988,7 @@ mod unfinished_file {
         }
     }
 
-    /// Waits for the server to get a message about a file.
+    /// Waits until `FILES` satisfies `has_arrived`.
     async fn wait_until(has_arrived: impl Fn(&[Vec<u64>; 2]) -> bool) {
         let started = std::time::Instant::now();
         while !FILES.with_borrow(&has_arrived) {
@@ -992,7 +997,7 @@ mod unfinished_file {
         }
     }
 
-    /// Checks that the server learns that the last file has no end.
+    /// Checks that the server receives `GiveUpFile` for the last started file.
     async fn expect_given_up() {
         wait_until(|[_, given_up]| !given_up.is_empty()).await;
         FILES.with_borrow(|[started, given_up]| {
@@ -1031,7 +1036,8 @@ mod unfinished_file {
         expect_given_up().await;
     }
 
-    /// The comparison of an automatic flush does not end the file, unlike that of a command.
+    /// Unlike a command's index comparison, an automatic flush's comparison does not give up an unfinished
+    /// file.
     #[tokio::test]
     async fn is_given_up_when_it_changes_during_every_attempt_of_an_automatic_flush() {
         let content = std::cell::Cell::new(2);
@@ -1047,7 +1053,8 @@ mod unfinished_file {
         wait_until(|[started, given_up]| given_up.last() == started.last()).await;
     }
 
-    /// The server can need minutes to look for the chunks in its old file, and changes nothing meanwhile.
+    /// The server can take minutes to look up chunks in its old file without changing any files in the
+    /// meantime.
     #[tokio::test]
     async fn is_given_up_at_once_when_a_command_needs_the_sync() {
         let (syncs, flush) = start_flush_for(Caller::Watcher, |_| Vec::new()).await;
@@ -1065,7 +1072,7 @@ mod unfinished_file {
     #[tokio::test]
     async fn is_given_up_when_the_local_directory_goes() {
         let flush = start_flush(|root| {
-            // The client sees that its open file has changed, and then finds no other.
+            // The client sees the open file has changed, then finds the local directory is gone.
             fs::write(root.join("file"), noise(2, 100_000)).unwrap();
             fs::remove_file(root.join("file")).unwrap();
             fs::rename(root, root.with_file_name("moved")).unwrap();
@@ -1078,7 +1085,7 @@ mod unfinished_file {
         expect_given_up().await;
     }
 
-    /// The server keeps room for the chunks of the file until it hears that no more of it comes.
+    /// The server holds recipe room for the file's chunks until it receives `GiveUpFile`.
     #[tokio::test]
     async fn of_a_cancelled_flush_leaves_room_for_another_sync() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -1113,7 +1120,7 @@ mod unfinished_file {
         }
         cancelled.abort();
         assert!(cancelled.await.unwrap_err().is_cancelled());
-        // This must not keep the file either.
+        // Checking status on `my-project` must not keep the unfinished file open either.
         syncs.status(name("my-project")).await.unwrap();
         expect_success(&flush_named(&syncs, "other").await);
     }
@@ -1125,7 +1132,7 @@ mod unfinished_file {
 async fn an_interrupted_flush_ends_after_the_answers() {
     let (network, syncs) = with_sync(&["devbox"]).await;
     expect_success(&flush(&syncs).await);
-    // This is more than can wait for an answer.
+    // More files than can be in flight without a reply at once.
     for number in 0..200 {
         let file = network.path(&format!("my-project/{number}"));
         fs::write(file, crate::sync::chunks::tests::noise(number, 60_000)).unwrap();
@@ -1153,7 +1160,7 @@ async fn an_interrupted_flush_ends_after_the_answers() {
     assert_eq!(copy.error.unwrap().code, INTERRUPTED);
 }
 
-/// The server can hang in its work, or do this on purpose.
+/// A server can hang while working, or send `Reply::Working` indefinitely on purpose.
 #[tokio::test(start_paused = true)]
 async fn a_flush_whose_command_has_gone_gives_way_to_a_stop() {
     let (network, syncs) = with_sync(&["devbox"]).await;
@@ -1184,7 +1191,7 @@ async fn a_flush_whose_command_has_gone_gives_way_to_a_stop() {
 #[tokio::test]
 async fn files_that_a_pattern_left_out_for_a_while_get_their_new_content() {
     let (network, syncs) = with_sync(&["devbox"]).await;
-    // Each one is sent in another way.
+    // The sizes are on both sides of the limits above which Yonder sends a file in another way.
     let files = [("small", 10), ("large", 90_000), ("chunks", 200_000)];
     let write = |seed| {
         for (file, size) in files {
@@ -1209,7 +1216,8 @@ async fn files_that_a_pattern_left_out_for_a_while_get_their_new_content() {
     }
 }
 
-/// Programs that unpack archives or build can do that, so a scan takes the file for the old one.
+/// Unpacking an archive or running a build can replace a file with the same size and modification time,
+/// causing a scan to mistake it for the old version.
 #[tokio::test]
 async fn files_that_another_one_with_the_same_size_and_time_replaced_arrive_once() {
     use std::time::SystemTime;
@@ -1336,9 +1344,10 @@ mod failure {
         assert!(message.ends_with("and 1199 more paths failed"), "{message}");
     }
 
-    /// The server could have restored the edits before the connection broke, and nobody would know.
+    /// The server could have restored drifted files before the connection broke, without the client
+    /// receiving the reply.
     #[tokio::test]
-    async fn is_not_taken_for_a_restored_path_after_a_lost_connection() {
+    async fn is_not_mistaken_for_a_restored_path_after_a_lost_connection() {
         let (network, syncs) = with_sync(&["devbox"]).await;
         let paths = || (0..1200).map(|number| number.to_string());
         for path in paths() {
@@ -1361,7 +1370,8 @@ mod failure {
         assert_eq!(copy.changes.unwrap().restored.count, 0);
     }
 
-    /// Each description takes up more memory than its path, and nobody sees more than the first ones.
+    /// Each failure description takes more memory than its path alone, and only the first `MAX_FAILED`
+    /// failures are shown.
     #[tokio::test]
     async fn describes_only_the_paths_that_it_names() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -1428,16 +1438,16 @@ mod failure {
             .open(network.path("my-project/file"))
             .unwrap();
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "file-unreadable", 6, "Close the program");
+        expect_failure(&copy, "file-unreadable", 6, "Close any program");
         assert_eq!(copy.failed[0].path, "file");
-        // The others are there all the same.
+        // The unlocked file is still copied to the server.
         assert!(network.path("devbox/my-project/other").exists());
         drop(locked);
         expect_success(&flush(&syncs).await);
     }
 
-    /// An earlier scan has read the file, so this one takes it for known. The server keeps the directory,
-    /// because it would otherwise lose that and get nothing in its place.
+    /// An earlier scan already cached the file, so this scan reuses that entry. The server keeps the old
+    /// directory because otherwise it would delete the directory without receiving the locked file.
     #[tokio::test(start_paused = true)]
     async fn names_a_file_in_the_place_of_a_directory_that_a_program_locks() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -1457,7 +1467,7 @@ mod failure {
         let Some(locked) = locked else { return };
         let copy = flush(&syncs).await;
         assert!(network.path("devbox/my-project/a/x").exists());
-        expect_failure(&copy, "file-unreadable", 6, "Close the program");
+        expect_failure(&copy, "file-unreadable", 6, "Close any program");
         assert_eq!(copy.failed.len(), 1);
         assert_eq!(copy.failed[0].path, "a");
         drop(locked);
@@ -1494,7 +1504,7 @@ mod failure {
         expect_failure(&copy, "sync-stopped", 6, "`yonder sync start my-project`");
         let without_watching = "`yonder sync start my-project --no-watch`";
         expect_failure(&copy, "sync-stopped", 6, without_watching);
-        let difference = "deleting it also deletes the sync on every server";
+        let difference = "deleting its local directory also deletes the sync on every server";
         expect_failure(&copy, "sync-stopped", 6, difference);
         assert!(!network.path("devbox/my-project/file").exists());
     }
@@ -1510,21 +1520,26 @@ mod failure {
             &copy,
             "local-root-missing",
             6,
-            "Put the original directory back",
+            "Restore the original directory",
         );
         assert!(network.path("devbox/my-project/file").exists());
     }
 
-    /// They have the secret with which a command proves who it is.
+    /// Yonder's own directory holds the secret that commands use to authenticate with the daemon.
     #[tokio::test]
     async fn never_copies_the_files_of_yonder() {
         let (network, syncs) = with_sync(&["devbox"]).await;
-        // Someone keeps them in the project from now on.
+        // Simulates moving Yonder's client directory into the synced directory with a symlink back.
         let moved = network.path("my-project/client");
         fs::rename(network.path("client"), &moved).unwrap();
         link_directory(&moved, &network.path("client"));
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "directory-reserved", 2, "Choose a directory");
+        expect_failure(
+            &copy,
+            "directory-reserved",
+            2,
+            "Choose a separate directory",
+        );
         assert!(!network.path("devbox/my-project/client").exists());
         let created = create(&network, &syncs, "my-project", &["devbox"]).await;
         expect_error(created, "directory-reserved");
@@ -1535,7 +1550,7 @@ mod failure {
         let (network, syncs) = with_sync(&["devbox"]).await;
         fs::write(network.path("my-project/.yonderignore"), "[b-a]\n").unwrap();
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "ignore-file-unusable", 6, "Correct the file");
+        expect_failure(&copy, "ignore-file-unusable", 6, "Fix `.yonderignore`");
         assert!(!network.path("devbox/my-project/file").exists());
     }
 
@@ -1544,7 +1559,7 @@ mod failure {
         let (network, syncs) = with_sync(&["devbox"]).await;
         fs::remove_dir_all(network.path("devbox/.yonder/indexes")).unwrap();
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "index-lost", 6, "save the files");
+        expect_failure(&copy, "index-lost", 6, "copy any files you need");
     }
 
     #[tokio::test]
@@ -1568,7 +1583,7 @@ mod failure {
         assert!(large == noise);
     }
 
-    /// Windows, where no server runs, does not allow a user to move the data root.
+    /// Windows does not allow moving an open data root, and the server does not run on Windows anyway.
     #[cfg(unix)]
     #[tokio::test]
     async fn says_how_to_create_the_sync_in_a_new_data_root() {
@@ -1594,7 +1609,7 @@ mod failure {
 mod lost_connection {
     use super::*;
 
-    /// Replaces the file by one that needs more bytes than each of the next connections carries.
+    /// Replaces `file` with 60,000 random bytes and cuts the next `count` connections after 2000 bytes each.
     async fn cut_connections(network: &Network, count: usize) {
         let mut noise = vec![0; 60_000];
         getrandom::fill(&mut noise).unwrap();
@@ -1611,7 +1626,7 @@ mod lost_connection {
         assert_eq!(network.login_count("devbox"), 3);
     }
 
-    /// The answer that names the file can be lost after the server has replaced it.
+    /// The reply naming the restored file can be lost after the server has already replaced it.
     #[tokio::test]
     async fn does_not_hide_what_the_flush_overwrote() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -1635,7 +1650,7 @@ mod lost_connection {
         }
     }
 
-    /// An SSH server can block an address from which many connections come.
+    /// An SSH server can block an address that makes many connections.
     #[tokio::test]
     async fn ends_the_flush_when_it_happens_again_and_again() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -1676,7 +1691,7 @@ mod lost_connection {
     }
 }
 
-/// The next request can take minutes, because the thread first reads a whole file.
+/// The next request can take minutes because the sender thread may read a whole file first.
 mod wait_for_the_next_request {
     use super::*;
 
@@ -1692,7 +1707,7 @@ mod wait_for_the_next_request {
         assert_eq!(error.exit_code, 4);
     }
 
-    /// It can say that the disk is full, and then nobody needs the rest of the file.
+    /// A reply can report that the disk is full, so the client does not need to send the rest of the file.
     #[tokio::test]
     async fn ends_with_an_answer() {
         let (_network, primary) = connect().await;
@@ -1710,7 +1725,7 @@ mod wait_for_the_next_request {
     }
 }
 
-/// The flushes that have the places can be in the middle of a long scan.
+/// The flushes holding the available places can be in the middle of a long scan.
 #[tokio::test]
 async fn a_lost_connection_ends_the_wait_for_a_place() {
     let (network, primary) = connect().await;
@@ -1723,7 +1738,7 @@ async fn a_lost_connection_ends_the_wait_for_a_place() {
     expect_error(place.expect("the wait goes on"), CONNECTION_LOST);
 }
 
-/// The end of a file that the server has refused is no progress, so the flush gives up.
+/// Finishing a file that the server refused counts as no progress, so the flush stops reconnecting.
 #[tokio::test]
 async fn a_refused_file_does_not_count_as_a_change() {
     thread_local!(static HAS_STARTED: RefCell<bool> = const { RefCell::new(false) });
@@ -1734,7 +1749,7 @@ async fn a_refused_file_does_not_count_as_a_change() {
     let answer = |request: &Request| {
         let mut failed = Vec::new();
         match request {
-            // The connection breaks after the file.
+            // Force a reconnect after the refused file by reporting the root replaced.
             Request::CompareIndex { .. } if HAS_STARTED.take() => return vec![Reply::RootReplaced],
             Request::CompareIndex { .. } => return vec![Reply::IndexEnd],
             Request::StartFile { path, .. } => {
@@ -1776,14 +1791,14 @@ mod places {
         }
     }
 
-    /// Checks that no more than this number of flushes have a place.
+    /// Checks that at most `count` flushes hold a place at once.
     async fn expect_only(count: usize) {
         wait_for(count).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(STARTED.with_borrow(Vec::len), count);
     }
 
-    /// Returns a server that never answers to a large file, and this number of syncs that have one.
+    /// Creates `count` syncs, each with a large file, against a server that never replies to `StartFile`.
     async fn with_stuck_server(count: usize) -> (Network, Arc<Syncs>, Vec<String>) {
         STARTED.take();
         let network = network(&["devbox"]);
@@ -1833,15 +1848,15 @@ mod places {
         flushes.collect()
     }
 
-    /// The server keeps a place for each sync with a large file on its way. A flush without one would only
-    /// fill the limits for unanswered requests.
+    /// The server reserves one place per sync with a large file in flight. Starting more flushes would only
+    /// fill the limit for unanswered requests.
     #[tokio::test]
     async fn are_as_many_as_the_server_has() {
         let (network, syncs, names) = with_stuck_server(MAX_OPEN_SYNCS + 3).await;
         let mut flushes = start(&syncs, &names, Caller::Command);
         expect_only(MAX_OPEN_SYNCS).await;
 
-        // A flush that ends makes place for another, and the end of the connection ends the wait of the rest.
+        // Ending one flush frees a place for another, and closing the connection wakes the remaining waiters.
         let first = STARTED.with_borrow(|started| started[0].clone());
         flushes.remove(&first).unwrap().abort();
         wait_for(MAX_OPEN_SYNCS + 1).await;
@@ -1879,11 +1894,11 @@ mod places {
 mod time_limit {
     use super::*;
 
-    /// The flush goes on without the command, and the next command waits for it.
+    /// The flush continues in the background after the command times out, and the next command waits for it.
     #[tokio::test]
     async fn ends_only_the_wait() {
         let (_network, syncs) = with_sync(&["devbox"]).await;
-        // The flush cannot end before this is dropped.
+        // Hold the scan lock so the flush cannot finish before the time limit expires.
         let scan = Arc::clone(
             &syncs
                 .turns
@@ -1910,7 +1925,7 @@ mod time_limit {
     }
 }
 
-/// A user would otherwise never learn that the server had another content.
+/// Otherwise the user would never learn that the server had different content.
 #[tokio::test]
 async fn what_a_flush_overwrote_is_shown_by_the_next_one_when_nobody_saw_it() {
     let (network, syncs) = with_sync(&["devbox"]).await;
@@ -1925,7 +1940,7 @@ async fn what_a_flush_overwrote_is_shown_by_the_next_one_when_nobody_saw_it() {
     assert_eq!(expect_success(&copy), &CopyChanges::default());
 }
 
-/// The scan has only seen directories, so no file tells the flush that something is wrong.
+/// The scan found only directories below `directory`, so no file open reveals that it became a symlink.
 #[tokio::test]
 async fn a_directory_that_a_link_replaces_after_the_scan_is_not_copied() {
     let (network, syncs) = with_sync(&["devbox"]).await;
@@ -1950,11 +1965,11 @@ async fn a_directory_that_a_link_replaces_after_the_scan_is_not_copied() {
     );
 }
 
-/// Servers that answer something that an honest one does not.
+/// Tests against servers that send unexpected or hostile replies.
 mod strange_server {
     use super::*;
 
-    /// Creates the sync on an honest server, and replaces that by one that answers like this.
+    /// Creates `my-project` on a normal server, then replaces the server with one using `answer` and flushes.
     async fn flush_to(answer: fn(&Request) -> Vec<Reply>) -> FlushedCopy {
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
@@ -1962,11 +1977,16 @@ mod strange_server {
         flush(&network.syncs()).await
     }
 
-    /// It would otherwise hold the sync for ever.
+    /// Without a timeout, a server that only answers pings would hold the sync forever.
     #[tokio::test(start_paused = true)]
     async fn that_answers_only_pings_is_given_up() {
         let copy = flush_to(|_| Vec::new()).await;
-        expect_failure(&copy, "server-not-responding", 4, "its disk still answers");
+        expect_failure(
+            &copy,
+            "server-not-responding",
+            4,
+            "disk is still responding",
+        );
         assert_eq!(copy.changes, None);
     }
 
@@ -2000,7 +2020,8 @@ mod strange_server {
         expect_failure(&copy, "server-failed", 1, "");
     }
 
-    /// Returns what stays in memory after a server has refused a large file twice with each part.
+    /// Returns the postponed refusals kept in memory after a server refuses a large file twice with each
+    /// part of it.
     async fn postponed_by_refusals() -> Vec<(change::FailedPath, Entry)> {
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
@@ -2034,7 +2055,7 @@ mod strange_server {
         assert_eq!(postponed_by_refusals().await.len(), 1);
     }
 
-    /// The text can be long, and nothing counts its memory after the flush.
+    /// Server failure text can be long, and its memory is no longer counted in the budget after the flush.
     #[tokio::test]
     async fn leaves_no_text_behind_with_a_large_file_that_it_refused() {
         let reason = &postponed_by_refusals().await[0].0.reason;
@@ -2061,7 +2082,7 @@ mod strange_server {
                 ]
             }
             Request::Apply { changes, .. } => {
-                // A message can also have only removals, which name what the server has.
+                // An `Apply` request can contain only removals for paths the server reported.
                 let puts = changes.puts.iter().map(|put| put.path.as_str().to_owned());
                 PUTS.with_borrow_mut(|all| all.extend(puts));
                 vec![Reply::Changed {
@@ -2080,12 +2101,12 @@ mod strange_server {
         );
     }
 
-    /// Reading a very large file again takes minutes, and other files are still on their way then. Another
-    /// file has drifted, which needs a second round.
+    /// Re-reading a very large file takes minutes while other files are still being sent. Even when another
+    /// file drifts and triggers a second round, the refused large file is only attempted once.
     #[tokio::test]
     async fn without_room_for_a_large_file_gets_it_only_once() {
         thread_local! {
-            /// The number of large files and of comparisons.
+            /// Counts of `StartFile` (`[0]`) and `CompareIndex` (`[1]`) requests.
             static COUNTS: RefCell<[usize; 2]> = RefCell::default();
         }
 
@@ -2123,12 +2144,12 @@ mod strange_server {
         };
         network.set("devbox", Condition::Answers(answer));
         let copy = flush(&network.syncs()).await;
-        expect_failure(&copy, "server-busy", 6, "Wait until the other flushes");
+        expect_failure(&copy, "server-busy", 6, "Wait for the other flushes");
         assert_eq!(copy.failed.len(), 1);
         assert_eq!(COUNTS.take(), [1, 3]);
     }
 
-    /// Returns an answer to a comparison that has the files that the client is about to remove.
+    /// Returns an index reply containing 1500 server-only paths that the client will try to remove.
     fn many_files() -> Vec<Reply> {
         let files = (0..1500).map(|number| {
             let path = format!("\u{1b}[2J{number}").try_into().unwrap();
@@ -2156,7 +2177,7 @@ mod strange_server {
         let error = expect_failure(&copy, "path-blocked", 6, "yonder path my-project");
         assert!(!error.message.contains('\u{1b}'), "{error:?}");
         assert!(error.message.contains("in the way on the server"));
-        // The words of the server are a quotation that nothing in them can end.
+        // The server's message is quoted so that quotes inside it cannot break out of the quotation.
         let (_, quoted) = error.message.split_once("The server says: \"").unwrap();
         let (_, after) = quoted.split_once('"').unwrap();
         assert!(after.starts_with(", and "), "{error:?}");
@@ -2166,7 +2187,7 @@ mod strange_server {
         assert!(!copy.failed[0].message.contains("rm"));
     }
 
-    /// The names would otherwise be another place for text of the server.
+    /// Otherwise a server could smuggle arbitrary text into output through invented path names.
     #[tokio::test]
     async fn cannot_name_paths_that_neither_side_has() {
         let copy = flush_to(|request| match request {
@@ -2195,7 +2216,7 @@ mod memory_of_an_index {
 
     thread_local!(static IS_STUCK: RefCell<bool> = const { RefCell::new(false) });
 
-    /// Answers with an index that takes up 12 MiB for `my-project` and 28 MiB for any other sync. The larger one
+    /// Replies with an index taking 12 MiB for `my-project` and 28 MiB for any other sync. The larger index
     /// needs another 14 MiB while the client sorts it.
     fn answer(request: &Request) -> Vec<Reply> {
         match request {
@@ -2218,7 +2239,7 @@ mod memory_of_an_index {
         }
     }
 
-    /// Creates the sync on an honest server, and replaces that by one with these answers.
+    /// Creates `my-project` on a normal server, then replaces the server with one using `answer`.
     async fn with_server(is_stuck: bool) -> (Network, Arc<Syncs>, Arc<Primary>) {
         IS_STUCK.set(is_stuck);
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -2265,7 +2286,8 @@ mod memory_of_an_index {
         assert_eq!(get_other_index(&primary).await, Ok(()));
     }
 
-    /// The client then expects the server to keep the entry, and puts an index of its own together.
+    /// Because `old` cannot be read, the client expects the server to keep its existing entry and builds a
+    /// combined index that still counts against the budget.
     #[tokio::test]
     async fn counts_with_an_entry_of_a_file_that_cannot_be_read() {
         thread_local!(static HAS_COMPARED: Cell<bool> = const { Cell::new(false) });
@@ -2310,7 +2332,7 @@ mod memory_of_an_index {
 mod restored_paths {
     use super::*;
 
-    /// Someone edits a file of `my-project` on the server, and the next automatic flush sends the user's edit.
+    /// Edits `file` on the server, then runs an automatic flush to send a local edit over it.
     async fn restore(network: &Network, syncs: &Arc<Syncs>, file: &str) {
         let theirs = network.path("devbox/my-project").join(file);
         fs::write(&theirs, "their edit").unwrap();
@@ -2394,7 +2416,7 @@ mod restored_paths {
     }
 }
 
-/// The server has made the changes all the same, and nobody else knows what they replaced.
+/// The server applied the other changes anyway, and nothing else records which server edits they replaced.
 mod restored_paths_after_an_answer_without_room {
     use super::*;
     use crate::sync::chunks::tests::noise;
@@ -2404,8 +2426,8 @@ mod restored_paths_after_an_answer_without_room {
         static CHANGE_COUNT: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// The answer to the first change does not fit into the budget of 48 MiB. Those to the others say that the
-    /// change has replaced something at its first path.
+    /// Replies to the first `Apply` with more than the 48 MiB budget, and replies to later `Apply` requests
+    /// saying their first path was overwritten.
     fn answer(request: &Request) -> Vec<Reply> {
         let (mut failed, mut overwritten) = (Vec::new(), Vec::new());
         match request {
@@ -2448,7 +2470,7 @@ mod restored_paths_after_an_answer_without_room {
             fs::write(root.join("large"), noise(9, 100_000)).unwrap();
         }
         network.set("devbox", Condition::Answers(answer));
-        // Everything is on its way before the first answer.
+        // All requests are in flight before the first reply arrives.
         network.set_delay("devbox", Duration::from_secs(1));
         let syncs = network.syncs();
         (network, syncs)
@@ -2484,7 +2506,7 @@ mod restored_paths_after_an_answer_without_room {
         while network.change_count("devbox") < sent_before + 2 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        // The server has not got the changes yet.
+        // The server has not received the changes yet.
         assert_eq!(CHANGE_COUNT.get(), 0);
         flush.abort();
         syncs.stop(&name("my-project")).await.unwrap();
@@ -2513,8 +2535,8 @@ mod memory_of_failed_paths {
         format!("{number:0PATH_LENGTH$}").try_into().unwrap()
     }
 
-    /// Answers with an index of long paths that the client does not have, and deletes none of them. The second
-    /// comparison never ends.
+    /// Replies with an index of server-only long paths, fails every removal, and never answers the second
+    /// index comparison.
     fn answer(request: &Request) -> Vec<Reply> {
         match request {
             Request::CompareIndex { .. } => {
@@ -2543,7 +2565,8 @@ mod memory_of_failed_paths {
         }
     }
 
-    /// Creates the sync on an honest server, and replaces that by one whose index has this many paths.
+    /// Creates `my-project` on a normal server, then replaces the server with one whose index has
+    /// `path_count` paths.
     async fn with_server(path_count: usize) -> (Network, Arc<Syncs>, Arc<Primary>) {
         PATH_COUNT.set(path_count);
         COMPARISON_COUNT.set(0);
@@ -2560,7 +2583,7 @@ mod memory_of_failed_paths {
         let (_network, syncs, primary) = with_server(10_000).await;
         let used_before = primary.budget().used();
         let flush = tokio::spawn(async move { flush(&syncs).await });
-        // By then, the flush waits for the second comparison.
+        // After this, the flush is waiting for the second index comparison.
         sleep(Duration::from_secs(10)).await;
         // The index has each path once too.
         let both = 2 * 10_000 * PATH_LENGTH;
@@ -2580,7 +2603,7 @@ mod memory_of_failed_paths {
 mod turns {
     use super::*;
 
-    /// A server that answers only pings holds only the flushes to itself.
+    /// A server that only answers pings should block only flushes to that server.
     #[tokio::test(start_paused = true)]
     async fn of_a_stuck_server_do_not_hold_up_another() {
         let (network, syncs) = with_sync(&["buildbox", "devbox"]).await;
@@ -2597,7 +2620,7 @@ mod turns {
         expect_success(&flushed.unwrap().syncs[0].servers[0]);
         assert!(!stuck.is_finished());
 
-        // Stopping the sync waits for both, and does not wait for ever.
+        // Stopping the sync waits for the stuck flush, but not forever.
         syncs.stop(&name("my-project")).await.unwrap();
         assert!(stuck.is_finished());
     }
@@ -2612,7 +2635,8 @@ mod turns {
     }
 }
 
-/// The user could not know the other sync, and the report would name the old directory.
+/// Flushing the replacement sync would target a sync the user did not ask for, and the report would still
+/// name the old directory.
 #[tokio::test(start_paused = true)]
 async fn a_flush_leaves_another_sync_alone_that_got_the_name_while_it_waited() {
     let (network, syncs) = with_sync(&["devbox"]).await;
@@ -2637,7 +2661,9 @@ async fn a_flush_leaves_another_sync_alone_that_got_the_name_while_it_waited() {
     let error = report.syncs[0].servers[0].error.as_ref().unwrap();
     assert_eq!(error.code, "sync-not-found");
     assert!(
-        error.message.contains("another sync has its name"),
+        error
+            .message
+            .contains("replaced by another sync with the same name"),
         "{error:?}"
     );
     assert!(!network.path("devbox/my-project/file").exists());

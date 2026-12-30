@@ -1,4 +1,4 @@
-//! What a client asks a server to change in the directory of a sync.
+//! Changes a client asks a server to apply to a sync's directory.
 
 use std::{fmt, marker::PhantomData};
 
@@ -13,32 +13,33 @@ use crate::sync::{index::Entry, path::WirePath};
 #[cfg(test)]
 mod tests;
 
-/// The most removals, and the most new entries, that one message can have.
+/// Maximum number of removals, and maximum number of puts, in one [`Changes`] message.
 pub const MAX_CHANGES: usize = 1000;
 
-/// The most bytes that the paths in one message can have together. The answer can name all of them
-/// again, and must also fit into a frame.
+/// Maximum combined byte length of the paths in one [`Changes`] message. The server's reply can repeat all
+/// of those paths and must still fit in a single frame.
 pub const MAX_PATHS_LENGTH: usize = 256 * 1024;
 
-/// Several changes, which the server makes in this order. One that fails does not stop the others.
+/// Batch of changes applied in field order (`removals`, then `puts`). A failure at one path does not stop
+/// the remaining changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changes {
-    /// In descending order of the paths, in which what is in a directory comes before the directory.
+    /// Removals in descending path order, so entries inside a directory come before the directory itself.
     #[serde(deserialize_with = "at_most_max_changes")]
     pub removals: Vec<Removal>,
-    /// In ascending order of the paths, in which a directory comes before what is in it.
+    /// New or updated entries in ascending path order, so each directory comes before the entries inside it.
     #[serde(deserialize_with = "at_most_max_changes")]
     pub puts: Vec<Put>,
-    /// The contents of `puts`, one after the other.
+    /// Concatenated file contents and symlink targets for `puts` with [`ContentSource::Sent`], in order.
     pub contents: Compressed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Removal {
-    /// Deletes what is at the path. A directory in which something else is left stays, and is not
-    /// part of the sync any more.
+    /// Deletes the entry at the path. A directory that still holds other entries stays on disk and is no
+    /// longer part of the sync.
     Remove(WirePath),
-    /// Leaves what is at the path there, and makes it something that Yonder never touches.
+    /// Removes the path from the sync's index while leaving the entry on disk so Yonder no longer touches it.
     Forget(WirePath),
 }
 
@@ -50,8 +51,8 @@ impl Removal {
     }
 }
 
-/// A file, a link or a directory that the server gets, in place of what Yonder has there. A path that
-/// changes between a directory and something else needs a [`Removal`] first.
+/// File, symlink or directory to place at `path`, replacing any entry Yonder already owns there. A path
+/// changing between a directory and a file or symlink must have a [`Removal`] first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Put {
     pub path: WirePath,
@@ -62,56 +63,59 @@ pub struct Put {
 /// Where the server gets the content of a [`Put`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContentSource {
-    /// From [`Changes::contents`]. This is the length of the file's content or of the link's target, in bytes.
-    /// A directory has 0.
+    /// Read from [`Changes::contents`]. The value is the byte length of the file's content or the symlink's
+    /// target, or `0` for a directory.
     Sent(u32),
-    /// From the file at the path, which has it already, so that only its executable bit changes.
+    /// Kept from the file already at `path`, so only its executable bit changes.
     InPlace,
-    /// From the file at the same path in the base that the request names. This is the size of the content in
-    /// bytes. If the file has other content or cannot be read, the server changes nothing at the path and does
-    /// not call that a failure. The client sees it in the next comparison, and then sends the content.
+    /// Copied from the file at the same path in the request's base sync, given its expected size in bytes.
+    /// If that file has different content or cannot be read, the server leaves the path unchanged without
+    /// reporting a failure, so the client discovers the gap in the next comparison and sends the content.
     Base(u64),
-    /// From the file at another path of the sync, as it is before the request changes anything. As with
-    /// [`Base`](Self::Base), the server does nothing without the content. That also goes for a full disk, on
-    /// which the content still fits after the removals.
+    /// Copied from the file at `from` in the same sync, as it exists before this request applies any
+    /// changes. As with [`Base`](Self::Base), if the content is unavailable the server leaves the path
+    /// unchanged without reporting a failure. The same applies when the disk is full during staging, because
+    /// the removals in this request can free enough space for the content to fit afterwards.
     Copy {
         from: WirePath,
-        /// The size of the content in bytes.
+        /// Expected size of the content in bytes.
         size: u64,
     },
 }
 
-/// A path at which the server did not do what a request asks. It has not created or replaced anything
-/// below the path either.
+/// Path where the server could not apply a requested change. The server has not created or replaced any
+/// entry under `path` either.
 ///
-/// It can have deleted what was in the way at the path, and the request can have removed paths below
-/// it. The client therefore does not know what the server's index says about the path and everything
-/// below it until it compares again.
+/// The server can still have deleted an entry at `path` or removed paths under it during the same request,
+/// so the client does not know what the server's index holds for `path` or anything below it until the next
+/// index comparison.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedPath {
     pub path: WirePath,
     pub reason: FailureReason,
 }
 
-/// The explanations do not name the path.
+/// Reason a change failed. The [`Failure`] texts do not repeat the path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FailureReason {
-    /// Something that Yonder may not touch is in the way. It stays until someone moves it.
+    /// Something Yonder may not touch (such as an unowned file, directory or mount point) is in the way and
+    /// stays until someone moves it.
     Blocked(Failure),
     /// The server's disk is full.
     DiskFull(Failure),
-    /// The recipes of other large files take up the room for that of this one. It is free again when those
-    /// files have arrived.
+    /// Other large files' recipes currently use the server's recipe budget. Space becomes available again
+    /// once those transfers finish.
     NoRoom,
-    /// Only a new file can get the executable bit, because the one that is there belongs to another user, has
-    /// another name or cannot be read. A flush that a user starts sends the content after this.
+    /// Setting the executable bit requires replacing the file, because the existing file belongs to another
+    /// user, has another hard link or cannot be read. A user-initiated flush sends the file's content after
+    /// receiving this.
     NeedsNewFile,
-    /// The change did not work for another reason.
+    /// The change failed for another reason.
     Failed(Failure),
 }
 
 impl FailureReason {
-    /// Forgets what the server says, and keeps the kind of the failure.
+    /// Clears the server's explanation text while keeping the failure variant.
     pub fn forget_text(&mut self) {
         match self {
             Self::Blocked(text) | Self::DiskFull(text) | Self::Failed(text) => {
@@ -122,7 +126,8 @@ impl FailureReason {
     }
 }
 
-/// Reads a list, and stops at an item too many before it takes up memory.
+/// Deserialises a sequence of at most [`MAX_CHANGES`] items, stopping on the first excess item instead of
+/// reading the rest of the sequence into memory.
 pub(super) fn at_most_max_changes<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,

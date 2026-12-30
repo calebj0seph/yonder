@@ -2,15 +2,15 @@
 
 use crate::{ipc::sync::LocalFiles, sync::scan::LeftOut, transport::escape_controls};
 
-/// The number of paths of each kind that the text names.
+/// Maximum number of paths of each kind shown by [`shorten`] and [`path_lines`] in text output.
 const MAX_PATHS: usize = 10;
 
 pub fn is_directory(path: &str) -> bool {
     path.ends_with('/')
 }
 
-/// Returns a line for each of the first paths of some kinds, with the kind before it. The files come
-/// first, because they say more, and many directories exist only because of them.
+/// Formats up to [`MAX_PATHS`] paths for each labelled group, with aligned labels. Files are listed
+/// before directories, because files are more informative and many directories exist only to hold them.
 pub fn path_lines<const N: usize>(kinds: [(&str, &[String]); N]) -> Vec<String> {
     let widths = kinds.iter().map(|(kind, _)| kind.len());
     let width = widths.max().unwrap_or(0);
@@ -29,7 +29,8 @@ pub fn files_first(paths: &[String]) -> Vec<&String> {
     paths
 }
 
-/// Returns the text about what was left out in a place, or nothing when there is nothing like that.
+/// Formats the section listing paths skipped on `place`, or returns an empty string when none were
+/// skipped.
 pub fn left_out_text(place: &str, left_out: &[LeftOut]) -> String {
     if left_out.is_empty() {
         return String::new();
@@ -38,29 +39,30 @@ pub fn left_out_text(place: &str, left_out: &[LeftOut]) -> String {
         let path = escape_controls(&one.path);
         format!("{path}: {}", escape_controls(&one.message))
     });
-    format!("\n\nLeft out on {place}:\n  {}", lines.join("\n  "))
+    format!("\n\nSkipped on {place}:\n  {}", lines.join("\n  "))
 }
 
-/// Returns the reason that Yonder could not find out which files are executable, or nothing when it could.
+/// Formats the notice explaining why executable bits could not be determined, or returns an empty
+/// string when there was no problem.
 pub fn executable_problem_text(files: &LocalFiles) -> String {
     let Some(problem) = &files.executable_problem else {
         return String::new();
     };
     let hint = problem.hint.iter().map(|hint| format!("\n  {hint}"));
     format!(
-        "\n\nYonder does not know whether some files are executable, and keeps the executable bits \
-         that it copied last. The reason is:\n  {}{}",
+        "\n\nYonder cannot determine which files are executable, so it keeps the executable bits \
+         from the last copy:\n  {}{}",
         problem.message,
         hint.collect::<String>()
     )
 }
 
-/// Returns the lines of the first items, and one that counts the others.
+/// Formats up to [`MAX_PATHS`] items with `line`, adding a trailing count line if more items remain.
 pub fn shorten<T>(items: &[T], line: impl Fn(&T) -> String) -> Vec<String> {
     let mut lines: Vec<_> = items.iter().take(MAX_PATHS).map(line).collect();
     if items.len() > MAX_PATHS {
         let count = items.len() - MAX_PATHS;
-        lines.push(format!("({count} more, which --json lists)"));
+        lines.push(format!("({count} more, shown with --json)"));
     }
     lines
 }

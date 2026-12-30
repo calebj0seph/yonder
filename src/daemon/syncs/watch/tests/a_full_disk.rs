@@ -1,9 +1,9 @@
-//! What happens when the server's disk has room for some files only.
+//! Automatic-flush behaviour when the server's disk only has room for smaller files.
 
 use super::*;
 use crate::sync::chunks::tests::noise;
 
-/// More than there is room for.
+/// File size larger than the server's remaining disk space.
 const LARGE: usize = 1_100_000;
 
 /// Returns a world whose server has no room for a large file.
@@ -22,7 +22,7 @@ async fn expect_full(world: &World) {
     assert_eq!(error.code, "server-disk-full");
 }
 
-/// The answer about the small file is still on its way when the large one has failed.
+/// The reply for the small file is still in flight when the large file fails with disk full.
 #[tokio::test(start_paused = true)]
 async fn does_not_hide_what_was_overwritten() {
     let world = world().await;
@@ -48,7 +48,7 @@ async fn is_tried_once_for_each_file() {
     sleep(SOON).await;
     expect_full(&world).await;
     assert_eq!(world.on("devbox", "small").as_deref(), Some("content"));
-    // The small file needs a message too.
+    // Plus 1 request for the small file.
     let automatic = world.network.change_count("devbox");
     assert_eq!(automatic - before, 10 + 1);
 
@@ -57,7 +57,7 @@ async fn is_tried_once_for_each_file() {
     assert_eq!(world.network.change_count("devbox") - automatic, 10);
 }
 
-/// They go in one message, and another round must not send it again.
+/// Small files share one `Apply` request, and another round must not resend the refused ones.
 #[tokio::test(start_paused = true)]
 async fn takes_the_small_files_that_still_fit() {
     let world = World::watched(&["devbox"]).await;
@@ -80,7 +80,7 @@ async fn takes_the_small_files_that_still_fit() {
     assert_eq!(failed, ["b", "d"]);
 }
 
-/// Each edit would otherwise send all of them again.
+/// Subsequent edits must not resend the files already postponed for a full disk.
 #[tokio::test(start_paused = true)]
 async fn does_not_get_the_same_small_files_with_each_edit() {
     let world = World::watched(&["devbox"]).await;
@@ -104,7 +104,7 @@ async fn does_not_get_the_same_small_files_with_each_edit() {
     assert!(world.on("devbox", "9").is_some());
 }
 
-/// The wait after a failure is only for the file that failed.
+/// Postponement applies only while the failed file is unchanged, not after it is replaced.
 #[tokio::test(start_paused = true)]
 async fn does_not_hold_up_what_takes_the_place_of_a_file() {
     let world = world().await;

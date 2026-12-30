@@ -1,7 +1,7 @@
-//! What earlier scans learned about the files of a synced directory.
+//! Persistent scan cache recording previously hashed files of a synced directory.
 //!
-//! The files themselves are the truth. When the cache is lost, damaged or cannot be written, the
-//! next scan only takes longer, so we log such problems and go on.
+//! The files on disk are the source of truth. If the cache is missing, damaged or unwritable, the next scan
+//! only takes longer, so we log the problem and continue.
 
 use std::{
     collections::HashMap,
@@ -22,10 +22,10 @@ use crate::sync::{
 #[cfg(test)]
 mod tests;
 
-/// Each path with its [`Known`], encoded with `postcard`.
+/// Maps each path to its `postcard`-encoded [`Known`] entry.
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("known_files");
 
-/// A file or a symlink as it was when a scan read it.
+/// Metadata and index entry of a file or symlink at the time a scan read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Known {
     pub stat: Stat,
@@ -33,8 +33,8 @@ pub struct Known {
 }
 
 impl Known {
-    /// Returns the same with another executable bit. A change of only the bit changes neither the size nor
-    /// the time.
+    /// Returns a copy with an updated executable bit, because changing permissions alone changes neither
+    /// file size nor modification time.
     pub fn with_executable(mut self, now: Executable) -> Self {
         if let Entry::File { executable, .. } = &mut self.entry {
             *executable = now;
@@ -45,23 +45,26 @@ impl Known {
 
 pub struct Cache {
     path: PathBuf,
-    /// `None` when the file cannot be used.
+    /// `None` when the cache database could not be opened.
     database: Option<Database>,
     files: HashMap<WirePath, Known>,
 }
 
 impl Cache {
-    /// Opens the cache. A file that is missing or damaged is replaced by an empty one.
+    /// Opens the scan cache, creating an empty one if missing or replacing it if damaged.
     pub fn open(path: &Path) -> Self {
         let opened = load(path).or_else(|error| {
-            warn!("replacing the cache `{}`: {error}", path.display());
+            warn!(
+                "replacing scan cache `{}` because loading it failed: {error}",
+                path.display()
+            );
             fs::remove_file(path)?;
             load(path)
         });
         let (database, files) = match opened {
             Ok((database, files)) => (Some(database), files),
             Err(error) => {
-                warn!("could not use the cache `{}`: {error}", path.display());
+                warn!("could not use scan cache `{}`: {error}", path.display());
                 (None, HashMap::new())
             }
         };
@@ -72,7 +75,7 @@ impl Cache {
         }
     }
 
-    /// Returns what is known about a file that has not changed.
+    /// Returns the cached entry if its `stat` and kind (file vs symlink) still match.
     pub fn get(&self, path: &WirePath, stat: Stat, is_symlink: bool) -> Option<Known> {
         let known = self.files.get(path).copied();
         known.filter(|known| {
@@ -80,12 +83,12 @@ impl Cache {
         })
     }
 
-    /// Replaces the content with `files`.
+    /// Replaces the cache contents with `files`, writing only additions, updates and removals.
     pub fn save<'a>(mut self, files: impl Iterator<Item = &'a (WirePath, Known)>) {
         let changed: Vec<_> = files
             .filter(|(path, known)| self.files.remove(path).as_ref() != Some(known))
             .collect();
-        // What `files` did not have is left.
+        // Entries still remaining in `self.files` were absent from `files` and must be removed.
         let Some(database) = &self.database else {
             return;
         };
@@ -94,19 +97,19 @@ impl Cache {
         }
         if let Err(error) = write(database, self.files.keys(), &changed) {
             warn!(
-                "could not write the cache `{}`: {error}",
+                "could not write scan cache `{}`: {error}",
                 self.path.display()
             );
         }
     }
 }
 
-/// Forgets files whose content is not what the cache at `path` says, so that the next scan reads them. Nobody
-/// else may use the cache meanwhile.
+/// Removes `files` from the scan cache at `path` so the next scan hashes them again. Callers must ensure no
+/// other operation accesses the cache concurrently.
 pub fn forget_in_cache(path: &Path, files: &[WirePath]) {
     let forgotten = open_database(path).and_then(|database| write(&database, files.iter(), &[]));
     if let Err(error) = forgotten {
-        warn!("could not write the cache `{}`: {error}", path.display());
+        warn!("could not write scan cache `{}`: {error}", path.display());
     }
 }
 
@@ -134,7 +137,7 @@ fn load(path: &Path) -> Result<(Database, HashMap<WirePath, Known>), redb::Error
 fn open_database(path: &Path) -> Result<Database, redb::Error> {
     let directory = path.parent().expect("the cache is in a directory");
     fs::create_dir_all(directory)?;
-    // Without the check, a damaged file can cause a panic.
+    // Without an integrity check on open, a corrupted database file can cause `redb` to panic.
     let database = Database::builder()
         .set_check_integrity_on_open(true)
         .create(path)?;

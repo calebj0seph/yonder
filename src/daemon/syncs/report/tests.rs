@@ -13,7 +13,7 @@ fn knows(id: &Id) -> KnownCopies {
     }
 }
 
-/// The answer of a server that has one sync.
+/// Simulated server listing containing one sync with `id`.
 fn answers(id: &Id) -> Answers {
     let key = SyncKey {
         name: name(),
@@ -27,7 +27,7 @@ fn answers(id: &Id) -> Answers {
     Answers::from([("devbox".to_owned().try_into().unwrap(), Ok(holdings))])
 }
 
-/// A user may delete what we call an orphan, so a sync that works must never look like one.
+/// Users may delete reported orphans, so an active sync must never be reported as an orphan.
 mod orphan {
     use super::*;
 

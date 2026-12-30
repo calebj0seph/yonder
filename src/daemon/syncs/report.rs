@@ -20,15 +20,15 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// What a server that answered has.
+/// Data root path and sync records reported by a server.
 pub(super) struct Holdings {
     root: String,
     syncs: Vec<ServerSync>,
 }
 
 impl Holdings {
-    /// Returns the directory of a copy, if the server has it. Something else can have the name when the
-    /// server refused the sync or its directory is gone.
+    /// Returns the remote directory path for `copy` if the server holds a created record for it. Something
+    /// else can hold `name` when the server refused the sync or its directory is gone.
     fn path(&self, name: &SyncName, copy: &Id) -> Option<String> {
         let mut syncs = self.syncs.iter();
         let has_directory =
@@ -36,14 +36,15 @@ impl Holdings {
         has_directory.then(|| remote_path(&self.root, name))
     }
 
-    /// Returns a copy of the sync that the server has, whichever server it is meant for.
+    /// Finds any copy belonging to `sync` on this server, even if it was registered under another server
+    /// name.
     fn find_copy(&self, sync: &Sync) -> Option<&ServerSync> {
         let mut syncs = self.syncs.iter();
         syncs.find(|held| sync.servers.values().any(|copy| *copy == held.key.id))
     }
 }
 
-/// What each server answered.
+/// Per-server responses to listing syncs.
 pub(super) type Answers = BTreeMap<ServerName, Result<Holdings, CliError>>;
 
 impl Syncs {
@@ -82,8 +83,8 @@ impl Syncs {
             let copies = [(server, &key.id)];
             reports.push(self.report_deletion(&key.name, &key.id, directory, copies, &answers));
         }
-        // A sync that is being created is in the registry only after the servers answered, and one
-        // that is being deleted only before. Neither is an orphan.
+        // A copy created or deleted while we queried servers may appear in only one snapshot. Neither makes
+        // it an orphan.
         reports.extend(orphans(&answers, [&known_before, &known_after]));
         Ok(with_errors(reports, answers))
     }
@@ -102,7 +103,7 @@ impl Syncs {
         let is_in_place = blocking(move || directory.is_in_place()).await;
         let turns = self.turns.of(&sync.id);
         if !is_in_place {
-            // The watcher can have missed that.
+            // The watcher may have missed that the local directory is gone.
             turns.changes.report_missing_root();
             if self.is_directory_deleted(&sync.id).await {
                 let Sync {
@@ -117,7 +118,7 @@ impl Syncs {
         report_with(name, sync, answers, is_in_place, &turns)
     }
 
-    /// Reports a deletion on the servers that still have to do it.
+    /// Builds a sync report for copies that servers still owe deleting.
     fn report_deletion<'a>(
         &self,
         name: &SyncName,
@@ -163,7 +164,7 @@ impl Syncs {
     }
 }
 
-/// Reports a sync. `is_in_place` says whether its directory on this machine is still there.
+/// Builds a report for `sync`. `is_in_place` indicates whether its local directory is still in place.
 pub(super) fn report_with(
     name: &SyncName,
     sync: &Sync,
@@ -188,7 +189,7 @@ pub(super) fn report_with(
         }
     });
     let watching = match &*turns.watching.borrow() {
-        // The system does not always say that the directory was moved.
+        // The operating system does not always report that the directory was moved.
         Watching::On if !is_in_place => Watching::Failed {
             error: watch::not_watched(name, sync, &WatchError::RootGone),
         },
@@ -205,7 +206,7 @@ pub(super) fn report_with(
     }
 }
 
-/// Returns the state that matters most to someone who decides what to do about the sync.
+/// Returns the state that matters most when deciding what to do about the copy.
 fn state(sync: &Sync, copy: &Id, is_in_place: bool, holdings: Option<&Holdings>) -> State {
     match sync.state {
         _ if !is_in_place => return State::LocalRootMissing,
@@ -218,14 +219,14 @@ fn state(sync: &Sync, copy: &Id, is_in_place: bool, holdings: Option<&Holdings>)
     let record = holdings.syncs.iter().find(|held| held.key.id == *copy);
     match record.map(|record| record.state) {
         Some(RecordState::Created) => State::Connected,
-        // The configuration can have exchanged the names of two servers.
+        // Two servers may have swapped names in the configuration.
         None if holdings.find_copy(sync).is_some() => State::InUse,
         Some(RecordState::Creating | RecordState::Deleting) | None => State::NotCreated,
     }
 }
 
-/// Reports the copy of a sync on servers that the sync does not name, because the configuration has another
-/// name for one of its servers.
+/// Reports copies of `sync` found on servers not listed in `sync.servers`, which happens when a server was
+/// renamed in the configuration.
 fn in_use(sync: &Sync, answers: &Answers) -> Vec<ServerReport> {
     let others = answers
         .iter()
@@ -245,7 +246,7 @@ fn in_use(sync: &Sync, answers: &Answers) -> Vec<ServerReport> {
     reports.collect()
 }
 
-/// Returns the copies on the servers that the client knew neither before nor after it asked them.
+/// Returns server copies that were unknown to the registry both before and after querying the servers.
 fn orphans(answers: &Answers, known: [&KnownCopies; 2]) -> Vec<SyncReport> {
     let mut orphans = Vec::new();
     for (server, answer) in answers {

@@ -3,7 +3,7 @@ use std::fs;
 use super::*;
 use crate::daemon::syncs::tests;
 
-/// `yonder sync delete` waits for the task, and `yonder sync create` can be quicker with the same deletion.
+/// `yonder sync create` can finish the deletion before the task that `yonder sync delete` waits for.
 #[tokio::test(start_paused = true)]
 async fn everyone_who_waited_learns_that_somebody_else_has_deleted_the_sync() {
     let network = tests::network(&["devbox"]);

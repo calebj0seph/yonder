@@ -98,7 +98,8 @@ fn links_that_lead_in_a_circle_come_to_an_end() {
     assert!(open(&link, Path::new("elsewhere")).is_err());
 }
 
-/// Someone who may write in the directory, but is not the user, can do this while we look at it.
+/// Another user with write access to the directory could swap `.git` for a symlink to a network share
+/// while we inspect it.
 #[cfg(windows)]
 #[test]
 fn a_link_to_a_share_that_appears_at_any_moment_is_not_opened() {
@@ -111,7 +112,7 @@ fn a_link_to_a_share_that_appears_at_any_moment_is_not_opened() {
     let [current, new] = [".git", "new"].map(|name| root.join(name));
     let target = r"\\no-such-server.invalid\share\repository";
     if symlink_file(target, &new).is_err() {
-        // Without the developer mode, only an administrator can create such a link.
+        // Without Windows developer mode, only an administrator can create file symlinks.
         return;
     }
     fs::write(&current, "gitdir: repository").unwrap();
@@ -134,13 +135,14 @@ fn a_link_to_a_share_that_appears_at_any_moment_is_not_opened() {
                 Ok(_) => counts[0] += 1,
                 Err(Refused::Share(_)) => counts[1] += 1,
                 Err(Refused::Io(error)) => match error.raw_os_error().map(|code| code as u32) {
-                    // While one takes the place of the other, there can be nothing for a moment.
+                    // Between renames, `.git` can briefly be absent.
                     Some(code) if code == ERROR::FILE_NOT_FOUND.raw() => {}
-                    // The file was back before we had read where the link leads.
+                    // The regular file replaced the symlink before we could read its target.
                     Some(code) if code == ERROR::NOT_A_REPARSE_POINT.raw() => {}
-                    // Windows also says this about a deleted file that something still has open.
+                    // Windows also returns `ACCESS_DENIED` for a deleted file that another handle still
+                    // holds open.
                     Some(code) if code == ERROR::ACCESS_DENIED.raw() => {}
-                    // Following the link gives `BAD_NETPATH`, because nobody finds the server.
+                    // Following the symlink would return `BAD_NETPATH`, because the server does not exist.
                     _ => unexpected = Some(error),
                 },
             }

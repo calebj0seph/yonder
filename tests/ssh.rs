@@ -106,7 +106,7 @@ impl Client {
         ]
     }
 
-    /// Returns an `ssh` that runs a command as `tester`, for tests that use the library itself.
+    /// Builds an `SshCommand` that runs `remote` as `tester`, for tests calling the library directly.
     fn ssh(&self, remote: &str) -> SshCommand {
         let program = if cfg!(windows) {
             Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\OpenSSH\ssh.exe")
@@ -197,7 +197,7 @@ impl Drop for Client {
             .exists()
         {
             self.run(&["daemon", "stop"]);
-            // On Windows, an `ssh` that is ending can keep the daemon's directory open for a moment.
+            // On Windows, an exiting `ssh` process can briefly hold the daemon's directory open.
             for _ in 0..200 {
                 if fs::remove_dir_all(self.directory.path()).is_ok() {
                     break;
@@ -239,7 +239,7 @@ mod success {
         let client = Client::new();
         client.add("tester@devbox", &[]);
         let text = client.check_text();
-        assert!(text.starts_with("devbox answered\n"), "{text}");
+        assert!(text.starts_with("devbox responded\n"), "{text}");
     }
 
     #[test]
@@ -441,7 +441,7 @@ mod syncs;
 #[path = "ssh/watch.rs"]
 mod watch;
 
-/// Tests of clients that use the library itself, because no command keeps a connection open.
+/// Tests using the library directly, because no CLI command holds a connection open.
 mod connection {
     use tokio::time::{Instant, timeout};
     use tokio_util::codec::FramedRead;
@@ -578,9 +578,9 @@ mod without_landlock {
         assert_eq!(error["code"], "server-sandbox-unavailable", "{document:#}");
         assert_eq!(exit_code, 4);
         let message = error["message"].as_str().unwrap();
-        assert!(message.contains("version 3 of Landlock"), "{message}");
+        assert!(message.contains("support Landlock version 3"), "{message}");
         let hint = error["hint"].as_str().unwrap();
-        assert!(hint.contains("version 6.2 or later"), "{hint}");
+        assert!(hint.contains("kernel 6.2 or later"), "{hint}");
     }
 
     #[test]
@@ -602,7 +602,7 @@ mod failure {
         let options = ["--root", "/srv/of-another-user"];
         let message =
             Client::new().expect_failure("server-root-unusable", "tester@devbox", &options);
-        assert!(message.contains("belongs to another user"), "{message}");
+        assert!(message.contains("is owned by another user"), "{message}");
     }
 
     #[test]
@@ -625,7 +625,7 @@ mod failure {
             let message =
                 Client::new().expect_failure("server-root-unusable", "tester@devbox", &options);
             assert!(message.contains(controlled), "{message}");
-            assert!(message.contains("belongs to another user"), "{message}");
+            assert!(message.contains("is owned by another user"), "{message}");
         }
     }
 
@@ -746,7 +746,7 @@ mod failure {
             AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n";
         let client = Client::new().with_known_hosts(other_key);
         let message = client.expect_failure("server-unreachable", "tester@devbox", &[]);
-        assert!(message.contains("host key is not the one"), "{message}");
+        assert!(message.contains("host key does not match"), "{message}");
     }
 
     #[test]
@@ -759,7 +759,8 @@ mod failure {
         assert_eq!(client.connection_count(), 1);
     }
 
-    /// The daemon would otherwise go on with connections that the check should have closed.
+    /// Without failing here, the daemon would keep using connections that `server check` should have
+    /// closed.
     #[cfg(unix)]
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]

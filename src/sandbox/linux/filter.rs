@@ -12,7 +12,7 @@ const SYS_SETXATTRAT: i64 = 463;
 const SYS_REMOVEXATTRAT: i64 = 466;
 const SYS_FILE_SETATTR: i64 = 469;
 
-/// The calls that always fail.
+/// System calls that are always denied.
 const DENIED: &[i64] = &[
     // They change a file's mode, owner, times or attributes by its path.
     libc::SYS_fchmodat,
@@ -37,8 +37,8 @@ const DENIED: &[i64] = &[
     libc::SYS_utimes,
     #[cfg(target_arch = "x86_64")]
     libc::SYS_futimesat,
-    // A filter cannot see the access mode that `openat2` gets, which `install` explains. `cap-std`
-    // then uses `openat`.
+    // A seccomp filter cannot inspect the access mode passed to `openat2` (see `install`). `cap-std` falls
+    // back to `openat`.
     libc::SYS_openat2,
     libc::SYS_socket,
     // The kernel would run the operations in the ring without this filter.

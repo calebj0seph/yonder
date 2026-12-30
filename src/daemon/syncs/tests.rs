@@ -25,14 +25,14 @@ fn server(name: &str) -> ServerName {
     name.to_owned().try_into().unwrap()
 }
 
-/// Returns the key of the sync that has a name now.
+/// Returns the current [`LocalKey`] registered under `sync`, if any.
 pub async fn key(syncs: &Syncs, sync: &str) -> Option<LocalKey> {
     let registry = syncs.registry.lock().await;
     let name = name(sync);
     registry.syncs().get(&name).map(|sync| sync.key(&name))
 }
 
-/// Creates a sync that has the name of its directory, and that nothing watches.
+/// Creates an unwatched sync named after `directory` on `servers`.
 pub async fn create(
     network: &Network,
     syncs: &Arc<Syncs>,
@@ -144,7 +144,8 @@ mod create {
         assert_eq!(fs::read_to_string(second).unwrap(), "devbox");
     }
 
-    /// The hint for a missing copy says to run this command, also after such a change.
+    /// The hint for a missing copy tells the user to re-run `create`, even after the directory's casing
+    /// changes.
     #[cfg(windows)]
     #[tokio::test]
     async fn knows_a_directory_under_another_capitalisation() {
@@ -218,7 +219,7 @@ mod create {
         expect_error(created, "directory-taken");
     }
 
-    /// Each scan changes the state, which would then be sent again and again.
+    /// Each scan updates Yonder's own state files, which would then be synced in an endless loop.
     #[tokio::test]
     async fn refuses_a_directory_with_files_of_yonder() {
         let network = network(&["devbox"]);
@@ -271,7 +272,7 @@ mod create {
             .await;
         set_mode(0o700).unwrap();
         let error = expect_error(created, "directory-unusable");
-        assert!(!error.hint.unwrap().contains("exists"));
+        assert!(!error.hint.unwrap().contains("existing"));
     }
 
     #[tokio::test]
@@ -335,7 +336,7 @@ mod create {
         assert!(taken.is_dir());
     }
 
-    /// Deleting the sync would also delete the files on the server that has had it for long.
+    /// Deleting the sync would also remove the copy on the server that already has it.
     #[tokio::test]
     async fn never_suggests_deleting_a_sync_that_existed_before() {
         let network = network(&["buildbox", "devbox"]);
@@ -344,14 +345,15 @@ mod create {
         create(&network, &syncs, "my-project", &servers)
             .await
             .unwrap();
-        // Someone sets the server up again.
+        // Simulate the server losing its sync record while keeping the directory.
         fs::remove_file(network.path("devbox/.yonder/syncs/my-project.json")).unwrap();
         let created = create(&network, &syncs, "my-project", &servers).await;
         let error = expect_error(created, "server-directory-exists");
         assert!(!format!("{error:?}").contains("sync delete"), "{error:?}");
     }
 
-    /// A damaged record stands for any failure after which the server can have the sync.
+    /// A damaged sync record stands in for any failure that leaves it uncertain whether the server created
+    /// the sync.
     #[tokio::test]
     async fn continues_with_the_same_id_after_a_restart() {
         let network = network(&["devbox"]);
@@ -383,7 +385,7 @@ mod create {
         let created = create(&network, &syncs, "my-project", &["devbox"]).await;
         expect_error(created, "server-root-of-other-client");
 
-        // The hint says to do this, and it works at once.
+        // Following the error hint removes the server's client file and clears the failure immediately.
         fs::remove_file(network.path("devbox/.yonder/client")).unwrap();
         syncs
             .servers
@@ -410,7 +412,7 @@ mod list {
         network.cut("devbox").await;
         network.set("devbox", Condition::Down);
         let mut reports = syncs.list().await.unwrap();
-        // The first command can still find the connection open.
+        // The first `list` can still see the previous connection before noticing it closed.
         if reports.unavailable_servers[0].error.code == "server-connection-lost" {
             reports = syncs.list().await.unwrap();
         }
@@ -429,7 +431,7 @@ mod list {
     async fn asks_all_servers_at_the_same_time() {
         let network = network(&["buildbox", "devbox"]);
         let syncs = network.syncs();
-        // Another client has both locks, so each server answers only when it lets go.
+        // Another client holds both server locks, so neither server responds until `other` is dropped.
         let other = network.syncs();
         other.list().await.unwrap();
         let mut list = std::pin::pin!(syncs.list());
@@ -487,7 +489,7 @@ mod list {
         );
         let error = &reports.unavailable_servers[0].error;
         assert_eq!(error.code, "server-not-found");
-        // The name comes from a sync, which the user has to deal with too.
+        // The missing server is referenced by a sync, so the hint mentions `--skip-unreachable`.
         let hint = |error: &CliError| error.hint.clone().unwrap();
         assert!(hint(error).contains("--skip-unreachable"), "{error:?}");
         let deleted = syncs.delete(name("my-project"), false, true).await;
@@ -500,7 +502,7 @@ mod list {
     }
 }
 
-/// The user can neither add the server again nor delete the sync then.
+/// When the config file is missing, neither re-adding the server nor `--skip-unreachable` applies.
 #[tokio::test]
 async fn a_missing_configuration_file_is_the_only_thing_that_a_list_complains_about() {
     let network = network(&["devbox"]);
@@ -536,7 +538,7 @@ mod status {
         assert_eq!(states(&reports), [("other", "devbox", State::Connected)]);
     }
 
-    /// Something else can be in the place of the directory, such as a link to another sync.
+    /// Something else can take the directory's place, such as a symlink to another sync.
     #[tokio::test]
     async fn has_no_path_when_the_directory_is_gone() {
         let network = network(&["devbox"]);
@@ -577,7 +579,7 @@ mod stop {
         assert_eq!(states(&syncs.list().await.unwrap()), started);
     }
 
-    /// The server can work on the last change of the deleted sync for ever.
+    /// The server can spend forever processing the last change of the deleted sync.
     #[tokio::test(start_paused = true)]
     async fn does_not_wait_for_the_changes_of_an_earlier_sync_with_the_same_name() {
         #[derive(Debug, PartialEq)]
@@ -659,7 +661,7 @@ async fn only_a_rename_moves_a_sync_to_another_directory() {
     fs::rename(network.path("my-project"), network.path("other/renamed")).unwrap();
     expect_refusal("copy", "local-root-missing").await;
     expect_refusal("other/renamed", "directory-taken").await;
-    // Something else has the old path, so nobody can tell what the user means.
+    // Another entry now occupies the old path, so Yonder cannot treat the rename as a move.
     fs::rename(network.path("other/renamed"), network.path("renamed")).unwrap();
     fs::write(network.path("my-project"), "").unwrap();
     expect_refusal("renamed", "local-root-missing").await;
@@ -680,7 +682,8 @@ mod start {
         expect_error(started, "local-root-missing");
     }
 
-    /// Watching deletes the copies together with the directory, so the advice must not turn it on.
+    /// While a sync is watched, deleting its directory deletes the copies, so the advice must not turn
+    /// watching on.
     #[tokio::test]
     async fn keeps_no_watch_in_the_advice_after_a_rename() {
         let network = network(&["devbox"]);
@@ -700,7 +703,7 @@ mod start {
         }
     }
 
-    /// The directory can be gone, and an automatic flush would then delete its copy.
+    /// If the directory were actually gone, an automatic flush would delete its copy on the server.
     #[cfg(unix)]
     #[tokio::test]
     async fn changes_nothing_when_it_may_not_look_for_the_directory() {
@@ -848,7 +851,7 @@ mod delete {
         assert!(network.path("devbox/my-project").exists());
     }
 
-    /// A server can take any time, also on purpose.
+    /// A server can take arbitrarily long to delete a sync, even on purpose.
     #[tokio::test(start_paused = true)]
     async fn frees_the_name_while_a_server_is_busy() {
         let network = network(&["buildbox", "devbox"]);
@@ -894,7 +897,7 @@ mod delete {
         assert!(!network.path("devbox/my-project").exists());
     }
 
-    /// The server gives signs of life for ever, which it can do on purpose.
+    /// The server keeps sending `Reply::Working` forever, which a misbehaving server could do on purpose.
     #[tokio::test(start_paused = true)]
     async fn treats_a_server_that_only_works_as_unreachable() {
         let network = network(&["buildbox", "devbox"]);
@@ -922,7 +925,7 @@ mod delete {
         assert!(!network.path("buildbox/my-project").exists());
     }
 
-    /// The copy stays there, so this is no success.
+    /// The copy remains on the server, so the deletion must not report success.
     #[tokio::test(start_paused = true)]
     async fn fails_when_the_server_leaves_the_configuration_meanwhile() {
         let network = network(&["devbox"]);
@@ -932,7 +935,7 @@ mod delete {
             .unwrap();
         network.set_delay("devbox", Duration::from_secs(8));
         let change = async {
-            // The command waits for the answer that shows that the server is there.
+            // Wait until `delete` is waiting for the server to confirm it is reachable.
             tokio::time::sleep(Duration::from_secs(1)).await;
             network.configure(&[]);
         };
@@ -943,7 +946,7 @@ mod delete {
         assert!(network.path("devbox/my-project").exists());
     }
 
-    /// The command could otherwise leave the copy without saying so.
+    /// Otherwise `delete` could leave the copy behind without reporting an error.
     #[tokio::test(start_paused = true)]
     async fn fails_when_the_server_comes_back_into_the_configuration_meanwhile() {
         let network = network(&["devbox"]);
@@ -952,7 +955,8 @@ mod delete {
             .unwrap();
         let syncs = network.syncs();
         network.set_delay("devbox", Duration::from_secs(8));
-        // The command waits for this login before it looks at the server.
+        // `delete` reads the configuration before waiting for this login to check whether the server
+        // responds.
         let login = syncs.list();
         let delete = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1001,7 +1005,7 @@ mod delete {
         assert_eq!(deleted.await.unwrap().deleted.len(), 1);
     }
 
-    /// A damaged record stands for any failure in the middle.
+    /// A damaged sync record stands in for any failure partway through deletion.
     #[tokio::test(start_paused = true)]
     async fn is_finished_by_itself_after_a_failure() {
         let network = network(&["buildbox", "devbox"]);
@@ -1014,9 +1018,12 @@ mod delete {
         fs::write(&record, "{").unwrap();
         let deleted = syncs.delete(name("my-project"), false, true).await;
         let error = expect_error(deleted, "server-failed");
-        // By then, a new sync can have the name.
+        // Do not tell the user to re-run delete, because a new sync may already reuse the name by then.
         let error = format!("{error:?}");
-        assert!(error.contains("by itself"), "{error}");
+        assert!(
+            error.contains("retries the deletion automatically"),
+            "{error}"
+        );
         assert!(!error.contains("the same command"), "{error}");
         assert!(!error.contains("try again"), "{error}");
         let expected = [("my-project", "devbox", State::Deleting)];
@@ -1028,7 +1035,7 @@ mod delete {
         assert_eq!(states(&syncs.list().await.unwrap()), []);
     }
 
-    /// Creates a sync on `buildbox` and `devbox`, and restarts the daemon without `devbox`.
+    /// Creates a sync on `buildbox` and `devbox`, then starts a fresh `Syncs` with `devbox` unreachable.
     async fn with_unreachable_devbox() -> (Network, Arc<Syncs>) {
         let network = network(&["buildbox", "devbox"]);
         let servers = ["buildbox", "devbox"];
@@ -1062,7 +1069,7 @@ mod delete_orphan {
         assert!(!network.path("devbox/my-project").exists());
     }
 
-    /// The copy has the only version of files that others made there.
+    /// The copy on the server can hold the only version of files created there.
     #[tokio::test]
     async fn refuses_a_sync_whose_server_has_another_name_now() {
         let network = network(&["devbox"]);
@@ -1099,12 +1106,12 @@ mod delete_orphan {
         assert!(network.path("devbox/my-project").is_dir());
     }
 
-    /// The backup has the same sync.
+    /// Both `devbox` and `backup` hold a copy of the same orphan sync.
     #[tokio::test]
     async fn deletes_only_where_it_has_found_the_orphan() {
         let network = network(&["devbox", "backup"]);
         make_orphan(&network).await;
-        // A server that runs has a file open.
+        // Disconnect first because a running server holds files open in the data root.
         network.cut("devbox").await;
         fs::remove_dir(network.path("backup")).unwrap();
         copy_directory(&network.path("devbox"), &network.path("backup"));
@@ -1202,7 +1209,7 @@ mod path {
     }
 }
 
-/// Scripts match the code, so a typing error must give the same one in every command.
+/// Scripts match the error code, so a mistyped server name must give the same code in every command.
 #[tokio::test]
 async fn an_unknown_server_has_the_same_error_in_every_command() {
     let network = network(&["buildbox", "devbox"]);
@@ -1240,8 +1247,8 @@ mod server_change {
     }
 }
 
-/// Tests of a user who moves or deletes the data root while the daemon is connected. Windows, where
-/// no server runs, does not allow that.
+/// Tests where the data root is moved or deleted while the daemon is connected. Windows does not allow
+/// replacing an in-use directory, and no server runs there.
 #[cfg(unix)]
 mod replaced_data_root {
     use super::*;
@@ -1270,7 +1277,7 @@ mod replaced_data_root {
         let (_network, syncs) = replaced().await;
         let path = syncs.path(&name("my-project"), None).await;
         let hint = expect_error(path, "sync-not-created").hint.unwrap();
-        // The user has chosen that, and the advice must not turn on watching.
+        // The user chose `--no-watch`, so the advice must not turn watching on.
         assert!(hint.contains("--server devbox --no-watch`"), "{hint}");
     }
 
@@ -1285,7 +1292,7 @@ mod replaced_data_root {
     }
 }
 
-/// Creates a sync, and removes it from the client's registry.
+/// Creates `my-project` on `devbox` and removes it from the client's registry so it becomes an orphan.
 async fn make_orphan(network: &Network) {
     let syncs = network.syncs();
     create(network, &syncs, "my-project", &["devbox"])
@@ -1296,7 +1303,7 @@ async fn make_orphan(network: &Network) {
     syncs.forget(&key, &servers, Vec::new()).await.unwrap();
 }
 
-/// Puts a new directory in the place of the synced one.
+/// Moves `my-project` aside and creates an empty directory in its place.
 pub fn replace_directory(network: &Network) {
     let directory = network.path("my-project");
     fs::rename(&directory, network.path("moved")).unwrap();

@@ -1,25 +1,25 @@
-//! `yonder exec-helper`, which runs one command for a client in the directory of a sync.
+//! `yonder exec-helper`, which runs one command for a client in a sync's directory.
 //!
-//! The user's login shell reads its startup files, and then replaces itself with an ordinary shell, which reads the
-//! command. "The program" below is that shell, or what it started.
+//! The user's login shell reads its startup files, then replaces itself with an ordinary shell that runs the
+//! command. "The program" below is that shell or whatever it starts.
 //!
-//! `ssh` starts it through a login with a shell. It has no sandbox, because the client chooses the program,
-//! and can run any program through that shell anyway. The [server](crate::server), which has a sandbox,
-//! never starts it and shares no connection with it.
+//! `ssh` starts it through a login that has a shell. It runs without a sandbox, because the client chooses
+//! the command and can run any program through that shell anyway. The [server](crate::server), which runs
+//! in a sandbox by default, never starts it and shares no connection with it.
 //!
-//! Two processes take part. The *guard* is the one that `ssh` starts. It starts the *helper*, which leads a
-//! new session (the processes that descend from its leader, unless they start a session of their own), and
-//! the helper starts the program in that session. When the client goes away, the helper ends the session.
-//! When something kills the helper, the guard does.
+//! Two processes take part. The *guard* is the process `ssh` starts. It spawns the *helper*, which leads a
+//! new session (the processes descending from its leader unless they start their own session), and the helper
+//! starts the program in that session. When the client disconnects, the helper ends the session. If something
+//! kills the helper, the guard ends the session instead.
 //!
-//! A helper can wait for its request as long as the client answers its pings, because a client can keep
-//! connections ready. Until the request comes, both processes have only the standard streams from `ssh` open, and
-//! the socket between them. They have not opened the data root, hold no lock, and keep the user, the directory
-//! and the environment that the login gave them. The first request can start any program as that user, without
-//! another login, so whoever controls such a connection can do what the login can do.
+//! A helper can wait for its request as long as the client answers its pings, because clients can keep
+//! connections ready. Until the request arrives, both processes hold only the standard streams from `ssh` and
+//! the socket between them. They have not opened the data root, hold no lock, and keep the user, working
+//! directory and environment from the login. The first request can start any program as that user without
+//! logging in again, so whoever controls an idle connection can do whatever that login can do.
 //!
-//! Both hold the [lock](ProgramLock) on the sync before the program starts, so that the server cannot delete
-//! the sync until the last of them has ended.
+//! Both processes take the sync's [lock](ProgramLock) before the program starts, so the server cannot delete
+//! the sync until both have exited.
 
 use std::{
     convert::Infallible,
@@ -77,27 +77,29 @@ use crate::{
 mod processes;
 mod session;
 
-/// What the guard answers when it has the lock.
+/// Byte the guard sends back once it has taken the lock.
 const LOCKED: [u8; 1] = [1];
 
-/// The only command of the login shell. If it ran the user's command itself, `exit` in `bash` would run the logout file
-/// too, whose failure can replace the exit code. Variables have the command and the path of the shell, because a
-/// startup file can replace the arguments and `$SHELL`.
+/// Command passed to the login shell. If the login shell ran the user's command directly, `exit` in `bash`
+/// would also run the logout file, whose failure can replace the exit code. The command and shell path travel
+/// in environment variables because a startup file can overwrite positional arguments and `$SHELL`.
 ///
-/// `SHLVL` keeps `bash` from reading `~/.bashrc`, as it does in the first shell after a login through `ssh`.
+/// Setting `SHLVL=1` stops `bash` from reading `~/.bashrc`, which it otherwise does in the first shell after
+/// an `ssh` login.
 const REPLACE_LOGIN_SHELL: &str = r#"exec /usr/bin/env -u YONDER_COMMAND -u YONDER_SHELL SHLVL=1 "$YONDER_SHELL" -c "$YONDER_COMMAND""#;
 
-/// Comes before every command, because a startup file can have changed the directory. It can also have exported a
-/// function called `pwd`, which `command` passes over. The variable has the path of [`processes::path_of`] until here,
-/// because the directory can have another name by now. Then it has the real path.
+/// Prepended to every command because a startup file can change the working directory. A startup file can
+/// also export a function named `pwd`, which `command` bypasses. Until this runs, `YONDER_DIRECTORY` holds
+/// the path from [`processes::path_of`] in case the directory has another name by then, and afterwards it
+/// holds the real path.
 const IN_DIRECTORY: &str = r#"cd "$YONDER_DIRECTORY" && cd "$(command pwd -P)" && export YONDER_DIRECTORY="$PWD" || exit; "#;
 
 type ToClient = mpsc::Sender<Frame<FromHelper>>;
 
-/// Runs the guard. `arguments` make this program run [`serve`] for the same data root.
+/// Runs the guard. `arguments` start this binary in [`serve`] for the same data root.
 ///
-/// The helper gets a socket to the guard as its standard error. The safe functions of the standard library
-/// give a process no other file that it inherits, and the client reads nothing there.
+/// The helper receives its socket to the guard as standard error, because safe standard library functions
+/// cannot pass another inherited file descriptor to a child process, and the client reads nothing there.
 pub fn guard(arguments: &[&str], root: &DataRoot) -> io::Result<()> {
     let (socket, helpers_socket) = UnixStream::pair()?;
     let mut helper = std::process::Command::new(std::env::current_exe()?)
@@ -107,10 +109,11 @@ pub fn guard(arguments: &[&str], root: &DataRoot) -> io::Result<()> {
     // This fails only when no program starts.
     let _lock = share_lock_of_helper(socket, root);
     let session = Pid::from_child(&helper);
-    // `NOWAIT` leaves the helper's process ID taken, and with it the ID of the session, until `wait`.
+    // `NOWAIT` keeps the helper's process ID, and therefore the session ID, reserved until `wait`.
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     let ended = retry_on_intr(|| waitid(WaitId::Pid(session), options))?;
-    // The helper has otherwise ended the session itself, or left it alone because the program has ended.
+    // If the helper exited with status 0, it either ended the session itself or left it alone because the
+    // program finished.
     if ended.and_then(|status| status.exit_status()) != Some(0) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -121,8 +124,8 @@ pub fn guard(arguments: &[&str], root: &DataRoot) -> io::Result<()> {
     Ok(())
 }
 
-/// Waits until the helper names the sync that it has locked, and locks it too. The end of the socket tells
-/// the helper that this failed.
+/// Waits for the helper to send the ID of the sync it locked, then locks that sync too. Closing the socket
+/// without replying tells the helper that locking failed.
 fn share_lock_of_helper(mut socket: UnixStream, root: &DataRoot) -> io::Result<ProgramLock> {
     let mut id = [0; Id::LENGTH];
     socket.read_exact(&mut id)?;
@@ -133,16 +136,16 @@ fn share_lock_of_helper(mut socket: UnixStream, root: &DataRoot) -> io::Result<P
     Ok(lock)
 }
 
-/// Returns when the guard has the lock on the sync as well.
+/// Sends the sync ID to the guard and waits until the guard also holds the lock.
 fn wait_for_guard(id: &Id) -> io::Result<()> {
     let mut socket = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
     socket.write_all(id.as_str().as_bytes())?;
     socket.read_exact(&mut [0; LOCKED.len()])
 }
 
-/// Returns the standard input, which `ssh` connects to a socket or a pipe.
+/// Returns standard input, which `ssh` connects to either a socket or a pipe.
 ///
-/// `tokio::io::stdin` reads on another thread, so a look at what has arrived could miss the last bytes.
+/// `tokio::io::stdin` reads on another thread, so checking what has arrived could miss the last bytes.
 pub fn input() -> io::Result<Box<dyn AsyncRead + Unpin>> {
     let input = io::stdin().as_fd().try_clone_to_owned()?;
     if !File::from(input.try_clone()?)
@@ -157,7 +160,7 @@ pub fn input() -> io::Result<Box<dyn AsyncRead + Unpin>> {
     Ok(Box::new(tokio::net::UnixStream::from_std(socket)?))
 }
 
-/// Runs the helper, which has to be a process of its own that leads no process group yet.
+/// Runs the helper. Must run in its own process that is not already a process group leader.
 pub async fn serve(
     reader: impl AsyncRead,
     mut writer: impl AsyncWrite + Unpin,
@@ -194,13 +197,13 @@ pub async fn serve(
     });
     let opened = async {
         let opened = opened.await.expect("opening a directory does not panic");
-        // The runtime learns here what has arrived meanwhile, also when the whole server stood still.
+        // Let the runtime notice anything that arrived in the meantime, even if the server was stalled.
         yield_now().await;
         opened
     };
     let opened = select! {
         biased;
-        // This also takes what has arrived, so it comes first.
+        // `carry` also reads whatever has arrived, so check it first.
         _ = &mut carry => return Ok(()),
         // Before the program has started, the client only sends a request to end.
         _ = link.incoming.recv() => return Ok(()),
@@ -222,8 +225,8 @@ pub async fn serve(
     let Link {
         outgoing, incoming, ..
     } = link;
-    // Every message of input that the client may send has a place, so the client breaks the rules when
-    // there is none.
+    // The channel can hold every input chunk the client is allowed to have in flight, so sending another
+    // chunk when the channel is full breaks the protocol.
     let (input, chunks) = mpsc::channel(INPUT_WINDOW);
     let input = start.has_input.then_some(input);
     let mut requests = Box::pin(follow_requests(incoming, input));
@@ -245,7 +248,7 @@ pub async fn serve(
     // Nobody receives the output from here on.
     drop(carry);
     let discard_output = async {
-        // A program that waits for space in a full pipe could not clean up.
+        // Keep draining output so a program blocked on a full pipe can still clean up.
         if !has_ended {
             run.await;
         }
@@ -258,8 +261,8 @@ pub async fn serve(
     Ok(())
 }
 
-/// Opens the directory for the program, and returns when the guard has the lock on the sync as well. A server
-/// that stands still can take any time for this.
+/// Opens the sync directory for the program and waits until the guard also holds the sync lock. On a stalled
+/// server this can take arbitrarily long.
 fn open_directory(root: &DataRoot, start: &Start) -> Result<ProgramDirectory, NotStarted> {
     let unusable = |error: io::Error| NotStarted::Directory(Failure(error.to_string()));
     let directory = server::open_for_program(root, &start.directory, &start.client, &start.sync)
@@ -269,25 +272,25 @@ fn open_directory(root: &DataRoot, start: &Start) -> Result<ProgramDirectory, No
     Ok(directory)
 }
 
-/// Starts the user's login shell for the command, in a process group of its own, because some shell scripts end
-/// their whole group, which would otherwise have the helper in it.
+/// Starts the user's login shell for the command in its own process group. Some shell scripts kill their
+/// whole process group, which would otherwise include the helper.
 fn start_program(
     directory: ProgramDirectory,
     start: &Start,
 ) -> Result<(Child, ProgramDirectory), NotStarted> {
     let path = processes::path_of(&directory.directory);
-    // `sshd` always sets it, to the shell of the account.
+    // `sshd` always sets `SHELL` to the account's shell.
     let shell = PathBuf::from(std::env::var_os("SHELL").unwrap_or_default());
     let shell_name = shell.file_name().unwrap_or_default();
-    // The minus sign tells every shell that it is a login shell, and not every shell has an option for that.
+    // A leading `-` tells every shell to run as a login shell, whereas not every shell has a flag for this.
     let mut name = OsString::from("-");
     name.push(shell_name);
-    // Some builds of `bash`, such as those of macOS and Alpine, ignore the minus sign together with `-c`.
+    // Some builds of `bash`, such as on macOS and Alpine, ignore a leading `-` when `-c` is given.
     let login_option = (shell_name == "bash").then_some("-l");
     let (arguments, text, words) = match &start.command {
-        // `fish` does not know `$@`.
+        // `fish` does not support `$@`.
         ShellCommand::Text(text) => ("", &text[..], &[][..]),
-        // Without `exec`, some shells stay, and hide what the program makes of a signal.
+        // Without `exec`, some shells stay around and hide how the program handled a signal.
         ShellCommand::Words(words) => {
             (r#" "$YONDER_SHELL" "$@""#, &br#"exec "$@""#[..], &words[..])
         }
@@ -318,7 +321,7 @@ fn start_program(
     Ok((program, directory))
 }
 
-/// Does what the client asks, until it asks for the end, breaks a rule or goes away.
+/// Handles client requests until the client asks to stop, breaks the protocol, or disconnects.
 async fn follow_requests(
     mut incoming: mpsc::Receiver<Frame<ToHelper>>,
     mut input: Option<mpsc::Sender<Vec<u8>>>,
@@ -327,7 +330,7 @@ async fn follow_requests(
         match message {
             ToHelper::ToProgram(ToProgram::Input(chunk)) if chunk.len() <= CHUNK_LENGTH => {
                 match input.as_ref().map(|input| input.try_send(chunk)) {
-                    // The program does not read any more, and the client may not know that yet.
+                    // The program stopped reading stdin, and the client may not know yet.
                     Some(Ok(()) | Err(mpsc::error::TrySendError::Closed(_))) => {}
                     Some(Err(mpsc::error::TrySendError::Full(_))) | None => return,
                 }
@@ -341,7 +344,7 @@ async fn follow_requests(
     }
 }
 
-/// Passes on what the program reads and writes, until it has ended and nobody has its output open.
+/// Forwards the program's standard streams until the program exits and all output pipes are closed.
 async fn run(mut program: Child, chunks: mpsc::Receiver<Vec<u8>>, outgoing: ToClient) {
     let missing = "the program was started with a pipe";
     let output = program.stdout.take().expect(missing);
@@ -378,13 +381,13 @@ async fn copy(
     let mut buffer = vec![0; CHUNK_LENGTH];
     while let Ok(length @ 1..) = from.read(&mut buffer).await {
         let message = message(buffer[..length].to_vec());
-        // After the connection has ended, this throws the output away.
+        // Once the connection closes, sending fails and this discards the remaining output.
         let _ = outgoing.send(frame(FromHelper::FromProgram(message))).await;
     }
 }
 
-/// Writes the input to the program until the input ends or the program closes it. This never returns, so
-/// that the caller can wait for the program at the same time.
+/// Writes client input to the program until input ends or the program closes stdin. Never returns, so the
+/// caller can `select!` on it alongside waiting for the program.
 async fn pass_input(
     input: Option<ChildStdin>,
     mut chunks: mpsc::Receiver<Vec<u8>>,
@@ -404,7 +407,7 @@ async fn pass_input(
     pending().await
 }
 
-/// Returns the exit code, or what a shell makes of the signal that ended the program.
+/// Returns the program's exit code, or `128 + signal` if a signal ended it, matching shell convention.
 fn status_code(status: ExitStatus) -> u8 {
     let code = status
         .code()

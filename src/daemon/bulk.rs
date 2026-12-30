@@ -1,7 +1,7 @@
-//! The connections that carry only parts of large files, beside the primary one of a server.
+//! Extra connections that carry parts of large files alongside a server's primary connection.
 //!
-//! One SSH connection sends about 2 MiB for each round trip, however fast the line is. Several of them together
-//! fill a line on which that is little.
+//! A single SSH connection sends about 2 MiB per round trip regardless of link speed, so several connections
+//! together fill links where one is not enough.
 
 use std::{
     sync::{Arc, Mutex},
@@ -31,29 +31,30 @@ use crate::{
     transport::remote::SshCommand,
 };
 
-/// The size from which a file is worth more connections.
+/// Minimum file size (inclusive) at which a file uses bulk connections.
 pub const MIN_SIZE: u64 = if cfg!(test) {
     96 * 1024
 } else {
     32 * 1024 * 1024
 };
 
-/// How many logins run at once. An SSH server refuses some of them from ten on, by default.
+/// Maximum number of concurrent bulk SSH logins. By default, an SSH server starts refusing some logins at
+/// ten concurrent attempts.
 const LOGINS_AT_ONCE: usize = 4;
 
-/// How long a connection stays open without a part to carry.
+/// How long an idle bulk connection stays open without a part to send.
 const IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-/// A part of a file, and who hears whether the server has stored it.
+/// A file part request and the channel that reports whether the server stored it.
 type Part = (Request, mpsc::UnboundedSender<bool>);
 
-/// The queue for the parts of all files. It is closed when no connection will take one any more.
+/// Queue of file parts shared across all uploads. Closes when no bulk connection remains to drain it.
 pub type Parts = mpsc::Sender<Part>;
 
-/// The login that failed. There is no other one before the user checks the server.
+/// Error from a failed bulk login. No further bulk logins are started until the user checks the server.
 pub type LoginFailure = Arc<Mutex<Option<CliError>>>;
 
-/// The bulk connections of a primary one.
+/// Pool of bulk connections paired with a server's primary connection.
 pub struct Bulk {
     dial: Dial,
     ssh: SshCommand,
@@ -66,14 +67,14 @@ pub struct Bulk {
 #[derive(Default)]
 struct State {
     parts: Option<Parts>,
-    /// One for each connection, from its login to its end.
+    /// One task per bulk connection, running from login until the connection closes.
     tasks: JoinSet<()>,
 }
 
 impl Bulk {
     pub fn new(dial: &Dial, ssh: &SshCommand, server: &Server, failure: LoginFailure) -> Arc<Self> {
         let mut ssh = ssh.clone();
-        // Sessions that share a connection also share what it can carry.
+        // Multiplexed SSH sessions share one underlying connection and therefore its throughput.
         let options = ["-o", "ControlPath=none"].map(str::to_owned);
         ssh.arguments.splice(0..0, options);
         Arc::new(Self {
@@ -86,14 +87,14 @@ impl Bulk {
         })
     }
 
-    /// Returns why not every connection is open, if the user wants more than one.
+    /// Returns the bulk login error if the server is configured for more than one connection.
     pub fn failure(&self) -> Option<CliError> {
         let failure = self.failure.lock().unwrap().clone();
         failure.filter(|_| self.server.connections > 1)
     }
 
-    /// Returns the queue, or `None` when only the primary connection can carry a file. This opens the connections if
-    /// there are none.
+    /// Returns the part queue, or `None` when only the primary connection can carry files. Spawns the bulk
+    /// connections if none are running and no login has failed.
     pub fn parts(self: &Arc<Self>) -> Option<Parts> {
         if self.server.connections == 1 {
             return None;
@@ -102,7 +103,7 @@ impl Bulk {
         let is_closed = state.parts.as_ref().is_none_or(Parts::is_closed);
         if is_closed && self.failure.lock().unwrap().is_none() {
             let (sender, parts) = mpsc::channel(1);
-            // The tasks of the queue before have ended with it.
+            // Every task from the previous queue has already ended, which is what closed it.
             *state = State {
                 parts: Some(sender),
                 tasks: JoinSet::new(),
@@ -115,7 +116,7 @@ impl Bulk {
         state.parts.clone().filter(|parts| !parts.is_closed())
     }
 
-    /// Opens a connection, unless a login has failed, and sends parts over it.
+    /// Opens one bulk connection, unless another bulk login has already failed, and forwards parts over it.
     async fn run(self: Arc<Self>, parts: Arc<tokio::sync::Mutex<mpsc::Receiver<Part>>>) {
         let login = self.logins.acquire().await;
         if self.failure.lock().unwrap().is_some() {
@@ -128,7 +129,10 @@ impl Bulk {
             Ok(connection) => connection,
             Err(error) => {
                 let error = CliError::connect(&error, destination);
-                warn!("no more connections for large files: {}", error.message);
+                warn!(
+                    "could not open extra connection to {destination} for large files: {}",
+                    error.message
+                );
                 *self.failure.lock().unwrap() = Some(error);
                 return;
             }
@@ -138,7 +142,7 @@ impl Bulk {
         carry(Primary::new(name, connection, Budget::default()), &parts).await;
     }
 
-    /// Closes all connections with the primary one.
+    /// Closes all bulk connections once the primary connection ends.
     pub fn close_after(self: &Arc<Self>, end: impl Future<Output = CliError> + Send + 'static) {
         let bulk = Arc::clone(self);
         tokio::spawn(async move {
@@ -148,7 +152,8 @@ impl Bulk {
     }
 }
 
-/// Sends parts over a connection until it ends or has nothing to do.
+/// Sends queued parts over `connection` until the connection ends, goes idle for [`IDLE_LIMIT`], or the
+/// queue closes.
 async fn carry(connection: Primary, parts: &tokio::sync::Mutex<mpsc::Receiver<Part>>) {
     loop {
         let part = select! {
@@ -171,12 +176,13 @@ async fn carry(connection: Primary, parts: &tokio::sync::Mutex<mpsc::Receiver<Pa
     }
 }
 
-/// A file whose parts go over bulk connections. It blocks, so only a thread of its own may use it.
+/// Tracks one file upload over bulk connections. Uses blocking channel operations, so call it only outside
+/// the async runtime.
 pub struct Upload {
-    /// The name of the file in the staging directory of its sync.
+    /// Name of the file in its sync's staging directory.
     pub name: Id,
     parts: Parts,
-    /// The number of parts that the server has not stored yet.
+    /// Number of parts not yet confirmed as stored, including any part we failed to queue.
     unanswered: usize,
     sender: mpsc::UnboundedSender<bool>,
     answers: mpsc::UnboundedReceiver<bool>,
@@ -194,7 +200,8 @@ impl Upload {
         }
     }
 
-    /// Sends a part. Returns `false` when it or an earlier one is lost.
+    /// Queues a file part. Returns `false` if this part could not be queued or an earlier part's storage
+    /// could not be confirmed.
     pub fn send(&mut self, request: Request) -> bool {
         self.unanswered += 1;
         while let Ok(is_stored) = self.answers.try_recv() {
@@ -208,7 +215,7 @@ impl Upload {
             .is_ok()
     }
 
-    /// Waits for all answers, and returns whether the server has stored every part.
+    /// Waits until every part is confirmed as stored or one fails, returning whether every part was stored.
     pub fn finish(mut self) -> bool {
         drop(self.sender);
         while let Some(true) = self.answers.blocking_recv() {

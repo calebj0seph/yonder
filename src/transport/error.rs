@@ -1,4 +1,4 @@
-//! The ways in which connecting to a server can fail.
+//! Connection failure errors and SSH diagnostics.
 
 use std::{io, path::PathBuf};
 
@@ -16,10 +16,10 @@ use crate::protocol::{
 #[cfg(test)]
 mod tests;
 
-/// The reason that a connection to a server failed.
+/// Reason connecting to a server failed.
 ///
-/// [`LoginFailed`](Self::LoginFailed) is permanent. An SSH server can block every client at an
-/// address after a few failed logins, so nothing may retry one without the user.
+/// [`LoginFailed`](Self::LoginFailed) is permanent: an SSH server can block every client at an address after
+/// a few failed logins, so nothing may retry it without the user.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
     #[error("could not start `{}`: {source}", .program.display())]
@@ -28,47 +28,44 @@ pub enum ConnectError {
     LoginFailed(SshOutput),
     #[error("the server's host key is not in your known hosts file{0}")]
     UnknownHostKey(SshOutput),
-    #[error("the server's host key is not the one in your known hosts file{0}")]
+    #[error("the server's host key does not match your known hosts file{0}")]
     ChangedHostKey(SshOutput),
     #[error("the server could not find the `yonder` command{0}")]
     BinaryMissing(SshOutput),
-    #[error(
-        "this login cannot run programs, because a command on the server fixes what it does, and that \
-         command only syncs files"
-    )]
+    #[error("this login can only sync files, because the SSH server runs a fixed command for it")]
     NoHelper,
-    #[error("the server sent something else before yonder's hello: {0}")]
+    #[error("the server printed unexpected output before Yonder's first message: {0}")]
     OutputCorrupt(#[source] HelloError),
     #[error(transparent)]
     VersionMismatch(HelloError),
-    #[error("the server runs another build of the same protocol version: {0}")]
+    #[error("the server is running a different build of the same protocol version: {0}")]
     UnknownMessage(FrameError),
     #[error("yonder on the server refused to start: {}", escape_controls(&.0.to_string()))]
     Refused(Refusal),
     #[error(transparent)]
     UnusablePath(HelloError),
     #[error(
-        "the server uses the data root `{}`, and this client expects `{}`",
+        "the server uses the data root `{}`, but this client expects `{}`",
         escape_controls(.actual), .configured.as_str()
     )]
     RootMismatch {
         configured: DataRoot,
         actual: String,
     },
-    #[error("the connection ended before yonder answered{0}")]
+    #[error("the connection closed before Yonder answered{0}")]
     Closed(SshOutput),
     #[error("yonder did not answer within {limit} seconds{0}", limit = CONNECT_TIME_LIMIT.as_secs())]
     NoAnswer(SshOutput),
     #[error(
-        "yonder started on the server but did not answer a ping, so nothing that this machine sends \
-         seems to reach it. The login and the ping together can take {limit} seconds{0}",
+        "yonder started on the server but did not answer a ping, so input from this machine is probably \
+         not reaching it. The time limit for the login and the ping together is {limit} seconds{0}",
         limit = CONNECT_TIME_LIMIT.as_secs()
     )]
     NoReply(SshOutput),
 }
 
 impl ConnectError {
-    /// Returns the stable code that scripts can match.
+    /// Returns a stable error code for scripts.
     pub fn code(&self) -> &'static str {
         match self {
             Self::LoginFailed(_) => "server-auth-failed",
@@ -91,12 +88,12 @@ impl ConnectError {
         }
     }
 
-    /// Returns what the user can do about the failure.
+    /// Returns an actionable hint for resolving the failure.
     pub fn hint(&self, destination: &Destination) -> String {
         match self {
             Self::Start { .. } => {
-                "Install the OpenSSH client, or name another `ssh` program with `--ssh` or in the \
-                 configuration file."
+                "Install the OpenSSH client, or specify another `ssh` program with `--ssh` or in \
+                 the configuration file."
                     .to_owned()
             }
             Self::LoginFailed(_) => format!(
@@ -114,63 +111,64 @@ impl ConnectError {
                  `ssh-keygen -R <host>` and run `ssh {destination}` to accept the new one."
             ),
             Self::BinaryMissing(_) => {
-                "Install Yonder on the server. If it is there already, name its path with \
-                 `remote_command` in the configuration file, or with `--remote-command \
-                 \"~/path/to/yonder\"` when you add the server."
+                "Install Yonder on the server. If it is already installed, set its path with \
+                 `remote_command` in the configuration file, or pass `--remote-command \
+                 \"~/path/to/yonder\"` when adding the server."
                     .to_owned()
             }
             Self::NoHelper => {
-                "`yonder exec` needs a login with a shell. Use a server whose destination is such a login, \
-                 or ask the administrator of this one."
+                "`yonder exec` needs an SSH login with shell access. Use a server configured with \
+                 a shell login, or ask the server's administrator for one."
                     .to_owned()
             }
             Self::OutputCorrupt(_) => {
-                "Shell startup files on the server, such as `~/.bashrc`, must print nothing when \
-                 the shell is not interactive."
+                "Make sure shell startup files on the server, such as `~/.bashrc`, stay silent in \
+                 non-interactive shells."
                     .to_owned()
             }
             Self::VersionMismatch(_) | Self::UnknownMessage(_) => {
                 "Install the same build of Yonder on this machine and on the server.".to_owned()
             }
             Self::Refused(Refusal::KernelTooOld(_)) => {
-                "Use a server with a newer system. Without the sandbox, Yonder works there from Linux 5.8, and \
-                 with it from 6.2."
+                "Use a server with a newer Linux kernel. Yonder needs Linux 6.2 or later with the \
+                 sandbox, or Linux 5.8 or later without the sandbox."
                     .to_owned()
             }
             Self::Refused(Refusal::SandboxUnavailable(_)) => {
-                "A Linux server needs version 6.2 or later, with Landlock and seccomp filters \
-                 enabled. If it cannot have that, `yonder serve --help` on the server \
-                 explains `--no-sandbox`."
+                "A Linux server needs kernel 6.2 or later with Landlock and seccomp filters \
+                 enabled. If the server cannot support the sandbox, run `yonder serve --help` on \
+                 the server to see how to use `--no-sandbox`."
                     .to_owned()
             }
             Self::Refused(Refusal::RootUnusable(_)) => {
-                "Correct the directory on the server, or name another one with `root` in the \
-                 configuration file, or with `--root` when you add the server."
+                "Fix the directory on the server, or choose a different directory with `root` in \
+                 the configuration file or `--root` when adding the server."
                     .to_owned()
             }
             Self::UnusablePath(_) => {
-                "Rename the directory on the server, or use another data root or another user there."
+                "Rename the directory on the server, or use a different data root or user."
                     .to_owned()
             }
             Self::RootMismatch { .. } => {
-                "A command on the server fixes the data root for this login. Name the same path with \
-                 `--root` when you add the server, or with `root` in the configuration file."
+                "The server runs a fixed command for this login, and that command sets the data root. Use \
+                 the same path with `--root` when you add the server, or as `root` in the \
+                 configuration file."
                     .to_owned()
             }
             Self::NoReply(_) => {
-                "Look on the server for a startup file or a script around `yonder` that reads \
-                 standard input, which it must leave to Yonder."
+                "Check the server for a startup file or a wrapper script for `yonder` that reads standard \
+                 input, because only Yonder may read it."
                     .to_owned()
             }
             Self::Closed(_) | Self::NoAnswer(_) => format!(
                 "Check that `ssh {destination}` connects. If logins failed recently, the server \
-                 may refuse your address for a few minutes."
+                 may block your address for a few minutes."
             ),
         }
     }
 
-    /// Whether ordinary pipes could give another result. Anything that `ssh` printed shows that the
-    /// pipes worked.
+    /// Returns whether retrying with ordinary pipes could succeed. Any output on `ssh` stderr proves the
+    /// overlapped pipes worked.
     #[cfg(windows)]
     pub(super) fn could_be_caused_by_pipes(&self) -> bool {
         match self {
@@ -193,24 +191,23 @@ impl ConnectError {
     }
 }
 
-/// How `ssh` stopped before the server's hello.
+/// How `ssh` ended before the connection became ready.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Ending {
-    /// The output ended. The exit code is missing when a signal ended `ssh`, or when `ssh` did
-    /// not exit in time.
+    /// Stdout closed. `exit_code` is `None` if a signal terminated `ssh` or `ssh` did not exit in time.
     Closed { exit_code: Option<i32> },
-    /// No hello came within [`CONNECT_TIME_LIMIT`].
+    /// No hello or banner arrived within [`CONNECT_TIME_LIMIT`].
     TimedOut,
 }
 
-/// Finds the reason that a connection failed before the server's hello.
+/// Diagnoses why a connection failed before becoming ready.
 ///
-/// `ssh` exits with 255 for its own failures, and otherwise with the exit code of the remote
-/// command. Without an exit code, what `ssh` printed still shows a refused login, which must
-/// never look like a failure that is worth another try.
+/// `ssh` exits with 255 for its own failures and otherwise with the remote command's exit code. Even without
+/// an exit code, `ssh`'s stderr can still reveal a refused login, which must never look like a failure worth
+/// retrying.
 pub(super) fn diagnose(ending: Ending, output: SshOutput) -> ConnectError {
     match ending {
-        // The code with which a shell reports that a command does not exist.
+        // Exit code 127 is how a shell reports that the remote command does not exist.
         Ending::Closed {
             exit_code: Some(127),
         } => return ConnectError::BinaryMissing(output),
@@ -220,8 +217,8 @@ pub(super) fn diagnose(ending: Ending, output: SshOutput) -> ConnectError {
         | Ending::TimedOut => {}
         Ending::Closed { exit_code: Some(_) } => return ConnectError::Closed(output),
     }
-    // The parenthesis starts the list of login methods. A remote program that lacks a file
-    // permission prints the same words without one.
+    // The opening parenthesis introduces the list of auth methods. A remote program that lacks file
+    // permissions prints the same phrase without one.
     if output.contains(": Permission denied (")
         || output.contains("Too many authentication failures")
     {

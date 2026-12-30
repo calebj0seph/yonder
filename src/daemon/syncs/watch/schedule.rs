@@ -1,4 +1,4 @@
-//! When an automatic flush of a sync to one server runs.
+//! Scheduling when automatic flushes run for one sync copy on one server.
 
 use std::time::Duration;
 
@@ -7,49 +7,51 @@ use tokio::time::Instant;
 #[cfg(test)]
 mod tests;
 
-/// How long nothing may happen before a flush, so that it takes many edits at once.
+/// Quiet period after the last local change before an automatic flush runs, batching rapid edits together.
 pub const PAUSE: Duration = Duration::from_millis(500);
 
-/// The longest wait for such a pause.
+/// Maximum time to wait for a quiet period after the first uncopied change.
 pub const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
-/// The rest after a flush takes twice as long as the flush. The limits keep a quick one from using the
-/// processor all the time, and a large upload from holding up the next edit.
+/// Minimum and maximum rest period after a flush. The rest is twice the flush duration, clamped to this
+/// range so quick flushes do not spin the CPU and large uploads do not delay the next edit for too long.
 pub const SHORTEST_REST: Duration = Duration::from_secs(2);
 pub const LONGEST_REST: Duration = Duration::from_secs(10);
 
-/// The waits before the next attempt after a flush that failed. Each one is twice as long as the last.
+/// Initial and maximum retry delay after a failure. Each consecutive retry doubles the delay.
 pub const FIRST_RETRY: Duration = Duration::from_secs(15);
 pub const LAST_RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// The shortest time between two new watches after lost reports. A build can cause losses all the time, and
-/// each new watch goes through every directory.
+/// Minimum interval between restarting a watcher after lost events. A build can drop events continuously,
+/// and each restart has to re-watch every directory.
 pub const REPAIR_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long a watched sync goes without a comparison with a server before the daemon makes one. A change
-/// that the watcher or this daemon missed would otherwise stay here until the next change. The check is a
-/// safety net and hides such a defect, so the tests of the other parts run without it.
+/// Base wait since the last successful comparison before the daemon checks a watched copy again. Without
+/// this check, a change missed by the watcher or daemon would wait until the next local change. Tests of
+/// other behaviour disable it because it is a safety net that can hide missed-change bugs.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-/// Returns the wait after the one of `previous`, or the first one.
+/// Returns the next retry delay after `previous`, or [`FIRST_RETRY`] if `previous` is `None`.
 pub fn next_retry(previous: Option<Duration>) -> Duration {
     previous.map_or(FIRST_RETRY, |previous| {
         (previous * 2).clamp(FIRST_RETRY, LAST_RETRY)
     })
 }
 
-/// How an automatic flush ended.
+/// Outcome of an automatic flush or a lost connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
     UpToDate,
     Failed,
-    /// The connection ended without a flush. A change here may open another one at once.
+    /// The connection ended outside a flush. A new local change can reconnect without waiting for the retry
+    /// delay.
     Lost,
-    /// The connection failed, and an SSH server can block an address after a few of those.
+    /// Connecting failed. New local changes still wait at least [`FIRST_RETRY`], because an SSH server can
+    /// block an address after a few failed connection attempts.
     Unreachable,
 }
 
-/// What decides about the next flush. The changes are numbers of [`Changes`](super::changes::Changes).
+/// Tracks when the next automatic flush is due. Change counts come from [`Changes`](super::changes::Changes).
 #[derive(Default)]
 pub struct Schedule {
     waiting: Option<Waiting>,
@@ -57,9 +59,9 @@ pub struct Schedule {
     failure: Option<Failure>,
 }
 
-/// Changes that no flush has tried to send.
+/// Uncopied changes waiting for a quiet period before flushing.
 struct Waiting {
-    /// The changes that the server has had since then.
+    /// The server's `copied` count when waiting started. If a command advances it, the wait resets.
     copied: u64,
     count: u64,
     first: Instant,
@@ -67,7 +69,7 @@ struct Waiting {
 }
 
 struct Failure {
-    /// The changes before the attempt.
+    /// Change count at the start of the failed attempt.
     count: u64,
     at: Instant,
     retry: Duration,
@@ -75,8 +77,8 @@ struct Failure {
 }
 
 impl Schedule {
-    /// Returns when to flush, or `None` when the server has every change. `count` is the number of changes
-    /// so far, and `copied` the number of those that the server has. Call this as soon as `count` grows.
+    /// Returns when the next automatic flush is due, or `None` if `count <= copied`. `count` is the current
+    /// change count and `copied` is the count already copied to the server. Call this whenever `count` grows.
     pub fn due(&mut self, count: u64, copied: u64) -> Option<Instant> {
         let now = Instant::now();
         if count <= copied {
@@ -111,7 +113,8 @@ impl Schedule {
         Some(due)
     }
 
-    /// Notes the end of a flush, or of the connection. `count` is the number of changes before it started.
+    /// Records the outcome of a flush that began at `started` with change count `count`, or of a lost
+    /// connection at the current change count.
     pub fn finish(&mut self, started: Instant, count: u64, ending: Ending) {
         let now = Instant::now();
         if ending != Ending::Lost {
@@ -129,20 +132,20 @@ impl Schedule {
         });
     }
 
-    /// Allows the next attempt at this time, if it would come later.
+    /// Moves a scheduled retry earlier to `at` if it would otherwise happen later.
     pub fn retry_by(&mut self, at: Instant) {
         if let Some(failure) = &mut self.failure {
             failure.retry = failure.retry.min(at - failure.at);
         }
     }
 
-    /// Whether there is no connection, as far as the last flush or the end of the connection says.
+    /// Returns whether the schedule is waiting to retry after a lost or failed connection.
     pub fn waits_for_server(&self) -> bool {
         let failure = self.failure.as_ref();
         failure.is_some_and(|failure| matches!(failure.ending, Ending::Lost | Ending::Unreachable))
     }
 
-    /// Allows the next attempt at once, because a command has just reached the server or mended something.
+    /// Clears any pending retry delay and unreachable backoff so the next attempt can run immediately.
     pub fn retry_now(&mut self) {
         if let Some(failure) = &mut self.failure {
             failure.retry = Duration::ZERO;

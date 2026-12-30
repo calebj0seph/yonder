@@ -1,4 +1,5 @@
-//! A program on the server that changes files which a flush can be reading, and what it can leave behind.
+//! Simulates another program on the server modifying files while a flush may be reading them, and determines
+//! what states that program can leave behind.
 
 use std::{
     fs,
@@ -14,7 +15,7 @@ use crate::sync::{
     path::WirePath,
 };
 
-/// What happens to the server's version of a file.
+/// A change another program makes to a file on the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disturbance {
     Patch,
@@ -34,8 +35,8 @@ pub fn disturbance() -> impl Strategy<Value = Disturbance> {
 }
 
 impl Disturbance {
-    /// Changes the file at a path below `root`, and returns whether that happened. The flush can take the
-    /// file away at any moment.
+    /// Applies this disturbance to the file at `path` (below `root`) and returns whether it succeeded. A
+    /// concurrent flush can remove the file at any moment.
     pub fn apply(self, root: &Path, path: &Path) -> bool {
         if !fs::symlink_metadata(path).is_ok_and(|found| found.is_file()) {
             return false;
@@ -57,7 +58,7 @@ impl Disturbance {
         done.is_ok()
     }
 
-    /// Does the same to a content. Returns `None` for a deletion.
+    /// Applies this disturbance to `content` in memory, returning `None` for a deletion.
     fn apply_to(self, mut content: Vec<u8>) -> Option<Vec<u8>> {
         match self {
             Self::Patch => {
@@ -75,12 +76,12 @@ impl Disturbance {
     }
 }
 
-/// The content of a file that takes the place of another.
+/// Content used when replacing a file.
 fn replacement() -> &'static Vec<u8> {
     &CONTENTS[4]
 }
 
-/// Opens a file for writing, and never one to which a link leads.
+/// Opens a file for writing without following a symlink.
 pub fn open(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::File::options();
     options.write(true);
@@ -93,27 +94,27 @@ pub fn open(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
-/// One of Yonder's files on the server that the program changed during a flush.
+/// One of Yonder's files on the server that another program modified during a flush.
 pub struct Disturbed {
     pub path: WirePath,
     /// The content on the server before the flush.
     pub before: Vec<u8>,
-    /// The content on the client, if a file has to be at the path.
+    /// The file's content on the client, when the client wants a file at this path.
     pub wanted: Option<Vec<u8>>,
-    /// Whether the flush deletes what is at the path before anything else can come there.
+    /// Whether the flush deletes the existing entry at this path before placing a replacement.
     pub is_removed: bool,
-    /// What happened to the file, in this order.
+    /// Disturbances applied to the file, in order.
     pub done: Vec<Disturbance>,
 }
 
 impl Disturbed {
-    /// Whether the program can have put a file back after the flush had deleted it.
+    /// Returns whether the other program could have recreated a file after the flush deleted it.
     pub fn can_come_back(&self) -> bool {
         self.is_removed && self.done.contains(&Disturbance::Replace)
     }
 
-    /// Whether the program can have left this at the path, where the client has `client`. `is_forgotten`
-    /// says whether the flush leaves the file to others.
+    /// Returns whether the other program could have left `found` at this path when the client has `client`.
+    /// `is_forgotten` is true when the flush stops tracking the file and leaves it on the server.
     pub fn can_leave(
         &self,
         found: Option<&Node>,
@@ -125,7 +126,7 @@ impl Disturbed {
             return true;
         }
         if is_up_to_date && client == Some(&Node::Directory) {
-            // Nothing that the program does can take the place of a directory.
+            // None of the disturbances can replace a directory.
             return false;
         }
         let leaves = |content: Option<&Vec<u8>>, done: &[Disturbance]| {
@@ -136,10 +137,10 @@ impl Disturbed {
                     left.as_ref() == found
                 })
         };
-        // The flush can have put its file there before each of the changes.
+        // The flush could have placed its file right before any one of the disturbances.
         let after_flush =
             || (0..self.done.len()).any(|start| leaves(self.wanted.as_ref(), &self.done[start..]));
-        // The program can take what the flush has just put there for the file from before.
+        // The other program can mistake a file the flush just placed for the original one and replace it.
         let replaced = || {
             (0..self.done.len()).any(|start| {
                 self.done[start] == Disturbance::Replace
@@ -151,7 +152,7 @@ impl Disturbed {
                 && found.is_none()
                 && self.done.last() == Some(&Disturbance::Delete)
         };
-        // The flush has not touched the file, or it has deleted it and gone no further.
+        // The flush either has not touched the file, or deleted it and stopped before replacing it.
         let is_unfinished = || {
             leaves(Some(&self.before), &self.done)
                 || !is_forgotten && self.is_removed && found.is_none()
@@ -162,8 +163,9 @@ impl Disturbed {
     }
 }
 
-/// Whether a flush deletes what is at a path that has `entry` in the index and `wanted` on the client. A
-/// rename puts a file or a link into the place of another, and cannot do so with a directory.
+/// Returns whether a flush deletes the existing entry at a path that has `entry` in the index and `wanted`
+/// on the client. A rename can replace a file or link with another file or link, whereas changing to or
+/// from a directory requires deleting the old entry first.
 pub fn is_removed(entry: &Entry, wanted: Option<&Node>) -> bool {
     wanted.is_none_or(|wanted| {
         let is_directory = *entry == Entry::Directory;
@@ -171,8 +173,9 @@ pub fn is_removed(entry: &Entry, wanted: Option<&Node>) -> bool {
     })
 }
 
-/// Returns what these changes make of a content, or `None` when they cannot all have happened to it, because
-/// nothing can change a file after its deletion. The inner `None` is a file that is gone.
+/// Returns the resulting file content after applying `done` to `content`, with an inner `None` meaning the
+/// file was deleted. Returns an outer `None` if a disturbance follows a deletion, since nothing can modify
+/// a deleted file.
 fn result(content: Vec<u8>, done: &[Disturbance]) -> Option<Option<Vec<u8>>> {
     let mut left = Some(content);
     for disturbance in done {

@@ -1,8 +1,8 @@
-//! The lock on a sync that keeps the server from deleting it while a program of `yonder exec` can still run
-//! in its directory.
+//! Lock on a sync that prevents the server from deleting the sync while a `yonder exec` program may still
+//! be running in its directory.
 //!
-//! The lock is on a file in `.yonder/programs` that has the ID of the sync as its name. The kernel releases
-//! the lock when the last process that holds it ends in any way.
+//! Held via a file lock on `.yonder/programs/<sync-id>`. The kernel releases the lock when the last
+//! process holding it exits for any reason.
 
 use std::{
     fs::{File, TryLockError},
@@ -19,21 +19,21 @@ use crate::sync::id::Id;
 #[cfg(all(test, has_server))]
 mod tests;
 
-/// The directory in `.yonder` with a file for each sync in which a program has run.
+/// Subdirectory of `.yonder` containing one lock file per sync in which a program has run.
 const DIRECTORY: &str = "programs";
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Shows that this process holds the lock, and releases it when it is dropped.
+/// Guard holding a shared or exclusive program lock on a sync. Releases the lock on drop.
 #[derive(Debug)]
 pub struct ProgramLock {
-    /// Missing when no program has run. We then create no file, because a sync has to be deletable on a full
-    /// disk.
+    /// `None` when no lock file exists yet (no program has run). We avoid creating one during deletion so a
+    /// sync can still be deleted on a full disk.
     _file: Option<File>,
 }
 
 impl ProgramLock {
-    /// Takes the lock together with others that share it, or fails while a deletion has it.
+    /// Acquires a shared lock without waiting, failing if a deletion holds the exclusive lock.
     #[cfg(has_server)]
     pub fn share(private: &Dir, id: &Id) -> io::Result<Self> {
         private.create_dir_all(DIRECTORY)?;
@@ -44,7 +44,7 @@ impl ProgramLock {
         Ok(Self { _file: Some(file) })
     }
 
-    /// Takes the lock alone. Returns `None` when others still share it after `limit`.
+    /// Acquires the exclusive lock, returning `None` if shared holders still remain after `limit`.
     pub fn take(private: &Dir, id: &Id, limit: Duration) -> io::Result<Option<Self>> {
         let file = match private.open(path(id)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -66,7 +66,7 @@ impl ProgramLock {
     }
 }
 
-/// Deletes the file, which can be missing.
+/// Deletes the sync's program lock file if it exists.
 pub fn remove(private: &Dir, id: &Id) -> io::Result<()> {
     match private.remove_file(path(id)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),

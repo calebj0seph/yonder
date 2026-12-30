@@ -1,4 +1,4 @@
-//! The server's end of a connection, which `yonder serve` runs.
+//! Server side of a connection, run by `yonder serve`.
 
 #[cfg(has_server)]
 use std::fs::File;
@@ -59,22 +59,24 @@ mod tree;
 mod untracked;
 mod worker;
 
-/// The number of requests about no particular sync that are in progress at once.
+/// Maximum number of requests handled outside sync workers (requests for no particular sync, or
+/// [`Request::StorePart`]) that can run concurrently.
 const MAX_RUNNING: usize = 16;
 
-/// The number of syncs that can have requests in progress at once. It limits the memory that a client
-/// can fill when it does not take its replies.
+/// Maximum number of active sync workers. Limits the memory a client can fill when it does not read
+/// replies.
 const MAX_WORKERS: usize = 1000;
 
-/// The longest that the server works on after its end has begun. Putting the files of one message into place takes
-/// a fraction of a second. Reading and staging can take longer, and can stop anywhere.
+/// Maximum time the server waits for in-flight work to finish during shutdown. Putting the files of one
+/// message into place takes a fraction of a second, while reading and staging can take longer and can
+/// stop at any point.
 const END_TIME_LIMIT: Duration = Duration::from_secs(3);
 
-// The next connection waits for the lock while this server notices that its client has gone, and then ends.
+// The lock wait must exceed the time this server takes to notice a lost client and shut down.
 const _: () =
     assert!(SILENCE_LIMIT.as_secs() + END_TIME_LIMIT.as_secs() < LOCK_TIME_LIMIT.as_secs());
 
-/// The reason that `yonder serve` stopped before the client closed the connection.
+/// Reason `yonder serve` stopped before the client closed the connection.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
     #[error(transparent)]
@@ -91,17 +93,18 @@ pub enum ServeError {
     OtherClient,
     #[error("the data root was deleted or replaced")]
     RootReplaced,
-    #[error("the client sent too much without waiting for an answer")]
+    #[error("the client sent too much data without waiting for a reply")]
     TooMuchUnanswered,
     #[error("could not use `.yonder` in the data root: {0}")]
     Records(#[from] io::Error),
-    #[error("a signal has ended Yonder on the server")]
+    #[error("Yonder on the server was stopped by a signal")]
     Signal,
-    #[error("could not wait for signals: {0}")]
+    #[error("could not set up signal handling: {0}")]
     Signals(#[source] io::Error),
 }
 
-/// Whoever has one of these still works in the data root.
+/// Token held by tasks still working in the data root. Shutdown waits up to [`END_TIME_LIMIT`] for
+/// all clones to be dropped.
 type Working = mpsc::Sender<Infallible>;
 
 /// A data root that a client has opened. The lock is released when the last request has finished,
@@ -109,16 +112,16 @@ type Working = mpsc::Sender<Infallible>;
 struct OpenRoot {
     records: Records,
     client: Id,
-    /// The room for the chunks of the recipes of all syncs, which take up memory.
+    /// Shared permit budget for recipe chunks across all syncs, limiting the memory they use.
     recipe_room: Arc<Semaphore>,
     _lock: RootLock,
-    /// It comes last, because Rust drops the fields in this order.
+    /// Must stay last so Rust drops `_lock` and the other fields before `_working` signals completion.
     _working: Working,
 }
 
-/// Prepares the data root, and confines the process to it unless `is_sandboxed` is false.
+/// Prepares the data root and confines the process to it unless `is_sandboxed` is false.
 ///
-/// Call it before the process reads anything from the client or starts a thread.
+/// Call this before the process reads anything from the client or starts any thread.
 #[cfg(has_server)]
 pub fn prepare(root: &DataRoot, is_sandboxed: bool) -> Result<ServerDetails, Refusal> {
     let (details, handle) = prepare_root(root)?;
@@ -140,27 +143,27 @@ fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
         .and_then(Path::to_str)
         .map(str::to_owned);
     let path = root.expand(home.as_deref()).ok_or_else(|| {
-        let reason = "the user has no home directory, or its path is not valid Unicode";
+        let reason = "the server user has no home directory, or its path is not valid Unicode";
         Refusal::RootUnusable(reason.to_owned())
     })?;
     let handle = root::prepare(Path::new(&path), native_home.as_deref())
         .map_err(|error| Refusal::RootUnusable(error.to_string()))?;
-    // Every request that changes files needs this, so nobody should add such a server.
+    // Every request that changes files needs mount IDs, so refuse a server that cannot report them.
     system::mount_id(&handle, "").map_err(|error| without_mount_id(&path, error))?;
     let details = ServerDetails {
         root: path,
         home,
         is_sandboxed: false,
-        // The sandbox hides it, so nobody can read it later.
+        // Read the boot ID before sandboxing, because the sandbox hides it.
         boot_id: system::boot_id(),
     };
     Ok((details, handle))
 }
 
-/// Tells a kernel that does not know the ID of a mount from one that could not say it now.
+/// Distinguishes a kernel that does not support mount IDs from an error querying the mount ID.
 #[cfg(has_server)]
 fn without_mount_id(root: &str, source: io::Error) -> Refusal {
-    // An error of the system itself has a number, and some of those have this kind too.
+    // Real OS errors carry a raw error code, and some of them also map to `ErrorKind::Unsupported`.
     if source.kind() == io::ErrorKind::Unsupported && source.raw_os_error().is_none() {
         return Refusal::KernelTooOld(source.to_string());
     }
@@ -176,7 +179,7 @@ pub struct ProgramDirectory {
     pub lock: ProgramLock,
 }
 
-/// Opens the directory of a client's sync, or returns `None` if that is another one than the client has flushed.
+/// Opens a client's sync directory, or returns `None` if it is not the same directory as `flushed`.
 /// `yonder exec-helper` uses this while another process serves the client.
 #[cfg(has_server)]
 pub fn open_for_program(
@@ -188,11 +191,11 @@ pub fn open_for_program(
     let (details, _) = prepare_root(root).map_err(io::Error::other)?;
     let boot_id = details.boot_id.ok_or_else(|| {
         io::Error::other(format!(
-            "Yonder cannot tell this machine from another one, because it cannot read `{}`",
+            "cannot identify this server because `{}` could not be read",
             system::BOOT_ID
         ))
     })?;
-    // Another machine may not have the sync at all.
+    // Check the boot ID before opening the sync, because another machine may not have the sync at all.
     if boot_id != flushed.boot_id {
         return Ok(None);
     }
@@ -214,16 +217,16 @@ pub fn share_program_lock(root: &DataRoot, id: &Id) -> io::Result<ProgramLock> {
     Records::open(Path::new(&details.root))?.share_program_lock(id)
 }
 
-/// Serves a client until it closes the connection or falls silent.
+/// Serves a client until the client closes the connection or falls silent.
 ///
-/// A client can stay for ever without asking for anything while it answers pings, as one does that
-/// waits for files to change. A limit would not stop a client from holding processes, because its
-/// login can always open another connection.
+/// A client can stay connected indefinitely without sending requests as long as it answers pings, as
+/// a client waiting for file changes does. An idle limit would not stop a client from holding server
+/// processes, because its login can always open another connection.
 ///
-/// `stop` completes when the server has to end before that, and says why.
+/// If `stop` completes first, the server stops with the error `stop` returns.
 ///
-/// In either case, each sync first finishes the request that it is working on, for at most [`END_TIME_LIMIT`].
-/// The process has to end soon after this returns.
+/// In either case, each sync first finishes the request it is working on, for at most
+/// [`END_TIME_LIMIT`]. The process must exit soon after this returns.
 pub async fn serve<R, W>(
     reader: R,
     writer: W,
@@ -239,9 +242,9 @@ where
         served = serve_client(reader, writer, prepared, working) => served,
         error = stop => Err(error),
     };
-    // Nothing starts any more, because that future is gone. A request that has started runs on its own thread, and
-    // an open index closes on another. The index names new files before they are in place, so ending now would
-    // leave names without files.
+    // `serve_client` has been dropped, so no new work can start. Any in-flight request runs on its own
+    // thread and open indexes close on background threads. Wait for them because an index records new files
+    // before they are moved into place, so exiting immediately could leave records without their files.
     let _ = timeout(END_TIME_LIMIT, finished.recv()).await;
     served
 }
@@ -268,7 +271,8 @@ pub async fn signalled() -> ServeError {
     }
 }
 
-/// After a refusal it reads nothing from the client, because the process may have no sandbox.
+/// Greets and serves one client connection. After a refusal, reads nothing from the client because the
+/// process may not be sandboxed.
 async fn serve_client<R, W>(
     reader: R,
     mut writer: W,
@@ -295,17 +299,17 @@ where
     let (link, carry) = link(greeting.frames, writer, QUEUE_LENGTH);
     tokio::pin!(carry);
     let answered = tokio::select! {
-        // Nobody waits for the replies of a client that has gone.
+        // Once the connection closes, stop answering because no client is left to read the replies.
         ended = &mut carry => return Ok(ended?),
         answered = answer(link, Path::new(&details.root), &working) => answered,
     };
-    // Sends the replies that are still in the queue.
+    // Flush any replies still queued for the client.
     carry.await?;
     answered
 }
 
-/// Answers a client's requests. Those about different syncs run at the same time, because one can take
-/// long.
+/// Answers a client's requests. Requests for different syncs run concurrently because one sync can take
+/// a long time.
 async fn answer(
     mut link: Link<Reply, Request>,
     root: &Path,
@@ -336,7 +340,7 @@ async fn answer(
             return Ok(());
         };
         let outgoing = link.outgoing.clone();
-        // Sending fails only when the connection has ended, which `serve` notices.
+        // Sending fails only after the connection closes, which `serve_client` handles.
         let reply = async move |message| {
             let _ = outgoing
                 .send(Frame {
@@ -417,8 +421,9 @@ async fn answer(
 async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoot, ServeError> {
     let lock = RootLock::take(root).await?;
     let (root, working) = (root.to_owned(), working.clone());
-    // The disk can take a while, during which the client must still get its pings. The task keeps the lock when the
-    // connection ends meanwhile, or it could delete files of the next one.
+    // Disk work here can be slow, so run it off the async runtime to keep answering pings. The task holds
+    // `_lock` until it finishes so that if the connection ends in the meantime, clearing staging cannot
+    // delete files from the next connection.
     let opened = spawn_blocking(move || {
         let opened = OpenRoot {
             records: Records::open(&root)?,
@@ -438,7 +443,7 @@ async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoo
 }
 
 impl OpenRoot {
-    /// Answers a request that is about no particular sync.
+    /// Answers a request that does not target a particular sync.
     fn answer(&self, request: &Request) -> Reply {
         if !self.records.is_in_place() {
             return Reply::RootReplaced;
@@ -448,7 +453,8 @@ impl OpenRoot {
                 Ok(syncs) => Reply::Syncs(syncs),
                 Err(error) => Reply::Failed(Failure(format!("could not list the syncs: {error}"))),
             },
-            // The client has done the first already, and the others are about a sync.
+            // `OpenRoot` is idempotent once opened, and the other variants target a sync so `answer`
+            // routes them to workers.
             Request::OpenRoot { .. }
             | Request::CreateSync(_)
             | Request::ListPaths { .. }

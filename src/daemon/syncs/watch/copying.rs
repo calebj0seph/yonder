@@ -1,4 +1,4 @@
-//! Flushing one sync to one server whenever something has changed.
+//! Automatic flushes for one sync copy on one server.
 
 use std::{
     convert::Infallible,
@@ -33,7 +33,7 @@ use crate::{
     sync::name::SyncName,
 };
 
-/// Runs until the task is aborted or the daemon has gone.
+/// Automatically flushes `key` to `server` until this task is aborted or the daemon shuts down.
 pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName) {
     let name = &key.name;
     let (turns, mut reached, interval) = {
@@ -46,8 +46,9 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
     let find_copied = || {
         let current = syncs.upgrade()?.servers.current(&server);
         let copied = copy.copied(current.as_ref());
-        // The branch for the end sets this to 0, and only another flush changes that. The branch would otherwise
-        // be ready again at once, and this loop would hold up the whole daemon.
+        // When a connection ends, `servers.current` still holds the closed connection whose `ended()` future
+        // is already ready, while the `ended` branch below resets `copied` to 0. Filtering on `copied > 0`
+        // keeps that branch from firing repeatedly in a tight loop until another flush succeeds.
         let current = current.filter(|_| copied > 0);
         Some((copied, current.map(|current| current.ended())))
     };
@@ -66,8 +67,9 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
             compared.unwrap_or_else(Instant::now) + interval
         });
         select! {
-            // The time comes first, because changes can come all the time. A command comes before the end of the
-            // connection, because one from before that end is no reason to connect again.
+            // Check the timer first so continuous local changes cannot starve a due flush. Check `reached`
+            // before `ended` so a command notification from before the disconnect is consumed first rather
+            // than triggering an immediate reconnect afterwards.
             biased;
             () = sleep_until(at) => {}
             _ = changes.changed() => continue,
@@ -75,15 +77,17 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
                 schedule.retry_now();
                 continue;
             }
-            // Another connection can lead to a server that has less.
+            // Even when we were up to date, a command may have opened a new connection to a server that is
+            // not up to date.
             _ = reached.changed(), if is_check || schedule.waits_for_server() => {
                 schedule.retry_now();
                 continue;
             }
-            // Otherwise nothing would connect again before the next change or command.
+            // Forget the copied state when the connection drops so we reconnect on schedule instead of
+            // waiting until the next local change or command.
             Some(_) = OptionFuture::from(ended), if is_check => {
                 copy.forget_copied();
-                // The server can need some seconds to release the data root.
+                // The server can take a few seconds to release the data root.
                 schedule.finish(Instant::now(), count, Ending::Lost);
                 continue;
             }
@@ -94,11 +98,12 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
             return;
         };
         if is_check != (count <= copied) {
-            // A command has just copied everything, or there is a change now.
+            // Either a command already copied everything, or a new change arrived while we waited.
             continue;
         }
         if *watching.borrow_and_update() != Watching::On {
-            // Without a watch, only a command copies. Everything counts as changed when it starts again.
+            // While watching is not active, only commands copy. When the watch restarts, it bumps the change
+            // count so we scan again.
             let is_on = watching.wait_for(|watching| *watching == Watching::On);
             is_on.await.expect("the sender outlives this");
             continue;
@@ -119,7 +124,7 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
             never = watch_ends => match never {},
         };
         drop(syncs);
-        // This counts however the flush ended.
+        // Record sent files and bytes even if the flush failed or was interrupted.
         let mut history = copy.automatic.lock().unwrap();
         history.add_sent(sent.paths, sent.bytes);
         drop(history);
@@ -132,7 +137,7 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
             {
                 Ending::Unreachable
             }
-            // The server has everything else.
+            // Every other change reached the server, so do not retry on a failure schedule.
             Some(error) if error.code == EXECUTABLE_BIT_NOT_SET => Ending::UpToDate,
             Some(_) => Ending::Failed,
         };
@@ -140,10 +145,11 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
             changes.copied.count + changes.changed.count + changes.removed.count > 0
         };
         if is_check && flushed.changes.as_ref().is_some_and(has_changed) {
-            warn!("the regular check of {name} found changes for {server} that nobody reported");
+            warn!("periodic check of {name} found unreported changes for {server}");
         }
         if is_check && ending != Ending::UpToDate {
-            // From now on, this is a change like any other.
+            // Clear the copied count so the failure schedule applies instead of waiting another full check
+            // interval.
             copy.forget_copied();
         }
         schedule.finish(started, count, ending);
@@ -160,8 +166,8 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
     }
 }
 
-/// Adds up to a fifth to the interval between two checks, so that the syncs do not all check at the same
-/// moment.
+/// Adds up to a fifth of `interval` as deterministic jitter per sync and server so periodic checks do not
+/// all run at once.
 fn spread(interval: Duration, name: &SyncName, server: &ServerName) -> Duration {
     let mut hasher = DefaultHasher::new();
     (name.to_string(), server.to_string()).hash(&mut hasher);
@@ -169,15 +175,15 @@ fn spread(interval: Duration, name: &SyncName, server: &ServerName) -> Duration 
     interval.mul_f64(1.0 + share / 5.0)
 }
 
-/// Adds to the hint of an error what happens next.
+/// Appends retry guidance to `error`'s hint unless the error already requires user action first.
 fn with_retry(error: CliError, name: &SyncName, server: &ServerName) -> CliError {
-    // Their hints say what has to happen first.
+    // These errors already have hints explaining what the user must do first.
     if [LOGIN_REFUSED, IGNORE_FILE_GONE, EXECUTABLE_BIT_NOT_SET].contains(&&*error.code) {
         return error;
     }
     let retry = format!(
-        "Yonder tries again within {} minutes, or at once with `yonder flush {name} \
-         --server {server}`.",
+        "Yonder retries within {} minutes, or you can run `yonder flush {name} --server {server}` \
+         to retry immediately.",
         LAST_RETRY.as_secs() / 60
     );
     CliError {

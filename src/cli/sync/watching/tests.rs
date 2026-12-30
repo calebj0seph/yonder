@@ -22,10 +22,10 @@ fn names_the_paths_that_were_sent_most_often() {
     let text = automatic_text(&report(State::Connected, Watching::On, None));
     let expected = "
 
-Automatic flushes to devbox since the watch started:
+Automatic flushes to devbox since watching started:
   count  14 (last: 1 min ago)
-  sent   20 files (1.2 MB of content after compression)
-  sent most often, so leave them out with `.yonderignore` if the server does not need them:
+  sent   20 files (1.2 MB after compression)
+  sent most often (exclude them in `.yonderignore` if the server does not need them):
     at least 12 times  build/log.txt";
     assert_eq!(text, expected);
 }

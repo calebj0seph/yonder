@@ -1,6 +1,6 @@
-//! Signals to every process in a session, apart from its leader.
+//! Signalling and terminating every process in a session apart from its leader.
 //!
-//! The leader has to be running or not yet waited for. No other session can have its ID until then.
+//! The leader must still be running or not yet reaped, so no other session can reuse its ID.
 
 use std::time::Duration;
 
@@ -13,10 +13,11 @@ use super::processes::{Process, in_session};
 #[cfg(test)]
 mod tests;
 
-/// How long the processes have to end after `SIGTERM`, before they get `SIGKILL`.
+/// Time processes have to exit after `SIGTERM` before receiving `SIGKILL`.
 const GRACE_PERIOD: Duration = Duration::from_secs(5);
 
-/// Ends the processes, and returns when they are gone.
+/// Terminates the processes it can signal in `leader`'s session (apart from `leader`) and waits for them
+/// to exit.
 pub async fn end(leader: Pid) {
     let deadline = Instant::now() + GRACE_PERIOD;
     loop {
@@ -29,7 +30,7 @@ pub async fn end(leader: Pid) {
         if signalled.is_empty() {
             return;
         }
-        // One of them can have started another process, so we look again after this.
+        // A process can spawn another before exiting, so re-scan the session after they exit.
         let ended = join_all(signalled.iter().map(Process::ended));
         if is_grace_over {
             ended.await;
@@ -39,8 +40,9 @@ pub async fn end(leader: Pid) {
     }
 }
 
-/// Signals the processes, and returns those that got the signal. We may not signal a process of another
-/// user, such as one that `sudo` started.
+/// Sends `signal` to every process in `leader`'s session apart from `leader`, returning those that accepted
+/// it. Processes owned by another user, such as ones started with `sudo`, cannot be signalled and are
+/// omitted.
 pub fn signal(leader: Pid, signal: Signal) -> Vec<Process> {
     let mut processes = in_session(leader);
     processes.retain(|process| process.signal(signal).is_ok());

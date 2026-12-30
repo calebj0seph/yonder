@@ -38,7 +38,7 @@ impl Client {
         child.wait_with_output().unwrap()
     }
 
-    /// Runs a program that Yonder cannot run to its end, and returns the error.
+    /// Runs a command expected to fail inside Yonder (exit code 255) and returns its JSON error.
     #[track_caller]
     fn expect_exec_failure(&self, command: &[&str]) -> Value {
         let output = self.run(&[&EXEC[..], &["--json", "--"], command].concat());
@@ -330,7 +330,8 @@ mod failure {
         }
     }
 
-    /// Every login is ready and every command has gone when the daemon goes on.
+    /// Every helper login is ready and every client command has already been killed when the daemon
+    /// resumes.
     #[cfg(unix)]
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
@@ -361,8 +362,8 @@ mod failure {
         client.on_server(
             "timeout 10 sh -c 'while pgrep -f \"[e]xec-helper.*exec-killed\"; do sleep 0.05; done'",
         );
-        // The helper makes this directory right before it starts a program, which can end too early to leave a
-        // file behind.
+        // The helper creates `.yonder/programs` right before starting a command, even if the command would
+        // exit before creating a file.
         let programs =
             format!("ls -d {root}/.yonder/programs {root}/my-project/* 2>/dev/null || true");
         assert_eq!(client.on_server(&programs), "");
@@ -381,7 +382,7 @@ mod failure {
         let error = client.expect_exec_failure(&["touch", "started"]);
         assert_eq!(error["code"], "exec-unavailable", "{error:#}");
         let hint = error["hint"].as_str().unwrap();
-        assert!(hint.contains("login with a shell"), "{hint}");
+        assert!(hint.contains("SSH login with shell access"), "{hint}");
     }
 
     /// Changes the SSH configuration, which the daemon does not notice while its connection stays open.
@@ -421,7 +422,7 @@ mod failure {
         assert_eq!(client.exec(&["cat", "file"]).stdout, b"new");
     }
 
-    /// The copy has everything that the data root had, also what is in `.yonder`.
+    /// The copied data root includes everything from the original, including `.yonder`.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn reports_a_data_root_that_has_become_a_copy_since_the_flush() {
@@ -507,7 +508,7 @@ mod early_end {
         assert_eq!(running.wait().1.status.code(), Some(255));
     }
 
-    /// `flock` stands for a program that nothing can end.
+    /// `flock` simulates an unkillable process holding the sync's program lock.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn that_does_not_come_holds_up_a_deletion_until_it_does() {
@@ -561,7 +562,7 @@ mod early_end {
         running.child.wait().unwrap();
     }
 
-    /// The first program ends at `SIGTERM`. A shell that went on would start the next one.
+    /// The first `sleep` exits on `SIGTERM`. A shell that continued afterwards would run `touch next`.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn starts_nothing_more_of_a_script() {
@@ -591,7 +592,7 @@ mod early_end {
         assert_eq!(exec_error(&output)["code"], "exec-outcome-unknown");
     }
 
-    /// Ends or stops the `ssh` that carries the program of a client.
+    /// Sends `signal` to the `ssh` process carrying `client`'s `exec-helper`.
     #[cfg(unix)]
     fn signal_ssh(client: &Client, signal: &str) {
         let pattern = format!("{}.*exec-helper", client.ssh_config().display());
@@ -613,7 +614,7 @@ mod early_end {
         assert!(output.status.success(), "{output:?}");
     }
 
-    /// An `ssh` that does nothing is like a network that carries nothing.
+    /// A stopped `ssh` process simulates a blackholed network connection.
     #[cfg(unix)]
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
@@ -675,8 +676,8 @@ mod ready_connections {
         client
     }
 
-    /// Waits for this number of ready connections, and returns the IDs of their processes on the server, which
-    /// are two for each.
+    /// Waits until `count` ready connections are active and returns their server process IDs (two per
+    /// connection: guard and helper).
     fn waiting(client: &Client, name: &str, count: usize) -> Vec<String> {
         let script = format!(
             "for process in /proc/[0-9]*; do tr '\\0' ' ' < $process/cmdline 2>/dev/null | \
@@ -713,7 +714,7 @@ mod ready_connections {
         assert_eq!(client.connection_count(), 6);
     }
 
-    /// An `ssh` that nobody has waited for stays in the table of processes.
+    /// An unwaited `ssh` child would remain as a zombie in `/proc`.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
@@ -792,7 +793,7 @@ mod interrupt {
         assert_eq!(output.status.code(), Some(42));
     }
 
-    /// As in a terminal, a shell gives up when the signal has ended its program.
+    /// As in a terminal, the shell stops the script when `SIGINT` terminates the foreground command.
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn ends_a_script_with_its_program() {

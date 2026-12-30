@@ -1,4 +1,4 @@
-//! The directory that holds every sync on a server.
+//! Validation and creation of a server's data root directory.
 
 use std::{
     ffi::OsString,
@@ -16,61 +16,62 @@ use rustix::{
 #[cfg(test)]
 mod tests;
 
-/// The number of symlinks after which we give up on a path, which is the limit of Linux.
+/// Maximum number of symlinks followed while resolving a path, matching Linux's limit.
 const MAX_LINKS: u32 = 40;
 
-/// Opens a directory that its owner cannot read, so that we can report its mode.
+/// Allows opening a directory even when its owner lacks read permission, so we can report its mode.
 #[cfg(target_os = "linux")]
 const OPEN_FLAGS: OFlags = OFlags::PATH;
 #[cfg(target_os = "macos")]
 const OPEN_FLAGS: OFlags = OFlags::DIRECTORY;
 
-/// The reason that a directory cannot be the data root.
+/// Reason a directory cannot be used as the data root.
 #[derive(Debug, thiserror::Error)]
 pub enum RootError {
     #[error("could not use the data root `{}`: {source}", .path.display())]
     Io { path: PathBuf, source: io::Error },
     #[error(
-        "the data root `{}` contains the home directory, whose startup files run outside the \
-         sandbox",
+        "the data root `{}` is or contains the home directory, whose startup files run outside \
+         the sandbox",
         .0.display()
     )]
     ContainsHome(PathBuf),
     #[error(
-        "`{}` belongs to another user. The data root must belong to the user that runs Yonder, and \
-         everything on the way to it to that user or root",
+        "`{}` is owned by another user. The data root must be owned by the user running Yonder, \
+         and every parent directory or symlink leading to it must be owned by that user or root",
         .0.display()
     )]
     OtherOwner(PathBuf),
     #[error(
-        "other users can change the directory `{path}` on the way to the data root, which has mode \
-         {mode:04o}. If they should not, run `chmod go-w` on it",
+        "other users can write to `{path}`, which is on the way to the data root (mode {mode:04o}). \
+         If they should not have write access, run `chmod go-w` on it",
         path = .path.display()
     )]
     OpenWay { path: PathBuf, mode: u32 },
     #[error(
-        "other users can access the data root `{path}`, which has mode {mode:04o}. If they should \
-         not, run `chmod 700` on it",
+        "other users can access the data root `{path}` (mode {mode:04o}). If they should not \
+         have access, run `chmod 700` on it",
         path = .path.display()
     )]
     OpenToOthers { path: PathBuf, mode: u32 },
     #[error(
-        "the user that runs Yonder cannot read, write and search the data root `{path}`, which has \
-         mode {mode:04o}. Run `chmod 700` on it",
+        "the user running Yonder cannot read, write and search the data root `{path}` (mode \
+         {mode:04o}). Run `chmod 700` on it",
         path = .path.display()
     )]
     ClosedToOwner { path: PathBuf, mode: u32 },
     #[error(
-        "could not find out whether the data root contains the home directory `{}`: {source}",
+        "could not check whether the data root contains the home directory `{}`: {source}",
         .path.display()
     )]
     Home { path: PathBuf, source: io::Error },
 }
 
-/// Creates the data root with mode 0700 when it is missing, and returns a handle to it.
+/// Creates the data root with mode 0700 if it is missing, verifies its ownership and permissions, and
+/// returns an open handle to it.
 ///
-/// An existing directory must be as private as a new one. We refuse one that is not, because
-/// changing its mode could break something else that uses the directory.
+/// An existing directory must allow full owner access and no access to other users. We refuse one that
+/// does not, because changing its mode could break something else using the directory.
 pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
     let io_error = |source| RootError::Io {
         path: path.to_owned(),
@@ -91,7 +92,7 @@ pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
             _ => {}
         }
     }
-    // The standard library ignores `O_PATH` in a build with musl.
+    // Use `rustix::fs::open` because `std` ignores `O_PATH` on musl builds.
     let root = open(&real_path, OPEN_FLAGS | OFlags::CLOEXEC, Mode::empty());
     let root = File::from(root.map_err(|error| io_error(error.into()))?);
     let metadata = root.metadata().map_err(io_error)?;
@@ -114,12 +115,12 @@ pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
     Ok(root)
 }
 
-/// Returns the path without symlinks, and creates the directories that are missing.
+/// Resolves `path` without symlinks, creating any missing directories along the way.
 ///
-/// Another user who could change a directory or a symlink on the way could lead us to any private
-/// directory of our own user, such as `~/.ssh`. We therefore follow the path one name at a time,
-/// and refuse everything that another user controls. OpenSSH's `StrictModes` has the same rule for
-/// the directories above `authorized_keys`.
+/// If another user could modify a parent directory or symlink on the path, they could redirect us to a
+/// private directory owned by our user, such as `~/.ssh`. We therefore walk the path one component at a
+/// time and refuse any directory or symlink another user controls, matching OpenSSH's `StrictModes` rule
+/// for the directories above `authorized_keys`.
 fn resolve(path: &Path) -> Result<PathBuf, RootError> {
     let io_error = |source| RootError::Io {
         path: path.to_owned(),
@@ -142,7 +143,7 @@ fn resolve(path: &Path) -> Result<PathBuf, RootError> {
             });
         }
 
-        // An absolute name, which starts a path, replaces the current one.
+        // Joining an absolute component (such as `/` from a symlink target) replaces `current`.
         let next = current.join(name);
         let metadata = match fs::symlink_metadata(&next) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => create(&next),
@@ -173,7 +174,7 @@ fn names_in_reverse(path: &Path) -> Vec<OsString> {
     names.map(|name| name.as_os_str().to_owned()).collect()
 }
 
-/// Creates a directory, unless another connection has just created it.
+/// Creates a directory with mode 0700, succeeding if another connection created it concurrently.
 fn create(path: &Path) -> io::Result<Metadata> {
     match DirBuilder::new().mode(0o700).create(path) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),

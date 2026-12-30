@@ -1,4 +1,4 @@
-//! Finding out whether the files of a sync are still what its index says.
+//! Checking whether a sync's files on disk still match its index.
 
 use std::{
     io::{self, ErrorKind},
@@ -23,36 +23,36 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The largest step between two modification times in the file systems that we expect, which is that
-/// of `ext4` with small inodes, doubled.
+/// Twice the coarsest modification-time step of the file systems we expect (`ext4` with small inodes).
 const TIME_RESOLUTION: Duration = Duration::from_secs(2);
 
-/// What a check learned about the records, which it does not change.
+/// Index record updates discovered during a check, without modifying the index.
 #[derive(Default)]
 pub struct Learned {
-    /// The records of files that have the right content and a new size, time or inode.
+    /// Records for files and symlinks whose content matches the index and whose `seen` metadata changed.
     pub confirmed: Vec<Correction>,
-    /// The records of paths that have drifted, without what the path looked like. That could otherwise
-    /// make a later check trust the path, because a program can give a file its old time again.
+    /// Records for paths that have drifted, with their `seen` metadata cleared. Otherwise a later check could
+    /// trust the path, because another program can restore a file's old modification time.
     pub disproved: Vec<Correction>,
 }
 
-/// What is at a path, compared with the record of it.
+/// Result of comparing what is on disk at a path against its index record.
 enum Found {
-    /// With how it looks now, except for a directory, which has nothing that could show a change.
+    /// Matches the record, with its observed `Seen` metadata (`None` for a directory, which has nothing that
+    /// could show a change).
     Same(Option<Seen>),
-    /// A file that differs only in its executable bit. This takes reading it, so only a check that reads all
-    /// files finds it.
+    /// A file that differs only in its executable bit. Detecting this requires reading the file, so only a
+    /// check with `reads_all` returns it.
     OtherMode,
     Other,
 }
 
-/// Compares every path in the index with what is there, and passes on the paths with something else in
-/// parts that fit into a frame, as [`Reply::Drifted`] or [`Reply::OtherModes`]. It stops when `send` returns
-/// false.
+/// Compares every path in `index` against what is on disk, reporting mismatches in frame-sized batches as
+/// [`Reply::Drifted`] or [`Reply::OtherModes`], and stopping early if `send` returns `false`.
 ///
-/// It reads a file only when its size, time or inode has changed, or always with `reads_all`. Returns
-/// the digest of the index. `learned` is right even when the check fails.
+/// Reads a file or symlink only when `reads_all` is true or its size, modification time or inode differs from
+/// its recorded `Seen` metadata (or none is recorded). Returns the index digest. `learned` remains valid even
+/// if the check fails.
 pub fn check(
     directory: &SyncDirectory,
     index: &ServerIndex,
@@ -104,7 +104,7 @@ pub fn check(
     Ok(digester.finish())
 }
 
-/// Fills in the executable bit that a file has where the index does not specify one.
+/// Populates each file's executable bit from disk where the index does not specify one.
 pub fn show_modes(position: &mut Position<'_>, entries: &mut [(WirePath, Entry)]) {
     for (path, entry) in entries {
         if let Entry::File { executable, .. } = entry
@@ -121,14 +121,14 @@ pub fn show_modes(position: &mut Position<'_>, entries: &mut [(WirePath, Entry)]
     }
 }
 
-/// Returns the time before which a file must have changed last, so that another change gives it another
-/// time. A file could otherwise change again within one step of its file system's clock, and nothing
-/// would show it.
+/// Returns the cutoff time before which a file's modification time must fall before we trust it. Otherwise a
+/// subsequent change within the same file-system clock tick could keep the same modification time and go
+/// unnoticed.
 fn settled_time() -> i128 {
     nanoseconds(SystemTime::now() - TIME_RESOLUTION)
 }
 
-/// Compares what is at a path with the record of it.
+/// Compares what is on disk at `path` against `record`.
 fn look(
     position: &mut Position<'_>,
     path: &WirePath,
@@ -145,7 +145,7 @@ fn look(
             ObstacleKind::Error(source) if source.kind() != ErrorKind::PermissionDenied => {
                 return Err(error(source));
             }
-            // When the client sends the path again, it learns what is wrong.
+            // Report as drifted so the client sends the path again and learns what is wrong.
             _ => return Ok(Found::Other),
         },
     };
@@ -179,7 +179,7 @@ fn look(
         }),
         Ok(_) => Ok(Found::Other),
         Err(source) => match source.kind() {
-            // Reading a link that is a file now gives an invalid input.
+            // Calling `readlink` on a path that is no longer a symlink returns `InvalidInput`.
             ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput => {
                 Ok(Found::Other)
             }

@@ -106,8 +106,8 @@ mod hostile_input {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "received a message that this build of Yonder does not know. \
-             It has the ID 7 and starts with \"\\tx\""
+            "received a message that this build of Yonder does not recognise \
+             (ID 7, starts with \"\\tx\")"
         );
     }
 

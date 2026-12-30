@@ -24,7 +24,7 @@ mod reading {
 mod escaping {
     use super::*;
 
-    /// `yonder path` prints a path for scripts, so it must stay the one on the server.
+    /// Scripts use the path that `yonder path` prints, so it must be exactly the path on the server.
     #[test]
     fn leaves_text_of_every_language_alone() {
         for text in [

@@ -42,7 +42,7 @@ async fn stop_waits_for_a_daemon_that_is_starting() {
     assert!(stopped.unwrap());
 }
 
-/// The end of the connection says that another daemon can start.
+/// Closing the connection tells the command that the daemon has finished stopping and another can start.
 #[tokio::test]
 async fn stop_waits_for_a_daemon_that_another_command_stops() {
     let (_parent, directory) = directory();
@@ -54,7 +54,7 @@ async fn stop_waits_for_a_daemon_that_another_command_stops() {
     let is_free = Cell::new(false);
     let daemon = async {
         let stopping = serve(&mut listener, endpoint, syncs).await;
-        // The daemon still has something to store.
+        // The daemon still has state to finish writing before releasing the lock.
         sleep(Duration::from_millis(300)).await;
         is_free.set(true);
         drop(lock);
@@ -85,7 +85,7 @@ async fn stop_reaches_a_daemon_that_gave_up_on_its_first_connection() {
     let syncs = Network::new(&[]).syncs();
     let daemon = async {
         let mut connection = ipc::accept(&mut listener).await.unwrap();
-        // The challenge of the command arrives in this time.
+        // The command's challenge arrives during this pause.
         sleep(Duration::from_millis(50)).await;
         let greeted = {
             let mut greeting = pin!(endpoint.greet(&mut connection));
@@ -120,11 +120,11 @@ async fn reports_an_endpoint_file_that_stays_unreadable() {
     assert!(error.contains("daemon.json"), "{error}");
 }
 
-/// Tests of a program that holds the lock and listens, and then does not do what a daemon does.
+/// Tests of a process that holds the lock and listens, but never sends a greeting or a status reply.
 mod silence {
     use super::*;
 
-    /// Turns a wait without a limit into a failure.
+    /// Upper bound so an accidental unbounded wait fails the test.
     const FAR_TOO_LONG: Duration = Duration::from_secs(3600);
 
     async fn pretending() -> (TestDirectory, StateDirectory, Option<File>, Endpoint) {

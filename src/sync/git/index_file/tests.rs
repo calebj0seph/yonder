@@ -7,7 +7,7 @@ use super::*;
 /// An entry of an index with its mode, its stage and its path.
 pub type RawEntry<'a> = (u32, u16, &'a str);
 
-/// Writes an index of version 2, or of version 4 with `is_compressed`.
+/// Encodes a version 2 git index, or version 4 when `is_compressed` is true.
 pub fn write(entries: &[RawEntry<'_>], is_compressed: bool, hash_length: usize) -> Vec<u8> {
     let mut index = b"DIRC\0\0\0".to_vec();
     index.push(if is_compressed { 4 } else { 2 });
@@ -37,7 +37,7 @@ pub fn write(entries: &[RawEntry<'_>], is_compressed: bool, hash_length: usize) 
     index
 }
 
-/// Writes a number as version 4 has it.
+/// Encodes the count of bytes to strip from the previous path in git index version 4 format.
 fn write_number(mut number: usize, index: &mut Vec<u8>) {
     let mut bytes = vec![(number & 0x7f) as u8];
     while number > 0x7f {
@@ -126,7 +126,7 @@ fn a_file_in_a_merge_is_there_once() {
     assert_eq!(files(&parse(write(&entries, false, 20)).unwrap()), expected);
 }
 
-/// The time may not grow with what the paths would have as a whole.
+/// Parsing time must not grow with the total expanded length of prefix-compressed paths.
 #[test]
 fn long_paths_in_few_bytes_take_little() {
     let start = "a/".repeat(2000);

@@ -10,7 +10,7 @@ use crate::{
     transport::link::{Link, Probe},
 };
 
-/// A server that does only what a test makes it do.
+/// Fake server side of a primary connection driven directly by the test.
 struct Server {
     requests: mpsc::Receiver<Frame<Request>>,
     replies: mpsc::Sender<Frame<Reply>>,
@@ -51,12 +51,12 @@ impl Server {
     }
 }
 
-/// After a restart, many syncs can need the server's index at once.
+/// After a restart, several syncs can request the server's index concurrently.
 #[tokio::test]
 async fn large_indexes_of_several_syncs_arrive_at_the_same_time() {
     const COUNT: usize = 3;
 
-    // Each takes up about 11 MiB, and the budget in tests is 48 MiB.
+    // Each index takes about 11 MiB, fitting together within the 48 MiB test budget.
     let index = many_files(10_000);
     let entries: Vec<_> = index.clone().into_iter().collect();
     let (primary, mut server) = Server::connect();
@@ -89,7 +89,7 @@ async fn large_indexes_of_several_syncs_arrive_at_the_same_time() {
     }
 }
 
-/// Without this, the server could go on to send.
+/// Without closing the connection, a misbehaving server could keep sending unwanted parts.
 #[tokio::test(start_paused = true)]
 async fn an_unexpected_part_closes_the_connection() {
     let (primary, mut server) = Server::connect();

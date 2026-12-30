@@ -1,4 +1,4 @@
-//! System calls of Unix that our crates do not have in a safe form that fits. This is the only module for Unix
+//! Unix system calls that our crates do not expose in a suitable safe form. This is the only Unix module
 //! with `unsafe` code, and every function here is safe to call in any state.
 
 #[cfg(all(has_server, target_os = "macos"))]
@@ -14,8 +14,8 @@ use rustix::process::Pid;
 #[cfg(all(test, has_server))]
 mod tests;
 
-/// Keeps every file that is open now, apart from the standard streams, from all programs that this process
-/// starts from now on. The files stay open here.
+/// Marks every currently open file descriptor apart from the standard streams as close-on-exec, so child
+/// processes do not inherit them while they stay open in this process.
 pub fn keep_open_files() -> io::Result<()> {
     for entry in fs::read_dir("/dev/fd")? {
         let name = entry?.file_name();
@@ -23,15 +23,15 @@ pub fn keep_open_files() -> io::Result<()> {
         let Some(number @ 3_i32..) = number else {
             continue;
         };
-        // SAFETY: `F_SETFD` takes a number and a flag, and neither reads nor writes our memory, so no number is
-        // invalid here. For one that is closed, the call only fails. If another thread has closed the file since
-        // we listed it, and opened another one with its number, that one gets a flag that the standard library
-        // gives every file that it opens.
+        // SAFETY: `F_SETFD` takes a file descriptor and a flag, and neither reads nor writes our memory, so
+        // no descriptor number is invalid here. For a closed descriptor, the call only fails. If another
+        // thread closed the descriptor since we listed `/dev/fd` and opened a new one with the same number,
+        // it receives `FD_CLOEXEC`, which the standard library sets on every file it opens anyway.
         #[expect(unsafe_code)]
         let result = unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) };
         if result == -1 {
             let error = io::Error::last_os_error();
-            // The file has closed since we listed it.
+            // The descriptor closed since we listed `/dev/fd`.
             if error.raw_os_error() != Some(libc::EBADF) {
                 return Err(error);
             }
@@ -51,20 +51,23 @@ unsafe extern "C" {
     ) -> libc::ssize_t;
 }
 
-/// Whether an open file or directory is no longer on its volume. Fails when the volume cannot tell, or is gone too.
+/// Returns whether an open file or directory is no longer on its volume. Returns an error if the volume
+/// cannot answer or is gone too.
 ///
-/// The path `/.vol/<volume>/<object>` asks the same without `unsafe` code, but can also say that nothing is there
-/// while something is being renamed.
+/// Checking `/.vol/<volume>/<object>` asks the same thing without `unsafe` code, but can falsely report
+/// `NotFound` while an entry is being renamed.
 #[cfg(target_os = "macos")]
 pub fn is_gone(file: &fs::File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
 
     let object = file.metadata()?.ino();
     let mut volume = rustix::fs::fstatfs(file)?.f_fsid;
-    // Only the error counts, so a path that is too long for this does not matter.
+    // We never use the path. If it does not fit, the call fails with another error than `NotFound`, so the file
+    // is not reported as gone.
     let mut path = [0; 1024];
-    // SAFETY: The declaration is that of Apple's `sys/fsgetpath.h`. `path` is valid for writes of its length, which
-    // is all that `fsgetpath` writes, and `volume` for reads. Any number may stand for an object.
+    // SAFETY: The declaration matches Apple's `sys/fsgetpath.h`. `path` is valid for writes of `path.len()`
+    // bytes, which is all `fsgetpath` writes, and `volume` is valid for reads. Any `u64` is a valid object
+    // ID.
     #[expect(unsafe_code)]
     let length = unsafe { fsgetpath(path.as_mut_ptr(), path.len(), &raw mut volume, object) };
     if length >= 0 {
@@ -90,9 +93,9 @@ unsafe extern "C" {
 pub fn remove_access_list(file: &fs::File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
-    // SAFETY: The declarations are those of Apple's `sys/acl.h`, where a list is a pointer. `acl_set_fd` gets the
-    // list that `acl_init` has made, which is not null, and a file that is open. `acl_free` gets the list once, and
-    // nothing uses it afterwards.
+    // SAFETY: The declarations match Apple's `sys/acl.h`, where an ACL is a pointer. `acl_set_fd` receives
+    // the non-null list created by `acl_init` and an open file descriptor. `acl_free` frees the list once,
+    // and nothing uses it afterwards.
     #[expect(unsafe_code)]
     unsafe {
         let empty = acl_init(0);
@@ -106,55 +109,57 @@ pub fn remove_access_list(file: &fs::File) -> io::Result<()> {
     }
 }
 
-/// Returns the leader of the session in which a process is, or `None` when the system does not say, as for a
-/// process that has gone or a leader that has no ID in our namespace.
+/// Returns the session leader of `process`, or `None` if the OS does not report one (for example, if the
+/// process no longer exists or its leader has no PID in our namespace).
 ///
-/// `rustix` makes a [`Pid`] of the 0 that Linux returns for such a leader, which is undefined behaviour.
+/// `rustix` wraps the `0` that Linux returns for a leader outside our namespace as a [`Pid`], which is
+/// undefined behaviour.
 #[cfg(has_server)]
 pub fn session_of(process: Pid) -> Option<Pid> {
-    // SAFETY: `getsid` takes a number and returns one, and neither reads nor writes our memory. Every number is
-    // valid. For one that no process has, the call only fails.
+    // SAFETY: `getsid` takes and returns an integer without reading or writing our memory. Every integer is
+    // valid, and for one with no matching process the call only fails.
     #[expect(unsafe_code)]
     let leader = unsafe { libc::getsid(process.as_raw_pid()) };
-    // It is -1 for a failure, and 0 for a leader in another namespace.
+    // Returns -1 on failure, and 0 for a leader in another namespace.
     (leader > 0).then(|| Pid::from_raw(leader))?
 }
 
-/// Returns the IDs of all processes.
+/// Returns the PIDs of all processes.
 #[cfg(all(has_server, target_os = "macos"))]
 pub fn process_ids() -> io::Result<Vec<Pid>> {
     let mut ids = vec![0; 4096];
     loop {
         let size = i32::try_from(size_of_val(ids.as_slice())).expect("a system has few processes");
-        // SAFETY: `proc_listallpids` writes whole IDs, of at most `size` bytes together, to the buffer. The buffer is
-        // valid for writes of `size` bytes and aligned for IDs, and nothing else uses it during the call.
+        // SAFETY: `proc_listallpids` writes whole PIDs totalling at most `size` bytes into `ids`. The buffer
+        // is valid for writes of `size` bytes and aligned for `pid_t`, and nothing else accesses it during
+        // the call.
         #[expect(unsafe_code)]
         let count = unsafe { libc::proc_listallpids(ids.as_mut_ptr().cast(), size) };
         let count = usize::try_from(count).unwrap_or(0);
         if count == 0 {
-            // This process is always there, so the call has failed.
+            // This process always exists, so a count of 0 means the call failed.
             return Err(io::Error::last_os_error());
         }
         if count < ids.len() {
             ids.truncate(count);
             return Ok(ids.into_iter().filter_map(Pid::from_raw).collect());
         }
-        // Some may have had no room.
+        // The buffer was full, so some PIDs may not have fit.
         ids.resize(2 * ids.len(), 0);
     }
 }
 
-/// Returns the random ID that macOS gives to each of its starts.
+/// Returns the random UUID macOS assigns to each boot.
 #[cfg(all(has_server, target_os = "macos"))]
 pub fn boot_session() -> io::Result<String> {
     let name = c"kern.bootsessionuuid";
-    // A UUID has 36 characters, and a NUL comes after them. The call fails for a longer value, and a shorter one
-    // leaves another NUL, which `from_bytes_with_nul` refuses.
+    // A UUID has 36 characters followed by a NUL byte. A longer value makes the call fail, and a shorter one
+    // leaves an extra NUL byte that `from_bytes_with_nul` rejects.
     let mut id = [0_u8; 37];
     let mut length = id.len();
-    // SAFETY: `name` ends with a NUL. `id` is valid for writes of `length` bytes, which is all that `sysctlbyname`
-    // writes there, and `length` for a read and a write. The new value may be null when its length is 0, and nothing
-    // is set then.
+    // SAFETY: `name` is NUL-terminated. `id` is valid for writes of `length` bytes, which is all
+    // `sysctlbyname` writes, and `length` is valid for reading and writing. The new-value pointer may be
+    // null when its length is 0, in which case nothing is written to the sysctl.
     #[expect(unsafe_code)]
     let result = unsafe {
         libc::sysctlbyname(
@@ -179,23 +184,25 @@ unsafe extern "C" {
     fn sandbox_free_error(error: *mut c_char);
 }
 
-/// Confines this process, with all its threads, to what a sandbox profile allows, for the rest of its life.
+/// Confines this process and all of its threads to `profile` for the rest of its life.
 #[cfg(all(has_server, target_os = "macos"))]
 pub fn confine_to_profile(profile: &CStr) -> io::Result<()> {
     let mut error = ptr::null_mut();
-    // SAFETY: The declarations are those of Apple's `sandbox.h`. `profile` ends with a NUL and is only read, and
-    // `error` is valid for a write. The header reserves all flags but `SANDBOX_NAMED`, for which `profile` is a
-    // name. We rely on the form that Chromium uses, in which the flags are 0 and `profile` is the text.
+    // SAFETY: The declarations match Apple's `sandbox.h`. `profile` is NUL-terminated and only read, and
+    // `error` is valid for writes. The header reserves all flags except `SANDBOX_NAMED` (which treats
+    // `profile` as a name). We rely on the form Chromium uses, with flags 0 and `profile` as profile text.
     #[expect(unsafe_code)]
     let result = unsafe { sandbox_init(profile.as_ptr(), 0, &raw mut error) };
     if result == 0 {
         return Ok(());
     }
     if error.is_null() {
-        return Err(io::Error::other("macOS gives no reason"));
+        return Err(io::Error::other(
+            "macOS refused to apply the sandbox profile without giving a reason",
+        ));
     }
-    // SAFETY: After a failure, `error` points to a string that ends with a NUL and that belongs to us until
-    // `sandbox_free_error`. We copy it before that, and do not use it later.
+    // SAFETY: After a failure, `error` points to a NUL-terminated string owned by us until
+    // `sandbox_free_error`. We copy it before freeing and do not use it afterwards.
     #[expect(unsafe_code)]
     let reason = unsafe {
         let reason = CStr::from_ptr(error).to_string_lossy().into_owned();

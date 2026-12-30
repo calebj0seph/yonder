@@ -1,7 +1,7 @@
-//! Finding out which files and directories a synced directory on the client has.
+//! Scanning a synced directory on the client to build its index.
 //!
-//! The scan lists the whole directory and compares each file's size and modification time with the
-//! [`cache`], so it reads only the files that can have changed.
+//! A scan walks the entire directory and compares each file's size and modification time against the
+//! [`cache`], reading only files that can have changed.
 
 use std::{
     collections::HashMap,
@@ -39,82 +39,82 @@ use crate::test_moments::{self, Moment};
 #[cfg(test)]
 pub mod tests;
 
-/// The largest step between two modification times in the file systems that we expect, which is that
-/// of FAT.
+/// Coarsest modification-time step among the file systems we expect (that of FAT).
 const TIME_RESOLUTION: Duration = Duration::from_secs(2);
 
-/// The number of scans after which we give up on a `.yonderignore` or a directory that keeps changing.
+/// Maximum number of scan attempts before giving up on a changing `.yonderignore` or directory.
 const MAX_ATTEMPTS: usize = 3;
 
-/// The size above which a flush sends a file on its own.
+/// File size threshold in bytes above which a flush sends a file on its own.
 pub const MAX_SMALL_FILE: u64 = 64 * 1024;
 
-/// Which files a scan reads.
+/// Which files a scan reads from disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reads {
-    /// Those that can have changed since an earlier scan, as far as their size and modification time show.
+    /// Only files that can have changed since an earlier scan, based on their size and modification time.
     Changed,
     All,
 }
 
-/// How many threads list the directory and read files.
+/// Number of threads used to walk the directory and read files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Threads {
-    /// One, for a scan that nobody waits for.
+    /// A single thread, for background scans that nobody is waiting on.
     One,
-    /// As many as the machine can run at the same time.
+    /// As many threads as the machine can run concurrently.
     Many,
 }
 
-/// The files and directories in a synced directory at one moment.
+/// Snapshot of the files and directories in a synced directory at one moment.
 #[derive(Clone)]
 pub struct Scan {
-    /// Shared, because it is also what a server has after a flush.
+    /// Shared because a flush can reuse it as the cached server index when both sides match.
     pub index: Arc<Index>,
-    /// The size of all files in the index together, in bytes.
+    /// Total size of all files in `index`, in bytes.
     pub size: u64,
-    /// How the files above [`MAX_SMALL_FILE`] looked when we read them.
+    /// Metadata of files larger than [`MAX_SMALL_FILE`] at the time they were read.
     pub large: Arc<HashMap<WirePath, Stat>>,
-    /// In the order of the paths, because we look for single paths in it.
+    /// Sorted by path so individual paths can be looked up with binary search.
     pub left_out: Vec<LeftOut>,
     /// `None` when there is no `.yonderignore`.
     pub patterns: Option<Arc<Patterns>>,
-    /// Where the patterns come from.
+    /// The `.yonderignore` snapshot that `patterns` was parsed from.
     pub ignore_file: Option<IgnoreFile>,
 }
 
-/// A path that Yonder does not sync, although no pattern leaves it out.
+/// Path that Yonder does not sync even though no `.yonderignore` pattern excludes it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LeftOut {
-    /// Characters that are not valid Unicode are replaced.
+    /// Invalid Unicode characters are replaced.
     pub path: String,
     pub reason: Reason,
-    /// The reason in words.
+    /// Human-readable description of the reason.
     pub message: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
-    /// It changed while we read it.
+    /// The file or directory changed while being read.
     Changing,
     /// A socket, a named pipe or a device.
     SpecialFile,
     /// A symlink or a junction on Windows.
     Symlink,
-    /// A file or a directory that cannot be read.
+    /// A file or directory that could not be read.
     Unreadable,
-    /// Something is mounted there. Only a server says this and the next two, about its own files.
+    /// Something is mounted at this path. Only a server reports this, `TooDeep` and `TooMany`, about its own
+    /// files.
     Mounted,
     TooDeep,
-    /// The list of these paths is not complete.
+    /// The list of left-out paths was truncated and is incomplete.
     TooMany,
     /// A name that cannot be sent to a server or stored there.
     UnsupportedName,
 }
 
 impl Reason {
-    /// Whether the path can hold something that Yonder syncs, which we could not read.
+    /// Returns whether this path can hold a syncable entry that we failed to read.
     pub fn is_unread(self) -> bool {
         match self {
             Self::Changing | Self::Unreadable => true,
@@ -124,69 +124,70 @@ impl Reason {
     }
 }
 
-/// The directory that a scan lists.
+/// Local directory to scan.
 #[derive(Clone, Copy)]
 pub struct Root<'a> {
     pub handle: &'a Arc<Dir>,
-    /// The path that led to it.
+    /// Path used to open `handle`.
     pub path: &'a Path,
 }
 
 impl Root<'_> {
-    /// Returns a path that leads to the open directory itself, whatever is at its old path now. The walk needs
-    /// a path.
+    /// Returns a path that refers directly to the open directory handle regardless of what now sits at
+    /// `self.path`, because the directory walker requires a path.
     #[cfg(target_os = "linux")]
     fn place(&self) -> PathBuf {
         use std::os::fd::AsRawFd;
 
-        // The dot makes it a directory. Without it, the walk would find a link.
+        // The trailing `.` resolves the `/proc/self/fd` symlink so the walker sees a directory.
         format!("/proc/self/fd/{}/.", self.handle.as_raw_fd()).into()
     }
 
-    /// Returns the path that led to the directory, because this system has no other one. If something else is
-    /// there during the walk, the scan can miss names and find others. We read every file through the handle,
-    /// and a flush looks there again before it deletes something or sends the name of a directory.
+    /// Returns `self.path`, because this platform has no path addressing an open directory handle. If
+    /// something else replaces `self.path` during the walk, the scan can miss entries or discover unrelated
+    /// ones. To stay safe, we read every file through `self.handle`, and a flush re-checks `self.handle`
+    /// before deleting an entry or sending a directory.
     #[cfg(not(target_os = "linux"))]
     fn place(&self) -> PathBuf {
         self.path.to_owned()
     }
 }
 
-/// The reason that a scan found nothing out.
+/// Reason a scan failed without producing a result.
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
     #[error(transparent)]
     IgnoreFile(#[from] IgnoreFileError),
     #[error(transparent)]
     Root(io::Error),
-    /// There was a `.yonderignore`, and nobody has said that the sync goes on without it.
+    /// `.yonderignore` previously existed and is now missing, without confirmation to continue without it.
     #[error("`.yonderignore` is gone")]
     IgnoreFileGone,
-    /// Nobody could note that there is a `.yonderignore`.
+    /// Failed to record that `.yonderignore` exists.
     #[error(transparent)]
     NotNoted(io::Error),
-    /// Nobody waits for the scan any more.
+    /// The scan was cancelled because no caller is waiting for it any more.
     #[error("the scan was stopped")]
     Stopped,
 }
 
-/// What one of the scan's threads found at a path.
+/// Result sent by a walker thread for a single path.
 enum Found {
     File {
         path: WirePath,
         known: Known,
     },
-    /// What is in it is found separately. If it cannot be listed, [`LeftOut`](Self::LeftOut) follows.
+    /// Contents are reported separately. If listing the directory fails, a [`LeftOut`](Self::LeftOut)
+    /// follows.
     Directory(WirePath),
     LeftOut(LeftOut),
-    /// The root itself could not be read.
+    /// The root directory itself could not be read.
     Failed(io::Error),
 }
 
 impl Scan {
-    /// Scans a directory. The file `cache` keeps what the scan learns for the next one. The scan ends early
-    /// after `stop` is cancelled. `read_ignore_file` returns the `.yonderignore` as it is now, or ends the
-    /// scan.
+    /// Scans `root`, using and updating the scan cache at `cache`. Stops early if `stop` is cancelled.
+    /// `read_ignore_file` reads the current `.yonderignore` or aborts the scan with an error.
     pub fn run(
         root: Root<'_>,
         cache: &Path,
@@ -233,8 +234,8 @@ impl Scan {
         })
     }
 
-    /// Repeats a scan until `.yonderignore` was the same before and after it. Otherwise the index could
-    /// have a file that no version of `.yonderignore` allowed while the file existed.
+    /// Repeats `scan` until `.yonderignore` compares equal before and after it. Otherwise the resulting index
+    /// could include a file that no version of `.yonderignore` allowed while that file existed.
     fn with_stable_patterns(
         read_ignore_file: impl Fn() -> Result<Option<IgnoreFile>, ScanError>,
         mut scan: impl FnMut(Option<IgnoreFile>) -> Result<Self, ScanError>,
@@ -251,7 +252,8 @@ impl Scan {
         Err(IgnoreFileError::Changing.into())
     }
 
-    /// Whether there is a reason that the index lacks a file or a directory which the client has.
+    /// Returns whether the scan left out `path` or `.yonderignore` excludes it, assuming its parent
+    /// directories are included.
     pub fn leaves_out(&self, path: &WirePath, is_directory: bool) -> bool {
         let left_out = &self.left_out;
         let patterns = self.patterns.as_ref();
@@ -263,15 +265,16 @@ impl Scan {
             })
     }
 
-    /// Returns the reason that the index lacks a path. `entry` is what the other side has there.
+    /// Returns why `path` is missing from this scan's index, given the `entry` the server has at `path`.
     pub fn absence(&self, path: &WirePath, entry: &Entry) -> Absence {
         let is_directory = *entry == Entry::Directory;
         for part in path.with_parents() {
             let found = self
                 .left_out
                 .binary_search_by(|one| one.path.as_str().cmp(part));
-            // This comes first, because no pattern leaves out what the client has there now. One can
-            // still leave out what the server has, when that is a directory and the other is a file.
+            // Check unread paths before patterns: a path only enters `left_out` when no pattern excludes
+            // what the client has there now, whereas a directory-only pattern can still match when the
+            // server has a directory and the client has a file or symlink.
             if found.is_ok_and(|index| self.left_out[index].reason.is_unread()) {
                 return Absence::Unread;
             }
@@ -287,19 +290,19 @@ impl Scan {
     }
 }
 
-/// What one pass over the directory found.
+/// Results of a single pass over the directory.
 struct Files {
     index: Index,
     size: u64,
     large: HashMap<WirePath, Stat>,
     left_out: Vec<LeftOut>,
-    /// The directories in which something can be that we did not find. The root is an empty path.
+    /// Directories that can contain entries missed by the pass, with an empty string for the root.
     incomplete: Vec<String>,
 }
 
 struct Walk<'a> {
     directory: Root<'a>,
-    /// What [`Root::place`] returns.
+    /// Path returned by [`Root::place`].
     root: &'a Path,
     patterns: Option<&'a Patterns>,
     reads: Reads,
@@ -323,7 +326,7 @@ impl Walk<'_> {
                         path
                     },
                     reason: Reason::Changing,
-                    message: "files in this directory come and go all the time".to_owned(),
+                    message: "files in this directory kept changing during the scan".to_owned(),
                 });
                 files.left_out.extend(left_out);
                 files.left_out.sort();
@@ -363,8 +366,8 @@ impl Walk<'_> {
         let large = large.filter(|(_, known)| known.stat.size > MAX_SMALL_FILE);
         let large = large.map(|(path, known)| (path.clone(), known.stat));
         let large = large.collect();
-        // A file could change again without a new modification time while that time lasts. The next
-        // scan therefore reads a file that was this young again.
+        // A file modified within `TIME_RESOLUTION` of `started` could still be edited again within the same
+        // timestamp step, so omit it from the cache and re-read it on the next scan.
         let settled = nanoseconds(started - TIME_RESOLUTION);
         cache.save(
             files
@@ -383,12 +386,12 @@ impl Walk<'_> {
         Ok(files)
     }
 
-    /// Returns the directories in which we missed something that Yonder syncs.
+    /// Returns directories where the walk missed a syncable entry.
     ///
-    /// The walk listed each of them after `started`, so nothing is missing in one that has not changed
-    /// since. We list the others again, until a list is certainly complete. In a directory that never
-    /// settles, for example because a build creates ignored files in it, several lists have to agree that
-    /// nothing is missing.
+    /// Because the walk listed every directory after `started`, any directory unchanged since then is
+    /// already complete. We re-list the remaining directories until a listing is complete or reveals a missed
+    /// entry. If a directory never settles, for example because a build keeps creating ignored files in it,
+    /// several consecutive listings must all show nothing missing before we accept it.
     fn find_incomplete(
         &self,
         mut directories: Vec<String>,
@@ -401,7 +404,8 @@ impl Walk<'_> {
         let started = nanoseconds(started - listing::TIME_STEP);
         let place = |directory: &String| self.root.join(directory);
         directories.retain(|directory| {
-            // One that is gone is no part of the sync, and the walk has reported an error.
+            // Ignore errors: a vanished directory is no longer synced, and an unreadable one was already
+            // reported by the walk.
             listing::changed(&place(directory)).is_ok_and(|changed| changed >= started)
         });
         for list in 0..MAX_LISTS {
@@ -426,7 +430,7 @@ impl Walk<'_> {
         incomplete
     }
 
-    /// Whether something is at a path that the walk had to find and did not.
+    /// Returns whether an entry exists at `path` that the walk should have recorded but missed.
     fn is_missed(&self, path: &Path, files: &Files) -> bool {
         let text = wire_text(path);
         let left_out = &files.left_out;
@@ -441,11 +445,11 @@ impl Walk<'_> {
         })
     }
 
-    /// Lists everything with [`Threads`], which also read the files that can have changed.
+    /// Walks the directory using [`Threads`], also hashing files that can have changed.
     fn start(&self, cache: &Cache) -> mpsc::Receiver<Found> {
         let (sender, found) = mpsc::channel();
         let mut walk = WalkBuilder::new(self.root);
-        // Turns off the rules of git and of similar tools, which are not ours.
+        // Disable the walker's built-in filters (such as `.gitignore` and hidden files), which are not ours.
         walk.standard_filters(false);
         if self.threads == Threads::One {
             walk.threads(1);
@@ -484,8 +488,8 @@ impl Walk<'_> {
         found
     }
 
-    /// Finds out what is at an entry of a directory. Returns `None` when a pattern leaves it out or when
-    /// it has gone meanwhile.
+    /// Inspects a directory entry, returning `None` if `.yonderignore` excludes it or it disappeared in the
+    /// meantime.
     fn visit(&self, entry: &DirEntry, cache: &Cache, opener: &mut Opener) -> Option<Found> {
         #[cfg(test)]
         test_moments::reach(self.directory.path, Moment::Between);
@@ -506,7 +510,7 @@ impl Walk<'_> {
             }))
         };
         if relative.to_str().is_none() {
-            return left_out(Reason::UnsupportedName, "its name is not valid Unicode");
+            return left_out(Reason::UnsupportedName, "the name is not valid Unicode");
         }
         let path = match WirePath::try_from(text.clone()) {
             Ok(path) => path,
@@ -516,15 +520,15 @@ impl Walk<'_> {
             return Some(Found::Directory(path));
         }
         if !kind.is_file() && !kind.is_symlink() {
-            let message = "it is a socket, a named pipe or a device";
+            let message = "a socket, named pipe or device";
             return left_out(Reason::SpecialFile, message);
         }
         if kind.is_symlink() && cfg!(windows) {
-            let message = "it is a link, which Yonder does not sync from Windows";
+            let message = "a symlink or junction, which Yonder does not sync from Windows";
             return left_out(Reason::Symlink, message);
         }
 
-        // On Windows this comes from the listing of the directory.
+        // On Windows this metadata comes directly from the directory listing.
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(error) => return describe_error(self.root, &error),
@@ -543,18 +547,19 @@ impl Walk<'_> {
         });
         match known {
             Ok(Some(known)) => Some(Found::File { path, known }),
-            Ok(None) => left_out(Reason::Changing, "it changed while Yonder read it"),
+            Ok(None) => left_out(Reason::Changing, "changed while being read"),
             Err(error) if source::is_gone(&error) => None,
             Err(error) => left_out(Reason::Unreadable, &error.to_string()),
         }
     }
 
-    /// Reads a file or a link and hashes its content. Returns `None` when it changed meanwhile. A file that
-    /// only grows counts as it was when we opened it.
+    /// Reads and hashes a file or symlink. Returns `None` if a change is detected while reading (or if
+    /// another kind of entry is now there). A file that only grows is accepted at its initial size if that
+    /// prefix is unchanged.
     ///
-    /// The size and the time are those of what we read, and not those in the listing, because another
-    /// file can be in its place by now. The next scan then finds that they differ, and reads the file
-    /// again.
+    /// The returned size and modification time come from reading the entry rather than the directory
+    /// listing, because another entry can have replaced it by now. The next scan will then see the
+    /// difference and read the entry again.
     fn read(
         &self,
         opener: &mut Opener,
@@ -563,7 +568,8 @@ impl Walk<'_> {
     ) -> io::Result<Option<Known>> {
         if is_symlink {
             let (target, stat) = match opener.read_link(path) {
-                // Something else is there now.
+                // The entry is no longer a symlink, a parent is not a directory, or the symlink changed
+                // mid-read.
                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(None),
                 link => link?,
             };
@@ -598,16 +604,16 @@ impl Walk<'_> {
     }
 }
 
-/// Closes the directories of idle threads again and again, until the walk ends.
+/// Periodically closes cached directory handles of idle walker threads until the walk finishes.
 ///
-/// A thread without work does not end before the walk, which can take minutes when another thread reads a
-/// large file. Nobody could rename the directories above an open one on Windows in that time.
+/// Idle threads stay alive until the whole walk ends, which can take minutes while another thread reads a
+/// large file. On Windows, any open directory handle prevents renaming its ancestor directories.
 fn close_idle(openers: &Mutex<Vec<Arc<Mutex<Opener>>>>, end: mpsc::Receiver<()>) {
     const INTERVAL: Duration = Duration::from_millis(100);
 
     while end.recv_timeout(INTERVAL) == Err(RecvTimeoutError::Timeout) {
         for opener in &*openers.lock().unwrap() {
-            // A thread that is working has locked its own.
+            // Active threads hold their opener lock.
             if let Ok(mut opener) = opener.try_lock() {
                 opener.close();
             }
@@ -615,14 +621,14 @@ fn close_idle(openers: &Mutex<Vec<Arc<Mutex<Opener>>>>, end: mpsc::Receiver<()>)
     }
 }
 
-/// A file whose reading ends with an error when nobody waits for the scan any more.
+/// File reader wrapper that fails with an error once `stop` is cancelled.
 struct Stoppable<'a> {
     file: File,
     stop: &'a CancellationToken,
 }
 
 impl Stoppable<'_> {
-    /// Returns the hash of the next `size` bytes, or `None` when the file has fewer.
+    /// Hashes the next `size` bytes, returning `None` if EOF is reached before `size` bytes.
     fn hash_start(&mut self, size: u64) -> io::Result<Option<ContentId>> {
         let mut hasher = blake3::Hasher::new();
         hasher.update_reader(self.take(size))?;
@@ -640,10 +646,11 @@ impl Read for Stoppable<'_> {
     }
 }
 
-/// Describes a path that could not be listed. Returns `None` when it has gone meanwhile.
+/// Converts a walker error into a [`Found`] item, returning `None` if a path below `root` disappeared in the
+/// meantime.
 fn describe_error(root: &Path, error: &ignore::Error) -> Option<Found> {
     let io_error = error.io_error();
-    // The text of the error itself repeats the path.
+    // Use the underlying I/O error message when available, because `ignore::Error` repeats the path.
     let message = io_error.map_or_else(|| error.to_string(), io::Error::to_string);
     let Some(path) = place(error).filter(|path| *path != root) else {
         let kind = io_error.map_or(io::ErrorKind::Other, io::Error::kind);
@@ -659,7 +666,7 @@ fn describe_error(root: &Path, error: &ignore::Error) -> Option<Found> {
     })
 }
 
-/// Returns the path that an error of the walk is about.
+/// Extracts the path associated with a walker error, if any.
 fn place(error: &ignore::Error) -> Option<&Path> {
     match error {
         ignore::Error::WithPath { path, .. } => Some(path),
@@ -672,7 +679,7 @@ fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {
     path.strip_prefix(root).expect("the walk stays in the root")
 }
 
-/// Writes a relative path as a server gets it.
+/// Formats a relative path with `/` separators as sent to a server.
 fn wire_text(path: &Path) -> String {
     let text = path.to_string_lossy();
     if cfg!(windows) {

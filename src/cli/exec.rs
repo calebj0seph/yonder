@@ -1,4 +1,4 @@
-//! `yonder exec`, which runs a command on a server, and the command that it runs there.
+//! `yonder exec` and the `yonder exec-helper` command it runs on the server.
 
 use std::{
     cell::Cell,
@@ -33,11 +33,12 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The exit code for every failure of Yonder itself. `ssh` uses the same one.
+/// Exit code when Yonder itself fails, matching `ssh`.
 const FAILED: u8 = 255;
 
-/// What a shell reports for a command that Ctrl+C ended, and for one whose reader has gone.
+/// Shell-convention exit code when Ctrl+C (SIGINT) ends the command.
 const INTERRUPTED: u8 = 128 + 2;
+/// Shell-convention exit code when the output pipe's reader closes (SIGPIPE).
 const NO_READER: u8 = 128 + 13;
 
 const EXEC_USAGE: &str = "\
@@ -51,36 +52,44 @@ Examples:
   yonder exec my-project --server devbox < steps.sh
   yonder exec my-project --server devbox --stdin \"sort -u\" < names.txt
 
-WARNING: This undoes changes to copied files on the server
-  Yonder flushes first, and so puts back every copied file that something else
-  changed or deleted there, also an earlier command. Nothing that a command
-  changes comes back to this machine.";
+What this changes on the server:
+  Before running your command, Yonder flushes your local files to the server
+  and restores any copied file that was changed or deleted there, including by
+  an earlier command. File changes made on the server are never copied back to
+  this machine.";
 
 const EXEC_HELP: &str = "\
 The command:
-  It runs in the sync's directory, in your login shell, without a terminal. The
-  shell reads its startup files for a login, which set the PATH, and not those
-  for a terminal. Of the variables and functions in `~/.profile` and the like,
-  only exported ones reach the command.
-  Options of Yonder go before it. Several arguments are a program and its
-  arguments, as after `--`. The shell starts the program and changes nothing in
-  its arguments, so put text that you did not write after `--`.
-  $YONDER_DIRECTORY has the path of the sync's directory.
+  The command runs in the sync's directory on the server, in your login shell
+  without a terminal. The shell reads its login startup files (such as
+  `~/.profile`), which set PATH, rather than interactive terminal startup
+  files. Only exported variables and functions from those files reach the
+  command.
+  Put Yonder's options before the command. When you pass multiple words, or
+  anything after `--`, the shell runs the first word as the program and passes
+  the remaining words unchanged as its arguments. Put untrusted text after
+  `--` so the shell cannot interpret it.
+  $YONDER_DIRECTORY is set to the path of the sync's directory on the server.
 
 While it runs:
-  Changes of a watched sync are still copied.
-  `yonder exec` returns when the command has ended and nobody has its output
-  open, so redirect that of background programs.
-  Ending `yonder exec` ends everything that the command started, with SIGTERM
-  and 5 seconds later SIGKILL. Ctrl+C sends SIGINT, after which a script can go
-  on with its next line. A second Ctrl+C ends `yonder exec`.
+  If the sync is watched, local file changes continue to be copied while the
+  command runs.
+  `yonder exec` waits until the command exits and no process holds its output
+  streams open, so redirect the output of any background processes.
+  Stopping `yonder exec` terminates everything the command started, sending
+  SIGTERM followed by SIGKILL 5 seconds later. Ctrl+C sends SIGINT to the
+  remote command, after which a script can continue to its next line. A second
+  Ctrl+C stops `yonder exec`.
 
 Exit codes:
-  The one of the command, or 128 plus the number of the signal that ended it.
-  255 if Yonder failed. After `exec-outcome-unknown` and `sync-deleted`, the
-  command may have run, and after any other error it has not.
-  130 after a second Ctrl+C, 141 if nobody reads the output, 2 for wrong
-  arguments.";
+  Returns the command's exit code, or 128 plus the signal number if a signal
+  terminated it.
+  Returns 255 if Yonder failed. With `exec-outcome-unknown` or `sync-deleted`,
+  the command may have run. With any other Yonder error, it did not run. To tell
+  this from a command that returned 255 itself, use --json, with which an error
+  of Yonder is the last line of standard error.
+  Returns 130 on a second Ctrl+C, 141 on a broken output pipe, and 2 for
+  invalid arguments.";
 
 #[derive(Debug, Args)]
 #[command(
@@ -96,43 +105,46 @@ pub struct ExecArguments {
     /// The server on which the command runs
     #[arg(long, value_parser = parse::<ServerName>)]
     server: ServerName,
-    /// Pass the standard input on to the command, which
-    /// is otherwise empty
+    /// Forward standard input to the command (otherwise
+    /// the command receives empty input)
     #[arg(long, verbatim_doc_comment)]
     stdin: bool,
-    // This replaces the description of the option that every command has.
-    /// Print an error of Yonder as JSON, on the last line
-    /// of standard error
+    // Overrides the global `--json` help text with `yonder exec`'s stderr behaviour.
+    /// Print Yonder errors as JSON on the last line of
+    /// standard error
     #[arg(long, verbatim_doc_comment)]
     json: bool,
-    /// One argument, which your login shell on the server
-    /// reads. Without it, standard input has the command
+    /// Single command string for the server's login shell.
+    /// If omitted, Yonder reads it from standard input
     #[arg(verbatim_doc_comment, num_args = 0.., allow_hyphen_values = true)]
     command: Vec<OsString>,
-    /// A program and its arguments, which stay as they are
+    /// Program and arguments, not parsed by the shell
     #[arg(last = true, value_name = "PROGRAM")]
     program: Vec<OsString>,
 }
 
-/// Start one program for a client on standard input and output
+/// Start a command for a client over standard input and output
 ///
-/// `yonder exec` runs this command on a server through SSH, so there is no need to run it by hand. The
-/// login needs a shell. A login with a forced command cannot use it.
+/// `yonder exec` runs this command on the server over SSH, so you do not need to
+/// run it by hand. The SSH login needs a shell, because a login with a forced
+/// command cannot run this helper.
 #[derive(Debug, Args)]
 pub struct HelperArguments {
-    /// The directory that holds every sync, as an absolute path or one that starts with `~/`
+    /// Directory holding all syncs on the server, as an absolute path or starting
+    /// with `~/`
     #[arg(long, value_parser = parse::<DataRoot>)]
     root: DataRoot,
-    /// Changes nothing. A script that adds this for `yonder serve` adds it to every command
+    /// Ignored (accepted so wrapper scripts adding `--no-sandbox` for `yonder serve`
+    /// work with all commands)
     #[arg(long, hide = true)]
     no_sandbox: bool,
-    /// Lead a new session, in which the program runs
+    /// Start a new session for the command
     #[arg(long, hide = true)]
     new_session: bool,
 }
 
-/// Runs the program, and returns its exit code. Standard output belongs to the program, so every error
-/// goes to standard error.
+/// Runs the remote command and returns its exit code. Standard output belongs to the remote command, so
+/// all Yonder errors go to standard error.
 pub async fn exec(arguments: ExecArguments, is_json: bool) -> ExitCode {
     let is_json = is_json || arguments.json;
     let print = |error: &CliError| {
@@ -177,7 +189,8 @@ impl TryFrom<ExecArguments> for ExecRequest {
     }
 }
 
-/// `program` is what comes after `--`. One of the lists is empty, because words before `--` keep it for themselves.
+/// Builds and validates the remote command from positional `words` and `program` (arguments after `--`).
+/// At least one list is empty, because positional words before `--` absorb `--` and everything after it.
 fn shell_command(
     words: Vec<Vec<u8>>,
     program: Vec<Vec<u8>>,
@@ -196,29 +209,29 @@ fn shell_command(
     let mistake = if first.trim_ascii().is_empty() {
         "the command is empty"
     } else if first.contains(&0) {
-        "the command has a zero byte in it, so it is no UTF-8 text"
+        "the command contains a zero byte"
     } else if first.starts_with(b"-") {
-        "no command starts with `-`, and `yonder exec` has no such option. If a program really has that name, \
-         write its path, such as `./-l`"
+        "`yonder exec` has no such option, and commands cannot start with `-`. If a program really has that \
+         name, pass its path, such as `./-l`"
     } else if has_loose_words && first.starts_with(b"'") {
-        "the command starts with a single quote, which `cmd` does not know. Put double quotes around the \
-         command"
+        "the command starts with a single quote, which `cmd` does not treat as a quote. Put double quotes \
+         around the command instead"
     } else if has_loose_words && first.iter().any(u8::is_ascii_whitespace) {
-        "options of Yonder go before the command. If the name of a program really has a space in it, put `--` \
-         before the name"
+        "Yonder options must come before the command. If the program name really contains a space, put `--` \
+         before it"
     } else if !has_input && is_bare_shell(&command) {
-        "the shell would get no input, from which it reads its commands. Leave out the shell, and give the \
-         script to `yonder exec` directly, or add `--stdin`"
+        "the shell would receive no standard input to read commands from. Omit the shell and pass the script \
+         to `yonder exec` directly, or add `--stdin`"
     } else if length > MAX_COMMAND_LENGTH {
-        "the command is longer than 127 KiB. Put it into a script in the sync's directory, and run that"
+        "the command is longer than 127 KiB. Put it in a script in the sync's directory and run that instead"
     } else {
         return Ok(command);
     };
     Err(CliError::usage(mistake.to_owned()))
 }
 
-/// Whether the command is one of the usual ways to start a shell that reads its commands from its input, such as
-/// `bash -euo pipefail`. Everything else runs.
+/// Returns whether `command` looks like a shell invocation that reads commands from standard input, such
+/// as `bash -euo pipefail`. Other commands are allowed to run.
 fn is_bare_shell(command: &ShellCommand) -> bool {
     let text = match command {
         ShellCommand::Text(text) => String::from_utf8_lossy(text).into_owned(),
@@ -241,30 +254,31 @@ fn is_bare_shell(command: &ShellCommand) -> bool {
         && !lists_settings
 }
 
-/// Reads the command from standard input, but not much more than a command can have.
+/// Reads the command from standard input, capping the read at twice the maximum command length plus
+/// three bytes (for a UTF-8 BOM and CRLF line endings).
 fn read_command(has_input: bool) -> Result<Vec<u8>, CliError> {
-    // `clap` does not tell this apart. A script can write `-- "$@"` without having any arguments.
+    // `clap` does not distinguish an empty `--` from no command at all, as when a script writes `-- "$@"`.
     if std::env::args_os()
         .next_back()
         .is_some_and(|last| last == "--")
     {
-        return Err(CliError::usage("there is no program after `--`".to_owned()));
+        return Err(CliError::usage("no program after `--`".to_owned()));
     }
     if has_input || io::stdin().is_terminal() {
-        let message = "there is no command. Put it in quotes at the end, or send it to standard input without \
-                       `--stdin`";
+        let message = "no command provided. Pass it in quotes at the end, or send it on standard input \
+                       without `--stdin`";
         return Err(CliError::usage(message.to_owned()));
     }
     let mut command = Vec::new();
-    // Every second byte at most is a carriage return that goes away, after the three of a byte order mark.
+    // Account for an optional 3-byte UTF-8 BOM and at most one stripped `\r` per remaining byte.
     let mut input = io::stdin().take(3 + 2 * MAX_COMMAND_LENGTH as u64);
     let read = input.read_to_end(&mut command);
     read.map_err(|error| CliError::usage(format!("could not read standard input ({error})")))?;
     Ok(command)
 }
 
-/// Replaces the line endings of Windows, and drops the byte order mark that some of its editors write first. A shell
-/// would take both for parts of a word, and go on after `cd` has failed.
+/// Converts Windows CRLF line endings to LF and strips a leading UTF-8 byte order mark. A shell would
+/// treat both as part of a word and continue running after `cd` fails.
 fn unix_text(text: &[u8]) -> Vec<u8> {
     let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
     let lines = text.split(|byte| *byte == b'\n');
@@ -274,7 +288,7 @@ fn unix_text(text: &[u8]) -> Vec<u8> {
     lines.join(&b'\n')
 }
 
-/// Prints what does not keep the program from running, before it starts.
+/// Prints a non-fatal warning to standard error, as one JSON line when `is_json` is set.
 pub fn print_warning(warning: &CliError, is_json: bool) {
     if is_json {
         let document = json!({ "schema": SCHEMA, "warning": warning.json() });
@@ -294,7 +308,7 @@ pub fn print_json_line(error: &CliError) {
     let _ = writeln!(io::stderr(), "{document}");
 }
 
-/// Runs the program, and sets `is_in_line` to whether its errors have ended without a line break so far.
+/// Runs the remote command, tracking in `is_in_line` whether its standard error currently ends mid-line.
 async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Result<u8, CliError> {
     let has_input = request.has_input;
     let Frames {
@@ -305,7 +319,7 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
     let is_starting = Cell::new(false);
     let has_started = Cell::new(false);
     let interrupt = Notify::new();
-    // The number of messages of input that we may send now.
+    // Number of input messages we may currently send.
     let window = Semaphore::new(0);
     let output = async {
         let mut output = Output::new(tokio::io::stdout(), io::stdout().is_terminal());
@@ -345,7 +359,7 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
                     // The next program in a pipeline can stop reading early, as `head` does.
                     Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(NO_READER),
                     Err(error) => {
-                        let cause = format!("could not write what the program printed ({error})");
+                        let cause = format!("could not write command output ({error})");
                         return Err(outcome_unknown(&cause));
                     }
                     Ok(()) => {}
@@ -357,7 +371,7 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
             Err(CliError::new(
                 "daemon-stopped",
                 7,
-                "the daemon stopped before it asked the server to start the program".to_owned(),
+                "the daemon stopped before starting the command on the server".to_owned(),
                 "Nothing has run. Run the command again.".to_owned(),
             ))
         };
@@ -380,12 +394,12 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
                     Err(error) => return format!("could not read standard input ({error})"),
                 },
             };
-            // This fails only when the daemon has gone, which `output` notices.
+            // Sending fails only when the daemon disconnects, which `output` handles.
             let _ = outgoing.send(frame(message)).await;
         }
     };
     let interrupted = async {
-        // Without a handler, the system ends this process.
+        // Without a handler, the OS terminates this process.
         let _ = ctrl_c().await;
         if has_started.get() {
             interrupt.notify_one();
@@ -399,7 +413,8 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
     }
 }
 
-/// Returns the next part of the input, or nothing at its end. This waits for ever without an input.
+/// Reads the next chunk of standard input, returning an empty vector at EOF. Waits indefinitely when
+/// `stdin` is `None`.
 async fn read_chunk(stdin: &mut Option<Stdin>, window: &Semaphore) -> io::Result<Vec<u8>> {
     let Some(stdin) = stdin else {
         return pending().await;
@@ -412,11 +427,11 @@ async fn read_chunk(stdin: &mut Option<Stdin>, window: &Semaphore) -> io::Result
     Ok(chunk)
 }
 
-/// Where the output of the program goes.
+/// Writer for a remote command's output stream.
 struct Output<W> {
     writer: W,
-    /// The start of a character whose end has not arrived yet. Missing unless this is a console of
-    /// Windows, which takes only Unicode.
+    /// Trailing bytes of an incomplete UTF-8 sequence waiting for the next chunk. `None` unless writing to
+    /// a Windows console, which accepts only Unicode.
     unfinished: Option<Vec<u8>>,
 }
 
@@ -428,18 +443,18 @@ impl<W: AsyncWrite + Unpin> Output<W> {
         }
     }
 
-    /// Shows that the last character is not complete, if the rest of it never came.
+    /// Writes a replacement character if a trailing incomplete UTF-8 sequence was never finished.
     async fn finish(&mut self) {
         if let Some(unfinished) = &self.unfinished
             && !unfinished.is_empty()
         {
-            // Nobody misses it on a console that is gone.
+            // Ignore write errors if the console is already closed.
             let _ = self.writer.write_all("\u{fffd}".as_bytes()).await;
             let _ = self.writer.flush().await;
         }
     }
 
-    /// Writes the bytes as they are, except that a console of Windows gets `U+FFFD` for what is no Unicode.
+    /// Writes `bytes` verbatim, except on a Windows console where invalid UTF-8 is replaced with `U+FFFD`.
     async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         if let Some(unfinished) = &mut self.unfinished {
             unfinished.extend_from_slice(bytes);
@@ -454,7 +469,7 @@ impl<W: AsyncWrite + Unpin> Output<W> {
     }
 }
 
-/// Returns the length without a character at the end that more bytes could finish.
+/// Returns the prefix length of `bytes` excluding any trailing incomplete UTF-8 sequence.
 fn end_of_characters(bytes: &[u8]) -> usize {
     let starts = bytes.len().saturating_sub(3)..bytes.len();
     let mut starts = starts.filter(|start| {
@@ -480,7 +495,7 @@ fn into_bytes(argument: OsString) -> Result<Vec<u8>, CliError> {
     })
 }
 
-/// Runs the guard, or the helper that the guard starts.
+/// Runs the exec-helper guard, or the session-leading helper when `--new-session` is passed.
 #[cfg(has_server)]
 pub fn exec_helper(arguments: &HelperArguments) -> Result<(), CliError> {
     use super::block_on;
@@ -502,6 +517,7 @@ pub fn exec_helper(arguments: &HelperArguments) -> Result<(), CliError> {
 pub fn exec_helper(_: &HelperArguments) -> Result<(), CliError> {
     Err(CliError::unexpected(
         "helper-unsupported",
-        "`yonder exec-helper` runs only on Linux, on x86-64 and ARM64, and on Macs with Apple silicon".to_owned(),
+        "`yonder exec-helper` only runs on Linux (x86-64 and ARM64) and macOS (Apple silicon)"
+            .to_owned(),
     ))
 }

@@ -1,7 +1,7 @@
-//! Watching a directory for changes.
+//! Watching a local directory for changes.
 //!
-//! What a watcher reports is only a hint that a scan can find something new, so it may report too much and
-//! never too little.
+//! Watcher notices are only hints that a scan may find changes, so a watcher may over-report but must not
+//! miss changes.
 
 use std::path::{Path, PathBuf};
 
@@ -11,65 +11,65 @@ mod tests;
 
 pub use notify::watch_with_notify;
 
-/// Something that a watcher reports.
+/// Event reported by a directory watcher.
 #[derive(Debug)]
 pub enum Notice {
     Change(Change),
-    /// Something has changed, and nobody knows what. On Linux, a new directory can be among it, which is
-    /// then not watched.
+    /// Something changed and the watcher cannot say what, for example because events were dropped. On Linux,
+    /// a new directory may have been missed and left unwatched.
     Lost,
-    /// A directory below the root cannot be watched, for example because this user cannot read it.
+    /// A directory below the root cannot be watched, for example because this user lacks read permission.
     Incomplete,
-    /// The watcher does not work any more.
+    /// The watcher stopped working.
     Ended(WatchError),
 }
 
 /// A change below the root of a watched directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
-    /// The path from the root.
+    /// Path relative to the watched root.
     pub path: PathBuf,
     pub kind: ChangeKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
-    /// What is at the path has another content or other attributes.
+    /// The entry at the path changed content or metadata.
     Modified,
-    /// A directory has come to the path. What appears in it can be missing in the reports until
+    /// A directory appeared at the path. Changes inside it can be missed until
     /// [`Watch::finish_new_watches`] returns.
     NewDirectory,
-    /// Something else than a directory has come to the path, as far as the system says.
+    /// A non-directory entry appeared at the path, as far as the operating system reports.
     Appeared,
-    /// What was at the path has left it. Something else can be there already.
+    /// The entry at the path was removed or renamed away. Another entry may already have replaced it.
     Removed,
 }
 
-/// The reason that a directory is not watched.
+/// Reason a directory cannot be watched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchError {
-    /// The root was deleted, renamed or unmounted.
+    /// The root directory was deleted, renamed or unmounted.
     RootGone,
-    /// Another machine can change the files there, about which this one may not learn.
+    /// The directory is on a network or shared file system whose changes this machine may not be notified of.
     NetworkDrive,
-    /// The system does not let this user watch more directories.
+    /// The operating system's limit on watched directories for this user has been reached.
     TooManyDirectories,
-    /// The system does not let this user have more watchers.
+    /// The operating system's limit on file watchers or open files for this user has been reached.
     TooManyWatchers,
     Failed(String),
 }
 
-/// Gets the reports of a watcher, on a thread of the watcher.
+/// Callback invoked on a watcher thread for each [`Notice`].
 pub type OnNotice = Box<dyn Fn(Notice) + Send + Sync>;
 
-/// Watches a directory until it is dropped.
+/// Handle to an active directory watcher. Dropping it stops the watch.
 pub type Watcher = Box<dyn Watch>;
 
 pub trait Watch: Send {
-    /// Waits until every new directory is watched that was reported before this call.
+    /// Waits until watches are installed for every new directory reported before this call.
     fn finish_new_watches(&mut self);
 }
 
-/// Starts to watch a directory with everything below it. This can take a moment for a large directory.
-/// Tests report changes of their own.
+/// Factory that starts watching a directory recursively, which can take a moment for a large tree. Tests
+/// substitute a fake watcher that emits controlled notices.
 pub type StartWatcher = Box<dyn Fn(&Path, OnNotice) -> Result<Watcher, WatchError> + Send + Sync>;

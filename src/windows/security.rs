@@ -1,6 +1,7 @@
-//! Safe wrappers of the Windows functions that set who can access a file or a pipe. Our crates have none.
+//! Safe wrappers for the Windows APIs that control access to files and named pipes, which our crates do
+//! not provide.
 //!
-//! This is the only module for Windows with unsafe code.
+//! This is the only Windows module with `unsafe` code.
 
 #![warn(
     clippy::multiple_unsafe_ops_per_block,
@@ -35,28 +36,27 @@ use winsafe::co::{ACCESS_RIGHTS, FILE_FLAG};
 #[cfg(test)]
 pub mod tests;
 
-/// A security descriptor, which Windows has allocated for us.
+/// A self-relative security descriptor allocated by Windows (its access rules live in the same allocation).
 ///
-/// The pointer is to a valid descriptor that nobody changes, and only dropping this frees it. The descriptor is
-/// self-relative, which means that its access rules are in the same allocation.
+/// The pointer refers to a valid immutable descriptor that is freed only when this value is dropped.
 pub struct SecurityDescriptor(NonNull<c_void>);
 
-/// The access rules in a [`SecurityDescriptor`], which are never missing.
+/// Access rules (DACL) inside a [`SecurityDescriptor`], always present.
 ///
-/// The pointer is to a valid list inside the descriptor, which this borrows.
+/// Points to a valid `ACL` inside the borrowed descriptor.
 pub struct Dacl<'descriptor> {
     list: NonNull<ACL>,
     descriptor: PhantomData<&'descriptor SecurityDescriptor>,
 }
 
-/// Reads a descriptor in the [security descriptor definition language].
+/// Parses a security descriptor from [Security Descriptor Definition Language (SDDL)].
 ///
-/// [security descriptor definition language]: https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format
+/// [Security Descriptor Definition Language (SDDL)]: https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format
 pub fn convert_string_security_descriptor_to_security_descriptor(
     text: &str,
 ) -> io::Result<SecurityDescriptor> {
     if text.contains('\0') {
-        let message = "the security descriptor has a zero in its text";
+        let message = "the security descriptor contains a NUL byte";
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     }
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
@@ -87,8 +87,9 @@ pub fn convert_string_security_descriptor_to_security_descriptor(
 
 impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
-        // SAFETY: The function that made the descriptor says to free it with `LocalFree`. Nothing else frees it,
-        // and every `Dacl` that points into it borrows it, so nobody uses it any more.
+        // SAFETY: `ConvertStringSecurityDescriptorToSecurityDescriptorW` requires freeing the descriptor with
+        // `LocalFree`. Nothing else frees it, and every `Dacl` pointing into it borrows `self`, so nothing
+        // can still use it here.
         #[expect(unsafe_code)]
         unsafe {
             LocalFree(self.0.as_ptr())
@@ -96,8 +97,8 @@ impl Drop for SecurityDescriptor {
     }
 }
 
-/// Returns the access rules of a descriptor. It fails when the descriptor has none, because Windows would then
-/// give access to everybody.
+/// Returns the DACL of `descriptor`. Fails if the descriptor has no DACL, because Windows treats a missing
+/// or null DACL as granting access to everyone.
 pub fn get_security_descriptor_dacl(descriptor: &SecurityDescriptor) -> io::Result<Dacl<'_>> {
     let mut is_present = 0;
     let mut list = ptr::null_mut();
@@ -118,7 +119,8 @@ pub fn get_security_descriptor_dacl(descriptor: &SecurityDescriptor) -> io::Resu
     if is_read == 0 {
         return Err(io::Error::last_os_error());
     }
-    // Windows does not set `list` when there is no list, and sets it to null for a list that allows everything.
+    // Windows leaves `list` unset when no DACL is present, and sets it to null for a DACL that allows
+    // everything.
     match NonNull::new(list) {
         Some(list) if is_present != 0 => Ok(Dacl {
             list,
@@ -131,25 +133,24 @@ pub fn get_security_descriptor_dacl(descriptor: &SecurityDescriptor) -> io::Resu
     }
 }
 
-/// Replaces all access rules of a file or directory by `dacl`, so that it inherits none. A link stands for what it
-/// leads to.
+/// Replaces all access rules on a file or directory with `dacl` and disables inheritance. Follows links.
 ///
-/// What is in a directory inherits the new rules in place of those that it had inherited. Windows leaves out a
-/// file whose rules we may not change, and this then still succeeds.
+/// Entries inside a directory inherit the new rules instead of the rules they previously inherited. Windows
+/// skips any entry whose rules we cannot change and still returns success.
 pub fn set_security_info(path: &Path, dacl: &Dacl<'_>) -> io::Result<()> {
-    // With `MAXIMUM_ALLOWED`, Windows would not change the rules of what is in a directory.
+    // With `MAXIMUM_ALLOWED`, Windows would not update the rules of entries inside a directory.
     let rights = ACCESS_RIGHTS::READ_CONTROL | ACCESS_RIGHTS::WRITE_DAC;
     let file = File::options()
         .access_mode(rights.raw())
-        // Windows opens a directory only with this.
+        // Windows requires `BACKUP_SEMANTICS` to open a directory.
         .custom_flags(FILE_FLAG::BACKUP_SEMANTICS.raw())
         .open(path)?;
     // SAFETY:
-    // - The handle is open until the end of this function, and it is one of a file or directory, because we have
+    // - The handle stays open until this function returns and refers to a file or directory, because we
     //   opened it as such.
-    // - `dacl` points to a valid list, which lives while `dacl` is borrowed. Windows only reads it.
-    // - The other pointers are for an owner, a group and audit rules. They may be null, because the flags name
-    //   none of these.
+    // - `dacl` points to a valid `ACL` that lives while `dacl` is borrowed, and Windows only reads it.
+    // - The remaining pointers are for owner, group and audit rules, and may be null because the flags
+    //   request none of those.
     #[expect(unsafe_code)]
     let error = unsafe {
         SetSecurityInfo(
@@ -168,8 +169,8 @@ pub fn set_security_info(path: &Path, dacl: &Dacl<'_>) -> io::Result<()> {
     }
 }
 
-/// Creates the first instance of a pipe. The access rules of `descriptor` then apply to every instance. It fails
-/// when the pipe exists already, or when the descriptor has no access rules.
+/// Creates the first instance of a named pipe, applying `descriptor`'s access rules to every instance of the
+/// pipe. Fails if the pipe already exists or if `descriptor` has no access rules.
 pub fn create_first_pipe_instance(
     mut options: ServerOptions,
     name: &str,
@@ -182,9 +183,9 @@ pub fn create_first_pipe_instance(
         bInheritHandle: 0,
     };
     options.first_pipe_instance(true);
-    // SAFETY: `attributes` is a valid `SECURITY_ATTRIBUTES` with its own size. It lives until the end of this
-    // function, and its descriptor is valid while `descriptor` is borrowed. Windows only reads both during the
-    // call. .NET relies on that too, and frees them before it returns the pipe.
+    // SAFETY: `attributes` is a valid `SECURITY_ATTRIBUTES` with its own size. It lives until this function
+    // returns, and its descriptor stays valid while `descriptor` is borrowed. Windows only reads both during
+    // the call (.NET relies on this too, freeing them before returning the pipe).
     #[expect(unsafe_code)]
     let pipe =
         unsafe { options.create_with_security_attributes_raw(name, (&raw mut attributes).cast()) };

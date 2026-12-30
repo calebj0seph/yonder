@@ -1,53 +1,55 @@
-//! Translates a line of a `.yonderignore` into a regular expression that matches the same paths as git does.
+//! Translates a `.yonderignore` line into a regular expression matching the same paths as git.
 
 use regex_syntax::hir::{Class, ClassBytes, ClassBytesRange, Hir, Look, Repetition};
 use unicode_normalization::UnicodeNormalization;
 
-/// What one line says about the paths that it matches.
+/// Effect of a single `.yonderignore` line on paths it matches.
 #[derive(Debug)]
 pub struct Rule {
     pub line: usize,
-    /// Whether the line starts with `!`, which brings back what an earlier line leaves out.
+    /// Whether the line starts with `!`, re-including paths excluded by an earlier line.
     pub is_negative: bool,
     pub is_for_directories: bool,
 }
 
-/// The paths that a line matches.
+/// Path matcher produced from one `.yonderignore` line.
 #[derive(Debug)]
 pub enum Paths {
-    /// Everything with this name, at every depth.
+    /// Any entry with this exact file name, at any depth.
     Named(Vec<u8>),
-    /// Only this path.
+    /// Only this exact path relative to the root.
     One(Vec<u8>),
-    /// What the expression matches. It gets a whole path relative to the root, with `/` between names.
+    /// Regex matched against a full path relative to the root, with `/` separators.
     Matching(Hir),
 }
 
-/// The reason that a pattern can never match what its author means. Git ignores such a mistake, but Yonder would
-/// then copy a file that the user wants to leave out.
+/// Reason a pattern is malformed and would not match what the author intended. Git silently ignores such
+/// mistakes, which in Yonder would cause excluded files to be copied.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PatternError {
-    #[error("a `[` has no `]` after it. Write `\\[` for the character itself")]
+    #[error("unclosed `[` without a matching `]`. Write `\\[` for a literal `[`")]
     Unclosed,
     #[error(
-        "Yonder cannot read a character outside of ASCII, such as `é`, inside `[...]`. Write one pattern for \
-         each letter"
+        "non-ASCII characters such as `é` are not supported inside `[...]`. Write a separate \
+         pattern for each character"
     )]
     NotAscii,
-    #[error("the range `{}-{}` inside `[...]` is empty. Put the lower end first", .0.escape_ascii(), .1.escape_ascii())]
+    #[error("the range `{}-{}` inside `[...]` is empty. Put the lower character first", .0.escape_ascii(), .1.escape_ascii())]
     EmptyRange(u8, u8),
-    #[error("`[:{0}:]` is not the name of a group of characters")]
+    #[error("`[:{0}:]` is not a known character class")]
     UnknownGroup(String),
-    #[error("a `\\` has nothing after it. Write `\\\\` for the character itself")]
+    #[error("dangling `\\` with nothing after it. Write `\\\\` for a literal `\\`")]
     Backslash,
 }
 
-/// Makes each accent a part of its letter where Unicode has such a letter (the form NFC).
+/// Normalises `text` to Unicode NFC, combining accents with their base letters where Unicode has a composed
+/// form.
 pub fn compose(text: &str) -> String {
     text.nfc().collect()
 }
 
-/// Reads one line without its end, which is no comment. Returns `None` for a line that says nothing.
+/// Parses one non-comment line with its line ending stripped. Returns `None` when the line contains no
+/// pattern.
 pub fn parse(line: usize, text: &str) -> Result<Option<(Rule, Paths)>, PatternError> {
     let text = without_spaces_at_end(text);
     let positive = text.strip_prefix('!');
@@ -80,7 +82,8 @@ pub fn parse(line: usize, text: &str) -> Result<Option<(Rule, Paths)>, PatternEr
     Ok(Some((rule, paths)))
 }
 
-/// Removes the spaces at the end, except for one after a backslash: `a\  ` means `a` with one space.
+/// Strips trailing unescaped spaces, keeping one preceded by a backslash (for example, `a\  ` means `a`
+/// with one space).
 fn without_spaces_at_end(line: &str) -> &str {
     let mut end = 0;
     let mut chars = line.char_indices();
@@ -95,10 +98,10 @@ fn without_spaces_at_end(line: &str) -> &str {
     &line[..end]
 }
 
-/// Returns the expressions up to the last wildcard, and the text after it.
+/// Splits a pattern into regex parts up to the last wildcard and the trailing literal bytes after it.
 fn translate(pattern: &str) -> Result<(Vec<Hir>, Vec<u8>), PatternError> {
     let mut parts = Vec::new();
-    // We compose this text as a whole, because an accent can have a backslash before it.
+    // Compose each literal run as a whole, because a combining accent can be preceded by a backslash.
     let mut literal = String::new();
     let mut rest = pattern;
     while let Some(first) = take(&mut rest) {
@@ -107,17 +110,19 @@ fn translate(pattern: &str) -> Result<(Vec<Hir>, Vec<u8>), PatternError> {
             '*' => {
                 let before = &pattern[..pattern.len() - rest.len() - 1];
                 let after = rest.trim_start_matches('*');
-                // Two or more stars cross directories only as a whole name: `a**b` means `a*b`.
+                // Two or more `*` cross directories only as a full path component: `a**b` means `a*b`.
                 let is_double =
                     after.len() < rest.len() && (before.is_empty() || before.ends_with('/'));
                 rest = after;
                 match rest.strip_prefix('/') {
-                    // `**/a` matches `a` too, so the slash belongs to the directories.
+                    // `**/a` also matches `a` at the root, so the slash is optional along with the leading
+                    // directories.
                     Some(after) if is_double => {
                         rest = after;
                         directories()
                     }
-                    // With `**\/a`, git wants at least one directory.
+                    // Unlike `**/a`, git requires at least one directory for `**\/a`, so leave the escaped
+                    // slash literal.
                     _ if is_double && (rest.is_empty() || rest.starts_with(r"\/")) => any(),
                     _ => repeat(None, one_of(not_slash())),
                 }
@@ -139,12 +144,12 @@ fn translate(pattern: &str) -> Result<(Vec<Hir>, Vec<u8>), PatternError> {
     Ok((parts, compose(&literal).into_bytes()))
 }
 
-/// Reads a class such as `[a-c_]` after its `[`. It matches one byte, and never a slash.
+/// Parses a character class such as `[a-c_]` after its opening `[`. Matches one byte and never `/`.
 fn class(rest: &mut &str) -> Result<ClassBytes, PatternError> {
     let negated = rest.strip_prefix(['!', '^']);
     *rest = negated.unwrap_or(rest);
     let mut class = ClassBytes::empty();
-    // What a `-` makes a range of. After a range or a group, a `-` is an ordinary character, as in `[0-9-_]`.
+    // Previous byte that `-` can start a range from. After a range or group, `-` is literal, as in `[0-9-_]`.
     let mut start = None;
     let mut is_first = true;
     // A `]` at the start is an ordinary character.
@@ -185,7 +190,7 @@ fn class(rest: &mut &str) -> Result<ClassBytes, PatternError> {
     Ok(class)
 }
 
-/// Takes one character of a class, which can have a backslash before it.
+/// Consumes one ASCII character from a character class, unescaping a leading backslash.
 fn member(rest: &mut &str) -> Result<u8, PatternError> {
     let mut char = take(rest);
     if char == Some('\\') {
@@ -198,7 +203,7 @@ fn member(rest: &mut &str) -> Result<u8, PatternError> {
     }
 }
 
-/// Returns the characters of a group such as `[:digit:]`.
+/// Returns the ASCII bytes in a POSIX character class such as `[:digit:]`.
 fn group(name: &str) -> Result<ClassBytes, PatternError> {
     let is_member: fn(&u8) -> bool = match name {
         "alnum" => u8::is_ascii_alphanumeric,
@@ -248,7 +253,7 @@ fn repeat(max: Option<u32>, sub: Hir) -> Hir {
     })
 }
 
-/// Matches any text, with slashes too.
+/// Matches any byte sequence, including `/`.
 fn any() -> Hir {
     repeat(
         None,
@@ -256,7 +261,7 @@ fn any() -> Hir {
     )
 }
 
-/// Matches any number of directories with the slash after each one, or nothing.
+/// Matches zero or more directory prefixes, each ending with `/`.
 fn directories() -> Hir {
     repeat(Some(1), Hir::concat(vec![any(), Hir::literal(*b"/")]))
 }

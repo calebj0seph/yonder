@@ -1,6 +1,7 @@
 use super::*;
 
-/// A login can ask for a touch of a key.
+/// Logging in can require touching a security key, so automatic flushes wait until a command tries the
+/// server.
 #[tokio::test(start_paused = true)]
 async fn opens_only_after_a_command_has_reached_the_server() {
     let mut world = World::watched(&["devbox"]).await;
@@ -26,7 +27,7 @@ async fn opens_after_a_check_of_the_server() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
 }
 
-/// The command would otherwise not start what waits for the server.
+/// `server_changed` notifies automatic flushes even when the server's configured command changed.
 #[tokio::test(start_paused = true)]
 async fn opens_after_a_check_with_another_remote_command() {
     let world = World::watched(&["devbox"]).await;
@@ -39,7 +40,7 @@ async fn opens_after_a_check_with_another_remote_command() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
 }
 
-/// The user can stop a command while it logs in.
+/// Cancelling a command mid-login still marks the server as tried so automatic flushes can connect.
 #[tokio::test(start_paused = true)]
 async fn opens_after_a_command_was_cancelled() {
     let world = World::watched(&["devbox"]).await;
@@ -53,7 +54,7 @@ async fn opens_after_a_command_was_cancelled() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
 }
 
-/// The command would otherwise go back to the old configuration for everyone.
+/// A command started before a configuration edit must not revert the server state to the old configuration.
 #[tokio::test(start_paused = true)]
 async fn opens_after_a_command_that_started_before_the_configuration_changed() {
     let world = World::watched(&["buildbox", "devbox"]).await;
@@ -74,7 +75,7 @@ async fn opens_after_a_command_that_started_before_the_configuration_changed() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
 }
 
-/// Both promise that they change no file, and show what a flush would do.
+/// `verify` and `status` are read-only, so neither marks the server as used for automatic flushes.
 #[tokio::test(start_paused = true)]
 async fn is_not_used_after_a_command_that_only_looks_at_files() {
     for verifies in [true, false] {
@@ -98,7 +99,7 @@ async fn is_not_used_after_a_command_that_only_looks_at_files() {
     }
 }
 
-/// The other machine has nothing of the sync yet.
+/// Reconfiguring a server name to point to another machine triggers a full copy there.
 #[tokio::test(start_paused = true)]
 async fn to_another_machine_starts_with_everything() {
     let world = World::new(&["devbox", "other"]);
@@ -124,7 +125,7 @@ async fn to_another_machine_starts_with_everything() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
 }
 
-/// `create` says that the files are copied again.
+/// Running `create` after the server copy was deleted wakes automatic flushes to copy files again.
 #[tokio::test(start_paused = true)]
 async fn to_a_server_that_lost_the_directory_brings_it_back() {
     let world = World::watched(&["devbox"]).await;
@@ -134,7 +135,7 @@ async fn to_a_server_that_lost_the_directory_brings_it_back() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
 }
 
-/// A second `create` finds nothing to create.
+/// Running `create` when the server already has the sync leaves server-side edits untouched.
 #[tokio::test(start_paused = true)]
 async fn to_a_server_that_has_the_sync_leaves_its_files_alone() {
     let world = World::watched(&["devbox"]).await;
@@ -144,7 +145,7 @@ async fn to_a_server_that_has_the_sync_leaves_its_files_alone() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("theirs"));
 }
 
-/// Windows, where no server runs, does not allow a user to move the data root.
+/// Windows does not allow renaming an open data root (and no Yonder server runs on Windows).
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn to_a_new_data_root_starts_with_everything() {
@@ -156,7 +157,7 @@ async fn to_a_new_data_root_starts_with_everything() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
 }
 
-/// Someone uses one server all the time, and the other one is off.
+/// Flushing `buildbox` repeatedly must not trigger extra retry attempts on an unreachable `devbox`.
 #[tokio::test(start_paused = true)]
 async fn is_not_tried_after_every_command_for_another_server() {
     let world = World::watched(&["buildbox", "devbox"]).await;
@@ -194,7 +195,8 @@ async fn opens_after_a_start_that_follows_a_restart() {
     }
 }
 
-/// The configuration can lead to another machine now.
+/// After a configuration change, automatic flushes wait for a command because the server may now point to
+/// another machine.
 #[tokio::test(start_paused = true)]
 async fn opens_after_a_change_of_the_configuration_only_for_a_command() {
     let world = World::watched(&["devbox"]).await;
@@ -209,7 +211,7 @@ async fn opens_after_a_change_of_the_configuration_only_for_a_command() {
 async fn opens_again_after_it_was_lost() {
     let world = World::watched(&["devbox"]).await;
     world.network.cut("devbox").await;
-    // The daemon notices the end, which must not hold up the change.
+    // Let the daemon notice the disconnect so a local change afterwards proves it does not wait for backoff.
     sleep(schedule::PAUSE).await;
     world.edit("file", "new");
     sleep(schedule::PAUSE * 2).await;
@@ -233,7 +235,7 @@ async fn is_tried_again_after_a_failure() {
     assert_eq!(world.automatic().await.unwrap().error, None);
 }
 
-/// An SSH server can block an address from which failures come quickly.
+/// Repeated local edits must not trigger rapid login attempts, because an SSH server can block the address.
 #[tokio::test(start_paused = true)]
 async fn is_not_tried_after_every_change() {
     let world = World::watched(&["devbox"]).await;
@@ -260,10 +262,11 @@ async fn is_never_repeated_after_a_refused_login() {
     let error = world.automatic().await.unwrap().error.unwrap();
     assert_eq!(error.code, "server-auth-failed");
     let hint = error.hint.unwrap();
-    assert!(!hint.contains("Yonder tries again"), "{hint}");
+    assert!(!hint.contains("Yonder retries within"), "{hint}");
 }
 
-/// The error of an attempt that the user did not see would be a surprise.
+/// After a background connection failure other than a refused login, an explicit flush waits out the
+/// connection retry delay so the user does not get an error from an unseen attempt.
 #[tokio::test(start_paused = true)]
 async fn is_tried_again_by_a_flush_of_the_user() {
     let world = World::watched(&["devbox"]).await;
@@ -290,7 +293,8 @@ async fn to_a_stuck_server_does_not_hold_up_another() {
     }
 }
 
-/// A command that waits for a server keeps the connection to it.
+/// Reconfiguring a server to another machine still triggers a copy even while a command holds the old
+/// connection.
 #[tokio::test(start_paused = true)]
 async fn to_another_machine_counts_while_a_command_uses_the_old_one() {
     let world = World::new(&["devbox", "other"]);
@@ -320,7 +324,8 @@ async fn to_another_machine_counts_while_a_command_uses_the_old_one() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
 }
 
-/// The server makes the directory again, whatever it said a moment before.
+/// If the server directory is deleted right before `CreateSync`, `create` recreates it and wakes automatic
+/// flushes.
 #[tokio::test(start_paused = true)]
 async fn to_a_server_that_loses_the_directory_during_a_creation_brings_it_back() {
     let world = World::watched(&["devbox"]).await;
@@ -334,14 +339,15 @@ async fn to_a_server_that_loses_the_directory_during_a_creation_brings_it_back()
     assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
 }
 
-/// The server still makes the directory when the request arrives.
+/// Even if the reply to `CreateSync` times out, the server creates the directory and automatic flushes bring
+/// the files back.
 #[tokio::test(start_paused = true)]
 async fn to_a_server_whose_answer_to_a_creation_is_lost_brings_the_files_back() {
     let world = World::watched(&["devbox"]).await;
     fs::remove_dir_all(world.network.path("devbox/my-project")).unwrap();
     world.network.set_delay("devbox", Duration::from_secs(1));
     let slow_down = async {
-        // Only the first question, whether the server is there, is on its way by then.
+        // Increase the delay while the reachability check is in flight so only `CreateSync` times out.
         sleep(Duration::from_millis(500)).await;
         world.network.set_delay("devbox", Duration::from_secs(70));
     };
@@ -353,7 +359,7 @@ async fn to_a_server_whose_answer_to_a_creation_is_lost_brings_the_files_back() 
     assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
 }
 
-/// The waits between the attempts have grown until then.
+/// After backoff has grown, repairing the sync or server configuration wakes automatic flushes immediately.
 #[tokio::test(start_paused = true)]
 async fn is_used_at_once_after_a_repair() {
     let world = World::watched(&["devbox"]).await;
@@ -374,7 +380,7 @@ async fn is_used_at_once_after_a_repair() {
     assert_eq!(world.on("devbox", "file").as_deref(), Some("newer"));
 }
 
-/// Nothing is there to send when the connection ends.
+/// Behaviour when a connection drops while no local changes are pending.
 mod lost_by_an_idle_sync {
     use super::*;
 
@@ -391,10 +397,10 @@ mod lost_by_an_idle_sync {
         assert_eq!(world.network.login_count("devbox"), 2);
     }
 
-    /// The copy learns of such a command only when its own flush would come.
+    /// A command that finished before the disconnect must not trigger an immediate reconnect afterwards.
     #[tokio::test(start_paused = true)]
     async fn does_not_open_at_once_because_of_a_command_before_the_end() {
-        // The daemon could notice the command first by chance.
+        // Repeat because scheduling order could otherwise drain the notification first by chance.
         for _ in 0..20 {
             let world = World::watched(&["devbox"]).await;
             world.edit("file", "new");
@@ -418,11 +424,12 @@ mod lost_by_an_idle_sync {
         assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
     }
 
-    /// The server has nothing over this connection, as far as the daemon knows.
+    /// When the watch has failed (so `copied` is 0), a dropped connection must not spin the daemon in a tight
+    /// loop.
     #[test]
     fn does_not_hang_the_daemon_when_the_watch_has_failed() {
         let (done, is_done) = std::sync::mpsc::channel();
-        // A task that never waits would also hold up a time limit of the runtime.
+        // Run on a dedicated thread so a busy loop cannot block the test timeout.
         std::thread::spawn(move || {
             let mut runtime = tokio::runtime::Builder::new_current_thread();
             let runtime = runtime.enable_all().start_paused(true).build().unwrap();
@@ -443,19 +450,19 @@ mod lost_by_an_idle_sync {
         done.expect("the daemon hangs");
     }
 
-    /// The server would otherwise keep the data root locked.
+    /// Removing a server from the configuration closes its connection so the data root lock is released.
     #[tokio::test(start_paused = true)]
     async fn closes_when_the_user_removes_the_server() {
         let world = World::watched(&["devbox"]).await;
         world.network.configure(&[]);
         world.syncs.config().await.unwrap();
         world.network.configure(&["devbox"]);
-        // The data root lets in only one connection of this client.
+        // A second daemon can only connect if the first released the data root lock.
         let list = world.network.syncs().list().await.unwrap();
         assert_eq!(list.syncs[0].servers[0].state, State::Connected);
     }
 
-    /// An SSH server can block an address after many logins.
+    /// Repeated disconnects from the server must back off so an SSH server does not block the address.
     #[tokio::test(start_paused = true)]
     async fn is_not_opened_all_the_time_when_the_server_ends_each_one() {
         let world = World::watched(&["devbox"]).await;
@@ -467,18 +474,19 @@ mod lost_by_an_idle_sync {
         assert!((3..=4).contains(&login_count), "{login_count} logins");
     }
 
-    /// The login succeeds, and must not count as a reason to try again at once.
+    /// Succeeding at login only to disconnect mid-flush must still back off instead of looping immediately.
     #[tokio::test(start_paused = true)]
     async fn is_not_opened_all_the_time_when_each_flush_breaks_it() {
         let world = World::watched(&["devbox"]).await;
         world.network.cut_after("devbox", &[150; 1000]);
         world.network.cut("devbox").await;
-        // Two attempts, each of which connects twice more.
+        // Two scheduled attempts, each making up to 2 extra reconnections.
         sleep(Duration::from_secs(60)).await;
         assert_eq!(world.network.login_count("devbox"), 1 + 6);
     }
 
-    /// The command says that the server is connected, so the change must not wait for the next attempt.
+    /// Once a command reconnects to the server, automatic flushes use it immediately instead of waiting for
+    /// backoff.
     #[tokio::test(start_paused = true)]
     async fn is_used_at_once_when_a_command_opens_it_first() {
         let world = World::watched(&["devbox"]).await;

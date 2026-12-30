@@ -1,4 +1,4 @@
-//! What a flush has to send, from a scan and the index of the server.
+//! Building a flush plan from a local scan and the server's index.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -24,11 +24,12 @@ pub struct Plan {
     pub removals: Vec<Removal>,
     /// In ascending order of the paths.
     pub puts: Vec<PlannedPut>,
-    /// Paths at which the server keeps what it has, because we do not know what the client has.
+    /// Paths whose entries the server keeps unchanged, because the client's state at or beneath them is
+    /// unknown.
     pub kept: Vec<WirePath>,
-    /// The reasons for that, apart from those that the scan has.
+    /// Unread paths found while planning and their reasons, in addition to those recorded by the scan.
     pub unread: Vec<(WirePath, Unread)>,
-    /// The sync from whose copy the server takes the files, so that no content of a file is sent.
+    /// Base sync on the server to copy files from, avoiding sending file content.
     pub base: Option<SyncKey>,
 }
 
@@ -36,38 +37,39 @@ pub struct Plan {
 pub struct PlannedPut {
     pub path: WirePath,
     pub entry: Entry,
-    /// Whether the server has a file or a link there. A directory is removed before the put.
+    /// Whether the server already has a file or symlink at `path`. Any directory at `path` is removed
+    /// first.
     pub replaces_file: bool,
-    /// Whether the server has the content of the file already, so that only the executable bit differs.
+    /// Whether the server already has the file's content at `path`, so only its executable bit differs.
     pub has_content: bool,
-    /// How the scan saw a file that is sent on its own.
+    /// File metadata recorded by the scan for a large file that is sent individually.
     pub seen: Option<Stat>,
-    /// Where the server has the content of such a file already, so that nobody has to send it.
+    /// Another path on the server that already holds this large file's content, avoiding sending it again.
     pub copied_from: Option<CopySource>,
 }
 
-/// A file from which the server copies another one.
+/// An existing file on the server that supplies content for another path.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CopySource {
     pub path: WirePath,
-    /// Whether the file has to go, and no later copy needs it.
+    /// Whether the source file is scheduled for deletion and no later copy needs it.
     pub is_last_use: bool,
 }
 
-/// What a plan needs to know about the client's directory as it is now.
+/// Live queries against the client's synced directory needed while building a plan.
 pub trait Client {
-    /// Returns whether a directory is at the path, or `None` when nothing has exactly this name. The
-    /// directory that holds the path is there.
+    /// Returns `Some(true)` if `path` is a directory, `Some(false)` if something else has this exact name,
+    /// or `None` if nothing does. The parent directory of `path` exists.
     fn find(&self, path: &WirePath) -> Option<bool>;
-    /// Whether the path leads to something whose path is spelled in another way, as in a file system that
-    /// ignores capitalisation.
+    /// Returns whether `path` resolves to an existing entry under a differently spelled path, such as on a
+    /// case-insensitive file system.
     fn has_other_name(&self, path: &WirePath) -> bool;
     /// Returns why a file cannot be read, or `None` when it can.
     fn read_error(&self, path: &WirePath) -> Option<String>;
 }
 
 impl Plan {
-    /// `drifted` has the paths where the server has something else than its index says.
+    /// Builds a flush plan. `drifted` holds paths that differ, or might differ, from the server's index.
     pub fn new(
         scan: &Scan,
         server: &Index,
@@ -79,7 +81,8 @@ impl Plan {
             |index: &Index, path: &WirePath| index.get(path) == Some(&Entry::Directory);
         let mut unread = find_unread_renames(scan, &differences, client);
 
-        // A file can appear after the scan, or the scan can have missed it. Another scan has to look.
+        // An entry can appear after the scan, or the scan can have missed it, so leave it for another scan
+        // instead of removing it.
         for path in &differences.remove {
             let is_in_directory = path
                 .parent()
@@ -97,7 +100,8 @@ impl Plan {
             if is_directory(&scan.index, path) == is_directory(server, path) {
                 continue;
             }
-            // The server would lose the directory first, and then get nothing in its place.
+            // Skip replacing the server's directory if the new file is unreadable, because otherwise the
+            // server would remove the directory and receive nothing in its place.
             if matches!(scan.index[path], Entry::File { .. })
                 && let Some(error) = client.read_error(path)
             {
@@ -118,7 +122,7 @@ impl Plan {
         for path in &differences.forget {
             removals.insert(path, Removal::Forget(path.clone()));
         }
-        // A directory cannot go while something in it stays.
+        // A directory cannot be removed while anything inside it stays.
         let parents = unread.iter().filter_map(|(path, _)| path.parent());
         let holds_unread: HashSet<_> = parents
             .flat_map(|parent| {
@@ -166,10 +170,12 @@ impl Plan {
     }
 }
 
-/// Finds the large files whose content the server has at another path.
+/// Finds large files whose content the server already holds at another path, so the server can copy them
+/// locally instead of receiving them again.
 ///
-/// The server makes the copies before it deletes the old files. So a file is sent when something that has to go
-/// is in its way, also something whose name the server's file system could take for the same.
+/// The server copies these files before applying removals, so a file is sent normally if its path or an
+/// ancestor matches a path in `removals`, including when the server's file system could treat their names
+/// as the same.
 fn find_copies(
     puts: &mut [PlannedPut],
     removals: &BTreeMap<&WirePath, Removal>,
@@ -192,7 +198,7 @@ fn find_copies(
     let folded = |path: &str| compose(path).to_lowercase();
     let removed: HashSet<_> = removals.keys().map(|path| folded(path.as_str())).collect();
     let mut used = HashSet::new();
-    // The last use of a source comes first here.
+    // Iterate in reverse so the first time we see a source is its last use in forward order.
     for put in wanted.into_iter().rev() {
         let mut parts = put.path.with_parents();
         if let Entry::File { content, .. } = put.entry
@@ -208,8 +214,8 @@ fn find_copies(
     }
 }
 
-/// Returns the old names of files that the client has renamed only in their capitalisation and that cannot
-/// be read. The server would otherwise lose the old one and get nothing in its place.
+/// Returns the old paths of entries that were renamed only in capitalisation and cannot be read. Without
+/// this, the server would delete the old entry and receive nothing in its place.
 fn find_unread_renames(
     scan: &Scan,
     differences: &Differences,

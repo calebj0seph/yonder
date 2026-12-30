@@ -1,12 +1,12 @@
-//! Tests of what `yonder serve` can still do inside its sandbox. They need a C compiler, and
-//! Linux 6.12 or later with Landlock enabled.
+//! Tests of what `yonder serve` can still do inside its sandbox. Requires a C compiler and Linux 6.12
+//! or later with Landlock enabled.
 //!
-//! `LD_PRELOAD` puts the library from `tests/sandbox/probe.c` into the real `yonder`. When the
-//! process first reads its input, the library tries what an attacker would try there. Every
-//! attempt that the sandbox must deny is also made with `--no-sandbox`, where nothing may deny it.
+//! `LD_PRELOAD` injects `tests/sandbox/probe.c` into the real `yonder` binary. When the process first
+//! reads its input, the probe tries actions an attacker would attempt. Every action the sandbox must
+//! deny is also run with `--no-sandbox` to confirm it is otherwise allowed.
 //!
-//! A static program ignores `LD_PRELOAD`, so we link the probe into another build of `yonder` there. This needs
-//! `musl-gcc`, or the compiler in `CC`.
+//! Static binaries ignore `LD_PRELOAD`, so on static builds we link the probe into a separate build of
+//! `yonder`. This requires `musl-gcc`, or the compiler set in `CC`.
 #![cfg(all(has_server, target_os = "linux"))]
 
 use std::{
@@ -30,7 +30,7 @@ static PROBE: LazyLock<PathBuf> = LazyLock::new(|| {
     library
 });
 
-/// The `yonder` that has the probe or loads it.
+/// Path to the `yonder` binary that either loads or statically embeds the probe.
 static PROGRAM: LazyLock<PathBuf> = LazyLock::new(|| {
     if cfg!(not(target_feature = "crt-static")) {
         return env!("CARGO_BIN_EXE_yonder").into();
@@ -280,7 +280,10 @@ mod old_kernels {
 
     #[test]
     fn refuses_the_version_of_landlock_before_the_required_one() {
-        expect_refusal(("PROBE_LANDLOCK_VERSION", "2"), "version 3 of Landlock");
+        expect_refusal(
+            ("PROBE_LANDLOCK_VERSION", "2"),
+            "support Landlock version 3",
+        );
     }
 
     #[test]
