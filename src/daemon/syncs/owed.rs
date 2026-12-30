@@ -36,9 +36,9 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// What we know of the attempts to delete a sync on a server, until the server has done it.
+/// What we know of the attempts to delete each copy, until the server has done it. By the ID of the copy.
 #[derive(Default)]
-pub struct Attempts(Mutex<BTreeMap<(Id, ServerName), Arc<Attempt>>>);
+pub struct Attempts(Mutex<BTreeMap<Id, Arc<Attempt>>>);
 
 #[derive(Default)]
 struct Attempt {
@@ -58,41 +58,39 @@ pub enum Settled {
 }
 
 impl Attempts {
-    fn of(&self, key: &SyncKey, server: &ServerName) -> Arc<Attempt> {
+    fn of(&self, copy: &Id) -> Arc<Attempt> {
         let mut attempts = self.0.lock().unwrap();
-        let attempt = attempts.entry((key.id.clone(), server.clone()));
-        Arc::clone(attempt.or_default())
+        Arc::clone(attempts.entry(copy.clone()).or_default())
     }
 
     /// Returns the reason that the last attempt failed.
-    pub fn last_error(&self, key: &SyncKey, server: &ServerName) -> Option<CliError> {
+    pub fn last_error(&self, copy: &Id) -> Option<CliError> {
         let attempts = self.0.lock().unwrap();
-        let attempt = attempts.get(&(key.id.clone(), server.clone()))?;
+        let attempt = attempts.get(copy)?;
         attempt.last_error.lock().unwrap().clone()
     }
 
     /// Notes how the last attempt ended.
-    pub fn note(&self, key: &SyncKey, server: &ServerName, error: Option<&CliError>) {
+    pub fn note(&self, copy: &Id, error: Option<&CliError>) {
         let error = error.map(|error| with_next_step(error.clone()));
-        *self.of(key, server).last_error.lock().unwrap() = error;
+        *self.of(copy).last_error.lock().unwrap() = error;
     }
 
-    fn forget(&self, key: &SyncKey, server: &ServerName) {
-        let mut attempts = self.0.lock().unwrap();
-        attempts.remove(&(key.id.clone(), server.clone()));
+    fn forget(&self, copy: &Id) {
+        self.0.lock().unwrap().remove(copy);
     }
 }
 
 impl Syncs {
-    /// Returns what deletes a sync on each server that owes that. Everyone who deletes the sync there after this
-    /// shares the result with it.
-    pub(super) fn prepare_deletion(&self, owed: &OwedDeletion) -> Vec<KeepDeleting> {
-        let servers = owed.servers.keys().map(|server| KeepDeleting {
+    /// Returns what deletes the copies that servers owe. Everyone who deletes one after this shares the result
+    /// with it.
+    pub(super) fn prepare_deletion(&self, owed: &[OwedDeletion]) -> Vec<KeepDeleting> {
+        let deletions = owed.iter().map(|owed| KeepDeleting {
             key: owed.key.clone(),
-            server: server.clone(),
-            attempt: self.attempts.of(&owed.key, server),
+            server: owed.server.clone(),
+            attempt: self.attempts.of(&owed.key.id),
         });
-        servers.collect()
+        deletions.collect()
     }
 
     /// Deletes a sync on the servers that still owe that, and tries again until each one has done it. Returns
@@ -119,16 +117,11 @@ impl Syncs {
         servers: &BTreeSet<ServerName>,
     ) -> Vec<Answer<Settled>> {
         let owed = self.registry.lock().await.owed_deletions().to_vec();
-        let older = owed.iter().filter(|owed| owed.key.name == *name);
-        let on_servers = older.flat_map(|owed| {
-            let owing = owed
-                .servers
-                .keys()
-                .filter(|server| servers.contains(server));
-            owing.map(|server| (server, &owed.key))
-        });
-        let deletions = on_servers.map(async |(server, key)| {
-            let attempt = self.attempts.of(key, server);
+        let older = owed
+            .iter()
+            .filter(|owed| owed.key.name == *name && servers.contains(&owed.server));
+        let deletions = older.map(async |OwedDeletion { key, server, .. }| {
+            let attempt = self.attempts.of(&key.id);
             let settled = self
                 .delete_owed(&attempt, server, key, Caller::Command)
                 .await;
@@ -154,49 +147,44 @@ impl Syncs {
             // attempt before this one can have done the same.
             // While the file is missing, nobody can tell, so this fails.
             self.servers.existing_config().await?;
-            if !self.is_owed(server, key).await {
+            if !self.is_owed(key).await {
                 return Ok(Settled::NotOwed);
             }
             let path = delete_through(&primary, server, key).await?;
             Ok(Settled::Deleted(path))
         };
         let mut deleted = self.ask_one(server, caller, &delete).await;
-        if self.is_owed(server, key).await {
+        if self.is_owed(key).await {
             if deleted.is_ok()
-                && let Err(error) = self.strike(server, key).await
+                && let Err(error) = self.strike(key).await
             {
                 deleted = Err(error);
             }
             if let Err(error) = deleted {
                 if error.code != NOT_USED {
-                    self.attempts.note(key, server, Some(&error));
+                    self.attempts.note(&key.id, Some(&error));
                 }
                 return Err(with_next_step(error));
             }
         }
-        self.attempts.forget(key, server);
+        self.attempts.forget(&key.id);
         // An error does not matter when the server owes nothing any more.
         let deleted = deleted.unwrap_or(Settled::NotOwed);
         *settled = Some(deleted.clone());
         Ok(deleted)
     }
 
-    async fn is_owed(&self, server: &ServerName, key: &SyncKey) -> bool {
+    async fn is_owed(&self, key: &SyncKey) -> bool {
         let registry = self.registry.lock().await;
         let mut owed = registry.owed_deletions().iter();
-        owed.any(|owed| owed.key == *key && owed.servers.contains_key(server))
+        owed.any(|owed| owed.key == *key)
     }
 
-    /// Notes that a server has deleted a sync.
-    async fn strike(&self, server: &ServerName, key: &SyncKey) -> Result<(), CliError> {
-        let (server, key) = (server.clone(), key.clone());
+    /// Notes that a server has deleted a copy.
+    async fn strike(&self, key: &SyncKey) -> Result<(), CliError> {
+        let key = key.clone();
         self.change(move |content| {
-            content.owed_deletions.retain_mut(|owed| {
-                if owed.key == key {
-                    owed.servers.remove(&server);
-                }
-                !owed.servers.is_empty()
-            });
+            content.owed_deletions.retain(|owed| owed.key != key);
         })
         .await
     }
@@ -206,7 +194,7 @@ impl Syncs {
         let owed = registry.owed_deletions().iter();
         let owed: Vec<_> = owed
             .filter(|owed| owed.key.name == *name)
-            .flat_map(|owed| owed.servers.keys().map(|server| (server, &owed.key)))
+            .map(|owed| (&owed.server, &owed.key.id))
             .collect();
         let deleted_directories = self.deleted_directories.lock().unwrap();
         let mut error = match deleted_directories.get(name) {
@@ -237,10 +225,10 @@ impl Syncs {
     pub(super) fn add_last_errors<'a>(
         &self,
         error: &mut CliError,
-        owed: impl IntoIterator<Item = (&'a ServerName, &'a SyncKey)>,
+        copies: impl IntoIterator<Item = (&'a ServerName, &'a Id)>,
     ) {
-        let errors = owed.into_iter().filter_map(|(server, key)| {
-            let error = self.attempts.last_error(key, server)?;
+        let errors = copies.into_iter().filter_map(|(server, copy)| {
+            let error = self.attempts.last_error(copy)?;
             let next_step = error.hint.unwrap_or_default();
             Some(format!("{server}: {}\n{next_step}", error.message))
         });

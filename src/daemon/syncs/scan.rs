@@ -14,11 +14,10 @@ use super::{Syncs, blocking, registry_unavailable};
 use crate::{
     daemon::{
         local::{ACCESS_HINT, LocalDirectory, OpenDirectory},
-        registry::{Registry, Sync},
+        registry::{LocalKey, Registry, Sync},
     },
     error::CliError,
     ipc::sync::LocalFiles,
-    protocol::message::SyncKey,
     sync::{
         git,
         ignore::{self, IGNORE_FILE, IgnoreFile, IgnoreFileError},
@@ -197,7 +196,7 @@ impl Syncs {
 #[derive(Clone)]
 pub struct Seen {
     pub registry: Arc<tokio::sync::Mutex<Registry>>,
-    pub key: SyncKey,
+    pub key: LocalKey,
 }
 
 impl Seen {

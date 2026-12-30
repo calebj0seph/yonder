@@ -65,15 +65,6 @@ mod output {
                         devbox  user@devbox  /srv/yonder\n";
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
     }
-
-    #[test]
-    fn removes_a_server() {
-        let directory = configured(DEVBOX);
-        let output = run(&directory, &["server", "remove", "devbox", "--json"]);
-        assert_eq!(json(&output)["removed"], "devbox");
-        let list = run(&directory, &["server", "list", "--json"]);
-        assert_eq!(json(&list)["servers"], Value::Array(Vec::new()));
-    }
 }
 
 mod errors {

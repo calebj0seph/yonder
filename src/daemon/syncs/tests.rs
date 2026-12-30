@@ -6,7 +6,7 @@ use crate::{
         fake::{Condition, Network},
         syncs::watch::LAST_RETRY,
     },
-    ipc::sync::{FlushedSyncs, Reports, State, SyncReport},
+    ipc::sync::{Deletion, FlushedSyncs, Reports, State, SyncReport},
     protocol::message::{Reply, Request},
 };
 
@@ -26,7 +26,7 @@ fn server(name: &str) -> ServerName {
 }
 
 /// Returns the key of the sync that has a name now.
-pub async fn key(syncs: &Syncs, sync: &str) -> Option<SyncKey> {
+pub async fn key(syncs: &Syncs, sync: &str) -> Option<LocalKey> {
     let registry = syncs.registry.lock().await;
     let name = name(sync);
     registry.syncs().get(&name).map(|sync| sync.key(&name))
@@ -191,14 +191,14 @@ mod create {
 
     /// Another name would not help, because the directory stays in the sync.
     #[tokio::test]
-    async fn does_not_suggest_another_name_for_other_servers() {
+    async fn does_not_suggest_another_name_for_fewer_servers() {
         let network = network(&["buildbox", "devbox"]);
         let syncs = network.syncs();
-        create(&network, &syncs, "my-project", &["devbox"])
+        create(&network, &syncs, "my-project", &["buildbox", "devbox"])
             .await
             .unwrap();
-        let more = create(&network, &syncs, "my-project", &["buildbox", "devbox"]).await;
-        let error = expect_error(more, "sync-exists");
+        let fewer = create(&network, &syncs, "my-project", &["devbox"]).await;
+        let error = expect_error(fewer, "sync-exists");
         assert!(!error.hint.unwrap().contains("--name"));
     }
 
@@ -638,6 +638,31 @@ mod stop {
             assert_eq!(stopped.unwrap().unfinished_servers, [], "{connection:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn only_a_rename_moves_a_sync_to_another_directory() {
+    let network = network(&["devbox"]);
+    let syncs = network.syncs();
+    for directory in ["copy", "other"] {
+        fs::create_dir(network.path(directory)).unwrap();
+    }
+    for name in ["my-project", "other"] {
+        create(&network, &syncs, name, &["devbox"]).await.unwrap();
+    }
+    let expect_refusal = async |path, code| {
+        let servers = BTreeSet::from([server("devbox")]);
+        let path = network.path(path);
+        let created = syncs.create(name("my-project"), path, servers, false, None, None);
+        expect_error(created.await, code);
+    };
+    fs::rename(network.path("my-project"), network.path("other/renamed")).unwrap();
+    expect_refusal("copy", "local-root-missing").await;
+    expect_refusal("other/renamed", "directory-taken").await;
+    // Something else has the old path, so nobody can tell what the user means.
+    fs::rename(network.path("other/renamed"), network.path("renamed")).unwrap();
+    fs::write(network.path("my-project"), "").unwrap();
+    expect_refusal("renamed", "local-root-missing").await;
 }
 
 mod start {
@@ -1227,7 +1252,8 @@ async fn make_orphan(network: &Network) {
         .await
         .unwrap();
     let key = key(&syncs, "my-project").await.unwrap();
-    syncs.forget(&key, None).await.unwrap();
+    let servers = [server("devbox")].into();
+    syncs.forget(&key, &servers, Vec::new()).await.unwrap();
 }
 
 /// Puts a new directory in the place of the synced one.
@@ -1235,6 +1261,19 @@ pub fn replace_directory(network: &Network) {
     let directory = network.path("my-project");
     fs::rename(&directory, network.path("moved")).unwrap();
     fs::create_dir(&directory).unwrap();
+}
+
+impl Syncs {
+    /// Deletes a sync on all its servers.
+    pub async fn delete(
+        self: &Arc<Self>,
+        name: SyncName,
+        skips_unreachable: bool,
+        is_confirmed: bool,
+    ) -> Result<Deletion, CliError> {
+        let deleted = self.delete_on(name, [].into(), skips_unreachable, is_confirmed);
+        deleted.await
+    }
 }
 
 pub fn copy_directory(from: &Path, to: &Path) {

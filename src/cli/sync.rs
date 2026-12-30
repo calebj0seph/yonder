@@ -1,6 +1,7 @@
 //! The `yonder sync` commands and `yonder path`.
 
 use std::{
+    collections::BTreeSet,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
 };
@@ -56,20 +57,21 @@ WARNING: You can lose files on the servers
   when it changes here, and `yonder flush` and `yonder exec` undo all changes.";
 
 const CREATE_HELP: &str = "\
-The command does not wait for the files. `yonder flush` does.
+Only `yonder flush` waits for the files.
 
-If a server does not answer, nothing is created. After a later failure, run the
-command again to finish.
+If a new server does not answer, nothing changes. Run the command again:
+  - after a later failure, to finish
+  - with all old and new servers, to add one. `yonder sync delete` removes one
+  - with the new path, the same --name and servers, after you renamed the
+    directory
 
 More about --base:
-  Every server needs the base. It copies the files that both syncs have at the
-  same path from there, and never changes the base. Such a file keeps its time,
-  and a sent one gets the time of its arrival.
+  Every server needs the base, which never changes. A file from it keeps its
+  time, and a sent one gets the time of its arrival.
 
 More about --with-untracked:
   The copy happens once, before the new directory exists. What changes meanwhile
-  is left out and named. Files keep their times, but a directory that also gets
-  files from Yonder does not.
+  is left out and named. Files keep their times.
 
 Error codes:
   directory-unusable       The directory does not exist, or cannot be read (exit
@@ -78,8 +80,9 @@ Error codes:
                            around it (2)
   directory-reserved       Yonder keeps files of its own in the directory or
                            around it (2)
-  sync-exists              Another sync here has the name, or this one is watched
-                           and the command has --no-watch (2)
+  sync-exists              Another sync here has the name, or this one has more
+                           servers, or is watched and the command has --no-watch
+                           (2)
   server-directory-exists  The server has a directory with this name that is not
                            a sync (2)
   server-name-taken        The server has another sync with this name (2)
@@ -109,13 +112,14 @@ States in which you do not have to do anything:
   connected  The server answers and has the sync
   flushing   A flush runs or waits for its turn
   stopped    `yonder sync stop` stopped the sync
-  deleting   The sync is deleted here, and Yonder deletes it on the server as
-             soon as it can. If something is in the way, a warning says what
+  deleting   Yonder deletes the sync on this server as soon as it can. If
+             something is in the way, a warning says what
 
 States that need you:
   local-root-missing  The directory here is gone, or another one took its place.
-                      Put it back, or save what you need from the server and
-                      run `yonder sync delete`
+                      Put it back, run `yonder sync create` with its new
+                      path, or save what you need from the server and run
+                      `yonder sync delete`
   orphan              The server has a sync that this machine does not know.
                       `yonder sync delete <NAME> --orphan <SERVER>` deletes it
                       with its files
@@ -123,18 +127,18 @@ States that need you:
                       why
   not-created         The server does not have the sync. Run
                       `yonder sync create` again
-  in-use              The server has a new name in the configuration. Give it
-                      its old name back
+  in-use              The server has a new name in the configuration. Give the
+                      old name back
 
 WATCHED, whether Yonder copies changes by itself:
   yes       It does
-  starting  It will in a moment, because the daemon has just started
+  starting  It will soon, because the daemon has just started
   no        The sync is stopped, or only `yonder flush` and `yonder exec` copy,
             because of --no-watch
   failed    It cannot. A warning says why, and what to do
 
-LAST AUTOMATIC FLUSH is when Yonder last copied something by itself, or found
-nothing new. `yonder flush` does not count.
+LAST AUTOMATIC FLUSH is when Yonder copied something by itself, or found nothing
+new.
 
 With --json, `local_files` and `differences` are null, because only
 `yonder sync status` compares files.
@@ -167,7 +171,8 @@ What Yonder cannot copy:
   Sockets, named pipes and devices, names that are not valid Unicode or too long
   for Linux, and on Windows symlinks and junctions. The command names them.
 
-The states are those of `yonder sync list`, and one more:
+The states are those of `yonder sync list`, and two more:
+  not-tried   Nothing is copied there by itself yet. Run `yonder sync list`
   index-lost  The server has lost its list of the files that Yonder copied.
               `yonder flush` says what to do
 
@@ -209,17 +214,17 @@ Error codes:
 
 const DELETE_EXAMPLES: &str = "\
 Examples:
-  yonder sync delete my-project          Shows what it would delete
-  yonder sync delete my-project --yes    Deletes it
+  yonder sync delete my-project
+  yonder sync delete my-project --yes
+  yonder sync delete my-project --server devbox --yes
   yonder sync delete old-project --orphan devbox --yes";
 
 const DELETE_HELP: &str = "\
 If something is in the way:
-  Nothing is deleted when a server does not answer, unless you add
-  --skip-unreachable. After a later failure, Yonder tries again by itself.
-  The server first ends what `yonder exec` runs there, in at most 10 seconds.
-  Yonder never deletes what is mounted there. After you unmount it, Yonder goes
-  on by itself.
+  If a server is away, nothing is deleted without --skip-unreachable. After a
+  later failure, Yonder tries again.
+  The server first ends what `yonder exec` runs there, within 10 seconds.
+  What is mounted there stays. Yonder waits until you unmount it.
 
 Error codes:
   confirmation-required  Nothing was deleted, because `--yes` was missing (exit
@@ -310,9 +315,8 @@ pub enum SyncCommand {
     Start(StartArguments),
     /// Delete a sync with its directory on every server
     ///
-    /// This deletes everything in the directory on the server, also files that Yonder
-    /// did not put there, such as build output. The directory on this machine is never
-    /// touched.
+    /// This deletes everything in the directory there, also files that Yonder did not
+    /// put there, such as build output. The directory here is never touched.
     #[command(
         verbatim_doc_comment,
         help_template = HELP_TEMPLATE,
@@ -376,15 +380,20 @@ pub struct NameArgument {
 pub struct DeleteArguments {
     #[command(flatten)]
     sync: NameArgument,
-    /// Delete it. Without this, the command fails, and
-    /// only says what it would delete
+    /// Delete it. Without this, the command fails and only
+    /// says what it would delete
     #[arg(long, verbatim_doc_comment)]
     yes: bool,
+    /// Delete only the copy on this server. Repeat this for
+    /// several
+    #[arg(long = "server", verbatim_doc_comment, value_name = "SERVER", conflicts_with = "orphan",
+        value_parser = parse::<ServerName>)]
+    servers: Vec<ServerName>,
     /// Delete an orphan, which this machine does not know
     #[arg(long, value_name = "SERVER", value_parser = parse::<ServerName>)]
     orphan: Option<ServerName>,
-    /// Go on when a server cannot be reached. The files stay
-    /// there, as an orphan
+    /// Go on when a server is away. An orphan stays there,
+    /// but with --server, Yonder deletes the copy later
     #[arg(long, verbatim_doc_comment, conflicts_with = "orphan")]
     skip_unreachable: bool,
 }
@@ -497,6 +506,7 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
     let json = json!({
         "sync": sync_json(&created.sync),
         "created": created.is_new,
+        "added": created.added,
         "base": base,
         "servers": not_copied,
     });
@@ -533,7 +543,11 @@ fn creation_text(created: &Creation, is_watched: bool, with_untracked: bool) -> 
         } else {
             ""
         };
-        format!("This sync exists already:\n\n{text}\n\n{next}{copied}")
+        let what = match &*created.added {
+            [] => "This sync exists already".to_owned(),
+            added => format!("Added {} to this sync", join(added)),
+        };
+        format!("{what}:\n\n{text}\n\n{next}{copied}")
     }
 }
 
@@ -551,6 +565,7 @@ fn name_of(directory: &Path) -> Result<SyncName, CliError> {
 
 async fn delete(arguments: DeleteArguments) -> Result<Output, CliError> {
     let name = arguments.sync.name;
+    let removed = BTreeSet::from_iter(arguments.servers);
     let request = match arguments.orphan {
         Some(server) => SyncRequest::DeleteOrphan {
             name: name.clone(),
@@ -559,27 +574,64 @@ async fn delete(arguments: DeleteArguments) -> Result<Output, CliError> {
         },
         None => SyncRequest::Delete {
             name: name.clone(),
+            servers: removed.clone(),
             skips_unreachable: arguments.skip_unreachable,
             is_confirmed: arguments.yes,
         },
     };
-    let Deletion { deleted, skipped } = ask(request).await?;
-    let mut text = format!("Deleted {name}");
-    for directory in &deleted {
+    let deletion: Deletion = ask(request).await?;
+    Ok(Output {
+        text: deletion_text(&name, &removed, &deletion),
+        json: json!({
+            "name": name,
+            "removed": removed,
+            "deleted": deletion.deleted,
+            "skipped": deletion.skipped,
+            "owing": deletion.owing,
+            "missing": deletion.missing,
+            "remaining": deletion.remaining,
+        }),
+    })
+}
+
+fn join<'a>(servers: impl IntoIterator<Item = &'a ServerName>) -> String {
+    let names: Vec<_> = servers.into_iter().map(ServerName::as_str).collect();
+    names.join(", ")
+}
+
+fn deletion_text(name: &SyncName, removed: &BTreeSet<ServerName>, deletion: &Deletion) -> String {
+    let mut text = if removed.is_empty() && deletion.missing.is_empty() {
+        format!("Deleted {name}")
+    } else if removed.is_empty() {
+        format!("Yonder does not sync {name} any more")
+    } else {
+        let (removed, remaining) = (join(removed), join(&deletion.remaining));
+        format!("Removed {removed} from {name}, which goes on with {remaining}")
+    };
+    for directory in &deletion.deleted {
         let path = escape_controls(&directory.path);
         text += &format!("\n  {}  {path}", directory.server);
     }
-    if !skipped.is_empty() {
-        let servers: Vec<_> = skipped.iter().map(ServerName::as_str).collect();
+    if !deletion.missing.is_empty() {
+        let missing = join(&deletion.missing);
         text += &format!(
-            "\n\nwarning: could not reach {}, which may still have the directory",
-            servers.join(", ")
+            "\n\nwarning: {missing} did not have the copy, so nothing was deleted there. If `yonder sync list` \
+             shows an orphan called {name}, the configuration of a server has changed, and `--orphan` deletes the copy"
         );
     }
-    Ok(Output {
-        text,
-        json: json!({ "name": name, "deleted": deleted, "skipped": skipped }),
-    })
+    if !deletion.skipped.is_empty() {
+        let skipped = join(&deletion.skipped);
+        text +=
+            &format!("\n\nwarning: could not reach {skipped}, which may still have the directory");
+        if !deletion.owing.is_empty() {
+            let owing = join(&deletion.owing);
+            text += &format!(
+                ". Yonder deletes it on {owing} as soon as the server is back. If the server is gone for good, \
+                 run `yonder server remove` for it"
+            );
+        }
+    }
+    text
 }
 
 /// Connects to the daemon, which is started if it is not running.
@@ -665,15 +717,14 @@ fn owed_text(sync: &SyncReport, reports: &Reports) -> String {
     let mut text = String::new();
     if !others.is_empty() {
         text += &format!(
-            "\n\n{} is deleted here. Yonder deletes it on {} by itself as soon as it can, so you do not have \
-             to do anything.",
+            "\n\nYonder deletes {} on {} by itself as soon as it can, so you do not have to do anything.",
             sync.name,
             join(&others)
         );
     }
     if !waiting.is_empty() {
         text += &format!(
-            "\n\n{} is deleted here. Yonder cannot delete it on {} before the login works.",
+            "\n\nYonder cannot delete {} on {} before the login works.",
             sync.name,
             join(&waiting)
         );

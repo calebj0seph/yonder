@@ -14,15 +14,12 @@ use crate::{
     daemon::{
         exec::End,
         primary::{CONNECTION_LOST, Primary},
-        registry::SyncState,
+        registry::{LocalKey, Sync, SyncState},
         servers::Caller,
     },
     error::CliError,
     ipc::exec::ExecRequest,
-    protocol::{
-        exec::{FlushedDirectory, Start, ToHelper, frame},
-        message::SyncKey,
-    },
+    protocol::exec::{FlushedDirectory, Start, ToHelper, frame},
     sync::name::SyncName,
     transport::helper::HelperConnection,
 };
@@ -49,12 +46,12 @@ pub struct Starting {
 
 impl Syncs {
     /// Finds the sync of a command, and adds the command to it. The result tells of a stop from here on.
-    pub async fn add_exec(&self, request: &ExecRequest) -> Result<(SyncKey, End), CliError> {
+    pub async fn add_exec(&self, request: &ExecRequest) -> Result<(LocalKey, End), CliError> {
         let key = self.find(&request.sync).await?;
         let config = self.servers.existing_config().await?;
         config.server(&request.server)?;
         self.started_sync(&key, &request.server).await?;
-        let end = self.commands.add(&key.id);
+        let end = self.commands.add(&key.id, &request.server);
         Ok((key, end))
     }
 
@@ -62,7 +59,7 @@ impl Syncs {
     /// succeeded. The flush goes on when the caller stops waiting, until a command needs the sync alone.
     pub async fn prepare_exec(
         self: &Arc<Self>,
-        key: &SyncKey,
+        key: &LocalKey,
         server: &ServerName,
     ) -> Result<Prepared, CliError> {
         self.servers.wait_after_watcher(server).await;
@@ -97,7 +94,7 @@ impl Syncs {
     pub async fn start_program(
         &self,
         request: &ExecRequest,
-        key: &SyncKey,
+        key: &LocalKey,
         prepared: Prepared,
     ) -> Result<Starting, CliError> {
         let Prepared {
@@ -107,11 +104,11 @@ impl Syncs {
             primary,
         } = prepared;
         let turn = self.turns.of(&key.id).shared().await;
-        self.started_sync(key, &request.server).await?;
+        let sync = self.started_sync(key, &request.server).await?;
         let start = Start {
             directory,
             client: self.registry.lock().await.client().clone(),
-            sync: key.clone(),
+            sync: sync.copy(&key.name, &request.server),
             command: request.command.clone(),
             has_input: request.has_input,
         };
@@ -129,19 +126,19 @@ impl Syncs {
     }
 
     /// Returns the error for a command whose sync was stopped or deleted before its program started.
-    pub async fn not_started(&self, key: &SyncKey, server: &ServerName) -> CliError {
+    pub async fn not_started(&self, key: &LocalKey, server: &ServerName) -> CliError {
         let sync = self.started_sync(key, server).await;
         // The user can have started the sync again already.
         sync.err().unwrap_or_else(|| stopped_before(&key.name))
     }
 
-    async fn started_sync(&self, key: &SyncKey, server: &ServerName) -> Result<(), CliError> {
+    async fn started_sync(&self, key: &LocalKey, server: &ServerName) -> Result<Sync, CliError> {
         let sync = self.sync(key).await?;
         refuse_other_server(&key.name, &sync, server)?;
         if sync.state == SyncState::Stopped {
             return Err(stopped_before(&key.name));
         }
-        Ok(())
+        Ok(sync)
     }
 }
 

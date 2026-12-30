@@ -70,3 +70,57 @@ fn does_not_start_with_a_damaged_list_of_syncs() {
     assert!(document["error"]["hint"].is_string(), "{document}");
     assert_eq!(fs::read_to_string(path).unwrap(), "{");
 }
+
+mod server_removal {
+    use super::*;
+
+    /// Returns a user without a daemon, whose server still has to delete a copy.
+    fn owing() -> (User, PathBuf) {
+        let user = user();
+        user.run("status");
+        let path = user.state_directory().join("syncs.json");
+        let id = "0123456789abcdef0123456789abcdef";
+        let registry = serde_json::json!({
+            "client": id,
+            "syncs": {},
+            "owed_deletions": [{
+                "key": { "name": "my-project", "id": id },
+                "directory": { "path": "/gone", "volume": 1, "file_id": 1, "created": null },
+                "server": "devbox",
+                "route": {
+                    "destination": "devbox",
+                    "root": "/srv/yonder",
+                    "remote_command": "yonder",
+                    "ssh": "no-such-ssh",
+                },
+            }],
+        });
+        fs::write(&path, registry.to_string()).unwrap();
+        (user, path)
+    }
+
+    /// Otherwise the server would still delete the copy when the user adds it again.
+    #[test]
+    fn ends_a_deletion_although_no_daemon_runs() {
+        let (user, registry) = owing();
+        let (exit_code, document) = run(&user, &["server", "remove", "devbox"]);
+        assert_eq!(exit_code, 0, "{document}");
+        let registry: Value = serde_json::from_slice(&fs::read(registry).unwrap()).unwrap();
+        assert_eq!(registry["owed_deletions"], serde_json::json!([]));
+        assert_eq!(document["syncs"], serde_json::json!([]));
+        let (_, list) = run(&user, &["server", "list"]);
+        assert_eq!(list["servers"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn says_what_is_not_certain_when_the_daemon_cannot_start() {
+        let (user, registry) = owing();
+        fs::write(registry, "{").unwrap();
+        let (exit_code, document) = run(&user, &["server", "remove", "devbox"]);
+        assert_eq!(exit_code, 0, "{document}");
+        assert_eq!(document["syncs"], Value::Null);
+        assert!(document["warning"]["code"].is_string(), "{document}");
+        let (_, list) = run(&user, &["server", "list"]);
+        assert_eq!(list["servers"], serde_json::json!([]));
+    }
+}

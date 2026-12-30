@@ -7,14 +7,14 @@ use crate::{
     config::ServerName,
     daemon::{
         local::LocalDirectory,
-        registry::{KnownCopies, Sync, SyncState},
+        registry::{KnownCopies, OwedDeletion, Sync, SyncState},
         servers::Caller,
         watcher::WatchError,
     },
     error::CliError,
     ipc::sync::{Reports, ServerReport, State, SyncReport, UnavailableServer, Watching},
-    protocol::message::{RecordState, ServerSync, SyncKey},
-    sync::name::SyncName,
+    protocol::message::{RecordState, ServerSync},
+    sync::{id::Id, name::SyncName},
 };
 
 #[cfg(test)]
@@ -27,13 +27,19 @@ pub(super) struct Holdings {
 }
 
 impl Holdings {
-    /// Returns the directory of a sync, if the server has it. Something else can have the name when the
+    /// Returns the directory of a copy, if the server has it. Something else can have the name when the
     /// server refused the sync or its directory is gone.
-    fn path(&self, key: &SyncKey) -> Option<String> {
+    fn path(&self, name: &SyncName, copy: &Id) -> Option<String> {
         let mut syncs = self.syncs.iter();
         let has_directory =
-            syncs.any(|sync| sync.key == *key && sync.state == RecordState::Created);
-        has_directory.then(|| remote_path(&self.root, &key.name))
+            syncs.any(|sync| sync.key.id == *copy && sync.state == RecordState::Created);
+        has_directory.then(|| remote_path(&self.root, name))
+    }
+
+    /// Returns a copy of the sync that the server has, whichever server it is meant for.
+    fn find_copy(&self, sync: &Sync) -> Option<&ServerSync> {
+        let mut syncs = self.syncs.iter();
+        syncs.find(|held| sync.servers.values().any(|copy| *copy == held.key.id))
     }
 }
 
@@ -47,7 +53,7 @@ impl Syncs {
             let registry = self.registry.lock().await;
             (registry.syncs().clone(), registry.known_copies())
         };
-        let in_syncs = before.values().flat_map(|sync| &sync.servers);
+        let in_syncs = before.values().flat_map(|sync| sync.servers.keys());
         let servers: BTreeSet<_> = config.servers.keys().chain(in_syncs).collect();
         let answers = self.holdings(servers, Caller::Command).await;
         let (after, owed_deletions, known_after) = {
@@ -63,12 +69,18 @@ impl Syncs {
         let mut reports = Vec::new();
         for (name, sync) in &after {
             let mut report = self.report_on(name, sync, &answers).await;
-            report.servers.extend(in_use(name, sync, &answers));
+            report.servers.extend(in_use(sync, &answers));
             reports.push(report);
         }
         for owed in &owed_deletions {
-            let servers = owed.servers.keys();
-            reports.push(self.report_deletion(&owed.key, &owed.directory, servers, &answers));
+            let OwedDeletion {
+                key,
+                directory,
+                server,
+                ..
+            } = owed;
+            let copies = [(server, &key.id)];
+            reports.push(self.report_deletion(&key.name, &key.id, directory, copies, &answers));
         }
         // A sync that is being created is in the registry only after the servers answered, and one
         // that is being deleted only before. Neither is an orphan.
@@ -81,7 +93,7 @@ impl Syncs {
         name: &SyncName,
         sync: &Sync,
     ) -> Result<SyncReport, CliError> {
-        let answers = self.holdings(&sync.servers, Caller::Command).await;
+        let answers = self.holdings(sync.servers.keys(), Caller::Command).await;
         Ok(self.report_on(name, sync, &answers).await)
     }
 
@@ -93,8 +105,13 @@ impl Syncs {
             // The watcher can have missed that.
             turns.changes.report_missing_root();
             if self.is_directory_deleted(&sync.id).await {
-                let key = sync.key(name);
-                return self.report_deletion(&key, &sync.directory, &sync.servers, answers);
+                let Sync {
+                    id,
+                    directory,
+                    servers,
+                    ..
+                } = sync;
+                return self.report_deletion(name, id, directory, servers, answers);
             }
         }
         report_with(name, sync, answers, is_in_place, &turns)
@@ -103,25 +120,26 @@ impl Syncs {
     /// Reports a deletion on the servers that still have to do it.
     fn report_deletion<'a>(
         &self,
-        key: &SyncKey,
+        name: &SyncName,
+        id: &Id,
         directory: &LocalDirectory,
-        servers: impl IntoIterator<Item = &'a ServerName>,
+        copies: impl IntoIterator<Item = (&'a ServerName, &'a Id)>,
         answers: &Answers,
     ) -> SyncReport {
-        let servers = servers.into_iter().map(|server| {
+        let servers = copies.into_iter().map(|(server, copy)| {
             let holdings = answers.get(server).and_then(|answer| answer.as_ref().ok());
             ServerReport {
                 server: server.clone(),
                 state: State::Deleting,
-                path: holdings.and_then(|holdings| holdings.path(key)),
+                path: holdings.and_then(|holdings| holdings.path(name, copy)),
                 differences: None,
                 automatic_flushes: None,
-                deletion_error: self.attempts.last_error(key, server),
+                deletion_error: self.attempts.last_error(copy),
             }
         });
         SyncReport {
-            name: key.name.clone(),
-            id: key.id.clone(),
+            name: name.clone(),
+            id: id.clone(),
             directory: Some(directory.display_path()),
             direction: None,
             watching: None,
@@ -135,7 +153,7 @@ impl Syncs {
         servers: impl IntoIterator<Item = &ServerName>,
         caller: Caller,
     ) -> Answers {
-        let answers = self.ask(servers, caller, async |primary| {
+        let answers = self.ask(servers, caller, async |_, primary| {
             Ok(Holdings {
                 syncs: primary.list_syncs().await?,
                 root: primary.root.clone(),
@@ -153,10 +171,9 @@ pub(super) fn report_with(
     is_in_place: bool,
     turns: &SyncTurns,
 ) -> SyncReport {
-    let key = sync.key(name);
-    let servers = sync.servers.iter().map(|server| {
+    let servers = sync.servers.iter().map(|(server, copy)| {
         let holdings = answers.get(server).and_then(|answer| answer.as_ref().ok());
-        let state = match state(&key, sync.state, is_in_place, holdings) {
+        let state = match state(sync, copy, is_in_place, holdings) {
             State::Connected if turns.copy(server).is_flushing() => State::Flushing,
             state => state,
         };
@@ -164,7 +181,7 @@ pub(super) fn report_with(
         ServerReport {
             server: server.clone(),
             state,
-            path: holdings.and_then(|holdings| holdings.path(&key)),
+            path: holdings.and_then(|holdings| holdings.path(name, copy)),
             differences: None,
             automatic_flushes: automatic,
             deletion_error: None,
@@ -189,13 +206,8 @@ pub(super) fn report_with(
 }
 
 /// Returns the state that matters most to someone who decides what to do about the sync.
-fn state(
-    key: &SyncKey,
-    wanted: SyncState,
-    is_in_place: bool,
-    holdings: Option<&Holdings>,
-) -> State {
-    match wanted {
+fn state(sync: &Sync, copy: &Id, is_in_place: bool, holdings: Option<&Holdings>) -> State {
+    match sync.state {
         _ if !is_in_place => return State::LocalRootMissing,
         SyncState::Stopped => return State::Stopped,
         SyncState::Started | SyncState::StartedWithoutWatching => {}
@@ -203,27 +215,28 @@ fn state(
     let Some(holdings) = holdings else {
         return State::Disconnected;
     };
-    let record = holdings.syncs.iter().find(|sync| sync.key == *key);
+    let record = holdings.syncs.iter().find(|held| held.key.id == *copy);
     match record.map(|record| record.state) {
         Some(RecordState::Created) => State::Connected,
+        // The configuration can have exchanged the names of two servers.
+        None if holdings.find_copy(sync).is_some() => State::InUse,
         Some(RecordState::Creating | RecordState::Deleting) | None => State::NotCreated,
     }
 }
 
 /// Reports the copy of a sync on servers that the sync does not name, because the configuration has another
 /// name for one of its servers.
-fn in_use(name: &SyncName, sync: &Sync, answers: &Answers) -> Vec<ServerReport> {
-    let key = sync.key(name);
+fn in_use(sync: &Sync, answers: &Answers) -> Vec<ServerReport> {
     let others = answers
         .iter()
-        .filter(|(server, _)| !sync.servers.contains(server));
+        .filter(|(server, _)| !sync.servers.contains_key(server));
     let reports = others.filter_map(|(server, answer)| {
         let holdings = answer.as_ref().ok()?;
-        let has_copy = holdings.syncs.iter().any(|sync| sync.key == key);
-        has_copy.then(|| ServerReport {
+        let ServerSync { key, .. } = holdings.find_copy(sync)?;
+        Some(ServerReport {
             server: server.clone(),
             state: State::InUse,
-            path: holdings.path(&key),
+            path: holdings.path(&key.name, &key.id),
             differences: None,
             automatic_flushes: None,
             deletion_error: None,
@@ -251,7 +264,7 @@ fn orphans(answers: &Answers, known: [&KnownCopies; 2]) -> Vec<SyncReport> {
                 servers: vec![ServerReport {
                     server: server.clone(),
                     state: State::Orphan,
-                    path: holdings.path(key),
+                    path: holdings.path(&key.name, &key.id),
                     differences: None,
                     automatic_flushes: None,
                     deletion_error: None,

@@ -57,15 +57,18 @@ pub type Syncs = BTreeMap<SyncName, Sync>;
 pub struct Sync {
     pub id: Id,
     pub directory: LocalDirectory,
-    pub servers: BTreeSet<ServerName>,
+    /// The servers with the ID of the copy on each. A server that is added again gets another ID, so nothing that
+    /// was meant for the old copy can reach the new one.
+    pub servers: BTreeMap<ServerName, Id>,
     pub direction: Direction,
     pub state: SyncState,
     /// Whether somebody has found a `.yonderignore` in the directory. If the file then goes away, nothing is
     /// copied until it is back or `yonder flush --without-ignore-file` clears this.
     pub has_seen_ignore_file: bool,
-    pub base: Option<Base>,
+    /// The copies of another sync from which a new one takes the files that both have, for the servers to which no
+    /// flush has succeeded yet. The other sync can be deleted, and another one can have its name.
+    pub base: BTreeMap<ServerName, SyncKey>,
     /// The paths that flushes to each server restored and that no command has shown yet.
-    #[serde(default)]
     pub unseen: BTreeMap<ServerName, Unseen>,
 }
 
@@ -108,37 +111,21 @@ impl Unseen {
     }
 }
 
-/// Another sync, from whose copies on the servers a new one takes the files that both have.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Base {
-    /// The other sync can be deleted, and another one can have its name.
-    pub key: SyncKey,
-    /// The servers to which no flush of the new sync has succeeded yet.
-    pub servers: BTreeSet<ServerName>,
-}
-
-impl Sync {
-    /// Returns the base from which a server still has to take files.
-    pub fn base_on(&self, server: &ServerName) -> Option<&SyncKey> {
-        let base = self.base.as_ref()?;
-        base.servers.contains(server).then_some(&base.key)
-    }
-}
-
-/// A sync that this client has deleted, and that some servers still have.
+/// A copy of a sync that this client has deleted, and that the server still has.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwedDeletion {
     pub key: SyncKey,
     pub directory: LocalDirectory,
-    /// The servers that have not confirmed the deletion, with how the configuration led to them when the client
-    /// deleted the sync. A name can lead to another machine later, which owes nothing.
-    pub servers: BTreeMap<ServerName, Route>,
+    pub server: ServerName,
+    /// How the configuration led to the server when the client deleted the copy. The name can lead to another
+    /// machine later, which owes nothing.
+    pub route: Route,
 }
 
 /// The copies on servers that are no orphans.
 #[derive(Default)]
 pub struct KnownCopies {
-    /// The IDs of the syncs. A server can have got another name, or have two, so the copy of such a sync is
+    /// The IDs of the copies of the syncs. A server can have got another name, or have two, so such a copy is
     /// known on every server.
     pub synced: BTreeSet<Id>,
     /// The copies that servers still have to delete.
@@ -169,18 +156,33 @@ pub enum SyncState {
     Stopped,
 }
 
+/// Identifies a sync on this machine. A server knows only the [`SyncKey`] of its copy, which has another ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalKey {
+    pub name: SyncName,
+    pub id: Id,
+}
+
 impl Sync {
-    pub fn key(&self, name: &SyncName) -> SyncKey {
-        SyncKey {
+    pub fn key(&self, name: &SyncName) -> LocalKey {
+        LocalKey {
             name: name.clone(),
             id: self.id.clone(),
+        }
+    }
+
+    /// Returns the key of the copy on one of the servers.
+    pub fn copy(&self, name: &SyncName, server: &ServerName) -> SyncKey {
+        SyncKey {
+            name: name.clone(),
+            id: self.servers[server].clone(),
         }
     }
 }
 
 impl Content {
     /// Returns a sync to change, unless another one has its name now.
-    pub fn sync_mut(&mut self, key: &SyncKey) -> Option<&mut Sync> {
+    pub fn sync_mut(&mut self, key: &LocalKey) -> Option<&mut Sync> {
         let sync = self.syncs.get_mut(&key.name);
         sync.filter(|sync| sync.id == key.id)
     }
@@ -233,7 +235,7 @@ impl Registry {
     }
 
     /// Returns a sync, unless another one has its name now.
-    pub fn sync(&self, key: &SyncKey) -> Option<&Sync> {
+    pub fn sync(&self, key: &LocalKey) -> Option<&Sync> {
         let sync = self.syncs().get(&key.name);
         sync.filter(|sync| sync.id == key.id)
     }
@@ -243,12 +245,11 @@ impl Registry {
     }
 
     pub fn known_copies(&self) -> KnownCopies {
-        let owed = self.owed_deletions().iter().flat_map(|owed| {
-            let servers = owed.servers.keys();
-            servers.map(|server| (owed.key.id.clone(), server.clone()))
-        });
+        let owed = self.owed_deletions().iter();
+        let owed = owed.map(|owed| (owed.key.id.clone(), owed.server.clone()));
+        let synced = self.syncs().values().flat_map(|sync| sync.servers.values());
         KnownCopies {
-            synced: self.syncs().values().map(|sync| sync.id.clone()).collect(),
+            synced: synced.cloned().collect(),
             owed: owed.collect(),
         }
     }
@@ -258,23 +259,23 @@ impl Registry {
     }
 
     /// Whether somebody has found a `.yonderignore` in the directory of a sync, also if that is not stored.
-    pub fn has_seen_ignore_file(&self, key: &SyncKey) -> bool {
+    pub fn has_seen_ignore_file(&self, key: &LocalKey) -> bool {
         self.sightings.0.lock().unwrap().contains(&key.id) || self.has_stored_ignore_file(key)
     }
 
-    fn has_stored_ignore_file(&self, key: &SyncKey) -> bool {
+    fn has_stored_ignore_file(&self, key: &LocalKey) -> bool {
         self.sync(key).is_some_and(|sync| sync.has_seen_ignore_file)
     }
 
     /// Notes that somebody has found a `.yonderignore`. After an error, the registry still knows it until the
     /// daemon ends, and the next change stores it.
-    pub fn note_ignore_file(&mut self, key: &SyncKey) -> io::Result<()> {
+    pub fn note_ignore_file(&mut self, key: &LocalKey) -> io::Result<()> {
         self.sightings.add(&key.id);
         self.store_sighting(key)
     }
 
     /// Stores that a watcher has found a `.yonderignore`, unless the user has gone on without the file since.
-    pub fn store_sighting(&mut self, key: &SyncKey) -> io::Result<()> {
+    pub fn store_sighting(&mut self, key: &LocalKey) -> io::Result<()> {
         // Mostly, it is stored already.
         if self.has_stored_ignore_file(key) || !self.has_seen_ignore_file(key) {
             return Ok(());
@@ -286,7 +287,7 @@ impl Registry {
     /// cannot store the new ones, only the returned list has them.
     pub fn add_unseen(
         &mut self,
-        key: &SyncKey,
+        key: &LocalKey,
         server: &ServerName,
         restored: Vec<String>,
     ) -> PathList {

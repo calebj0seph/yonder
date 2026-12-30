@@ -1,7 +1,7 @@
 //! `yonder exec` in the daemon, which passes messages on between the command and the helper on a server.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::pending,
     sync::{Arc, Mutex},
     time::Duration,
@@ -21,6 +21,7 @@ use super::{
     syncs::{Syncs, exec::Starting},
 };
 use crate::{
+    config::ServerName,
     error::CliError,
     ipc::exec::{Answer, ExecRequest, Frames, next, outcome_unknown},
     protocol::exec::{FromHelper, FromProgram, NotStarted, ToHelper, ToProgram, frame},
@@ -38,9 +39,9 @@ const END_TIME_LIMIT: Duration = Duration::from_secs(10);
 /// The flushes that wait for their turn, and the commands that run a program on a server or are about to.
 #[derive(Default)]
 pub struct Commands {
-    /// By the ID of the sync. A message tells the flushes and the commands that have not started their program
-    /// yet to give up, and dropping the sender ends all of them.
-    ends: Mutex<BTreeMap<Id, watch::Sender<()>>>,
+    /// By the ID of the sync and the server. A message tells the flushes and the commands that have not started
+    /// their program yet to give up, and dropping the sender ends all of them.
+    ends: Mutex<BTreeMap<(Id, ServerName), watch::Sender<()>>>,
 }
 
 /// Tells a command or a flush about the end of its sync.
@@ -64,23 +65,27 @@ impl End {
 }
 
 impl Commands {
-    pub fn add(&self, sync: &Id) -> End {
+    pub fn add(&self, sync: &Id, server: &ServerName) -> End {
         let mut ends = self.ends.lock().unwrap();
-        End(ends.entry(sync.clone()).or_default().subscribe())
+        let end = ends.entry((sync.clone(), server.clone()));
+        End(end.or_default().subscribe())
     }
 
     /// Tells the flushes of a sync that wait, and the commands that have not started their program yet, to give
     /// up. Only the holder of the sync's [`LoneTurn`](super::syncs::turns::LoneTurn) may call this, because a
     /// request to start a program could be on its way otherwise.
     pub fn stop(&self, sync: &Id) {
-        if let Some(sender) = self.ends.lock().unwrap().get(sync) {
-            sender.send_replace(());
+        for ((other, _), sender) in self.ends.lock().unwrap().iter() {
+            if other == sync {
+                sender.send_replace(());
+            }
         }
     }
 
-    /// Tells the programs of a sync to end, and does not wait for them.
-    pub fn end(&self, sync: &Id) {
-        self.ends.lock().unwrap().remove(sync);
+    /// Tells the programs of a sync on these servers to end, and does not wait for them.
+    pub fn end(&self, sync: &Id, servers: &BTreeSet<ServerName>) {
+        let mut ends = self.ends.lock().unwrap();
+        ends.retain(|(other, server), _| other != sync || !servers.contains(server));
     }
 }
 
@@ -273,7 +278,7 @@ fn deleted(sync: &SyncName) -> CliError {
     CliError::new(
         "sync-deleted",
         6,
-        format!("Yonder has ended the command, because it deletes `{sync}` on its servers"),
+        format!("Yonder has ended the command, because it deletes `{sync}` on the server"),
         "The program may have run, as a whole or in part.".to_owned(),
     )
 }

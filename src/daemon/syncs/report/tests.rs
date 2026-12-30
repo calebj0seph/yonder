@@ -1,5 +1,5 @@
 use super::*;
-use crate::sync::id::Id;
+use crate::protocol::message::SyncKey;
 
 fn name() -> SyncName {
     "my-project".to_owned().try_into().unwrap()

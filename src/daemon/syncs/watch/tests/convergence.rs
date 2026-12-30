@@ -65,6 +65,8 @@ enum Step {
     /// Writes a file, and stops the sync while an automatic flush sends the file.
     StopFlush(&'static str, u8),
     Delete(&'static str),
+    /// Removes a server from a sync, which keeps its copy on the other one.
+    RemoveServer(&'static str, &'static str),
     /// Deletes the directory of a sync, and creates both again after this time. A watcher may report the end of
     /// the directory itself, or only that of a file in it.
     DeleteDirectory(&'static str, bool, Duration),
@@ -139,6 +141,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => sync().prop_map(Step::Stop),
         2 => (sync(), any::<u8>()).prop_map(|(sync, content)| Step::StopFlush(sync, content)),
         1 => sync().prop_map(Step::Delete),
+        2 => (sync(), on()).prop_map(|(sync, on)| Step::RemoveServer(sync, on)),
         3 => (sync(), any::<bool>(), absence())
             .prop_map(|(sync, is_reported, time)| Step::DeleteDirectory(sync, is_reported, time)),
         1 => (sync(), any::<bool>(), absence())
@@ -171,11 +174,12 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 /// The codes of errors that a command returns before it tries to reach a server.
-const LOCAL_ERRORS: [&str; 4] = [
+const LOCAL_ERRORS: [&str; 5] = [
     "local-root-missing",
     "sync-exists",
     "sync-not-found",
     "sync-stopped",
+    "usage",
 ];
 
 /// The content of each file.
@@ -322,15 +326,26 @@ impl World {
         let directory = self.network.path(sync);
         let mut others = SYNCS.into_iter().filter(|other| *other != sync);
         let base = others.next().filter(|_| has_base).map(name);
-        let created = self
-            .syncs
-            .create(name(sync), directory, servers, is_watched, base, None)
-            .await;
+        let create = |base| {
+            let (directory, servers) = (directory.clone(), servers.clone());
+            let syncs = &self.syncs;
+            syncs.create(name(sync), directory, servers, is_watched, base, None)
+        };
+        if !is_new && self.servers_of(sync).await != SERVERS {
+            // Adding a server does not touch the other one. Only the next command makes a copy again that is
+            // missing there.
+            let _ = create(None).await;
+        }
+        let before = self.servers_of(sync).await;
+        let created = create(base).await;
         if created.is_ok() {
             self.complete.insert(sync);
         }
         for on in SERVERS {
-            self.note_try(on, created.as_ref().err());
+            // An addition that has failed has not tried the other server.
+            if is_new || before == SERVERS || !before.contains(&on) {
+                self.note_try(on, created.as_ref().err());
+            }
         }
         // This scans the directory, so the client has seen the patterns.
         let _ = self.syncs.status(name(sync)).await;
@@ -393,10 +408,26 @@ impl World {
     async fn delete(&mut self, sync: &'static str) {
         self.release(sync);
         self.complete.remove(sync);
-        if self.state(sync).await.is_some() {
-            self.tried.extend(SERVERS);
-        }
+        self.tried.extend(self.servers_of(sync).await);
         let _ = self.syncs.delete(name(sync), false, true).await;
+    }
+
+    async fn remove_server(&mut self, sync: &'static str, on: &'static str) {
+        self.release(sync);
+        self.complete.remove(sync);
+        let mut others = SERVERS.into_iter().filter(|other| *other != on);
+        let other = others.next().unwrap();
+        if self.servers_of(sync).await == SERVERS {
+            self.tried.insert(on);
+        }
+        let has_other = self.has_copy(sync, other).await;
+        let servers = [server(on)].into();
+        let _ = self.syncs.delete_on(name(sync), servers, true, true).await;
+        assert_eq!(
+            self.has_copy(sync, other).await,
+            has_other,
+            "{sync} on {other}"
+        );
     }
 
     /// Reports that the directory of a sync is not in its place, as Windows or as Linux does.
@@ -407,6 +438,15 @@ impl World {
         } else {
             watchers.report_change_in(sync, NESTED, ChangeKind::Removed);
         }
+    }
+
+    async fn servers_of(&self, sync: &str) -> Vec<&'static str> {
+        let servers = self.sync(sync).await.map(|sync| sync.servers);
+        let servers = servers.unwrap_or_default();
+        let named = SERVERS
+            .into_iter()
+            .filter(|on| servers.contains_key(&server(on)));
+        named.collect()
     }
 
     /// Returns the record that a server has of a sync.
@@ -421,8 +461,8 @@ impl World {
         let Some(ours) = self.sync(sync).await else {
             return false;
         };
-        let record = self.record(sync, on);
-        record.is_some_and(|record| record.contains(ours.id.as_str()))
+        let (record, copy) = (self.record(sync, on), ours.servers.get(&server(on)));
+        record.is_some_and(|record| copy.is_some_and(|copy| record.contains(copy.as_str())))
             && self.network.path(on).join(sync).is_dir()
     }
 
@@ -448,8 +488,13 @@ impl World {
         }
         self.report_missing(sync, is_reported);
         if is_watched {
-            let id = key(&self.syncs, sync).await.unwrap().id;
-            self.deleted.extend(SERVERS.map(|on| (id.clone(), on)));
+            let key = key(&self.syncs, sync).await.unwrap();
+            let ours = self.syncs.registered(&key).await.unwrap();
+            let copies = SERVERS.into_iter().filter_map(|on| {
+                let copy = ours.servers.get(&server(on))?;
+                Some((copy.clone(), on))
+            });
+            self.deleted.extend(copies);
             self.complete.remove(sync);
             self.release(sync);
         }
@@ -571,6 +616,8 @@ impl World {
         let is_quiet = self.state(sync).await == Some(SyncState::Started)
             && self.states[on] == State::Up
             && self.tried.contains(on)
+            // The copy of a server that was removed can go at any moment.
+            && self.has_copy(sync, on).await
             && self.copy(sync, on) == self.files(sync);
         let theirs = self.network.path(on).join(sync).join("nested");
         if !is_quiet || !theirs.join("empty").is_dir() {
@@ -681,8 +728,10 @@ impl World {
 
     async fn stop(&mut self, sync: &'static str) {
         self.release(sync);
+        // A server that was removed can still delete its copy.
+        let servers = self.servers_of(sync).await;
         if let Ok(stopped) = self.syncs.stop(&name(sync)).await {
-            for on in SERVERS {
+            for on in servers {
                 if !stopped.unfinished_servers.contains(&server(on)) {
                     self.stopped.insert((sync, on), self.copy(sync, on));
                 }
@@ -700,9 +749,10 @@ impl World {
             }
             Step::Start(sync, is_watched) => {
                 self.release(sync);
+                let servers = self.servers_of(sync).await;
                 let started = self.syncs.start(&name(sync), is_watched).await;
                 if is_watched && started.is_ok() {
-                    self.tried.extend(SERVERS);
+                    self.tried.extend(servers);
                 }
             }
             Step::StopFlush(sync, content) => {
@@ -712,6 +762,7 @@ impl World {
             }
             Step::Stop(sync) => self.stop(sync).await,
             Step::Delete(sync) => self.delete(sync).await,
+            Step::RemoveServer(sync, on) => self.remove_server(sync, on).await,
             Step::DeleteDirectory(sync, is_reported, time) => {
                 self.delete_directory(sync, is_reported, time).await;
             }
@@ -898,8 +949,8 @@ impl World {
                     assert!(!is_claimed, "{on} does not have {sync}, which is {state:?}");
                 }
                 let is_ours = |record: &String| {
-                    ours.as_ref()
-                        .is_some_and(|ours| record.contains(ours.id.as_str()))
+                    let copy = ours.as_ref().and_then(|ours| ours.servers.get(&server(on)));
+                    copy.is_some_and(|copy| record.contains(copy.as_str()))
                 };
                 // The list itself can lead to the deletion.
                 if let Some(record) = record.filter(|record| !is_ours(record))

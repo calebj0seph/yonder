@@ -123,6 +123,23 @@ mod place {
         fs::rename(path("moved"), path("a")).unwrap();
         assert!(directory.is_in_place());
     }
+
+    #[test]
+    fn is_found_again_after_a_rename_only_with_the_same_volume_and_creation_time() {
+        let (_parent, path) = directories();
+        let mut directory = find(path("a"));
+        fs::rename(path("a"), path("moved")).unwrap();
+        let mut moved = find(path("moved"));
+        assert!(directory.was_renamed_to(&moved));
+        // Two new volumes can give a directory the same number at the same moment.
+        moved.volume += 1;
+        assert!(!directory.was_renamed_to(&moved));
+        moved.volume -= 1;
+        moved.created = Some(SystemTime::UNIX_EPOCH);
+        assert!(!directory.was_renamed_to(&moved));
+        (directory.created, moved.created) = (None, None);
+        assert!(!directory.was_renamed_to(&moved));
+    }
 }
 
 #[test]

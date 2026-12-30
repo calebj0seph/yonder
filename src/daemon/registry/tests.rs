@@ -17,19 +17,19 @@ fn add_sync(registry: &mut Registry) -> io::Result<()> {
     add_sync_called(registry, "my-project").map(drop)
 }
 
-fn add_sync_called(registry: &mut Registry, name: &str) -> io::Result<SyncKey> {
-    let key = SyncKey {
+fn add_sync_called(registry: &mut Registry, name: &str) -> io::Result<LocalKey> {
+    let key = LocalKey {
         name: name.to_owned().try_into().unwrap(),
         id: Id::random(),
     };
     let sync = Sync {
         id: key.id.clone(),
         directory: LocalDirectory::find(&std::env::temp_dir()).unwrap(),
-        servers: BTreeSet::from(["devbox".to_owned().try_into().unwrap()]),
+        servers: BTreeMap::from([("devbox".to_owned().try_into().unwrap(), Id::random())]),
         direction: Direction::ClientToServer,
         state: SyncState::Started,
         has_seen_ignore_file: false,
-        base: None,
+        base: BTreeMap::new(),
         unseen: BTreeMap::new(),
     };
     registry.change(|content| drop(content.syncs.insert(key.name.clone(), sync)))?;

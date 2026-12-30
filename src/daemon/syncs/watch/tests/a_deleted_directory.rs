@@ -107,13 +107,13 @@ mod deletes_the_sync {
         let (send, found) = std::sync::mpsc::channel();
         world.network.before("devbox", is_meant, move || {
             let registry = Registry::open(stored).unwrap();
-            send.send(registry.owed_deletions()[0].servers.clone())
+            send.send(registry.owed_deletions()[0].server.clone())
                 .unwrap();
         });
         delete_and_report(&world);
         sleep(SOON).await;
         let found = found.try_recv().expect("nobody asked for a deletion");
-        assert!(found.contains_key(&server("devbox")), "{found:?}");
+        assert_eq!(found, server("devbox"));
     }
 
     #[tokio::test(start_paused = true)]

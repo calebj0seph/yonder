@@ -52,9 +52,9 @@ impl Syncs {
             refuse_other_server(name, &sync, server)?;
         }
         let servers = if servers.is_empty() {
-            &sync.servers
+            sync.servers.keys().cloned().collect()
         } else {
-            &servers
+            servers
         };
         // Each server has its own turn and its own scan after that, so a slow one holds up only the
         // flushes to itself. The scans that start together are one.
@@ -64,7 +64,8 @@ impl Syncs {
             let scanned = self.scan(name, &sync, Reads::All).await?;
             let scanned = scanned.ok_or_else(|| self.root_missing(name, &sync))?;
             let compare = async |primary: Arc<Primary>| {
-                let compared = primary.compare_index(key.clone(), scanned.digest, FileCheck::All);
+                let compared =
+                    primary.compare_index(sync.copy(name, server), scanned.digest, FileCheck::All);
                 let Compared {
                     drifted,
                     other_modes,

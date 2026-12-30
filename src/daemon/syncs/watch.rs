@@ -21,12 +21,11 @@ use crate::{
     advice::start_command,
     daemon::{
         local::LocalDirectory,
-        registry::{Sync, SyncState},
+        registry::{LocalKey, Sync, SyncState},
         watcher::{StartWatcher, WatchError, Watcher},
     },
     error::CliError,
     ipc::sync::Watching,
-    protocol::message::SyncKey,
     sync::{id::Id, name::SyncName},
 };
 
@@ -56,19 +55,30 @@ impl Syncs {
             let keys = syncs.map(|(name, sync)| sync.key(name)).collect();
             (keys, registry.owed_deletions().to_vec())
         };
-        for owed in owed {
-            self.start_deletion(self.prepare_deletion(&owed));
-        }
+        self.start_deletion(self.prepare_deletion(&owed));
         for key in keys {
             let _turn = self.turn(&key.id).await;
             self.update_watch(&key).await;
         }
     }
 
+    /// Ends the watch of a sync, so that [`update_watch`](Self::update_watch) starts another one with the directory
+    /// and the servers that the registry has now. Only the holder of the sync's
+    /// [`LoneTurn`](super::turns::LoneTurn) may call this.
+    pub(super) async fn end_watch(&self, sync: &Id) {
+        let running = self.watches.lock().unwrap().remove(sync);
+        if let Some(mut running) = running {
+            // Until this has ended, the directories above are in use on Windows. A start that is under way could also
+            // set `Watching::On` after the next line.
+            running.shutdown().await;
+        }
+        self.turns.of(sync).watching.send_replace(Watching::Off);
+    }
+
     /// Starts or ends the watch of a sync, as the registry says, and tries one that failed again. If the sync is
     /// gone, this also forgets its turns. Only the holder of the sync's [`LoneTurn`](super::turns::LoneTurn) may
     /// call this.
-    pub(super) async fn update_watch(self: &Arc<Self>, key: &SyncKey) {
+    pub(super) async fn update_watch(self: &Arc<Self>, key: &LocalKey) {
         let turns = self.turns.of(&key.id);
         let sync = self.registry.lock().await.sync(key).cloned();
         let exists = sync.is_some();
@@ -76,15 +86,10 @@ impl Syncs {
         if sync.is_some() && matches!(*turns.watching.borrow(), Watching::On | Watching::Starting) {
             return;
         }
-        let running = self.watches.lock().unwrap().remove(&key.id);
-        if let Some(mut running) = running {
-            // Until this has ended, the directories above are in use on Windows.
-            running.shutdown().await;
-        }
+        self.end_watch(&key.id).await;
         turns.changes.stop();
         turns.root.close();
         let Some(sync) = sync else {
-            turns.watching.send_replace(Watching::Off);
             turns.forget_automatic();
             if !exists {
                 self.turns.forget(&key.id);
@@ -96,7 +101,7 @@ impl Syncs {
         };
         turns.watching.send_replace(Watching::Starting);
         let mut tasks = Tasks::new();
-        for server in &sync.servers {
+        for server in sync.servers.keys() {
             let copying = copying::keep_copying(Arc::downgrade(self), key.clone(), server.clone());
             tasks.spawn(copying);
         }

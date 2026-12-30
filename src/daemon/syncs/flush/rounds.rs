@@ -366,7 +366,7 @@ fn needed_directories(ours: &Index, server: &Index, failures: &Failures) -> BTre
 
 impl Source<'_> {
     pub fn key(&self) -> SyncKey {
-        self.sync.key(self.name)
+        self.sync.copy(self.name, self.server)
     }
 
     async fn scan(&self) -> Result<Arc<Scanned>, CliError> {
@@ -539,6 +539,7 @@ impl Source<'_> {
             Arc::clone(self.root),
             ignore_file,
             self.syncs.seen(self.name, self.sync),
+            self.key(),
             queue,
             Arc::clone(&primary.last_file),
             Arc::clone(&failures.refused),

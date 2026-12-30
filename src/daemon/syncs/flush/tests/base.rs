@@ -88,7 +88,7 @@ impl Place {
     fn has_base(&self, sync: &str) -> bool {
         let registry = fs::read_to_string(self.network.path("client/syncs.json")).unwrap();
         let registry: serde_json::Value = serde_json::from_str(&registry).unwrap();
-        !registry["syncs"][sync]["base"].is_null()
+        registry["syncs"][sync]["base"] != serde_json::json!({})
     }
 }
 

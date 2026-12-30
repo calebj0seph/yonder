@@ -16,7 +16,7 @@ use tracing::{info, warn};
 
 use super::{
     primary::{Primary, requests::memory::Budget},
-    registry::Registry,
+    registry::{OwedDeletion, Registry},
     syncs::{blocking, registry_unavailable},
 };
 use crate::{
@@ -482,6 +482,11 @@ impl Servers {
         primary.open_root(self.client.clone()).await
     }
 
+    /// Whether a command has tried to reach a server, without which the daemon does not log in by itself.
+    pub fn is_used(&self, name: &ServerName) -> bool {
+        self.server(name).state.lock().unwrap().is_used
+    }
+
     /// Lets the next command and the next automatic flush connect at once, because the user has just
     /// reached the server. The ready connections close, so that later programs get what the login gives now.
     pub async fn forget_failure(&self, name: &ServerName) -> Result<(), CliError> {
@@ -543,17 +548,14 @@ impl Servers {
     async fn end_deletions(&self, config: &Config) -> Result<(), CliError> {
         let mut registry = Arc::clone(&self.registry).lock_owned().await;
         let mut kept = registry.owed_deletions().to_vec();
-        for owed in &mut kept {
-            let name = &owed.key.name;
-            owed.servers.retain(|server, route| {
-                let is_kept = config.route(server).as_ref() == Some(route);
-                if !is_kept {
-                    info!("{name} stays on {server}, which has left the configuration or changed there");
-                }
-                is_kept
-            });
-        }
-        kept.retain(|owed| !owed.servers.is_empty());
+        kept.retain(|OwedDeletion { key, server, route, .. }| {
+            let is_kept = config.route(server).as_ref() == Some(route);
+            if !is_kept {
+                let name = &key.name;
+                info!("{name} stays on {server}, which has left the configuration or changed there");
+            }
+            is_kept
+        });
         if kept == registry.owed_deletions() {
             return Ok(());
         }

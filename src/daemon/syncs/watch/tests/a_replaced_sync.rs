@@ -28,7 +28,7 @@ async fn replace(world: &World, servers: &[&str], is_watched: bool) -> Result<()
 }
 
 /// Runs a command until it has waited `count` times. Returns whether it goes on after that.
-async fn wait_times<T>(mut command: Pin<&mut impl Future<Output = T>>, count: usize) -> bool {
+pub async fn wait_times<T>(mut command: Pin<&mut impl Future<Output = T>>, count: usize) -> bool {
     let mut waited = 0;
     poll_fn(|context| {
         if command.as_mut().poll(context).is_ready() {

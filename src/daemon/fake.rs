@@ -461,7 +461,7 @@ impl Network {
 }
 
 impl FakeWatchers {
-    fn start(&self) -> StartWatcher {
+    pub fn start(&self) -> StartWatcher {
         /// Ends the watch of a directory when it is dropped.
         struct Watching(FakeWatchers, usize);
 

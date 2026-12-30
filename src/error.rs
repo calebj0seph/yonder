@@ -14,8 +14,9 @@ use crate::{
 
 /// What to do about a server that syncs use and the configuration does not have.
 pub const MISSING_SERVER_ADVICE: &str = "\
-Add the server again under this name. If it is gone for good, run `yonder sync delete <NAME> \
---skip-unreachable` for each sync that uses it, which also deletes the sync on its other servers.";
+Add the server again under this name. If it is gone for good, remove it from each sync that \
+uses it, with `yonder sync delete <NAME> --server <SERVER> --skip-unreachable`. For a sync without another server, \
+leave out `--server`, which deletes the sync.";
 
 /// The code of the error for a server that the configuration does not have.
 pub const SERVER_NOT_FOUND: &str = "server-not-found";

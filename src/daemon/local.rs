@@ -33,6 +33,9 @@ pub const ACCESS_HINT: &str = if cfg!(target_os = "macos") {
 pub struct LocalDirectory {
     /// The path without links, and on Windows with the letter case and the long names on the disk.
     path: String,
+    /// The number of the volume when the sync was created. It counts only for a rename, because Linux can give a
+    /// disk another one after a restart.
+    volume: u64,
     /// The number of the directory in its file system.
     file_id: u64,
     /// A new directory can get the number of one that was deleted, and then differs in its time. Not
@@ -47,13 +50,14 @@ impl LocalDirectory {
         if !metadata.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        let (_, file_id) = place(&path)?;
+        let (volume, file_id) = place(&path)?;
         let path = path
             .into_os_string()
             .into_string()
             .map_err(|_| io::Error::other("its path is not valid Unicode"))?;
         Ok(Self {
             path,
+            volume,
             file_id,
             created: metadata.created().ok(),
         })
@@ -98,6 +102,21 @@ impl LocalDirectory {
         (self.file_id, self.created) == (other.file_id, other.created)
             && place(self.path())
                 .is_ok_and(|ours| place(other.path()).is_ok_and(|other| ours == other))
+    }
+
+    /// Whether this directory now has the path of `new`, and nothing has its old path. Two new volumes can give a
+    /// directory the same number at the same moment, so the volume counts too.
+    pub fn was_renamed_to(&self, new: &Self) -> bool {
+        self.resembles(new)
+            && self.volume == new.volume
+            && fs::symlink_metadata(self.path())
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    }
+
+    /// Whether both have the same number and creation time. Without the time, one could be a later directory that got
+    /// the same number.
+    pub fn resembles(&self, other: &Self) -> bool {
+        self.created.is_some() && (self.file_id, self.created) == (other.file_id, other.created)
     }
 
     /// Returns the path in the form that this program should open.

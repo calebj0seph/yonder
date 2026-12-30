@@ -106,9 +106,42 @@ hint: mend path-blocked";
 NAME        SERVER  STATE     WATCHED  LAST AUTOMATIC FLUSH  DIRECTORY
 my-project  devbox  deleting  -        -                     /work/my-project
 
-my-project is deleted here. Yonder deletes it on devbox by itself as soon as it can, so you do not have to \
-do anything.";
+Yonder deletes my-project on devbox by itself as soon as it can, so you do not have to do anything.";
         assert_eq!(list_text(&reports), expected);
+    }
+
+    #[test]
+    fn says_what_a_removal_left() {
+        let server = |name: &str| name.to_owned().try_into().unwrap();
+        let mut deletion = Deletion {
+            deleted: vec![crate::ipc::sync::RemoteDirectory {
+                server: server("devbox"),
+                path: "/srv/yonder/my-project".to_owned(),
+            }],
+            skipped: vec![server("backup")],
+            owing: vec![server("backup")],
+            missing: Vec::new(),
+            remaining: vec![server("buildbox")],
+        };
+        let name = "my-project".to_owned().try_into().unwrap();
+        let removed = [server("devbox"), server("backup")].into();
+        let text = deletion_text(&name, &removed, &deletion);
+        for part in [
+            "Removed backup, devbox from my-project, which goes on with buildbox",
+            "devbox  /srv/yonder/my-project",
+            "backup",
+            "is back",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        deletion.owing.clear();
+        assert!(!deletion_text(&name, &removed, &deletion).contains("is back"));
+
+        deletion.deleted.clear();
+        deletion.missing.push(server("devbox"));
+        let text = deletion_text(&name, &[].into(), &deletion);
+        assert!(!text.contains("Deleted"), "{text}");
+        assert!(text.contains("devbox did not have"), "{text}");
     }
 
     /// Yonder does not log in again before that.
@@ -178,6 +211,7 @@ mod creation {
             &Creation {
                 sync,
                 is_new,
+                added: Vec::new(),
                 left_out: Vec::new(),
             },
             true,
@@ -194,6 +228,18 @@ mod creation {
             text.contains("copies the files in the background"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn names_the_servers_that_it_adds() {
+        let created = Creation {
+            sync: report(State::Connected, Watching::On, None),
+            is_new: false,
+            added: vec!["devbox".to_owned().try_into().unwrap()],
+            left_out: Vec::new(),
+        };
+        let text = creation_text(&created, true, false);
+        assert!(text.starts_with("Added devbox to this sync:"), "{text}");
     }
 
     #[test]
@@ -235,6 +281,7 @@ mod creation {
         let created = Creation {
             sync,
             is_new: false,
+            added: Vec::new(),
             left_out: Vec::new(),
         };
         let text = creation_text(&created, false, true);

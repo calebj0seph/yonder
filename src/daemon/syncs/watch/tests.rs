@@ -22,6 +22,7 @@ mod a_deleted_directory;
 mod a_full_disk;
 mod a_missing_ignore_file;
 mod a_replaced_sync;
+mod changed_servers;
 mod connection;
 mod convergence;
 #[cfg(any(windows, has_server))]
@@ -724,6 +725,18 @@ mod watch {
         assert_eq!(world.report().await.servers[0].state, State::Connected);
     }
 
+    /// `status` promises to copy nothing, so it does not count as a try.
+    #[tokio::test(start_paused = true)]
+    async fn waits_after_a_restart_for_a_command_that_tries_the_server() {
+        let mut world = World::watched(&["devbox"]).await;
+        world.restart().await;
+        for state in [State::NotTried, State::Connected] {
+            let status = world.syncs.status(name("my-project")).await.unwrap();
+            assert_eq!(status.syncs[0].servers[0].state, state);
+            world.syncs.list().await.unwrap();
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn that_fails_is_tried_again() {
         let world = World::new(&["devbox"]);
@@ -837,6 +850,60 @@ mod watch {
         sleep(HOUR).await;
         assert!(world.network.watchers.start_count() > before);
         assert_eq!(world.report().await.watching, Some(Watching::On));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn follows_a_renamed_directory_after_a_command_has_named_it() {
+        let world = World::watched(&["devbox"]).await;
+        let renamed = world.network.path("renamed");
+        fs::rename(world.network.path("my-project"), &renamed).unwrap();
+        let servers = BTreeSet::from([server("devbox")]);
+        let create = world.syncs.create(
+            name("my-project"),
+            renamed.clone(),
+            servers,
+            true,
+            None,
+            None,
+        );
+        assert!(!create.await.unwrap().is_new);
+        // The flush after the command would copy the change without the watcher.
+        sleep(SOON).await;
+        fs::write(renamed.join("file"), "new").unwrap();
+        let watchers = &world.network.watchers;
+        watchers.report_change_in("renamed", "file", ChangeKind::Modified);
+        sleep(SOON).await;
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
+    }
+
+    /// A start that ends late could otherwise claim that the new directory is watched.
+    #[tokio::test(start_paused = true)]
+    async fn of_the_old_directory_says_nothing_after_a_rename() {
+        let world = World::watched(&["devbox"]).await;
+        let id = world.id().await;
+        let turns = world.syncs.turns.of(&id);
+        let late_start = async move {
+            let mut watching = turns.watching.subscribe();
+            let is_off = watching
+                .wait_for(|watching| *watching == Watching::Off)
+                .await;
+            drop(is_off);
+            turns.watching.send_replace(Watching::On);
+        };
+        let watches = || world.syncs.watches.lock().unwrap();
+        watches().get_mut(&id).unwrap().spawn(late_start);
+        let renamed = world.network.path("renamed");
+        fs::rename(world.network.path("my-project"), &renamed).unwrap();
+        let (name, servers) = (name("my-project"), BTreeSet::from([server("devbox")]));
+        let create = world.syncs.create(name, renamed, servers, true, None, None);
+        create.await.unwrap();
+        fs::write(world.network.path("renamed/new"), "new").unwrap();
+        world
+            .network
+            .watchers
+            .report_change_in("renamed", "new", ChangeKind::Modified);
+        sleep(SOON).await;
+        assert_eq!(world.on("devbox", "new").as_deref(), Some("new"));
     }
 
     /// Windows does not report that the directory was renamed.

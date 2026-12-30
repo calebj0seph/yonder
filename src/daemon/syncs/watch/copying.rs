@@ -20,6 +20,7 @@ use super::schedule::{Ending, LAST_RETRY, Schedule};
 use crate::{
     config::ServerName,
     daemon::{
+        registry::LocalKey,
         servers::{Caller, LOGIN_REFUSED, NOT_USED},
         syncs::{
             Syncs,
@@ -29,12 +30,11 @@ use crate::{
     },
     error::{CONFIG_MISSING, CliError, SERVER_NOT_FOUND, UNAVAILABLE},
     ipc::{flush::CopyChanges, sync::Watching},
-    protocol::message::SyncKey,
     sync::name::SyncName,
 };
 
 /// Runs until the task is aborted or the daemon has gone.
-pub async fn keep_copying(syncs: Weak<Syncs>, key: SyncKey, server: ServerName) {
+pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName) {
     let name = &key.name;
     let (turns, mut reached, interval) = {
         let Some(syncs) = syncs.upgrade() else { return };

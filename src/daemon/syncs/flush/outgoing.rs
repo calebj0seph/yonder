@@ -117,6 +117,7 @@ pub struct Sender {
     /// The `.yonderignore` of the scan on which the plan relies.
     ignore_file: Option<IgnoreFile>,
     seen: Seen,
+    /// The copy to which this sends.
     key: SyncKey,
     /// The base of the plan.
     base: Option<SyncKey>,
@@ -134,10 +135,12 @@ pub struct Sender {
 }
 
 impl Sender {
+    #[expect(clippy::too_many_arguments, reason = "each one is a field")]
     pub fn new(
         root: Arc<OpenDirectory>,
         ignore_file: Option<IgnoreFile>,
         seen: Seen,
+        key: SyncKey,
         queue: mpsc::Sender<Outgoing>,
         last_file: Arc<AtomicU64>,
         refused: Arc<AtomicU64>,
@@ -147,8 +150,8 @@ impl Sender {
             opener: Opener::new(root.handle()),
             root,
             ignore_file,
-            key: seen.key.clone(),
             seen,
+            key,
             base: None,
             queue,
             batch: Batch::default(),

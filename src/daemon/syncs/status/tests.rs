@@ -35,8 +35,10 @@ async fn with_sync() -> (Network, Arc<Syncs>) {
 
 /// Adds files to the server's index of the sync, and creates those whose content is their name.
 async fn write_on_server(network: &Network, syncs: &Syncs, files: &Index) {
-    let id = key(syncs, "my-project").await.unwrap().id;
-    write(&network.path("devbox/.yonder"), &id, files);
+    let key = key(syncs, "my-project").await.unwrap();
+    let sync = syncs.registered(&key).await.unwrap();
+    let copy = sync.servers.values().next().unwrap();
+    write(&network.path("devbox/.yonder"), copy, files);
     let theirs = network.path("devbox/my-project");
     for (path, entry) in files {
         if *entry == plain_file(path.as_str().as_bytes()) {

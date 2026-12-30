@@ -9,7 +9,7 @@ use std::{
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-use super::{HELP_TEMPLATE, Output, parse, table::table};
+use super::{HELP_TEMPLATE, Output, parse, sync::ask, table::table};
 use crate::{
     config::{self, Config, Server, ServerName},
     daemon::{self, directory::StateDirectory},
@@ -100,13 +100,12 @@ pub enum ServerCommand {
     List,
     /// Remove a server from the configuration
     ///
-    /// Nothing changes on the server itself. To delete the copies there, run
-    /// `yonder sync delete` for each sync first, because Yonder cannot reach the
-    /// server any more after this.
+    /// Nothing changes on the server itself. If it still had to delete a copy, that
+    /// stays. To delete the copies, run `yonder sync delete` for each sync first,
+    /// because Yonder cannot reach the server any more after this.
     ///
-    /// The command warns about syncs that still use the server, if the daemon
-    /// (Yonder's background process) runs. In JSON, "syncs" has their names, or null
-    /// without a daemon.
+    /// The command warns about syncs that still use the server. In JSON, "syncs" has
+    /// their names, or null if the daemon (Yonder's background process) cannot start.
     #[command(verbatim_doc_comment, help_template = HELP_TEMPLATE, before_help = REMOVE_EXAMPLES)]
     Remove(NameArgument),
 }
@@ -193,21 +192,31 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
         ServerCommand::List => Ok(list(&config)),
         ServerCommand::Remove(NameArgument { name }) => {
             config::remove_server(&path, &name)?;
-            // The server is removed, whether the daemon hears of it or not.
-            let syncs = server_changed(&name).await.ok().flatten();
-            let mut text = format!("Removed {name}. Nothing changed on the server itself.");
-            if let Some(syncs) = &syncs
-                && !syncs.is_empty()
-            {
-                let names: Vec<_> = syncs.iter().map(SyncName::as_str).collect();
-                text += &format!(
-                    "\n\nwarning: these syncs still use {name}: {}\n{MISSING_SERVER_ADVICE}",
-                    names.join(", ")
-                );
+            // The daemon ends the deletions that the server still owes, so this starts the daemon.
+            let server = name.clone();
+            let syncs: Result<Vec<SyncName>, _> = ask(SyncRequest::ServerChanged { server }).await;
+            let mut text = format!("Removed {name}. What is left on the server stays there.");
+            match &syncs {
+                Ok(syncs) if syncs.is_empty() => {}
+                Ok(syncs) => {
+                    let names: Vec<_> = syncs.iter().map(SyncName::as_str).collect();
+                    text += &format!(
+                        "\n\nwarning: these syncs still use {name}: {}\n{MISSING_SERVER_ADVICE}",
+                        names.join(", ")
+                    );
+                }
+                Err(error) => {
+                    text = format!(
+                        "Removed {name}.\n\nwarning: the daemon does not know that yet: {}\nDo not add {name} again \
+                         before `yonder sync list` succeeds. Yonder could otherwise still delete copies there.",
+                        error.message
+                    );
+                }
             }
+            let warning = syncs.as_ref().err().map(CliError::json);
             Ok(Output {
                 text,
-                json: json!({ "removed": name, "syncs": syncs }),
+                json: json!({ "removed": name, "syncs": syncs.ok(), "warning": warning }),
             })
         }
     }
@@ -275,17 +284,14 @@ fn milliseconds(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 10_000.0).round() / 10.0
 }
 
-/// Tells the daemon that a server answers or was removed, and returns the syncs that use the server.
-/// The daemon does not repeat a refused login by itself, and keeps the data root of a server locked
-/// while it is connected. Returns `None` when no daemon runs.
-async fn server_changed(name: &ServerName) -> Result<Option<Vec<SyncName>>, CliError> {
-    let Some(daemon) = daemon::connect(&StateDirectory::prepare()?).await? else {
-        return Ok(None);
-    };
-    let server = name.clone();
-    let mut daemon = daemon.require_our_build()?;
-    let syncs = daemon.ask(SyncRequest::ServerChanged { server }).await?;
-    Ok(Some(syncs))
+/// Tells the daemon that a server answers, if one runs. The daemon does not repeat a refused login by itself.
+async fn server_changed(name: &ServerName) -> Result<(), CliError> {
+    if let Some(daemon) = daemon::connect(&StateDirectory::prepare()?).await? {
+        let server = name.clone();
+        let request = SyncRequest::ServerChanged { server };
+        let _: Vec<SyncName> = daemon.require_our_build()?.ask(request).await?;
+    }
+    Ok(())
 }
 
 /// Lets `ssh` ask the user to approve the host key. `ssh` asks on the terminal, whatever its

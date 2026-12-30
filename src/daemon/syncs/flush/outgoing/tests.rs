@@ -6,7 +6,10 @@ use std::{
 };
 
 use super::*;
-use crate::daemon::{local::LocalDirectory, registry::Registry};
+use crate::daemon::{
+    local::LocalDirectory,
+    registry::{LocalKey, Registry},
+};
 use crate::sync::{
     id::Id,
     ignore::{self, IgnoreFileError},
@@ -70,12 +73,16 @@ impl Place {
         let registry = Registry::open(self.directory.path().join("syncs.json")).unwrap();
         let seen = Seen {
             registry: Arc::new(tokio::sync::Mutex::new(registry)),
-            key,
+            key: LocalKey {
+                name: key.name.clone(),
+                id: Id::random(),
+            },
         };
         let sender = Sender::new(
             root,
             ignore_file,
             seen,
+            key,
             queue,
             Arc::default(),
             Arc::clone(&self.refused),

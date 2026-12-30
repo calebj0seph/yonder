@@ -10,6 +10,7 @@ use super::{
 use crate::{
     daemon::{
         primary::{Compared, INDEX_LOST},
+        registry::SyncState,
         servers::Caller,
     },
     error::CliError,
@@ -35,7 +36,7 @@ impl Syncs {
         self.config().await?;
         let sync = self.sync(&key).await?;
         let (answers, scan) = tokio::join!(
-            self.holdings(&sync.servers, Caller::Viewer),
+            self.holdings(sync.servers.keys(), Caller::Viewer),
             self.scan(&name, &sync, Reads::Changed)
         );
         let scanned = scan?;
@@ -55,9 +56,13 @@ impl Syncs {
         let servers = report.servers.iter().filter(|server| server.path.is_some());
         let servers: Vec<_> = servers.map(|server| server.server.clone()).collect();
         let compared = self
-            .ask(&servers, Caller::Viewer, async |primary| {
+            .ask(&servers, Caller::Viewer, async |server, primary| {
                 let Compared { drifted, index, .. } = primary
-                    .compare_index(key.clone(), scanned.digest, FileCheck::Modes)
+                    .compare_index(
+                        sync.copy(&key.name, &server),
+                        scanned.digest,
+                        FileCheck::Modes,
+                    )
                     .await?;
                 let scanned = Arc::clone(&scanned);
                 let compare = move || {
@@ -100,6 +105,12 @@ impl Syncs {
         report.local_files = Some(scanned.local_files());
         // The user can have deleted the directory while the servers answered.
         self.sync(&key).await?;
+        for on in &mut reports.syncs[0].servers {
+            let is_watched = sync.state == SyncState::Started && on.state == State::Connected;
+            if is_watched && !self.servers.is_used(&on.server) {
+                on.state = State::NotTried;
+            }
+        }
         Ok(reports)
     }
 }

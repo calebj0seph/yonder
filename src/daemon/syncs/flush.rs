@@ -21,7 +21,7 @@ use crate::{
     daemon::{
         local::OpenDirectory,
         primary::{CONNECTION_LOST, Primary, ROOT_REPLACED, SERVER_FAILED},
-        registry::{Registry, Sync, SyncState},
+        registry::{LocalKey, Registry, Sync, SyncState},
         servers::{Caller, NOT_USED},
     },
     error::CliError,
@@ -31,7 +31,7 @@ use crate::{
     },
     protocol::{
         exec::FlushedDirectory,
-        message::{RecordState, ServerSync, SyncKey},
+        message::{RecordState, ServerSync},
     },
     sync::{
         compare::{Absence, compare},
@@ -91,7 +91,7 @@ impl Syncs {
         for (key, sync) in selected {
             let on_servers: Vec<_> = sync
                 .servers
-                .iter()
+                .keys()
                 .filter(|server| servers.is_empty() || servers.contains(server))
                 .map(|server| (server.clone(), self.start_flush(&key, server)))
                 .collect();
@@ -128,7 +128,7 @@ impl Syncs {
     /// that needs the sync alone.
     pub(super) fn start_flush(
         self: &Arc<Self>,
-        key: &SyncKey,
+        key: &LocalKey,
         server: &ServerName,
     ) -> impl Future<Output = CopyResult> + use<> {
         let abandoned = CancellationToken::new();
@@ -176,7 +176,7 @@ impl Syncs {
         &self,
         wanted: FlushedSyncs,
         servers: &BTreeSet<ServerName>,
-    ) -> Result<(Vec<(SyncKey, Sync)>, Vec<SyncName>), CliError> {
+    ) -> Result<(Vec<(LocalKey, Sync)>, Vec<SyncName>), CliError> {
         let goes_without_ignore_file = matches!(wanted, FlushedSyncs::WithoutIgnoreFile(_));
         let mut keys = Vec::new();
         match wanted {
@@ -209,7 +209,9 @@ impl Syncs {
                 let known = self.registry.lock().await.syncs().clone();
                 let (started, others): (Vec<_>, Vec<_>) = known
                     .into_iter()
-                    .filter(|(_, sync)| servers.is_empty() || !servers.is_disjoint(&sync.servers))
+                    .filter(|(_, sync)| {
+                        servers.is_empty() || sync.servers.keys().any(|on| servers.contains(on))
+                    })
                     .partition(|(_, sync)| sync.state.is_started());
                 let started = started
                     .into_iter()
@@ -270,7 +272,7 @@ impl Syncs {
     /// Notes that the user wants to have the files copied that a missing `.yonderignore` left out.
     pub(super) async fn accept_missing_ignore_file(
         &self,
-        key: &SyncKey,
+        key: &LocalKey,
         sync: &Sync,
     ) -> Result<(), CliError> {
         let (_, is_there) = self.open_root(&key.name, sync).await?;
@@ -308,7 +310,7 @@ impl Syncs {
     /// `abandoned` is cancelled when the command that waited for the flush or the watch that caused it has gone.
     pub(super) async fn flush_copy(
         &self,
-        key: &SyncKey,
+        key: &LocalKey,
         server: &ServerName,
         caller: Caller,
         abandoned: &CancellationToken,
@@ -318,7 +320,7 @@ impl Syncs {
         let server_copy = turns.copy(server);
         let _flushing = server_copy.start_flush();
         let _claim = (caller == Caller::Command).then(|| server_copy.commands.claim());
-        let end = self.commands.add(&key.id);
+        let end = self.commands.add(&key.id, server);
         let _turn = turns.shared().await;
         let mut known = server_copy.known.lock().await;
 
@@ -331,13 +333,14 @@ impl Syncs {
         let flush = async {
             // Another command can have changed it while this one waited.
             let sync = self.sync(key).await?;
+            refuse_other_server(name, &sync, server)?;
             // The user can have started the sync again already, and edited files in between.
             if sync.state == SyncState::Stopped || end.is_stopped() {
                 return Err(stopped(name));
             }
             let (root, _) = self.open_root(name, &sync).await?;
             let root = Arc::new(root);
-            progress.base = sync.base_on(server).cloned();
+            progress.base = sync.base.get(server).cloned();
             let source = Source {
                 syncs: self,
                 name,
@@ -387,7 +390,7 @@ impl Syncs {
                         }
                         // Programs can run from now on. If they have made something from a file, a later version
                         // of that file must not come with the old time of the base.
-                        if progress.failed.is_empty() && sync.base_on(server).is_some() {
+                        if progress.failed.is_empty() && sync.base.contains_key(server) {
                             self.finish_base(key, server).await?;
                         }
                         return Ok(primary);
@@ -479,16 +482,12 @@ impl Syncs {
     }
 
     /// Notes that a flush to a server has succeeded, so that it takes nothing from the base any more.
-    async fn finish_base(&self, key: &SyncKey, server: &ServerName) -> Result<(), CliError> {
+    async fn finish_base(&self, key: &LocalKey, server: &ServerName) -> Result<(), CliError> {
         let (key, server) = (key.clone(), server.clone());
         let finish = self.change(move |content| {
-            let Some(sync) = content.sync_mut(&key) else {
-                return;
-            };
-            if let Some(base) = &mut sync.base {
-                base.servers.remove(&server);
+            if let Some(sync) = content.sync_mut(&key) {
+                sync.base.remove(&server);
             }
-            sync.base.take_if(|base| base.servers.is_empty());
         });
         finish.await
     }
@@ -514,7 +513,7 @@ impl Syncs {
 fn finish(
     copy: FlushedCopy,
     mut progress: Progress,
-    key: &SyncKey,
+    key: &LocalKey,
     registry: &tokio::sync::Mutex<Registry>,
 ) -> FlushedCopy {
     let empty = Arc::default();

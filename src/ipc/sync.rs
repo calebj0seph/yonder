@@ -57,6 +57,8 @@ pub enum SyncRequest {
     /// Returns a [`Deletion`].
     Delete {
         name: SyncName,
+        /// The servers to delete the sync on, or none for all of them and the sync itself.
+        servers: BTreeSet<ServerName>,
         /// Goes on when a server cannot be reached.
         skips_unreachable: bool,
         is_confirmed: bool,
@@ -83,6 +85,8 @@ pub struct Creation {
     pub sync: SyncReport,
     /// Whether the sync did not exist before.
     pub is_new: bool,
+    /// The servers that an existing sync did not have before.
+    pub added: Vec<ServerName>,
     /// What the copy from the base lacks on each server.
     pub left_out: Vec<(ServerName, Vec<LeftOut>)>,
 }
@@ -267,6 +271,9 @@ pub enum State {
     Orphan,
     /// The server has the copy of the sync, which knows that server under another name or not at all.
     InUse,
+    /// The server has the sync, but the daemon copies nothing there by itself before a command has tried the
+    /// server. Only `yonder sync status` shows this, because `yonder sync list` tries every server.
+    NotTried,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -275,6 +282,12 @@ pub struct Deletion {
     pub deleted: Vec<RemoteDirectory>,
     /// The servers that could not be reached, which may still have the sync.
     pub skipped: Vec<ServerName>,
+    /// Those among them that delete their copy as soon as they are back.
+    pub owing: Vec<ServerName>,
+    /// The servers that answered that they do not have the copy. An earlier request can have deleted it.
+    pub missing: Vec<ServerName>,
+    /// The servers that the sync still has, or none when it is gone.
+    pub remaining: Vec<ServerName>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

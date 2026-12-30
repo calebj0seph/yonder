@@ -55,7 +55,7 @@ impl Daemon {
     }
 
     async fn with_dial(dial: DialHelper, helpers: mpsc::UnboundedReceiver<Helper>) -> Self {
-        let network = Network::new(&["devbox"]);
+        let network = Network::new(&["buildbox", "devbox"]);
         fs::create_dir(network.path("my-project")).unwrap();
         fs::write(network.path("my-project/file"), "content").unwrap();
         let syncs = network.syncs_with_helper(dial);
@@ -69,12 +69,16 @@ impl Daemon {
     }
 
     async fn create(&self) {
+        self.create_on([server()].into()).await;
+    }
+
+    async fn create_on(&self, servers: BTreeSet<ServerName>) {
         self.ask(SyncRequest::Create {
             base: None,
             skipped: None,
             name: name(),
             directory: self.network.path("my-project"),
-            servers: [server()].into(),
+            servers,
             is_watched: false,
         })
         .await;
@@ -119,7 +123,12 @@ impl Daemon {
         let helper = timeout(3 * TIME_LIMIT, self.helpers.recv()).await;
         let mut helper = helper.expect("no login to the helper").unwrap();
         let message = helper.incoming.recv().await.unwrap().message;
-        assert!(matches!(message, ToHelper::Start(_)), "{message:?}");
+        let ToHelper::Start(start) = message else {
+            panic!("{message:?}");
+        };
+        let record = self.network.path("devbox/.yonder/syncs/my-project.json");
+        let record = fs::read_to_string(record).unwrap();
+        assert!(record.contains(start.sync.id.as_str()), "{start:?}");
         send(&helper, FromProgram::Started).await;
         assert_eq!(next(&mut command.incoming).await, Some(Answer::Starting));
         assert_eq!(receive(&mut command).await, FromProgram::Started);
@@ -186,8 +195,13 @@ fn server() -> ServerName {
 }
 
 fn delete() -> SyncRequest {
+    delete_on([].into())
+}
+
+fn delete_on(servers: BTreeSet<ServerName>) -> SyncRequest {
     SyncRequest::Delete {
         name: name(),
+        servers,
         skips_unreachable: false,
         is_confirmed: true,
     }
@@ -818,6 +832,20 @@ mod early_end {
         expect_end(&mut helper).await;
         drop(helper);
         assert_eq!(error(&mut command).await.code, "sync-deleted");
+    }
+
+    #[tokio::test]
+    async fn ends_the_program_only_on_a_server_that_is_removed() {
+        let mut daemon = Daemon::new().await;
+        let other: ServerName = "buildbox".to_owned().try_into().unwrap();
+        daemon.create_on([server(), other.clone()].into()).await;
+        let (mut command, _run, mut helper) = daemon.exec_started().await;
+        daemon.ask(delete_on([other.clone()].into())).await;
+        send(&helper, FromProgram::Started).await;
+        assert_eq!(receive(&mut command).await, FromProgram::Started);
+        daemon.create_on([server(), other].into()).await;
+        daemon.ask(delete_on([server()].into())).await;
+        expect_end(&mut helper).await;
     }
 
     #[tokio::test]

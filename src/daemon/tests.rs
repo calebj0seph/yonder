@@ -196,6 +196,7 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
     };
     let delete = || SyncRequest::Delete {
         name: my_project(),
+        servers: [].into(),
         skips_unreachable: false,
         is_confirmed: true,
     };

@@ -35,7 +35,7 @@ use crate::{
         flush::{FailedPath, FlushedCopy, VerificationResult},
         sync::FlushedSyncs,
     },
-    protocol::message::{FileCheck, SyncKey},
+    protocol::message::FileCheck,
     sync::{
         index::{ContentId, Digest, Entry, Executable, Index},
         path::WirePath,
@@ -652,7 +652,7 @@ fn expected(directory: &Path) -> Tree {
 struct World {
     network: Network,
     syncs: Arc<Syncs>,
-    key: SyncKey,
+    key: crate::daemon::registry::LocalKey,
     /// The paths that someone has edited on the server since a flush of the user restored them.
     edited_there: Vec<WirePath>,
     /// What Yonder has written, and the patterns left out when they last changed or before that.
@@ -761,10 +761,12 @@ impl World {
             self.syncs.servers.forget_failure(&server).await.unwrap();
             let primary = self.syncs.primary(&server, Caller::Command);
             let primary = primary.await.unwrap();
+            let sync = self.syncs.registered(&self.key).await.unwrap();
+            let copy = sync.copy(&self.key.name, &server);
             // No index has the digest of this one, because a file cannot be a directory too.
             let nothing = Index::from([(wire_path("no/such".as_ref()), Entry::Directory)]);
             let compared = primary
-                .compare_index(self.key.clone(), Digest::of(&nothing), FileCheck::None)
+                .compare_index(copy, Digest::of(&nothing), FileCheck::None)
                 .await;
             // A connection that is about to break can still look open.
             if let Ok(compared) = compared {
