@@ -135,9 +135,8 @@ impl ConnectError {
                     .to_owned()
             }
             Self::Refused(Refusal::SandboxUnavailable(_)) => {
-                "A Linux server needs kernel 6.2 or later with Landlock and seccomp filters \
-                 enabled. If the server cannot support the sandbox, run `yonder serve --help` on \
-                 the server to see how to use `--no-sandbox`."
+                "If the server cannot support the sandbox, run `yonder serve --help` on the server \
+                 to see how to use `--no-sandbox`."
                     .to_owned()
             }
             Self::Refused(Refusal::RootUnusable(_)) => {

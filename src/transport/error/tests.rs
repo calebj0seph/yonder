@@ -58,3 +58,15 @@ mod diagnosis {
         assert!(error.to_string().contains("Could not resolve hostname"));
     }
 }
+
+/// The refusal itself names the requirement of the server's system, which the client does not know.
+#[test]
+fn hint_for_a_refused_sandbox_fits_every_system() {
+    let refusal = Refusal::SandboxUnavailable("reason".to_owned());
+    let hint = ConnectError::Refused(refusal).hint(&"devbox".to_owned().try_into().unwrap());
+
+    assert!(hint.contains("--no-sandbox"), "{hint}");
+    for system in ["Linux", "kernel", "Landlock"] {
+        assert!(!hint.contains(system), "{hint}");
+    }
+}

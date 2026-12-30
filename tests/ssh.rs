@@ -612,7 +612,7 @@ mod without_landlock {
         let message = error["message"].as_str().unwrap();
         assert!(message.contains("support Landlock version 3"), "{message}");
         let hint = error["hint"].as_str().unwrap();
-        assert!(hint.contains("kernel 6.2 or later"), "{hint}");
+        assert!(hint.contains("--no-sandbox"), "{hint}");
     }
 
     #[test]

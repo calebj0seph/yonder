@@ -28,12 +28,12 @@ const ALLOWED: BitFlags<AccessFs> = make_bitflags!(AccessFs::{
 pub enum SandboxError {
     #[error(
         "the server's kernel does not support Landlock version 3, which Yonder's sandbox requires \
-         (available since Linux 6.2)"
+         (available since Linux 6.2, if Landlock is enabled)"
     )]
     Unsupported,
     #[error("could not set up the sandbox: {0}")]
     Landlock(#[from] RulesetError),
-    #[error("could not set up the sandbox: {0}")]
+    #[error("could not set up the sandbox, which requires seccomp filters: {0}")]
     Filter(#[from] seccompiler::Error),
 }
 
