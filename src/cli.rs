@@ -1,4 +1,4 @@
-//! The command line, which is the arguments, the output and the exit codes.
+//! Command-line parsing, output formatting and exit codes.
 
 use std::{
     io::{self, Write},
@@ -24,14 +24,17 @@ mod paths;
 mod server;
 mod sync;
 mod table;
+#[cfg(test)]
+mod tests;
 
-/// The version of the JSON output. Raise it when a field changes its meaning or goes away.
+/// Schema version for JSON output. Bump this when a field changes meaning or is removed.
 const SCHEMA: u32 = 1;
 
-/// Whether this command has the option `--json`. A command for `yonder exec` can have the same word in it.
+/// Whether `--json` was passed to Yonder. Recorded after parsing because a command given to
+/// `yonder exec` can also contain `--json`.
 static IS_JSON: OnceLock<bool> = OnceLock::new();
 
-/// The examples and the warnings come before the options, because few readers get further.
+/// Help template that puts examples and warnings before options, because few readers read further.
 const HELP_TEMPLATE: &str = "\
 {about-with-newline}
 {usage-heading} {usage}
@@ -45,68 +48,78 @@ Examples:
   yonder exec my-project --server devbox \"make test\"
   yonder sync list
 
-WARNING: Deleting a synced directory can delete its copies on servers.";
+When you delete a synced directory on this machine, Yonder also deletes its
+copies on the servers, unless automatic copying is off. See `yonder sync create
+--help`.";
 
 const ROOT_HELP: &str = "\
-Yonder copies changes by itself. One round is called a flush.
+Yonder copies changes automatically in the background. Bringing the servers up
+to date is called a flush.
 
-Everything is copied, also `.git`, except what `.yonderignore` lists. See
-`yonder sync --help`.
+Yonder copies everything in the directory, including `.git`, except what
+`.yonderignore` lists. See `yonder sync --help`.
 
-After a restart of this machine, nothing is copied before a command such as
-`yonder sync list`.
+After you restart this machine, Yonder copies nothing until you run a command
+such as `yonder sync list`.
 
 Exit codes:
   0  Success
   1  Unexpected error
-  2  Wrong arguments, a name or a directory that is taken, or a configuration
-     file that is not valid
+  2  Invalid arguments, an invalid configuration file, or a name or directory
+     already in use
   3  No server or sync with that name
   4  The server is not available
-  5  The time limit has passed
-  6  The sync needs attention, for example because a file is in the way
-  7  The daemon cannot be used, or is from another build
-  Errors go to standard error. With --json, standard output also has
-  {\"schema\": 1, \"error\": {\"code\": ..., \"message\": ..., \"hint\": ...}}.
-  Codes do not change, so scripts can match them. `yonder exec` has the exit
-  code of its program, or 255 if Yonder failed.";
+  5  Operation timed out
+  6  The sync has a problem that needs your attention, such as a file that is in
+     the way on the server
+  7  The daemon is unavailable or is from a different build than this command
+  Errors go to standard error. With --json, Yonder also prints this to
+  standard output:
+    {\"schema\": 1, \"error\": {\"code\": ..., \"message\": ..., \"hint\": ...}}
+  `yonder exec` prints it to standard error, because standard output belongs to
+  the command. The values of `error.code` do not change, so scripts can match
+  them. `--help` after a command explains most of them.
+  `yonder exec` returns the exit code of the command it ran, 2 for invalid
+  arguments, or 255 if Yonder failed.";
 
 const CONFIGURATION_HELP: &str = "\
-The configuration file, which you can also edit:
+Configuration file (editable by hand):
   Windows  %APPDATA%\\yonder\\config.toml
   Others   ~/.config/yonder/config.toml, or yonder/config.toml in
            $XDG_CONFIG_HOME
 
-To use another `ssh` program for every server, put this at the top of the file:
+To use a different `ssh` program for all servers without an `ssh` of their own,
+add this at the top:
   ssh = '/path/to/ssh'
 
-To make `yonder exec` start sooner, keep up to 8 logins ready for a server. This
-is off by default:
+To make `yonder exec` start faster, keep up to 8 SSH connections open and ready
+for a server (off by default):
   [servers.devbox]
   exec_ready = 2
-WARNING: Every program that can use Yonder can then run commands on the server
-without a new login.
-Leave it out if your key asks for a touch at each login. After a change of your
-SSH configuration, run `yonder server check`. Otherwise, a login from before can
-be used for up to 10 minutes.
+Any program that can use Yonder can then run commands on the server without a
+new login. Leave this unset if your SSH key requires a touch on each login.
+After changing your SSH configuration, run `yonder server check <NAME>`, or an
+existing connection can still be used for up to 10 minutes.
 
-On a fast line with a long round trip, such as 1 Gbps and 200 ms, one connection
-is too slow for the line. Up to 16 others can carry each file of 32 MiB or more,
-beside the one for everything else:
+On a fast link with high latency, such as 1 Gbps and 200 ms, a single connection
+cannot fill the link. You can let up to 16 connections carry files of 32 MiB or
+more, in addition to the main one, which carries everything else:
   [servers.devbox]
   connections = 8
-1 means one connection for everything, and is the default. Run `yonder daemon
-restart` for a changed number to take effect. Each connection is a login. A
-firewall that limits new connections, such as `ufw limit`, can refuse some, and
-for a short time also the next commands.";
+With 1, the default, the main connection carries these files too. Run `yonder
+daemon restart` for a new value to take effect. Each connection is a separate
+login, so a firewall that limits new connections, such as `ufw limit`, can
+refuse some and briefly block later commands.";
 
 const RESTRICTED_LOGIN_HELP: &str = "\
 Restricted logins:
-  An administrator can limit a login to this command. The login then uses the data root in the
-  command, whatever the client asks for. Both examples also turn off port forwarding, through which
-  the client could otherwise reach other machines.
+  An administrator can restrict an SSH login to this command. The login then
+  uses the data root specified in the command, regardless of what the client
+  requests. Both examples disable port forwarding as well, so the client cannot
+  use the login to reach other machines.
 
-  For every member of a group, add this to the end of /etc/ssh/sshd_config:
+  To restrict every member of a group, add this to the end of
+  /etc/ssh/sshd_config:
 
     Match Group yonder-only
         ForceCommand /usr/local/bin/yonder serve --stdio --root ~/yonder
@@ -114,20 +127,23 @@ Restricted logins:
         PermitTTY no
         PermitUserRC no
 
-  For one key, change its line in ~/.ssh/authorized_keys to this form:
+  To restrict a single key, change its line in ~/.ssh/authorized_keys to:
 
     restrict,command=\"/usr/local/bin/yonder serve --stdio --root ~/yonder\" ssh-ed25519 AAAA...
 
-  Run `sshd -t` to check sshd_config, and then reload the SSH server, for example with
-  `systemctl reload ssh`, or `systemctl reload sshd` if the service has that name. A login is not
-  limited before that. Test one before you close your own session.
+  Check the configuration with `sshd -t`, then reload the SSH server (for
+  example with `systemctl reload ssh`, or `systemctl reload sshd` if the
+  service has that name). The restriction does not take effect until you reload
+  the server. Test a restricted login before closing your own session.
 
-  AcceptEnv in sshd_config must not accept variables of the program loader, such as LD_PRELOAD. They
-  could run a client's code before the sandbox starts. OpenSSH accepts none by default.";
+  AcceptEnv in sshd_config must not accept dynamic loader variables such as
+  LD_PRELOAD, because a client could use them to run code before the sandbox
+  starts. OpenSSH accepts none by default.";
 
-/// Copies directories to servers over SSH, and keeps them up to date
+/// Copies directories to servers over SSH, and runs commands there
 ///
-/// Nothing is copied back, so edit files here.
+/// The copies are kept up to date while you edit. Nothing is copied back, so edit
+/// files on this machine.
 #[derive(Debug, Parser)]
 #[command(
     version,
@@ -152,17 +168,18 @@ enum Command {
     /// Create, compare, list, stop, start and delete syncs
     #[command(subcommand, after_long_help = IGNORE_FILE_HELP)]
     Sync(SyncCommand),
-    /// Copy every change to the servers, and wait for it
+    /// Copy all changes to the servers and wait for them to arrive
     ///
-    /// You need this before you use the files on a server yourself. `yonder exec`
-    /// does it by itself. A success means that every change from before the command
-    /// is on the servers.
+    /// Run this before working with the files directly on a server (`yonder exec`
+    /// flushes automatically). When this command succeeds, every change made before
+    /// it started is on the servers.
     #[command(verbatim_doc_comment)]
     Flush(FlushArguments),
-    /// Read and compare every file on both sides
+    /// Read every file of a sync on both sides and compare them
     ///
-    /// A flush reads a file only when its size or time has changed. This command also
-    /// finds a change that kept both. It changes no file.
+    /// A flush only reads a file when its size or modification time has changed. This
+    /// command reads every file, so it detects edits that kept both unchanged. It
+    /// modifies no files.
     #[command(verbatim_doc_comment)]
     Verify(VerifyArguments),
     /// Copy every change to a server, and run a command there
@@ -178,62 +195,72 @@ enum Command {
     ExecHelper(HelperArguments),
 }
 
-/// Answer one client on standard input and output
+/// Serve one client over standard input and output
 ///
-/// `yonder` runs this command on a server through SSH, so there is no need to run it by hand. It
-/// exits when its input closes, or when the client falls silent for 15 seconds.
+/// Yonder runs this command on the server over SSH, so you do not need to run it
+/// by hand. It exits when standard input closes or if the client is silent for
+/// 15 seconds.
 ///
-/// Before it reads anything from the client, the command enters a sandbox. It can then no longer
-/// read, write, create, rename or delete anything outside the data root, change the mode, owner or
-/// times of a file there, start programs, open network connections or share memory with other
-/// processes. It can still find out whether a file outside exists, and see where a symlink leads. It
-/// can also use files that were already open when it started, which an SSH server does not pass on.
+/// Before reading anything from the client, the server process enters a sandbox.
+/// Once sandboxed, it cannot read, write, create, rename or delete anything outside
+/// the data root, change the mode, owner or timestamps of a file outside the data
+/// root, start programs, open network connections or share memory with other
+/// processes. It can still check whether a path outside the data root exists and
+/// read where a symlink points, and it can use file descriptors that were already
+/// open when it started (though an SSH server does not pass those on).
 ///
-/// On Linux, it can also see the size, owner, mode, times and extended attributes of a file outside,
-/// change the priority and the resource limits of the user's other processes and, before Linux 6.12,
-/// send signals to them. The sandbox needs Linux 6.2 or later with Landlock and seccomp filters
-/// enabled.
+/// On Linux, the sandboxed process can still read the size, owner, mode, timestamps
+/// and extended attributes of files outside the data root, change the priority and
+/// resource limits of the user's other processes and, before Linux 6.12, send
+/// signals to them. The sandbox requires Linux 6.2 or later with Landlock and
+/// seccomp filters enabled.
 ///
-/// On macOS, the sandbox does not tell upper and lower case apart, even on a volume that does. A directory
-/// beside the data root whose name differs from it only in that is not protected.
+/// On macOS, the sandbox matches paths case-insensitively even on a case-sensitive
+/// volume, so a sibling directory beside the data root whose name differs only in
+/// case is not protected.
 #[derive(Debug, Args)]
 struct ServeArguments {
-    /// Talk to the client on standard input and output, which is the only way so far
+    /// Serve the client over standard input and output (only mode)
     #[arg(long, required = true)]
     stdio: bool,
-    /// The directory that holds every sync, as an absolute path or one that starts with `~/`
+    /// Directory for all syncs (absolute path or `~/...`)
     ///
-    /// The command creates a missing directory with mode 0700. It refuses a directory that belongs
-    /// to another user, that other users can access, or that its owner cannot read, write and
-    /// search. It also refuses the home directory and any directory above it, because startup files
-    /// there could run programs outside the sandbox.
+    /// If the directory does not exist, Yonder creates it with mode 0700. Yonder
+    /// refuses a directory owned by another user, accessible to other users, or
+    /// without read, write and search permissions for its owner. It also refuses the
+    /// home directory and any directory above it, because startup files there could
+    /// run programs outside the sandbox.
     ///
-    /// Every directory and symlink on the way must belong to the user or root. Other users must not
-    /// be able to write to those directories, unless they have the sticky bit, as `/tmp` does.
+    /// Every directory and symlink along the path to the data root must belong to the
+    /// user or root. Other users must not be able to write to those directories,
+    /// unless the sticky bit is set (as on `/tmp`).
     #[arg(long, value_parser = parse::<DataRoot>)]
     root: DataRoot,
-    /// Run without the sandbox, for a server that cannot provide it
+    /// Run without the sandbox, for servers that cannot provide it
     ///
-    /// A flaw in Yonder could then reach everything that the user can reach. Clients never pass
-    /// this option, so it has to be in a command on the server.
+    /// Without the sandbox, a bug in Yonder could access everything the user account
+    /// on the server can reach. Clients never pass this option, so it must be set in
+    /// a command on the server.
     ///
-    /// For a login with a forced command, add it to that command. A client of that login cannot
-    /// add it, because the SSH server ignores the command that the client asks for.
+    /// For a login with a forced command, add `--no-sandbox` to that command. A client
+    /// using that login cannot add it on its own, because the SSH server ignores the
+    /// command requested by the client.
     ///
-    /// For a login with a shell, install a script that runs `yonder "$@" --no-sandbox`, and name
-    /// the script with `--remote-command` when you add the server. Any client of that login can do
-    /// the same, and gains nothing by it, because the shell already runs any command as the user.
+    /// For a login with a shell, install a script that runs `yonder "$@" --no-sandbox`
+    /// and pass that script to `--remote-command` when adding the server. Any client
+    /// with that login can do the same and gains nothing by it, because the shell
+    /// already runs any command as the user.
     #[arg(long)]
     no_sandbox: bool,
 }
 
-/// What a command prints when it succeeds.
+/// Text and JSON output produced by a command.
 struct Output {
     text: String,
     json: Value,
 }
 
-/// Runs the command that the process arguments name.
+/// Parses process arguments, runs the requested command and returns its exit code.
 pub fn run() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -296,8 +323,7 @@ fn serve(arguments: &ServeArguments) -> Result<(), CliError> {
 fn serve(_: &ServeArguments) -> Result<(), CliError> {
     Err(CliError::unexpected(
         "serve-unsupported",
-        "`yonder serve` runs only on Linux, on x86-64 and ARM64, and on Macs with Apple silicon"
-            .to_owned(),
+        "`yonder serve` only runs on Linux (x86-64 and ARM64) and macOS (Apple silicon)".to_owned(),
     ))
 }
 
@@ -328,14 +354,14 @@ fn print_error(error: &CliError) {
     }
 }
 
-/// Prints the help, the version or a mistake in the arguments.
+/// Prints help text, version output or an argument error from `clap`.
 fn report_usage(error: &clap::Error) -> ExitCode {
-    // The arguments could not be parsed, so look for the option itself. What follows `--` is for a program
-    // on a server.
+    // Argument parsing failed, so scan the raw arguments for `--json` directly. Anything after `--`
+    // belongs to a remote command.
     let arguments = std::env::args_os().skip(1);
     let ours: Vec<_> = arguments.take_while(|argument| argument != "--").collect();
     let is_json = error.use_stderr() && ours.iter().any(|argument| argument == "--json");
-    // No other option can come before the command.
+    // `--json` is the only global option that can appear before the subcommand.
     let command = ours.iter().find(|argument| *argument != "--json");
     let is_exec = command.is_some_and(|command| command == "exec");
     if !(is_json && is_exec) {
