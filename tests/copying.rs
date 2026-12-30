@@ -351,6 +351,67 @@ fn a_flush_goes_on_after_the_server_was_killed() {
     assert!(count > 40, "{count}");
 }
 
+/// Killing the server loses nothing that the kernel still has to write, so only the order of the calls shows
+/// what a power cut would leave.
+#[test]
+fn a_flush_reaches_the_disk_in_the_order_that_survives_a_power_cut() {
+    let world = World::new();
+    let (flushed, log) = world.flush_with_tracer(0, "");
+    flushed.unwrap();
+
+    let calls: Vec<_> = log.lines().collect();
+    let copy = world.copy().display().to_string();
+    let is_index_flush =
+        |call: &&str| call.starts_with("flush ") && call.contains("/.yonder/indexes/");
+
+    // The index has to name a staged file before the file moves into place.
+    let mut moved = Vec::new();
+    for (number, call) in calls.iter().enumerate() {
+        let Some((staged, path)) = call
+            .strip_prefix("move ")
+            .and_then(|call| call.split_once(&format!(" to {copy}/")))
+        else {
+            continue;
+        };
+
+        let before = calls[..number]
+            .iter()
+            .rfind(|call| !call.starts_with("move "));
+        assert!(before.is_some_and(is_index_flush), "{call} in {log}");
+
+        // Parts arrive in any order, so a power cut could leave a gap in a file that has its full size.
+        if path == "changed-in-parts" {
+            let flush = format!("flush {staged}");
+            assert!(calls[..number].contains(&&*flush), "{call} in {log}");
+        }
+        moved.push(path);
+    }
+    for path in ["changed-in-parts", "new-file"] {
+        assert!(moved.contains(&path), "{path} in {log}");
+    }
+
+    // A deleted file has to be gone from the disk before the index forgets it.
+    let mut deleted_count = 0;
+    for (number, call) in calls.iter().enumerate() {
+        let Some(path) = call.strip_prefix(&format!("delete {copy}/")) else {
+            continue;
+        };
+
+        let parent = Path::new(&copy).join(path).parent().unwrap().to_owned();
+        let parent = parent.display();
+        let (flush, deletion) = (format!("flush {parent}"), format!("delete {parent}"));
+        let mut before_index = calls[number..]
+            .iter()
+            .take_while(|call| !is_index_flush(call));
+        assert!(
+            before_index.any(|call| *call == flush || *call == deletion),
+            "{call} in {log}"
+        );
+        deleted_count += 1;
+    }
+    assert!(deleted_count > 3, "{deleted_count} in {log}");
+}
+
 /// Asks the tracer to create an untracked file at `path` before file-modifying call `number`, or before
 /// creating that directory when `number` is 0. If the file was created, verifies Yonder preserves it and
 /// reports `path-blocked`, then removes it. Returns the tracer log.

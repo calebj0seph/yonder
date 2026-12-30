@@ -4,12 +4,14 @@
 // Usage: tracer <number> <file> <program> [argument...]
 //
 // `<number>` is the 1-based index of the modifying system call to wait for. With 0, the tracer waits
-// for the call that creates a directory with `<file>`'s basename, regardless of its index. Once that
+// for the call that creates a directory with `<file>`'s basename, regardless of its index. With 0 and an
+// empty `<file>`, it stops nothing and logs every call that flushes, moves or deletes an entry. Once that
 // call is reached, the tracer kills `<program>` if `<file>` is an empty string. Otherwise it creates
 // `<file>`, as another program could at that moment, and lets `<program>` continue. It reports what it
 // did on standard error.
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -69,6 +71,41 @@ static int makes_directory(pid_t thread, long call, const uint64_t *arguments, c
   return process_vm_readv(thread, &here, 1, &there, 1, 0) > 0 && strcmp(found, name) == 0;
 }
 
+// Writes the path behind an open descriptor of the stopped thread to `path`.
+static void path_of(pid_t thread, uint64_t descriptor, char path[PATH_MAX]) {
+  char link[64];
+  snprintf(link, sizeof link, "/proc/%d/fd/%d", thread, (int)descriptor);
+  ssize_t length = readlink(link, path, PATH_MAX - 1);
+  path[length < 0 ? 0 : length] = '\0';
+}
+
+// Logs the stopped thread's system call if it flushes, moves or deletes an entry.
+static void log_call(pid_t thread, long call, const uint64_t *arguments) {
+  char path[PATH_MAX], other_path[PATH_MAX], name[256] = {0}, other_name[256] = {0};
+  struct iovec here[] = {{name, sizeof name - 1}, {other_name, sizeof other_name - 1}};
+  struct iovec there[] = {{(void *)arguments[1], here[0].iov_len}, {(void *)arguments[3], here[1].iov_len}};
+  path_of(thread, arguments[0], path);
+  switch (call) {
+  case SYS_fsync:
+  case SYS_fdatasync:
+    dprintf(2, "flush %s\n", path);
+    break;
+  case SYS_unlinkat:
+    process_vm_readv(thread, here, 1, there, 1, 0);
+    dprintf(2, "delete %s/%s\n", path, name);
+    break;
+#ifdef SYS_renameat
+  case SYS_renameat:
+#endif
+  case SYS_renameat2:
+    process_vm_readv(thread, here, 1, there, 1, 0);
+    process_vm_readv(thread, here + 1, 1, there + 1, 1, 0);
+    path_of(thread, arguments[2], other_path);
+    dprintf(2, "move %s/%s to %s/%s\n", path, name, other_path, other_name);
+    break;
+  }
+}
+
 static void create(const char *path) {
   int file = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
   if (file < 0) {
@@ -84,6 +121,7 @@ int main(int count, char **arguments) {
   if (count < 4) return 2;
   long wanted = atol(arguments[1]);
   const char *path = arguments[2];
+  int only_logs = wanted == 0 && path[0] == '\0';
   pid_t program = fork();
   if (program == 0) {
     ptrace(PTRACE_TRACEME, 0, 0, 0);
@@ -116,7 +154,9 @@ int main(int count, char **arguments) {
       struct __ptrace_syscall_info info;
       ptrace(PTRACE_GET_SYSCALL_INFO, thread, sizeof info, &info);
       long call = (long)info.entry.nr;
-      if (info.op == PTRACE_SYSCALL_INFO_ENTRY && is_change(call, info.entry.args) &&
+      if (info.op == PTRACE_SYSCALL_INFO_ENTRY && only_logs) {
+        log_call(thread, call, info.entry.args);
+      } else if (info.op == PTRACE_SYSCALL_INFO_ENTRY && is_change(call, info.entry.args) &&
           (wanted == 0 ? makes_directory(thread, call, info.entry.args, strrchr(path, '/') + 1)
                        : ++seen == wanted)) {
         if (path[0] == '\0') {
