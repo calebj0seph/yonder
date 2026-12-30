@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    protocol::change::MAX_CHANGES,
+    protocol::{change::MAX_CHANGES, frame::MAX_FRAME_LENGTH},
     sync::{index::ContentId, scan::Reason},
 };
 
@@ -44,6 +44,51 @@ fn a_recipe_weighs_at_least_what_it_takes_up() {
 
     let encoded = postcard::to_stdvec(&recipe).unwrap();
     assert!(recipe.weight() >= encoded.len());
+}
+
+#[test]
+fn the_start_of_a_large_file_weighs_at_least_as_much_as_its_path() {
+    let long_path: WirePath = "a/"
+        .repeat(2000)
+        .trim_end_matches('/')
+        .to_owned()
+        .try_into()
+        .unwrap();
+
+    let start = Request::StartFile {
+        key: SyncKey {
+            name: "my-project".to_owned().try_into().unwrap(),
+            id: Id::random(),
+        },
+        number: 1,
+        path: long_path.clone(),
+        size: 1,
+        transfer: Transfer::Whole,
+    };
+    assert!(start.weight() >= long_path.as_str().len());
+}
+
+/// A request above the limit could never be sent, and one that weighs less than its frame would let a client
+/// fill the server's memory.
+#[test]
+fn a_full_frame_of_skipped_paths_stays_within_the_limit() {
+    let key = SyncKey {
+        name: "my-project".to_owned().try_into().unwrap(),
+        id: Id::random(),
+    };
+    for length in [1, 200] {
+        let path: WirePath = "a".repeat(length).try_into().unwrap();
+        let encoded_length = postcard::to_stdvec(&path).unwrap().len();
+        let request = Request::CreateWithCopy {
+            key: key.clone(),
+            base: key.clone(),
+            skipped: vec![path; MAX_FRAME_LENGTH / encoded_length],
+        };
+
+        let weight = request.weight();
+        assert!(weight <= MAX_UNANSWERED, "{length}: {weight}");
+        assert!(weight >= MAX_FRAME_LENGTH, "{length}: {weight}");
+    }
 }
 
 /// Without this limit, a server could exhaust the client's memory with tiny `LeftOut` entries.

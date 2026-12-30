@@ -238,6 +238,11 @@ impl Request {
         const BYTES_PER_REQUEST: usize = 1024;
         const BYTES_PER_PATH: usize = 128;
         const BYTES_PER_CHUNK: usize = 40;
+        // Less than a path takes up, because a frame can hold 500,000 short paths and has to stay within
+        // `MAX_UNANSWERED` on its own.
+        const BYTES_PER_SKIPPED_PATH: usize = 12;
+
+        let path_weight = |path: &WirePath| BYTES_PER_PATH + path.as_str().len();
 
         let content = match self {
             Self::Apply { changes, .. } => {
@@ -249,11 +254,15 @@ impl Request {
                 });
 
                 let paths = removed_paths.chain(put_paths).chain(copy_sources);
-                let paths_weight: usize =
-                    paths.map(|path| BYTES_PER_PATH + path.as_str().len()).sum();
+                let paths_weight: usize = paths.map(path_weight).sum();
                 changes.contents.compressed_length() + paths_weight
             }
 
+            Self::CreateWithCopy { skipped, .. } => {
+                let lengths = skipped.iter().map(|path| path.as_str().len());
+                skipped.len() * BYTES_PER_SKIPPED_PATH + lengths.sum::<usize>()
+            }
+            Self::StartFile { path, .. } => path_weight(path),
             Self::AddToRecipe { chunks, .. } => chunks.len() * BYTES_PER_CHUNK,
             Self::FileData { content, .. } | Self::StorePart(FilePart { content, .. }) => {
                 content.compressed_length()
