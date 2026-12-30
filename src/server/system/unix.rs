@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io,
+    io::{self, ErrorKind},
     os::{fd::AsFd, unix::fs::MetadataExt},
     sync::LazyLock,
 };
@@ -10,8 +10,8 @@ use std::{
 use cap_std::fs::Dir;
 use rustix::{
     fs::{
-        FileType, Mode, OFlags, RawMode, RenameFlags, fchmod, fstatvfs, openat, readlinkat,
-        renameat_with, symlinkat,
+        AtFlags, FileType, Mode, OFlags, RawMode, RenameFlags, fchmod, fstatvfs, linkat, openat,
+        readlinkat, renameat_with, symlinkat, unlinkat,
     },
     io::Errno,
     path::Arg,
@@ -160,7 +160,26 @@ pub fn read_link(directory: &Dir, name: &str) -> io::Result<Vec<u8>> {
 /// Moves a file to a name that nothing has, and otherwise gives
 /// [`AlreadyExists`](io::ErrorKind::AlreadyExists). The kernel does both in one step.
 pub fn rename_new(from: &Dir, old: &str, to: &Dir, new: &str) -> io::Result<()> {
-    Ok(renameat_with(from, old, to, new, RenameFlags::NOREPLACE)?)
+    let renamed = renameat_with(from, old, to, new, RenameFlags::NOREPLACE);
+    match renamed.map_err(io::Error::from) {
+        // Some file systems do not know the flag, such as those that `sshfs` mounts.
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::InvalidInput | ErrorKind::Unsupported
+            ) =>
+        {
+            link_new(from, old, to, new)
+        }
+        renamed => renamed,
+    }
+}
+
+/// Does the same in two steps. A server that ends between them leaves the file with both names. The next connection
+/// deletes the old one, and the next flush finds the content in its place.
+pub(super) fn link_new(from: &Dir, old: &str, to: &Dir, new: &str) -> io::Result<()> {
+    linkat(from, old, to, new, AtFlags::empty())?;
+    Ok(unlinkat(from, old, AtFlags::empty())?)
 }
 
 /// Writes the names in a directory to the disk.

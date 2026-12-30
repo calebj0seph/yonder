@@ -45,7 +45,10 @@ fn a_missing_name_has_no_status() {
 
 #[cfg(has_server)]
 mod on_a_server {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        path::Path,
+    };
 
     use rustix::fs::{CWD, FileType, Mode, mknodat};
     #[cfg(target_os = "macos")]
@@ -73,6 +76,26 @@ mod on_a_server {
         symlink("missing", directory.path().join("link")).unwrap();
         let error = rename_new(&handle, "one", &handle, "link").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    /// The file systems of our tests know the flag for a rename, so nothing else gets here.
+    #[test]
+    fn a_new_name_from_a_link_replaces_nothing() {
+        let (handle, directory) = place();
+        symlink("missing", directory.path().join("link")).unwrap();
+        for taken in ["two", "link"] {
+            let error = unix::link_new(&handle, "one", &handle, taken).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+        }
+        assert_eq!(fs::read(directory.path().join("two")).unwrap(), b"two");
+
+        for (old, new) in [("one", "three"), ("link", "moved")] {
+            unix::link_new(&handle, old, &handle, new).unwrap();
+            assert_eq!(status(&handle, old).unwrap(), None);
+        }
+        assert_eq!(fs::read(directory.path().join("three")).unwrap(), b"one");
+        let moved = fs::read_link(directory.path().join("moved")).unwrap();
+        assert_eq!(moved, Path::new("missing"));
     }
 
     /// Opening one for reading normally waits until someone writes to it.

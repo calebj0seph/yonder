@@ -390,6 +390,18 @@ mod unplaced {
         expect_taken_back(&root, &key);
     }
 
+    /// Where a file gets its place through a link, the server can end while it still has the staged name too. The next
+    /// flush then takes the file for its own again, because it has the content.
+    #[cfg(has_server)]
+    #[test]
+    fn stay_in_their_place_without_a_record_when_they_have_it_already() {
+        let (root, key) = interrupted();
+        let placed = root.path("my-project/new");
+        fs::hard_link(&staged(&root, &key)[0], &placed).unwrap();
+        expect_taken_back(&root, &key);
+        assert_eq!(fs::read(&placed).unwrap(), b"new");
+    }
+
     /// The staged file of a placement that failed can stay, because nothing depends on its deletion.
     #[test]
     fn stay_as_they_are_after_a_later_change() {
