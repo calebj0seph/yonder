@@ -25,6 +25,7 @@ use crate::{
         name::SyncName,
         path::WirePath,
         scan::{Reads, Root, Scan, ScanError, Threads, forget_in_cache},
+        source::is_not_found,
     },
     transport::escape_controls,
 };
@@ -233,7 +234,7 @@ impl Seen {
     /// Checks whether `.yonderignore` exists in `root` and records it in the registry if so.
     pub fn look(&self, root: &OpenDirectory) -> Result<bool, ScanError> {
         match root.handle().symlink_metadata(IGNORE_FILE) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) if is_not_found(&error) => Ok(false),
             Err(error) => Err(ScanError::Root(error)),
             Ok(_) => self.note().map(|()| true),
         }

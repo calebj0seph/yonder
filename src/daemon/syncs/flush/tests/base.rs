@@ -275,7 +275,7 @@ async fn goes_on_with_the_base_after_a_file_could_not_be_read() {
 
     let copy = flush_named(&place.syncs, "my-feature").await;
     drop(locked);
-    expect_failure(&copy, "file-unreadable", 6, "Close any program");
+    expect_failure(&copy, "file-unreadable", 6, "close any program");
 
     let sent = place.send().await;
     assert!(sent < FEW, "{sent}");

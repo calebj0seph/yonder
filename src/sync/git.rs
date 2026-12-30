@@ -20,10 +20,11 @@ use serde::{Deserialize, Serialize};
 use super::{
     index::{Entry, Executable, Index},
     path::WirePath,
+    source::is_gone,
 };
 use crate::transport::escape_controls;
 use index_file::{IndexFile, Tracked, Unusable};
-use repository::{Refused, Repository, is_missing, open};
+use repository::{Refused, Repository, open};
 
 pub mod index_file;
 mod repository;
@@ -234,7 +235,7 @@ impl WorkingTree {
         let content = match open(&path, root).and_then(|(_, file)| Ok(index_file::read(file)?)) {
             Ok(content) => content,
             // A new repository has no index file before its first `git add`.
-            Err(Refused::Io(error)) if is_missing(&error) => return Ok(None),
+            Err(Refused::Io(error)) if is_gone(&error) => return Ok(None),
             Err(refused) => return Err(explain(&top, refused)),
         };
 
@@ -374,7 +375,7 @@ fn explain(top: &Path, refused: Refused) -> Problem {
             let hint = "Sync a directory on the same share, or move the repository.";
             Problem::new(&message, hint)
         }
-        Refused::Io(error) if is_missing(&error) => Problem {
+        Refused::Io(error) if is_gone(&error) => Problem {
             message: escape_controls(&format!("the repository for `{top}` is missing")),
             hint: None,
             hides_bits: false,

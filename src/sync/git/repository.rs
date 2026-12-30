@@ -14,7 +14,7 @@ use cap_std::fs::Dir;
 
 #[cfg(windows)]
 use crate::sync::source::has_replaced_content;
-use crate::sync::source::open_entry;
+use crate::sync::source::{is_gone, open_entry};
 
 #[cfg(test)]
 mod tests;
@@ -60,7 +60,7 @@ impl Repository {
         let depth = if looks_above { usize::MAX } else { 1 };
         for top in directory.ancestors().take(depth) {
             let git_directory = match find_git_directory(top, root) {
-                Err(Refused::Io(error)) if is_missing(&error) => continue,
+                Err(Refused::Io(error)) if is_gone(&error) => continue,
                 found => found.map_err(|refused| (top.to_owned(), refused))?,
             };
 
@@ -251,11 +251,4 @@ fn share(path: &Path) -> Option<String> {
 
     let names = place.split('\\').filter(|name| !name.is_empty()).take(2);
     Some(names.collect::<Vec<_>>().join("\\"))
-}
-
-pub fn is_missing(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
 }

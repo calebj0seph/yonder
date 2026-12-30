@@ -126,7 +126,7 @@ impl Opener {
 
     fn try_open(&mut self, path: &WirePath) -> io::Result<Opened> {
         let parent = match self.open_parent(path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Opened::Gone),
+            Err(error) if is_not_found(&error) => return Ok(Opened::Gone),
             Err(error) if error.kind() == ErrorKind::NotADirectory => return Ok(Opened::OtherKind),
             parent => parent?,
         };
@@ -379,9 +379,22 @@ fn refuse_replaced_content(metadata: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// Returns whether `error` indicates that nothing exists at a path.
+/// Returns whether `error` indicates that nothing exists at a path, even if something other than a directory
+/// is above it now.
 pub fn is_gone(error: &io::Error) -> bool {
-    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+    is_not_found(error) || error.kind() == ErrorKind::NotADirectory
+}
+
+/// Returns whether `error` indicates that a path or a directory above it does not exist.
+pub fn is_not_found(error: &io::Error) -> bool {
+    // Rust also returns `NotFound` when Windows cannot reach the drive or the network share, so only
+    // `ERROR_FILE_NOT_FOUND` (2) and `ERROR_PATH_NOT_FOUND` (3) count there.
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        return matches!(code, 2 | 3);
+    }
+
+    error.kind() == ErrorKind::NotFound
 }
 
 /// Returns `time` in nanoseconds since the Unix epoch (negative for earlier times).

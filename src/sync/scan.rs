@@ -723,7 +723,7 @@ fn describe_error(root: &Path, error: &ignore::Error) -> Option<Found> {
         return Some(Found::Failed(io::Error::new(kind, message)));
     };
 
-    if io_error.is_some_and(|error| error.kind() == io::ErrorKind::NotFound) {
+    if io_error.is_some_and(source::is_not_found) {
         return None;
     }
 

@@ -1678,7 +1678,7 @@ mod failure {
             .unwrap();
 
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "file-unreadable", 6, "Close any program");
+        expect_failure(&copy, "file-unreadable", 6, "close any program");
         assert_eq!(copy.failed[0].path, "file");
         // The unlocked file is still copied to the server.
         assert!(network.path("devbox/my-project/other").exists());
@@ -1711,7 +1711,7 @@ mod failure {
 
         let copy = flush(&syncs).await;
         assert!(network.path("devbox/my-project/a/x").exists());
-        expect_failure(&copy, "file-unreadable", 6, "Close any program");
+        expect_failure(&copy, "file-unreadable", 6, "close any program");
         assert_eq!(copy.failed.len(), 1);
         assert_eq!(copy.failed[0].path, "a");
 

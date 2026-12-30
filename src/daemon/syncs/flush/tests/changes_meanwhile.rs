@@ -586,6 +586,46 @@ async fn that_cannot_look_for_a_missed_file_keep_it_on_the_server() {
     }
 }
 
+/// Rust reports a network drive that cannot be reached as `NotFound`, like a deleted file.
+#[cfg(windows)]
+#[tokio::test]
+async fn that_lose_a_network_drive_keep_the_file_on_the_server() {
+    const ERROR_BAD_NETPATH: i32 = 53;
+    const FILE: &str = "on-a-lost-drive";
+
+    for caller in CALLERS {
+        for is_lost_before_the_scan in [true, false] {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            let ours = network.path("my-project").join(FILE);
+            fs::write(&ours, "old").unwrap();
+            expect_success(&flush(&syncs).await);
+            drop(syncs);
+
+            // A new client compares the indexes between the scan and the plan.
+            let syncs = network.syncs();
+            command_connection(&syncs).await;
+            fs::write(&ours, "newer").unwrap();
+
+            let lose = || test_moments::fail_looks(FILE, Some(ERROR_BAD_NETPATH));
+            if is_lost_before_the_scan {
+                lose();
+            } else {
+                let is_compare =
+                    |request: &Request| matches!(request, Request::CompareIndex { .. });
+                network.before("devbox", is_compare, lose);
+            }
+
+            let copy = flush_as(&syncs, caller).await;
+            test_moments::fail_looks(FILE, None);
+            assert_eq!(on_server(&network, FILE).as_deref(), Some("old"));
+            expect_failure(&copy, "file-unreadable", 6, "");
+
+            expect_success(&flush_as(&syncs, caller).await);
+            assert_eq!(on_server(&network, FILE).as_deref(), Some("newer"));
+        }
+    }
+}
+
 /// The plan keeps the old name because nobody can read the file, but the new name is sent after all. The server
 /// then has both names for one file, and the old one has to go.
 #[cfg(windows)]

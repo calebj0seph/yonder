@@ -221,3 +221,23 @@ fn notices_a_file_that_moved_into_a_directory_with_the_same_names() {
         assert!(!leads_to(&root, &path("d/file"), &file).unwrap());
     }
 }
+
+#[test]
+fn an_unreachable_drive_does_not_mean_that_an_entry_is_gone() {
+    assert!(is_gone(&ErrorKind::NotFound.into()));
+    assert!(is_gone(&ErrorKind::NotADirectory.into()));
+    assert!(!is_gone(&ErrorKind::PermissionDenied.into()));
+
+    #[cfg(windows)]
+    for (name, code, expected) in [
+        ("ERROR_FILE_NOT_FOUND", 2, true),
+        ("ERROR_PATH_NOT_FOUND", 3, true),
+        ("ERROR_DIRECTORY", 267, true),
+        ("ERROR_INVALID_DRIVE", 15, false),
+        ("ERROR_BAD_NETPATH", 53, false),
+        ("ERROR_BAD_NET_NAME", 67, false),
+    ] {
+        let error = io::Error::from_raw_os_error(code);
+        assert_eq!(is_gone(&error), expected, "{name}");
+    }
+}

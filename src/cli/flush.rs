@@ -86,6 +86,7 @@ Error codes:
   sync-not-created       The server does not have the sync or its directory (6)
   local-root-missing     The local directory is gone, or another directory took
                          its place (6)
+  local-root-unreadable  The local directory cannot be read (6)
   directory-reserved     Yonder stores its own files in this directory, a
                          subdirectory or a parent directory (2)
   ignore-file-unusable   `.yonderignore` has an error or cannot be read (6)

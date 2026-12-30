@@ -110,8 +110,9 @@ pub fn is_unread(failed: &FailedPath) -> bool {
 }
 
 fn unreadable(path: &str, message: String) -> FailedPath {
-    let hint = "Close any program using that path, or change its permissions, then try again. If \
-                the server does not need that path, exclude it with `.yonderignore`.";
+    let hint = "Check that the drive is connected, close any program using that path, or change its \
+                permissions, then try again. If the server does not need that path, exclude it with \
+                `.yonderignore`.";
     new(path, UNREADABLE, message, hint)
 }
 

@@ -16,7 +16,7 @@ use regex_automata::{Input, MatchKind, PatternSet, meta, nfa::thompson::WhichCap
 use self::pattern::{Paths, PatternError, Rule, compose};
 use super::{
     path::WirePath,
-    source::{Opened, Opener, Stat},
+    source::{Opened, Opener, Stat, is_not_found},
 };
 
 mod pattern;
@@ -128,7 +128,7 @@ pub fn read<E: From<IgnoreFileError>>(
     on_found: impl FnOnce() -> Result<(), E>,
 ) -> Result<Option<IgnoreFile>, E> {
     match root.symlink_metadata(IGNORE_FILE) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if is_not_found(&error) => Ok(None),
         Err(error) => Err(IgnoreFileError::from(error).into()),
         Ok(metadata) => {
             on_found()?;

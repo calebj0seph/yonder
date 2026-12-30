@@ -12,7 +12,11 @@ use std::{
 use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 
-use crate::{creation_time, transport::escape_controls};
+use crate::{
+    creation_time,
+    sync::source::{is_gone, is_not_found},
+    transport::escape_controls,
+};
 
 #[cfg(test)]
 mod tests;
@@ -81,14 +85,7 @@ impl LocalDirectory {
     /// Opens this directory, or returns `None` if it is missing or something else has replaced it.
     pub fn open(&self) -> io::Result<Option<OpenDirectory>> {
         let handle = match open_handle(self.path()) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None);
-            }
+            Err(error) if is_gone(&error) => return Ok(None),
             handle => handle?,
         };
 
@@ -118,8 +115,7 @@ impl LocalDirectory {
     pub fn was_renamed_to(&self, new: &Self) -> bool {
         self.resembles(new)
             && self.volume == new.volume
-            && fs::symlink_metadata(self.path())
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            && fs::symlink_metadata(self.path()).is_err_and(|error| is_not_found(&error))
     }
 
     /// Returns whether both directories have the same `file_id` and a known, equal creation time. Returns

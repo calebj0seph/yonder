@@ -1090,3 +1090,27 @@ mod seen_by_a_real_watcher {
         assert!(has_copy(&world, "devbox"));
     }
 }
+
+/// Windows reports a drive or a share that it cannot reach like a path that does not exist.
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn a_directory_on_a_drive_that_cannot_be_reached_is_not_deleted() {
+    let mut world = World::watched(&["devbox"]).await;
+    world.stop_watching().await;
+
+    let stored = world.network.path("client/syncs.json");
+    let mut content: serde_json::Value =
+        serde_json::from_slice(&fs::read(&stored).unwrap()).unwrap();
+    content["syncs"]["my-project"]["directory"]["path"] =
+        r"\\?\UNC\localhost\no-such-share\my-project".into();
+    fs::write(stored, content.to_string()).unwrap();
+
+    world.restart().await;
+    sleep(HOUR).await;
+    assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
+
+    let error = world.flush().await.error.unwrap();
+    assert_eq!(error.code, "local-root-unreadable");
+    assert!(!error.hint.unwrap().contains("sync delete"));
+    assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
+}

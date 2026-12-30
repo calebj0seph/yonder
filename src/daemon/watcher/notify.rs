@@ -12,6 +12,7 @@ use notify::{
 };
 
 use super::{Change, ChangeKind, Notice, OnNotice, StartWatcher, Watch, WatchError, Watcher};
+use crate::sync::source::is_not_found;
 
 #[cfg(test)]
 mod tests;
@@ -172,7 +173,7 @@ fn change_kind(
 fn is_missing(place: &Path) -> bool {
     place
         .symlink_metadata()
-        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        .is_err_and(|error| is_not_found(&error))
 }
 
 fn is_directory(place: &Path) -> bool {
