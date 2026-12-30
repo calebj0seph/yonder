@@ -4,7 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     pin::pin,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use tokio::time::{advance, timeout};
@@ -1632,11 +1632,17 @@ mod failure {
         fs::write(&path, "0").unwrap();
 
         let directory = LocalDirectory::find(&network.path("my-project")).unwrap();
-        let count = AtomicUsize::new(1);
+        let count = AtomicU64::new(1);
         let rewrite = move |moment| {
             if moment == Moment::FileRead {
                 let number = count.fetch_add(1, Ordering::Relaxed);
                 fs::write(&path, format!("{number} and more")).unwrap();
+
+                // Two writes can otherwise get the same modification time, because the system's clock for files
+                // advances in steps of several milliseconds.
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                let modified = std::time::UNIX_EPOCH + Duration::from_secs(number);
+                file.set_modified(modified).unwrap();
             }
         };
         test_moments::set(directory.path(), Some(Arc::new(rewrite)));
