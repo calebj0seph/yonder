@@ -105,6 +105,19 @@ impl Plan {
                 continue;
             }
 
+            let reason_to_keep = match client.find(path) {
+                // What the server has can be back since the scan, so leave it for another scan.
+                Ok(Some(is_directory_now)) if is_directory_now == is_directory(server, path) => {
+                    Some(Unread::Changing)
+                }
+                Ok(_) => None,
+                Err(error) => Some(Unread::Unreadable(error.to_string())),
+            };
+            if let Some(reason) = reason_to_keep {
+                unread.push((path.clone(), reason));
+                continue;
+            }
+
             // Skip replacing the server's directory if the new file is unreadable, because otherwise the
             // server would remove the directory and receive nothing in its place.
             if matches!(scan.index[path], Entry::File { .. })

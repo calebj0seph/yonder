@@ -108,6 +108,22 @@ fn keeps_a_directory_whose_new_file_cannot_be_read() {
     assert_eq!(kept, BTreeSet::from(["a", "a/x"].map(path)));
 }
 
+/// A switch of branches can bring the directory back after the scan has seen a file there.
+#[test]
+fn keeps_a_directory_that_is_back_in_the_place_of_a_file() {
+    let client = scan(index(&[("a", "new")]));
+    let server = index(&[("a/", ""), ("a/x", "")]);
+    let now = Now {
+        existing: vec!["a", "a/x"],
+        ..Now::default()
+    };
+
+    let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
+    assert_eq!(removed(&plan), [""; 0]);
+    assert_eq!(put(&plan), []);
+    assert_eq!(plan.unread, [(path("a"), Unread::Changing)]);
+}
+
 #[test]
 fn sends_a_drifted_file_again_if_the_client_has_it() {
     let client = scan(index(&[("a", "")]));

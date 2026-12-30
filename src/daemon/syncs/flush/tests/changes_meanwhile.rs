@@ -586,6 +586,78 @@ async fn that_cannot_look_for_a_missed_file_keep_it_on_the_server() {
     }
 }
 
+/// The scan finds a file in the place of the directory, and an error keeps the plan from looking there again.
+#[tokio::test]
+async fn that_cannot_look_for_a_replaced_directory_keep_it_on_the_server() {
+    const DIRECTORY: &str = "replaced-by-a-file";
+
+    for caller in CALLERS {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        let ours = network.path("my-project").join(DIRECTORY);
+        fs::create_dir(&ours).unwrap();
+        fs::write(ours.join("x"), "content").unwrap();
+        expect_success(&flush(&syncs).await);
+        drop(syncs);
+
+        // A new client compares the indexes between the scan and the plan.
+        let syncs = network.syncs();
+        command_connection(&syncs).await;
+        fs::remove_dir_all(&ours).unwrap();
+        fs::write(&ours, "a file").unwrap();
+        let is_compare = |request: &Request| matches!(request, Request::CompareIndex { .. });
+        network.before("devbox", is_compare, || {
+            test_moments::fail_looks(DIRECTORY, Some(test_moments::TOO_MANY_OPEN_FILES));
+        });
+
+        let copy = flush_as(&syncs, caller).await;
+        test_moments::fail_looks(DIRECTORY, None);
+        let inside = format!("{DIRECTORY}/x");
+        assert_eq!(on_server(&network, &inside).as_deref(), Some("content"));
+        expect_failure(&copy, "file-unreadable", 6, "");
+
+        expect_success(&flush_as(&syncs, caller).await);
+        assert_eq!(on_server(&network, DIRECTORY).as_deref(), Some("a file"));
+    }
+}
+
+/// The scan finds a directory in the place of the file. The file is back before the plan, but nobody can read it.
+#[tokio::test]
+async fn that_come_after_a_file_is_back_keep_it_on_the_server() {
+    for caller in CALLERS {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        expect_success(&flush(&syncs).await);
+        drop(syncs);
+
+        // A new client compares the indexes between the scan and the plan.
+        let syncs = network.syncs();
+        command_connection(&syncs).await;
+        let root = network.path("my-project");
+        let ours = root.join("file");
+        fs::remove_file(&ours).unwrap();
+        fs::create_dir(&ours).unwrap();
+
+        let locked = Arc::new(std::sync::Mutex::new(None));
+        let lock = Arc::clone(&locked);
+        let is_compare = |request: &Request| matches!(request, Request::CompareIndex { .. });
+        network.before("devbox", is_compare, move || {
+            fs::remove_dir(&ours).unwrap();
+            fs::write(&ours, "content").unwrap();
+            *lock.lock().unwrap() = Locked::new(&root, "file".as_ref());
+        });
+
+        let copy = flush_as(&syncs, caller).await;
+        let Some(locked) = locked.lock().unwrap().take() else {
+            // `root` can read everything.
+            return;
+        };
+        assert_eq!(on_server(&network, "file").as_deref(), Some("content"));
+        expect_failure(&copy, "file-unreadable", 6, "");
+
+        drop(locked);
+        expect_success(&flush_as(&syncs, caller).await);
+    }
+}
+
 /// Rust reports a network drive that cannot be reached as `NotFound`, like a deleted file.
 #[cfg(windows)]
 #[tokio::test]
