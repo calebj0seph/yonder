@@ -60,7 +60,7 @@ pub struct Put {
 }
 
 /// Where the server gets the content of a [`Put`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContentSource {
     /// From [`Changes::contents`]. This is the length of the file's content or of the link's target, in bytes.
     /// A directory has 0.
@@ -71,6 +71,14 @@ pub enum ContentSource {
     /// bytes. If the file has other content or cannot be read, the server changes nothing at the path and does
     /// not call that a failure. The client sees it in the next comparison, and then sends the content.
     Base(u64),
+    /// From the file at another path of the sync, as it is before the request changes anything. As with
+    /// [`Base`](Self::Base), the server does nothing without the content. That also goes for a full disk, on
+    /// which the content still fits after the removals.
+    Copy {
+        from: WirePath,
+        /// The size of the content in bytes.
+        size: u64,
+    },
 }
 
 /// A path at which the server did not do what a request asks. It has not created or replaced anything

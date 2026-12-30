@@ -128,6 +128,34 @@ fn sends_no_content_for_a_new_executable_bit() {
     assert_eq!(has_content, [true, false, false, false]);
 }
 
+/// The server deletes the old file with the last copy. On its disk, both names of
+/// `caf\u{e9}` can lead to the directory that has to go.
+#[test]
+fn copies_a_large_file_unless_something_that_goes_is_in_its_way() {
+    let files = [
+        ("a", "1"),
+        ("b", "1"),
+        ("c", "2"),
+        ("caf\u{e9}/", ""),
+        ("caf\u{e9}/a", "1"),
+    ];
+    let mut client = scan(index(&files));
+    let seen = Stat::of(&std::fs::metadata("Cargo.toml").unwrap()).unwrap();
+    let large = client.index.keys().map(|path| (path.clone(), seen));
+    client.large = Arc::new(large.collect());
+    let server = index(&[
+        ("CAFE\u{301}/", ""),
+        ("CAFE\u{301}/a", "1"),
+        ("drifted", "2"),
+    ]);
+    let drifted = BTreeSet::from([path("drifted")]);
+    let plan = Plan::new(&client, &server, &drifted, &Now::default());
+    let puts = plan.puts.iter();
+    let copies = puts.filter_map(|put| Some((put.path.as_str(), put.copied_from.as_ref()?)));
+    let copies = copies.map(|(path, source)| (path, source.is_last_use));
+    assert_eq!(copies.collect::<Vec<_>>(), [("a", false), ("b", true)]);
+}
+
 /// The scan can have missed it while another file took its place.
 #[test]
 fn removes_nothing_that_is_there_after_all() {

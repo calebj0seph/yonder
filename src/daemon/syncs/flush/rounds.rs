@@ -302,6 +302,7 @@ pub async fn run(
             // An automatic flush would undo edits on the server that nobody has asked it to look for.
             needs_new_file = failures.needing_new_file();
         }
+        failures.has_copied |= !done.is_outdated;
         let has_used_base = !done.is_outdated && progress.base.take().is_some();
         if done.is_final && needs_new_file.is_empty() {
             break;
@@ -426,6 +427,9 @@ impl Source<'_> {
             blocking(move || Plan::new(&scan.scan, &server, &drifted, &Now::new(&root))).await;
         for put in &mut plan.puts {
             put.has_content &= !progress.needs_new_file.contains(&put.path);
+            if failures.has_copied || progress.base.is_some() {
+                put.copied_from = None;
+            }
         }
         for removal in &plan.removals {
             // An earlier round can have ended before it sent another decision.
@@ -924,6 +928,8 @@ struct Failures {
     refused: Arc<AtomicU64>,
     /// The number of the large file to which the next answers belong.
     receiving: Option<u64>,
+    /// Whether the server has had its chance to copy files from other paths. What it lacks after that is sent.
+    has_copied: bool,
 }
 
 impl Failures {

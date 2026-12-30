@@ -23,6 +23,7 @@ async fn prepare(name: &str) -> (Network, Arc<Syncs>) {
     for file in ["changed", "file", "kept", "removed/file", "script"] {
         fs::write(ours.join(file), "old").unwrap();
     }
+    fs::write(ours.join("large"), "large".repeat(20_000)).unwrap();
     let syncs = network.syncs();
     create(&network, &syncs, name, &["devbox"]).await.unwrap();
     expect_success(&flush_named(&syncs, name).await);
@@ -31,6 +32,8 @@ async fn prepare(name: &str) -> (Network, Arc<Syncs>) {
     fs::remove_dir_all(ours.join("removed")).unwrap();
     fs::remove_dir(ours.join("directory")).unwrap();
     fs::remove_file(ours.join("file")).unwrap();
+    // The server copies this one.
+    fs::rename(ours.join("large"), ours.join("moved")).unwrap();
     for directory in ["file", "new-directory"] {
         fs::create_dir(ours.join(directory)).unwrap();
     }
@@ -80,7 +83,7 @@ async fn flush_with_end(
 }
 
 /// Returns everything in a directory, with the content of the files and whether they are executable.
-fn tree(root: &Path) -> BTreeMap<PathBuf, String> {
+pub fn tree(root: &Path) -> BTreeMap<PathBuf, String> {
     let mut tree = BTreeMap::new();
     let mut directories = vec![root.to_owned()];
     while let Some(directory) = directories.pop() {
@@ -97,7 +100,8 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, String> {
                 let is_executable = std::os::unix::fs::MetadataExt::mode(&status) & 0o100 != 0;
                 #[cfg(not(unix))]
                 let is_executable = false;
-                format!("{}, {is_executable}", fs::read_to_string(&path).unwrap())
+                let content = fs::read(&path).unwrap();
+                format!("{}, {is_executable}", content.escape_ascii())
             };
             tree.insert(path.strip_prefix(root).unwrap().to_owned(), content);
         }

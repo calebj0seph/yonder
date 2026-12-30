@@ -252,4 +252,35 @@ mod on_a_server {
             assert_eq!(taken.mode() & 0o100, after, "{before:o} {executable:?}");
         }
     }
+
+    /// Another file with the same content says nothing about the new one.
+    #[tokio::test]
+    async fn a_copy_within_a_sync_has_the_mode_of_a_file_that_is_sent() {
+        for mode in [0o755, 0o444] {
+            let mut place = Place::with_file("content").await;
+            let source = fs::Permissions::from_mode(mode);
+            fs::set_permissions(place.path("base/file"), source).unwrap();
+            let from = "file".to_owned().try_into().unwrap();
+            let copy = ContentSource::Copy { from, size: 7 };
+            let puts = [("copy", copy), ("sent", ContentSource::Sent(7))];
+            let puts = puts.map(|(path, source)| Put {
+                path: path.to_owned().try_into().unwrap(),
+                entry: Entry::file(ContentId::of(b"content")),
+                source,
+            });
+            let apply = Request::Apply {
+                key: place.base.clone(),
+                base: None,
+                changes: Changes {
+                    removals: Vec::new(),
+                    puts: puts.into(),
+                    contents: Compressed::new(b"content"),
+                },
+            };
+            assert_eq!(place.worker.answer(apply, &|_| true), nothing_failed());
+            let [copied, sent] = ["base/copy", "base/sent"]
+                .map(|path| fs::metadata(place.path(path)).unwrap().mode());
+            assert_eq!(copied, sent, "{mode:o}");
+        }
+    }
 }

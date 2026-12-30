@@ -4,6 +4,7 @@
 //! recipe of one file are in memory, however large the files are.
 
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Read, Seek},
     sync::{
@@ -14,7 +15,7 @@ use std::{
 
 use tokio::sync::mpsc;
 
-use super::plan::{Plan, PlannedPut};
+use super::plan::{CopySource, Plan, PlannedPut};
 use crate::{
     daemon::local::OpenDirectory,
     daemon::primary::requests::memory::Counted,
@@ -174,25 +175,27 @@ impl Sender {
 
     fn send_all(&mut self, plan: Plan) -> Result<(), Interrupted> {
         self.base = plan.base;
+        // The server can only copy a file while it is there, so the copies come first, with the directories that
+        // hold them.
+        let copies = plan.puts.iter().filter(|put| put.copied_from.is_some());
+        let parts = copies.flat_map(|put| put.path.with_parents().map(str::to_owned));
+        let first: HashSet<_> = parts.collect();
+        let puts = plan.puts.into_iter();
+        let (copies, puts) = puts.partition(|put| first.contains(put.path.as_str()));
+        self.send_puts(copies)?;
         for removal in plan.removals {
             self.remove(removal)?;
         }
         // The server writes the new files of a message before it deletes anything. On a full disk, the
         // removals must not wait for space that only they can free.
         self.send_batch()?;
+        self.send_puts(puts)
+    }
+
+    fn send_puts(&mut self, puts: Vec<PlannedPut>) -> Result<(), Interrupted> {
         let mut gone = Vec::new();
-        for put in plan.puts {
-            let is_there = match put.entry {
-                Entry::Directory => self.send_directory(&put)?,
-                Entry::Symlink(_) => self.send_link(&put)?,
-                Entry::File { .. } if put.has_content => {
-                    self.put_from(ContentSource::InPlace, put.path.clone(), put.entry, &[])?;
-                    true
-                }
-                Entry::File { .. } if self.base.is_some() => self.ask_base(&put)?,
-                Entry::File { .. } => self.send_file(&put)?,
-            };
-            if !is_there {
+        for put in puts {
+            if !self.send_put(&put)? {
                 gone.push(put);
             }
         }
@@ -209,6 +212,21 @@ impl Sender {
             self.sent.gone.push(put.path);
         }
         self.send_batch()
+    }
+
+    /// Returns whether there is still something at the path.
+    fn send_put(&mut self, put: &PlannedPut) -> Result<bool, Interrupted> {
+        match put.entry {
+            Entry::Directory => self.send_directory(put),
+            Entry::Symlink(_) => self.send_link(put),
+            Entry::File { .. } if put.has_content => {
+                self.put_from(ContentSource::InPlace, put.path.clone(), put.entry, &[])?;
+                Ok(true)
+            }
+            Entry::File { .. } if let Some(source) = &put.copied_from => self.ask_copy(put, source),
+            Entry::File { .. } if self.base.is_some() => self.ask(put, ContentSource::Base),
+            Entry::File { .. } => self.send_file(put),
+        }
     }
 
     fn remove(&mut self, removal: Removal) -> Result<(), Interrupted> {
@@ -287,17 +305,33 @@ impl Sender {
         Ok(true)
     }
 
-    /// Asks the server to take a file from the base. The server compares the content with what the scan has
-    /// found, so this does not read the file. Returns whether there is still something at the path.
-    fn ask_base(&mut self, put: &PlannedPut) -> Result<bool, Interrupted> {
+    /// Asks the server to copy a file from another path, in a message of its own. With the last copy, the old file
+    /// goes, so that a moved directory does not need its whole space twice. Returns whether there is still
+    /// something at the path.
+    fn ask_copy(&mut self, put: &PlannedPut, source: &CopySource) -> Result<bool, Interrupted> {
+        let from = source.path.clone();
+        let is_there = self.ask(put, |size| ContentSource::Copy { from, size })?;
+        if source.is_last_use {
+            self.remove(Removal::Remove(source.path.clone()))?;
+        }
+        self.send_batch()?;
+        Ok(is_there)
+    }
+
+    /// Asks the server to take a file from another place there. The server compares the content with what the scan
+    /// has found, so this does not read the file. Returns whether there is still something at the path.
+    fn ask(
+        &mut self,
+        put: &PlannedPut,
+        source: impl FnOnce(u64) -> ContentSource,
+    ) -> Result<bool, Interrupted> {
         match self.opener.open(&put.path) {
             Ok(Opened::File(file, stat)) => {
                 // Windows renames no directory in which something is open, and the connection can be slow.
                 drop(file);
                 // A large file can have grown since the scan, whose content the entry has.
                 let size = put.seen.unwrap_or(stat).size;
-                let source = ContentSource::Base(size);
-                self.put_from(source, put.path.clone(), put.entry, &[])?;
+                self.put_from(source(size), put.path.clone(), put.entry, &[])?;
             }
             Ok(Opened::Gone) => return Ok(false),
             Ok(Opened::OtherKind) => self.report_unread(put, Unread::Changing),

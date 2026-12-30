@@ -41,6 +41,7 @@ mod base;
 mod changes_meanwhile;
 mod convergence;
 mod convergence_with_changes_meanwhile;
+mod copies;
 mod interrupted_server;
 use convergence::Locked;
 

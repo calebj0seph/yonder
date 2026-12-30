@@ -68,8 +68,8 @@ impl Entry {
 pub enum Executable {
     Yes,
     No,
-    /// The client cannot tell. A server then keeps the mode of the file that it has or that it copies from
-    /// another sync, and a file that the client sends anew cannot be run.
+    /// The client cannot tell. A server then keeps the mode of the file that it has or that it copies from the
+    /// base of a sync, and any other new file cannot be run.
     NotSpecified,
 }
 

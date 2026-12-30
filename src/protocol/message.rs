@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    change::{Changes, FailedPath, Removal, at_most_max_changes},
+    change::{Changes, ContentSource, FailedPath, Removal, at_most_max_changes},
     content::Compressed,
     recipe::{Chunk, ChunkSet},
 };
@@ -207,7 +207,12 @@ impl Request {
         let content = match self {
             Self::Apply { changes, .. } => {
                 let removed = changes.removals.iter().map(Removal::path);
-                let paths = removed.chain(changes.puts.iter().map(|put| &put.path));
+                let sources = changes.puts.iter().filter_map(|put| match &put.source {
+                    ContentSource::Copy { from, .. } => Some(from),
+                    _ => None,
+                });
+                let puts = changes.puts.iter().map(|put| &put.path);
+                let paths = removed.chain(puts).chain(sources);
                 let paths = paths.map(|path| CHANGE + path.as_str().len());
                 changes.contents.compressed_length() + paths.sum::<usize>()
             }

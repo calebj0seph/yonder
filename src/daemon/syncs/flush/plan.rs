@@ -7,6 +7,7 @@ use crate::{
     protocol::{change::Removal, message::SyncKey},
     sync::{
         compare::{Differences, compare},
+        ignore::compose,
         index::{Entry, Index},
         path::WirePath,
         scan::Scan,
@@ -41,6 +42,16 @@ pub struct PlannedPut {
     pub has_content: bool,
     /// How the scan saw a file that is sent on its own.
     pub seen: Option<Stat>,
+    /// Where the server has the content of such a file already, so that nobody has to send it.
+    pub copied_from: Option<CopySource>,
+}
+
+/// A file from which the server copies another one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CopySource {
+    pub path: WirePath,
+    /// Whether the file has to go, and no later copy needs it.
+    pub is_last_use: bool,
 }
 
 /// What a plan needs to know about the client's directory as it is now.
@@ -137,9 +148,12 @@ impl Plan {
                     .get(path)
                     .is_some_and(|entry| entry.has_content_of(&scan.index[path])),
             seen: scan.large.get(path).copied(),
+            copied_from: None,
         });
+        let mut puts: Vec<_> = puts.collect();
+        find_copies(&mut puts, &removals, server, drifted);
         Self {
-            puts: puts.collect(),
+            puts,
             removals: removals.into_values().rev().collect(),
             kept,
             unread,
@@ -149,6 +163,48 @@ impl Plan {
 
     pub fn is_empty(&self) -> bool {
         self.removals.is_empty() && self.puts.is_empty()
+    }
+}
+
+/// Finds the large files whose content the server has at another path.
+///
+/// The server makes the copies before it deletes the old files. So a file is sent when something that has to go
+/// is in its way, also something whose name the server's file system could take for the same.
+fn find_copies(
+    puts: &mut [PlannedPut],
+    removals: &BTreeMap<&WirePath, Removal>,
+    server: &Index,
+    drifted: &BTreeSet<WirePath>,
+) {
+    let is_wanted = |put: &&mut PlannedPut| put.seen.is_some() && !put.has_content;
+    let wanted: Vec<_> = puts.iter_mut().filter(is_wanted).collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let mut sources = HashMap::new();
+    for (path, entry) in server {
+        if let Entry::File { content, .. } = entry
+            && !drifted.contains(path)
+        {
+            sources.insert(*content, path);
+        }
+    }
+    let folded = |path: &str| compose(path).to_lowercase();
+    let removed: HashSet<_> = removals.keys().map(|path| folded(path.as_str())).collect();
+    let mut used = HashSet::new();
+    // The last use of a source comes first here.
+    for put in wanted.into_iter().rev() {
+        let mut parts = put.path.with_parents();
+        if let Entry::File { content, .. } = put.entry
+            && let Some(&path) = sources.get(&content)
+            && !parts.any(|part| removed.contains(&folded(part)))
+        {
+            let has_to_go = matches!(removals.get(path), Some(Removal::Remove(_)));
+            put.copied_from = Some(CopySource {
+                path: path.clone(),
+                is_last_use: has_to_go && used.insert(path),
+            });
+        }
     }
 }
 

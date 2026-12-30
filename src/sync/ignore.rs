@@ -188,7 +188,7 @@ impl Patterns {
 }
 
 /// Makes each accent a part of its letter where Unicode has such a letter (the form NFC).
-fn compose(text: &str) -> String {
+pub fn compose(text: &str) -> String {
     text.nfc().collect()
 }
 

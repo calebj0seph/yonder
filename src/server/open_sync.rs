@@ -13,6 +13,7 @@ use super::{
     directory::{Position, SyncDirectory},
     index::{IndexError, ServerIndex},
     staging::{Incoming, OTHER_CONTENT, Staged, Staging},
+    system::is_disk_full,
 };
 use crate::{
     protocol::{
@@ -79,7 +80,7 @@ impl OpenSync {
     }
 
     /// Writes the new files to the staging directory. Returns them, and those that cannot be written. Files
-    /// that the base does not have are in neither list.
+    /// that the server cannot copy from the base or from another path are in neither list.
     fn stage(
         &mut self,
         directory: &SyncDirectory,
@@ -93,14 +94,10 @@ impl OpenSync {
         let mut base = base.map(SyncDirectory::position);
         let mut target = directory.position();
         for put in &changes.puts {
-            let length = match put.source {
-                ContentSource::Sent(length) => length,
+            let length = match &put.source {
+                ContentSource::Sent(length) => *length,
                 ContentSource::InPlace => {
-                    new.push(New {
-                        path: put.path.clone(),
-                        entry: put.entry,
-                        staged: None,
-                    });
+                    new.push(New::of(put, None));
                     continue;
                 }
                 ContentSource::Base(size) => {
@@ -109,14 +106,20 @@ impl OpenSync {
                     let is_replaced = target
                         .find(&put.path)
                         .is_ok_and(|place| place.found.is_some());
-                    match copy_from_base(&mut self.staging, base, put, size, !is_replaced) {
+                    let staging = &mut self.staging;
+                    match copy_file(staging, base, &put.path, put, *size, !is_replaced) {
                         Ok(None) => {}
-                        Ok(Some(staged)) => new.push(New {
-                            path: put.path.clone(),
-                            entry: put.entry,
-                            staged: Some(staged),
-                        }),
+                        Ok(Some(staged)) => new.push(New::of(put, Some(staged))),
                         Err(error) => refused.push(disk_full(&put.path, &error).ok_or(error)?),
+                    }
+                    continue;
+                }
+                ContentSource::Copy { from, size } => {
+                    let copied = copy_file(&mut self.staging, &mut target, from, put, *size, false);
+                    // The removals can make space for the content.
+                    let is_full = copied.as_ref().is_err_and(is_disk_full);
+                    if !is_full && let Some(staged) = copied? {
+                        new.push(New::of(put, Some(staged)));
                     }
                     continue;
                 }
@@ -145,11 +148,7 @@ impl OpenSync {
                 },
             };
             match staged {
-                Ok(staged) => new.push(New {
-                    path: put.path.clone(),
-                    entry: put.entry,
-                    staged,
-                }),
+                Ok(staged) => new.push(New::of(put, staged)),
                 Err(failure) => refused.push(failure),
             }
         }
@@ -339,31 +338,34 @@ impl OpenSync {
     }
 }
 
-/// Copies a file from the base of a new sync, if it has the content that the client wants. Something else can
-/// have changed it, so only the bytes that were copied count. A program that knows the content of a file
-/// can find out in this way whether the base has it.
-fn copy_from_base(
+/// Copies the file at `from`, if it has the content that the client wants for `put`. Something else can have
+/// changed it, so only the bytes that were copied count. A program that knows the content of a file can find
+/// out in this way whether the server has it there.
+fn copy_file(
     staging: &mut Staging,
-    base: &mut Position<'_>,
+    source: &mut Position<'_>,
+    from: &WirePath,
     put: &Put,
     size: u64,
     keeps_time: bool,
 ) -> io::Result<Option<Staged>> {
-    let Ok(place) = base.find(&put.path) else {
+    let Ok(place) = source.find(from) else {
         return Ok(None);
     };
     if place.is_mount_point {
         return Ok(None);
     }
-    let Ok(Some((file, status))) = place.open_file(put.path.name()) else {
+    let Ok(Some((file, status))) = place.open_file(from.name()) else {
         return Ok(None);
     };
     if status.size != size {
         return Ok(None);
     }
-    // The client decides about the executable bit if it knows it. Yonder has to read the file later.
+    // The client decides about the executable bit if it knows it. In a base, the file at the same path says it, while
+    // a file at another path only happens to have the content. Yonder has to read the file later.
     let is_unknown = put.entry.executable() == Executable::NotSpecified;
-    let mode = status.mode.filter(|_| is_unknown).map(|mode| mode | 0o400);
+    let keeps_mode = is_unknown && matches!(put.source, ContentSource::Base(_));
+    let mode = status.mode.filter(|_| keeps_mode).map(|mode| mode | 0o400);
     staging.copy(file, &status, &put.entry, mode, keeps_time)
 }
 

@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     protocol::{
-        change::{FailedPath, FailureReason, Removal},
+        change::{FailedPath, FailureReason, Put, Removal},
         message::Failure,
     },
     sync::{
@@ -65,6 +65,16 @@ pub struct New {
     pub entry: Entry,
     /// `None` for a directory, and for a file whose content is at the path already.
     pub staged: Option<Staged>,
+}
+
+impl New {
+    pub fn of(put: &Put, staged: Option<Staged>) -> Self {
+        Self {
+            path: put.path.clone(),
+            entry: put.entry,
+            staged,
+        }
+    }
 }
 
 #[derive(Default)]

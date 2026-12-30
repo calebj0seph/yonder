@@ -1,0 +1,86 @@
+//! Tests of large files that the server copies from another path, so that nobody sends them again.
+
+use super::*;
+use crate::{server::staging::ROOM, sync::chunks::tests::noise};
+
+const SIZE: usize = 100_000;
+
+/// Changes the client's directory, which has the large files `old/a`, `old/b` and `other` on both sides, and
+/// flushes it. Returns the server's copy, and the number of files that crossed the line.
+async fn flush_after(change: impl FnOnce(&Network, &Path)) -> (Network, u64) {
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    let ours = network.path("my-project");
+    fs::create_dir(ours.join("old")).unwrap();
+    for (seed, file) in ["old/a", "old/b", "other"].into_iter().enumerate() {
+        fs::write(ours.join(file), noise(seed as u64, SIZE)).unwrap();
+    }
+    expect_success(&flush(&syncs).await);
+    let before = network.transferred("devbox");
+    change(&network, &ours);
+    expect_success(&flush(&syncs).await);
+    let theirs = interrupted_server::tree(&network.path("devbox/my-project"));
+    assert!(theirs == interrupted_server::tree(&ours));
+    let sent = network.transferred("devbox") - before;
+    (network, sent / SIZE as u64)
+}
+
+fn rename(root: &Path, from: &str, to: &str) {
+    fs::rename(root.join(from), root.join(to)).unwrap();
+}
+
+#[tokio::test]
+async fn sends_no_file_that_was_moved_or_copied() {
+    let (network, sent) = flush_after(|network, ours| {
+        fs::write(network.path("before"), "").unwrap();
+        rename(ours, "old", "new");
+        for copy in ["1", "other", "z"] {
+            fs::copy(ours.join("new/a"), ours.join(copy)).unwrap();
+        }
+    })
+    .await;
+    assert_eq!(sent, 0);
+    // A build has to notice that `other` is another file now.
+    let files = ["before", "devbox/my-project/other"].map(|file| network.path(file));
+    let [before, copied] = files.map(|file| fs::metadata(file).unwrap().modified().unwrap());
+    assert!(copied >= before);
+}
+
+/// The first copy replaces the source of the second one.
+#[tokio::test]
+async fn sends_one_of_two_files_that_change_places() {
+    let (_, sent) = flush_after(|_, ours| {
+        rename(ours, "other", "new");
+        rename(ours, "old/a", "other");
+        rename(ours, "new", "old/a");
+    })
+    .await;
+    assert_eq!(sent, 1);
+}
+
+#[tokio::test]
+async fn sends_a_file_whose_source_changes_on_the_server_meanwhile() {
+    let (_, sent) = flush_after(|network, ours| {
+        rename(ours, "old/a", "new");
+        let source = network.path("devbox/my-project/old/a");
+        let is_copy = |request: &Request| matches!(request, Request::Apply { .. });
+        network.before("devbox", is_copy, move || {
+            fs::write(source, noise(9, SIZE)).unwrap()
+        });
+    })
+    .await;
+    assert_eq!(sent, 1);
+}
+
+/// There is space again when the client starts to send it.
+#[tokio::test]
+async fn sends_a_file_when_there_is_no_space_for_the_copy() {
+    let (_, sent) = flush_after(|network, ours| {
+        fs::copy(ours.join("other"), ours.join("copy")).unwrap();
+        network.set_room("devbox", Some(1000));
+        let room = network.path("devbox/.yonder").join(ROOM);
+        let is_start = |request: &Request| matches!(request, Request::StartFile { .. });
+        network.before("devbox", is_start, move || fs::remove_file(room).unwrap());
+    })
+    .await;
+    assert_eq!(sent, 1);
+}

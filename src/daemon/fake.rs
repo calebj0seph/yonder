@@ -544,7 +544,7 @@ fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
             changes.puts.iter().find_map(|put| {
                 let length = match put.source {
                     ContentSource::Sent(length) => length as usize,
-                    ContentSource::InPlace | ContentSource::Base(_) => 0,
+                    _ => 0,
                 };
                 let content = &contents[start..start + length];
                 start += length;

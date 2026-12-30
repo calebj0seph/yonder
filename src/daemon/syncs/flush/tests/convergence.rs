@@ -89,6 +89,10 @@ enum Edit {
     /// Deletes a file, or a directory with everything in it.
     Delete(PathBuf),
     Rename(PathBuf, PathBuf),
+    /// Copies a file, also over another one.
+    Copy(PathBuf, PathBuf),
+    /// Lets two files or directories change places.
+    Exchange(PathBuf, PathBuf),
     /// Changes only the capitalisation of an `a` at the end of the path.
     ChangeCase(PathBuf),
     /// Puts a directory with a file in the place of a file, or a file in the place of a directory.
@@ -193,6 +197,7 @@ fn edit() -> impl Strategy<Value = Edit> {
         3 => path().prop_map(Edit::CreateDirectory),
         3 => path().prop_map(Edit::Delete),
         2 => (path(), path()).prop_map(|(from, to)| Edit::Rename(from, to)),
+        3 => (path(), path()).prop_map(|(from, to)| Edit::Copy(from, to)),
         2 => path().prop_map(Edit::ChangeCase),
         1 => (path(), select(vec!["a", "../b", "/tmp"])).prop_map(|(path, to)| Edit::Link(path, to)),
         1 => path().prop_map(Edit::Socket),
@@ -204,7 +209,11 @@ fn edit() -> impl Strategy<Value = Edit> {
 
 /// Edits while no flush runs, which can go through states that a flush may not see.
 fn quiet_edit() -> impl Strategy<Value = Edit> {
-    prop_oneof![5 => edit(), 1 => path().prop_map(Edit::ChangeKind)]
+    prop_oneof![
+        10 => edit(),
+        2 => path().prop_map(Edit::ChangeKind),
+        1 => (path(), path()).prop_map(|(one, other)| Edit::Exchange(one, other)),
+    ]
 }
 
 fn phase() -> impl Strategy<Value = Phase> {
@@ -270,7 +279,9 @@ impl Edit {
     fn apply(&self, root: &Path) {
         let place = |path: &PathBuf| root.join(path);
         let paths = match self {
-            Self::Rename(from, to) => vec![place(from), place(to)],
+            Self::Rename(from, to) | Self::Copy(from, to) | Self::Exchange(from, to) => {
+                vec![place(from), place(to)]
+            }
             Self::Write(path, ..)
             | Self::CreateDirectory(path)
             | Self::ChangeKind(path)
@@ -333,12 +344,12 @@ impl Edit {
                 None => return,
                 Some(found) if found.is_dir() => {
                     let _ = fs::remove_dir_all(path);
-                    return Self::Write(place.clone(), 1, true).apply(root);
+                    return Self::Write(place.clone(), 3, true).apply(root);
                 }
                 Some(_) => {
                     let _ = fs::remove_file(path);
                     let _ = fs::create_dir(path);
-                    return Self::Write(place.join("a"), 2, true).apply(root);
+                    return Self::Write(place.join("a"), 3, true).apply(root);
                 }
             },
             Self::Rename(..) => {
@@ -346,6 +357,24 @@ impl Edit {
                     return;
                 }
                 fs::rename(path, &paths[1])
+            }
+            Self::Copy(..) => {
+                if !found.is_some_and(|found| found.is_file()) {
+                    return;
+                }
+                // No part of a content is ever at the path.
+                let new = root.with_file_name("new-copy");
+                fs::copy(path, &new).unwrap();
+                fs::rename(&new, &paths[1]).or_else(|_| fs::remove_file(new))
+            }
+            Self::Exchange(..) => {
+                let aside = root.with_file_name("aside");
+                if fs::rename(path, &aside).is_err() {
+                    return;
+                }
+                // One of them can be in the other one.
+                let _ = fs::rename(&paths[1], path);
+                fs::rename(&aside, &paths[1]).or_else(|_| fs::rename(&aside, path))
             }
             #[cfg(has_server)]
             Self::Link(_, target) => {
@@ -381,6 +410,8 @@ impl Edit {
     fn path(&self) -> Option<&Path> {
         match self {
             Self::Rename(_, path)
+            | Self::Copy(_, path)
+            | Self::Exchange(_, path)
             | Self::Write(path, ..)
             | Self::CreateDirectory(path)
             | Self::ChangeKind(path)
@@ -395,7 +426,7 @@ impl Edit {
     /// Returns every path at which the edit can change something.
     fn paths(&self, root: &Path) -> Vec<PathBuf> {
         match self {
-            Self::Rename(from, to) => vec![from.clone(), to.clone()],
+            Self::Rename(from, to) | Self::Exchange(from, to) => vec![from.clone(), to.clone()],
             Self::ChangeCase(path) => vec![path.with_file_name("a"), path.with_file_name("A")],
             Self::ChangeKind(path) => vec![path.clone(), path.join("a")],
             Self::PatchLarge => {

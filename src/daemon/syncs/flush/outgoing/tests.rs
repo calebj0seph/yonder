@@ -101,6 +101,7 @@ impl Place {
                 replaces_file: are_known,
                 has_content: false,
                 seen,
+                copied_from: None,
             }
         });
         let plan = Plan {
@@ -249,7 +250,7 @@ fn a_file_whose_content_the_server_has_is_not_read() {
     assert!(sent.newer.is_empty() && sent.gone.is_empty() && sent.unread.is_empty());
     let [changes] = changes(messages).try_into().unwrap();
     assert_eq!(
-        (changes.puts[0].entry, changes.puts[0].source),
+        (changes.puts[0].entry, changes.puts[0].source.clone()),
         (CHANGED, ContentSource::InPlace)
     );
 }
@@ -481,7 +482,10 @@ fn a_file_from_the_base_is_sent_as_its_size() {
     let (sent, messages) = send_all(sender, plan, queues);
     assert_eq!(sent.unwrap().gone, [path("gone")]);
     let [changes] = changes(messages).try_into().unwrap();
-    let puts = changes.puts.iter().map(|put| (put.entry, put.source));
+    let puts = changes
+        .puts
+        .iter()
+        .map(|put| (put.entry, put.source.clone()));
     assert!(puts.eq([(CHANGED, ContentSource::Base(7))]));
 }
 
@@ -496,6 +500,29 @@ fn a_large_file_from_the_base_that_has_grown_is_sent_as_the_scan_saw_it() {
     place.write("log", &vec![0; size + 10]);
     let (_, messages) = send_all(sender, plan, queues);
     let [changes] = changes(messages).try_into().unwrap();
-    let source = changes.puts[0].source;
-    assert_eq!(source, ContentSource::Base(size as u64));
+    let source = &changes.puts[0].source;
+    assert_eq!(*source, ContentSource::Base(size as u64));
+}
+
+/// A moved directory would otherwise need its whole space twice.
+#[test]
+fn the_last_copy_of_a_file_that_goes_deletes_it_in_the_same_message() {
+    let place = Place::new();
+    place.write("b", b"content");
+    place.write("c", b"content");
+    let (sender, mut plan, queues) = place.sender(CHANGED, &["b", "c"], false, 1000);
+    for (put, is_last_use) in plan.puts.iter_mut().zip([false, true]) {
+        let path = path("a");
+        put.copied_from = Some(CopySource { path, is_last_use });
+    }
+    let (_, messages) = send_all(sender, plan, queues);
+    let sent = changes(messages).into_iter().map(|one| {
+        let copies = one.puts.into_iter().map(|put| put.path);
+        (copies.collect::<Vec<_>>(), one.removals)
+    });
+    let expected = [
+        (vec![path("b")], vec![]),
+        (vec![path("c")], vec![Removal::Remove(path("a"))]),
+    ];
+    assert_eq!(sent.collect::<Vec<_>>(), expected);
 }
