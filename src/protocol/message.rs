@@ -407,13 +407,11 @@ pub enum Reply {
         failed: Vec<FailedPath>,
 
         /// Paths where an external change or deletion to a Yonder-owned entry was undone by this request
-        /// (replaced, recreated or deleted), regardless of failures at other paths. Also includes paths
-        /// restored by earlier requests that did not receive a [`Changed`](Self::Changed) reply.
+        /// (replaced, recreated or deleted), regardless of failures at other paths.
         overwritten: Vec<WirePath>,
     },
 
-    /// Confirms the in-flight large file has been cancelled. Any accumulated `overwritten` paths are left
-    /// for the next [`Changed`](Self::Changed) reply, because the client does not read this reply.
+    /// Confirms the in-flight large file has been cancelled.
     FileGivenUp,
 
     /// The request failed because the server's disk is full (for example when updating the index). Running

@@ -97,12 +97,7 @@ impl Place {
     fn apply(&mut self, removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Vec<FailedPath> {
         let applied = self
             .sync
-            .apply(
-                &self.directory(),
-                None,
-                &changes(removals, new),
-                &mut Vec::new(),
-            )
+            .apply(&self.directory(), None, &changes(removals, new))
             .unwrap();
         self.sync.index.set_all(&applied.corrections).unwrap();
         applied.failed
@@ -661,7 +656,7 @@ mod failures {
 
         let applied = place
             .sync
-            .apply(&place.directory(), None, &changes, &mut Vec::new())
+            .apply(&place.directory(), None, &changes)
             .unwrap();
 
         assert_eq!(applied.failed[0].path, path("a"));
@@ -687,9 +682,7 @@ mod failures {
             too_short,
             too_long,
         ] {
-            let applied = place
-                .sync
-                .apply(&place.directory(), None, &changes, &mut Vec::new());
+            let applied = place.sync.apply(&place.directory(), None, &changes);
             assert!(applied.is_err());
             assert_eq!(place.read("b"), "old");
         }
@@ -707,14 +700,13 @@ fn only_what_is_replaced_counts_as_overwritten() {
     place.write("replaced", "someone's");
 
     let changes = changes(&[], &[("kept", File("new")), ("replaced", File("new"))]);
-    let mut overwritten = Vec::new();
     let applied = place
         .sync
-        .apply(&place.directory(), None, &changes, &mut overwritten)
+        .apply(&place.directory(), None, &changes)
         .unwrap();
 
     assert_eq!(applied.failed[0].path, path("kept"));
-    assert_eq!(overwritten, [path("replaced")]);
+    assert_eq!(applied.overwritten, [path("replaced")]);
 }
 
 mod large_files {
@@ -777,10 +769,7 @@ mod large_files {
             .add_to_file(&directory, &Compressed::new(b"new"))
             .unwrap();
         let entry = Entry::file(ContentId::of(b"new"));
-        let ended = place
-            .sync
-            .end_file(&directory, entry, &mut Vec::new())
-            .unwrap();
+        let ended = place.sync.end_file(&directory, entry).unwrap();
         assert_eq!(ended.failed, []);
         assert_eq!(place.read("file"), "new");
     }
@@ -807,15 +796,12 @@ mod large_files {
         }
 
         let entry = Entry::file(ContentId::of(b"new"));
-        let ended = place
-            .sync
-            .end_file(&directory, entry, &mut Vec::new())
-            .unwrap();
+        let ended = place.sync.end_file(&directory, entry).unwrap();
         assert_eq!(ended.failed, []);
         assert_eq!(place.read("file"), "someone's");
         assert_eq!(place.indexed(), [""; 0]);
 
-        let ended_again = place.sync.end_file(&directory, entry, &mut Vec::new());
+        let ended_again = place.sync.end_file(&directory, entry);
         assert!(ended_again.is_err());
     }
 
@@ -844,10 +830,7 @@ mod large_files {
         }
 
         let entry = Entry::file(ContentId::of(b"last"));
-        let ended = place
-            .sync
-            .end_file(&directory, entry, &mut Vec::new())
-            .unwrap();
+        let ended = place.sync.end_file(&directory, entry).unwrap();
         assert_eq!(ended.failed, []);
 
         assert_eq!(place.read("file"), "last");
@@ -869,11 +852,7 @@ mod large_files {
             .unwrap();
 
         let entry = Entry::file(ContentId::of(b"other"));
-        let failed = place
-            .sync
-            .end_file(&directory, entry, &mut Vec::new())
-            .unwrap()
-            .failed;
+        let failed = place.sync.end_file(&directory, entry).unwrap().failed;
 
         assert_eq!(failed[0].path, path("file"));
         assert_eq!(place.read("file"), "old");
@@ -1027,15 +1006,11 @@ mod executable_bits {
                 changes.contents = Compressed::new(&[]);
             }
 
-            let mut overwritten = Vec::new();
             let directory = self.directory();
-            let applied = self
-                .sync
-                .apply(&directory, None, &changes, &mut overwritten)
-                .unwrap();
+            let applied = self.sync.apply(&directory, None, &changes).unwrap();
             self.sync.index.set_all(&applied.corrections).unwrap();
 
-            (applied.failed, overwritten)
+            (applied.failed, applied.overwritten)
         }
 
         #[track_caller]
@@ -1097,10 +1072,7 @@ mod executable_bits {
             content: ContentId::of(b"new"),
             executable: Yes,
         };
-        let ended = place
-            .sync
-            .end_file(&directory, entry, &mut Vec::new())
-            .unwrap();
+        let ended = place.sync.end_file(&directory, entry).unwrap();
 
         assert_eq!(ended.failed, []);
         assert_eq!(place.mode() & 0o100, 0o100);
@@ -1232,9 +1204,7 @@ mod executable_bits {
         changes.puts[0].source = ContentSource::InPlace;
         changes.contents = Compressed::new(&[]);
 
-        let applied = place
-            .sync
-            .apply(&place.directory(), None, &changes, &mut Vec::new());
+        let applied = place.sync.apply(&place.directory(), None, &changes);
         set_mode(0o700).unwrap();
 
         let failed = applied.unwrap().failed;
@@ -1449,15 +1419,11 @@ mod executable_bits {
             place.expect_sent("one", No, true);
             place.set_mode(mode);
 
-            let mut overwritten = Vec::new();
             let directory = place.directory();
             let removal = changes(&[remove("file")], &[]);
-            place
-                .sync
-                .apply(&directory, None, &removal, &mut overwritten)
-                .unwrap();
+            let applied = place.sync.apply(&directory, None, &removal).unwrap();
 
-            assert_eq!(overwritten, named);
+            assert_eq!(applied.overwritten, named);
         }
     }
 }

@@ -61,7 +61,6 @@ impl OpenSync {
         directory: &SyncDirectory,
         base: Option<&SyncDirectory>,
         changes: &Changes,
-        overwritten: &mut Vec<WirePath>,
     ) -> Result<Applied, IndexError> {
         // Strict ordering prevents duplicate paths within each list and ensures parent directories are
         // created before their children and removed after them.
@@ -80,7 +79,6 @@ impl OpenSync {
             &self.staging,
             &changes.removals,
             new,
-            overwritten,
         )?;
 
         applied.failed.append(&mut refused);
@@ -339,7 +337,6 @@ impl OpenSync {
         &mut self,
         directory: &SyncDirectory,
         entry: Entry,
-        overwritten: &mut Vec<WirePath>,
     ) -> Result<Applied, IndexError> {
         let (checked, (path, staged)) = match self.take_incoming() {
             LargeFile::None | LargeFile::Recipe(_) => return Err(unexpected().into()),
@@ -364,14 +361,7 @@ impl OpenSync {
             entry,
             staged: Some(staged),
         };
-        apply(
-            directory,
-            &self.index,
-            &self.staging,
-            &[],
-            vec![new],
-            overwritten,
-        )
+        apply(directory, &self.index, &self.staging, &[], vec![new])
     }
 
     /// Discards any in-flight large file transfer (or refusal) and removes its staged file if one exists.

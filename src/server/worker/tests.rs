@@ -576,57 +576,6 @@ async fn requests_about_one_sync_run_in_their_order() {
     assert!(directory.path().join("my-project").is_dir());
 }
 
-/// The index must not claim someone else's file as Yonder's, even if a full disk previously prevented
-/// writing the correction.
-#[tokio::test]
-async fn a_correction_that_failed_comes_before_the_next_request() {
-    let (root, _directory) = root().await;
-    let key = key();
-    root.records
-        .create(&root.client, &key, None)
-        .unwrap()
-        .unwrap();
-
-    let path: WirePath = "file".to_owned().try_into().unwrap();
-    let record = Some(Record::unread(Entry::Directory));
-    let sync = root.records.open_sync(&key).unwrap();
-    sync.index.set_all(&[(path.clone(), record)]).unwrap();
-    drop(sync);
-
-    let mut worker = Worker::new(root);
-    worker.corrections = vec![(path, None)];
-
-    let compare = compare(&key);
-    assert_eq!(worker.answer(compare, &|_| true), Reply::IndexEqual);
-    assert!(worker.corrections.is_empty());
-}
-
-/// Stale corrections from an earlier index must not be written into a newly created index.
-#[tokio::test]
-async fn corrections_of_an_old_index_never_get_into_a_new_one() {
-    let (root, directory) = root().await;
-    let key = key();
-    root.records
-        .create(&root.client, &key, None)
-        .unwrap()
-        .unwrap();
-
-    let path: WirePath = "file".to_owned().try_into().unwrap();
-    let record = Some(Record::unread(Entry::Directory));
-    let mut worker = Worker::new(root);
-    let create = Request::CreateSync(key.clone());
-
-    worker.corrections = vec![(path.clone(), record)];
-    std::fs::remove_dir(directory.path().join("my-project")).unwrap();
-    assert_eq!(
-        worker.answer(create, &|_| true),
-        Reply::SyncCreated(Vec::new())
-    );
-
-    let index = &worker.open(&key).unwrap().index;
-    assert_eq!(index.get(&path).unwrap(), None);
-}
-
 /// A failed commit can still have reached the disk.
 #[tokio::test]
 async fn after_an_error_a_file_without_its_place_has_no_record() {
@@ -694,72 +643,6 @@ async fn an_index_is_closed_before_the_data_root_is_free() {
 
         drop(lock);
     }
-}
-
-/// The disk can be full after the server has deleted an edited file.
-#[tokio::test]
-async fn an_answer_names_what_a_failed_request_overwrote_before() {
-    let (root, _directory) = root().await;
-    let key = key();
-    root.records
-        .create(&root.client, &key, None)
-        .unwrap()
-        .unwrap();
-
-    let path = || "file".to_owned().try_into().unwrap();
-    let mut worker = Worker::new(root);
-    worker.overwritten = vec![path()];
-
-    let fails = Request::FileData {
-        key: key.clone(),
-        content: content(),
-    };
-    let answer = worker.answer(fails, &|_| true);
-    assert!(matches!(answer, Reply::Failed(_)), "{answer:?}");
-    assert!(!worker.can_end());
-
-    let start = Request::StartFile {
-        key,
-        number: 1,
-        path: "other".to_owned().try_into().unwrap(),
-        size: 1,
-        transfer: Transfer::Whole,
-    };
-    let expected = Reply::Changed {
-        failed: Vec::new(),
-        overwritten: vec![path()],
-    };
-    assert_eq!(worker.answer(start, &|_| true), expected);
-    assert!(worker.can_end());
-}
-
-/// Many requests can fail one after the other, and their paths together would not fit into one answer.
-#[tokio::test]
-async fn what_failed_requests_overwrote_has_a_limit() {
-    let (root, _directory) = root().await;
-    let key = key();
-    root.records
-        .create(&root.client, &key, None)
-        .unwrap()
-        .unwrap();
-
-    let mut worker = Worker::new(root);
-    worker.overwritten = (0..100_000)
-        .map(|number| format!("file-{number}").try_into().unwrap())
-        .collect();
-
-    let fails = Request::FileData {
-        key: key.clone(),
-        content: content(),
-    };
-    worker.answer(fails, &|_| true);
-
-    let length: usize = worker
-        .overwritten
-        .iter()
-        .map(|path| path.as_str().len())
-        .sum();
-    assert!((1..=MAX_OVERWRITTEN_LENGTH).contains(&length), "{length}");
 }
 
 /// Otherwise the server would keep updating the moved or unlinked index file rather than noticing it is gone.

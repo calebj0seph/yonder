@@ -20,7 +20,7 @@ use tokio::{
 
 use super::{
     OpenRoot, ServeError,
-    apply::{Applied, Correction},
+    apply::Applied,
     check::{Learned, check, show_modes},
     directory::{Steps, SyncDirectory},
     index::IndexError,
@@ -51,15 +51,10 @@ const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// Interval between [`Reply::Working`] heartbeats while a request is making progress.
 const WORKING_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Maximum total bytes of overwritten paths retained from failed requests. They are reported in the next
-/// [`Reply::Changed`], which must still fit in one frame alongside that request's own paths.
-const MAX_OVERWRITTEN_LENGTH: usize = 64 * 1024;
-
 /// Active sync workers for a connection. Dropping this aborts the worker tasks, though any in-flight
 /// blocking request finishes before its worker drops.
 ///
-/// A worker exits once it has no queued requests, no open sync, and no pending corrections or overwritten
-/// paths to report.
+/// A worker exits once it has no queued requests and no open sync.
 pub struct Workers {
     shared: Arc<Shared>,
     running: JoinSet<Result<(), ServeError>>,
@@ -168,12 +163,10 @@ impl Run {
         while let Some(first) = self.requests.recv().await {
             worker = self.answer_while_open(worker, first).await?;
 
-            if worker.can_end() {
-                let mut queues = self.shared.queues.lock().unwrap();
-                if self.requests.is_empty() {
-                    queues.remove(&self.name);
-                    return Ok(());
-                }
+            let mut queues = self.shared.queues.lock().unwrap();
+            if self.requests.is_empty() {
+                queues.remove(&self.name);
+                return Ok(());
             }
         }
 
@@ -344,10 +337,6 @@ struct Worker {
     /// Currently open sync, or `None` when closed.
     open: Option<OpenSync>,
     root: Arc<OpenRoot>,
-    /// Pending index corrections from an earlier failure, applied before the index is used again.
-    corrections: Vec<Correction>,
-    /// Overwritten paths recorded before a request failed, carried over to the next [`Reply::Changed`].
-    overwritten: Vec<WirePath>,
     steps: Arc<Steps>,
 }
 
@@ -372,15 +361,8 @@ impl Worker {
         Self {
             root,
             open: None,
-            corrections: Vec::new(),
-            overwritten: Vec::new(),
             steps: Arc::default(),
         }
-    }
-
-    /// Returns whether the worker holds no pending state that a later request needs.
-    fn can_end(&self) -> bool {
-        self.corrections.is_empty() && self.overwritten.is_empty()
     }
 
     /// Handles one request and returns its final reply. Preceding multi-part replies are sent through
@@ -420,8 +402,8 @@ impl Worker {
                     records.existing_directory(&base, &self.steps).ok()
                 });
 
-                let change = |sync: &mut OpenSync, directory: &_, overwritten: &mut _| {
-                    sync.apply(directory, base_directory.as_ref(), &changes, overwritten)
+                let change = |sync: &mut OpenSync, directory: &_| {
+                    sync.apply(directory, base_directory.as_ref(), &changes)
                 };
                 ("update the files in", self.change(&key, change))
             }
@@ -434,7 +416,7 @@ impl Worker {
                 ..
             } => {
                 let room = Arc::clone(&self.root.recipe_room);
-                let start = |sync: &mut OpenSync, directory: &_, _: &mut _| {
+                let start = |sync: &mut OpenSync, directory: &_| {
                     sync.file_number = number;
                     sync.start_file(directory, path, size, transfer, &room)
                 };
@@ -442,7 +424,7 @@ impl Worker {
             }
 
             Request::AddToRecipe { chunks, .. } => {
-                let add = |sync: &mut OpenSync, directory: &_, _: &mut _| {
+                let add = |sync: &mut OpenSync, directory: &_| {
                     let (missing, applied) = sync.add_to_recipe(directory, &chunks)?;
                     if missing != ChunkSet::default() {
                         send(Reply::Missing(missing));
@@ -453,16 +435,13 @@ impl Worker {
             }
 
             Request::FileData { content, .. } => {
-                let add = |sync: &mut OpenSync, directory: &_, _: &mut _| {
-                    sync.add_to_file(directory, &content)
-                };
+                let add =
+                    |sync: &mut OpenSync, directory: &_| sync.add_to_file(directory, &content);
                 ("receive a file for", self.change(&key, add))
             }
 
             Request::EndFile { entry, .. } => {
-                let end = |sync: &mut OpenSync, directory: &_, overwritten: &mut _| {
-                    sync.end_file(directory, entry, overwritten)
-                };
+                let end = |sync: &mut OpenSync, directory: &_| sync.end_file(directory, entry);
                 ("receive a file for", self.change(&key, end))
             }
 
@@ -506,10 +485,6 @@ impl Worker {
         // `records.create` can replace the index if someone deleted the sync directory, so close it first.
         self.close();
 
-        // Any pending corrections belonged to the old index. If the existing index is kept, the next check
-        // finds those changed files again.
-        self.corrections.clear();
-
         let created = self.root.records.create(&self.root.client, key, copy)?;
         Ok(match created {
             Ok(left_out) => Reply::SyncCreated(left_out),
@@ -534,11 +509,7 @@ impl Worker {
 
         // Close the open index before deleting it so its unlinked file does not keep holding disk space.
         self.close();
-        let deletion = self.root.records.delete(key)?;
-        self.corrections.clear();
-        self.overwritten.clear();
-
-        Ok(match deletion {
+        Ok(match self.root.records.delete(key)? {
             Deletion::Done { had_directory } => Reply::SyncDeleted { had_directory },
             Deletion::ProgramRuns => Reply::ProgramRuns,
         })
@@ -572,11 +543,9 @@ impl Worker {
         };
 
         // Clear `seen` metadata on drifted paths so a later check cannot falsely report both sides equal.
-        self.corrections = learned.disproved;
-        self.correct()?;
+        index.set_all(&learned.disproved)?;
         let ours = ours?;
 
-        let index = &self.open(key)?.index;
         let reply = if ours == *digest {
             Reply::IndexEqual
         } else {
@@ -610,57 +579,34 @@ impl Worker {
     fn change(
         &mut self,
         key: &SyncKey,
-        change: impl FnOnce(
-            &mut OpenSync,
-            &SyncDirectory,
-            &mut Vec<WirePath>,
-        ) -> Result<Applied, IndexError>,
+        change: impl FnOnce(&mut OpenSync, &SyncDirectory) -> Result<Applied, IndexError>,
     ) -> Result<Reply, IndexError> {
         let root = Arc::clone(&self.root);
         let steps = Arc::clone(&self.steps);
-        let mut overwritten = std::mem::take(&mut self.overwritten);
 
-        let changed = (|| {
-            // Open the sync first so we verify `key` owns the sync directory before opening it.
-            let sync = self.open(key)?;
-            let directory = root.records.directory(key, &steps)?;
+        // Open the sync first so we verify `key` owns the sync directory before opening it.
+        let sync = self.open(key)?;
+        let directory = root.records.directory(key, &steps)?;
 
-            let Applied {
-                failed,
-                corrections,
-                unused,
-            } = change(sync, &directory, &mut overwritten)?;
-            self.corrections = corrections;
-            self.correct()?;
+        let Applied {
+            failed,
+            overwritten,
+            corrections,
+            unused,
+        } = change(sync, &directory)?;
+        sync.index.set_all(&corrections)?;
 
-            #[cfg(test)]
-            super::apply::reach(&directory, Moment::Between);
+        #[cfg(test)]
+        super::apply::reach(&directory, Moment::Between);
 
-            if let Some(open) = &self.open {
-                for staged in &unused {
-                    open.staging.discard(staged);
-                }
-            }
-
-            Ok(failed)
-        })();
-
-        match changed {
-            Ok(failed) => Ok(Reply::Changed {
-                failed,
-                overwritten,
-            }),
-            Err(error) => {
-                let mut length = 0;
-                overwritten.retain(|path| {
-                    length += path.as_str().len();
-                    length <= MAX_OVERWRITTEN_LENGTH
-                });
-
-                self.overwritten = overwritten;
-                Err(error)
-            }
+        for staged in &unused {
+            sync.staging.discard(staged);
         }
+
+        Ok(Reply::Changed {
+            failed,
+            overwritten,
+        })
     }
 
     fn open(&mut self, key: &SyncKey) -> Result<&mut OpenSync, IndexError> {
@@ -671,20 +617,9 @@ impl Worker {
         if !is_current {
             self.close();
             self.open = Some(self.root.records.open_sync(key)?);
-            self.correct()?;
         }
 
         Ok(self.open.as_mut().expect("we have just opened it"))
-    }
-
-    /// Applies pending index corrections. If writing fails, they remain queued for the next request to
-    /// retry before doing anything else.
-    fn correct(&mut self) -> Result<(), IndexError> {
-        if let Some(open) = &self.open {
-            open.index.set_all(&self.corrections)?;
-            self.corrections.clear();
-        }
-        Ok(())
     }
 
     /// Closes the open sync (required after an index error) and empties its staging directory to free space.

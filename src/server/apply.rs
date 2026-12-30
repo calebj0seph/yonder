@@ -89,6 +89,9 @@ impl New {
 pub struct Applied {
     pub failed: Vec<FailedPath>,
 
+    /// Paths where we undid an edit made outside Yonder.
+    pub overwritten: Vec<WirePath>,
+
     /// Index corrections for paths where moving the staged file failed. Until the index has these
     /// corrections, it marks those paths as Yonder's even when someone else's file is there.
     pub corrections: Vec<Correction>,
@@ -164,9 +167,6 @@ enum Placement {
 /// Applies `removals` (in descending path order) and `new` (in ascending path order) to the sync directory
 /// and index.
 ///
-/// `overwritten` receives every path where we undid an edit made outside Yonder, including paths handled
-/// before an error or a failure elsewhere.
-///
 /// An error means that the index is unusable or that the disk failed. The index then contains either all
 /// of the changes or none.
 pub fn apply(
@@ -175,16 +175,16 @@ pub fn apply(
     staging: &Staging,
     removals: &[Removal],
     new: Vec<New>,
-    overwritten: &mut Vec<WirePath>,
 ) -> Result<Applied, IndexError> {
     let mut failures = Failures::default();
+    let mut overwritten = Vec::new();
 
     let to_move = index.change(|entries| {
         let mut deleted = Vec::new();
         // Each `Position` keeps the directories along its path open, so drop it before starting the next.
         let mut position = directory.position();
         for removal in removals {
-            match remove(&mut position, entries, removal, overwritten)? {
+            match remove(&mut position, entries, removal, &mut overwritten)? {
                 Ok(true) => deleted.push(removal.path().clone()),
                 Ok(false) => {}
                 Err(failure) => failures.add(failure),
@@ -210,7 +210,7 @@ pub fn apply(
                 &new,
                 staging,
                 &mut deleted,
-                overwritten,
+                &mut overwritten,
             )?;
             let decision = match decided {
                 Ok(decision) => decision,
@@ -241,7 +241,7 @@ pub fn apply(
             // or mode change did not happen. Applying it before the commit means an interruption leaves
             // only the directory or mode without its record, which the client then asks for again.
             match place(&mut position, staging, &one) {
-                Ok(()) => finish(one, &mut failures, overwritten),
+                Ok(()) => finish(one, &mut failures, &mut overwritten),
                 Err(failure) => {
                     entries.correct(&one.new.path, one.decision.previous.as_ref())?;
                     failures.add(failure);
@@ -268,7 +268,7 @@ pub fn apply(
         reach(directory, Moment::Between);
 
         match place(&mut position, staging, &one) {
-            Ok(()) => finish(one, &mut failures, overwritten),
+            Ok(()) => finish(one, &mut failures, &mut overwritten),
             Err(failure) => {
                 failures.add(failure);
                 corrections.push((one.new.path, one.decision.previous));
@@ -282,6 +282,7 @@ pub fn apply(
 
     Ok(Applied {
         failed: failures.failed,
+        overwritten,
         corrections,
         unused,
     })

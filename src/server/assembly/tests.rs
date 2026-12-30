@@ -66,7 +66,7 @@ fn add(place: &mut Place, content: &[u8]) -> Result<(), IndexError> {
 fn end(place: &mut Place, content: &[u8]) -> Result<bool, IndexError> {
     let entry = Entry::file(ContentId::of(content));
     let directory = place.directory();
-    let ended = place.sync.end_file(&directory, entry, &mut Vec::new())?;
+    let ended = place.sync.end_file(&directory, entry)?;
     Ok(ended.failed.is_empty())
 }
 
