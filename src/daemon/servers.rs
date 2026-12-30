@@ -15,7 +15,6 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
-    bulk::{Bulk, LoginFailure},
     primary::{Primary, requests::memory::Budget},
     registry::{OwedDeletion, Registry},
     syncs::{blocking, registry_unavailable},
@@ -24,7 +23,7 @@ use crate::{
     config::{self, Config, ConfigError, ServerName},
     error::{CliError, UNAVAILABLE},
     protocol::{
-        hello::{ClientDetails, Role, SessionId},
+        hello::{ClientDetails, Role},
         message::SyncKey,
     },
     sync::id::Id,
@@ -54,7 +53,7 @@ pub const MAX_HELPER_LOGINS: usize = 4;
 type Connecting = Pin<Box<dyn Future<Output = Result<Connection, ConnectError>> + Send>>;
 
 /// Factory for server connections. Tests wire this to an in-process fake server.
-pub type Dial = Arc<dyn Fn(SshCommand, DataRoot, Role) -> Connecting + Send + Sync>;
+pub type Dial = Box<dyn Fn(SshCommand, DataRoot) -> Connecting + Send + Sync>;
 
 type ConnectingToHelper =
     Pin<Box<dyn Future<Output = Result<HelperConnection, ConnectError>> + Send>>;
@@ -69,11 +68,10 @@ pub fn dial_helper_with_ssh() -> DialHelper {
 
 /// Returns the function that connects with the system's `ssh`.
 pub fn dial_with_ssh() -> Dial {
-    Arc::new(|ssh, root, role| {
+    Box::new(|ssh, root| {
         Box::pin(async move {
             let details = ClientDetails {
-                role,
-                session: SessionId::random(),
+                role: Role::Primary,
             };
             transport::connect(&ssh, &root, &details).await
         })
@@ -144,8 +142,6 @@ struct State {
 
     /// Most recent failed helper login. The primary connection in `outcome` can remain open meanwhile.
     helper_failure: Option<Failure>,
-
-    bulk_failure: LoginFailure,
 
     /// Syncs that still had unacknowledged file changes when an earlier connection ended. The server can keep
     /// applying those changes until a new connection opens and locks the data root.
@@ -282,7 +278,7 @@ impl Servers {
         let configured = config.server(name)?;
         let ssh = config.serve_command(configured);
 
-        let (is_first_command, bulk_failure) = {
+        let is_first_command = {
             let mut state = server.state.lock().unwrap();
             if state.ssh.as_ref() != Some(&ssh) {
                 if caller.is_automatic() {
@@ -319,13 +315,12 @@ impl Servers {
             }
 
             state.disconnect();
-            (is_first_command, Arc::clone(&state.bulk_failure))
+            is_first_command
         };
 
         let budget = server.budget.clone();
-        let bulk = Bulk::new(&self.dial, &ssh, configured, bulk_failure);
         let connected = self
-            .log_in(configured, ssh.clone(), name, caller, budget, bulk)
+            .log_in(configured, ssh.clone(), name, caller, budget)
             .await;
 
         let (outcome, result) = match connected {
@@ -368,15 +363,12 @@ impl Servers {
         name: &ServerName,
         caller: Caller,
         budget: Budget,
-        bulk: Arc<Bulk>,
     ) -> Result<Arc<Primary>, Failure> {
-        let connection = (self.dial)(ssh, server.root.clone(), Role::Primary)
+        let connection = (self.dial)(ssh, server.root.clone())
             .await
             .map_err(|error| Failure::new(name, server, &error, caller))?;
 
-        let mut primary = Primary::new(name.to_string(), connection, budget);
-        bulk.close_after(primary.ended());
-        primary.bulk = Some(bulk);
+        let primary = Primary::new(name.to_string(), connection, budget);
 
         primary
             .open_root(self.client.clone())
@@ -475,11 +467,6 @@ impl Servers {
         }
     }
 
-    /// Returns the bulk login failure for `name`, if any, when more than one connection is configured.
-    pub fn bulk_failure(&self, name: &ServerName) -> Option<CliError> {
-        self.current(name)?.bulk.as_ref()?.failure()
-    }
-
     /// Waits out the retry delay if an automatic flush recently failed to connect for a reason other than a
     /// refused login, so the command retries cleanly instead of surfacing an error from a background attempt
     /// the user did not see.
@@ -569,7 +556,6 @@ impl Servers {
                 state.outcome = Outcome::NotTried;
             }
             state.helper_failure = None;
-            *state.bulk_failure.lock().unwrap() = None;
             state.ready = Ready::default();
             state.is_used = true;
         }
@@ -652,7 +638,6 @@ impl State {
         self.is_used = false;
         self.ready = Ready::default();
         self.helper_failure = None;
-        self.bulk_failure = Default::default();
     }
 
     /// Drops the cached primary connection (recording its unfinished syncs) so it does not keep the data root

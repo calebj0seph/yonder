@@ -122,12 +122,6 @@ pub fn open_file(directory: &Dir, name: &str) -> io::Result<File> {
     }
 }
 
-/// Opens an existing file for writing without following symlinks.
-pub fn open_for_writing(directory: &Dir, name: &str) -> io::Result<File> {
-    let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    Ok(openat(directory, name, flags, Mode::empty())?.into())
-}
-
 /// Creates a new file for writing, failing if an entry with `name` already exists.
 pub fn create_file(directory: &Dir, name: &str) -> io::Result<File> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;

@@ -99,17 +99,7 @@ for a server (off by default):
 Any program that can use Yonder can then run commands on the server without a
 new login. Leave this unset if your SSH key requires a touch on each login.
 After changing your SSH configuration, run `yonder server check <NAME>`, or an
-existing connection can still be used for up to 10 minutes.
-
-On a fast link with high latency, such as 1 Gbps and 200 ms, a single connection
-cannot fill the link. You can let up to 16 connections carry files of 32 MiB or
-more, in addition to the main one, which carries everything else:
-  [servers.devbox]
-  connections = 8
-With 1, the default, the main connection carries these files too. Run `yonder
-daemon restart` for a new value to take effect. Each connection is a separate
-login, so a firewall that limits new connections, such as `ufw limit`, can
-refuse some and briefly block later commands.";
+existing connection can still be used for up to 10 minutes.";
 
 const RESTRICTED_LOGIN_HELP: &str = "\
 Restricted logins:

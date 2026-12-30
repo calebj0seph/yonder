@@ -35,8 +35,8 @@ use crate::{
     protocol::{
         change::ContentSource,
         frame::Frame,
-        hello::{ClientDetails, Role, ServerDetails, SessionId, greet_client, greet_server},
-        message::{FilePart, Reply, Request},
+        hello::{ClientDetails, Role, ServerDetails, greet_client, greet_server},
+        message::{Reply, Request},
     },
     server::{self, ServeError, staging::ROOM, tests::server_details},
     test_directory::TestDirectory,
@@ -183,14 +183,6 @@ impl Network {
                 format!("[servers.{name}]\ndestination = \"{name}\"\nroot = \"/srv/yonder\"\n")
             })
             .collect();
-        fs::write(self.config_path(), config).unwrap();
-    }
-
-    /// Sets the `connections` limit for bulk transfers on every configured server.
-    pub fn allow_connections(&self, count: u8) {
-        let config = fs::read_to_string(self.config_path()).unwrap();
-        let with_count = format!("root = \"/srv/yonder\"\nconnections = {count}\n");
-        let config = config.replace("root = \"/srv/yonder\"\n", &with_count);
         fs::write(self.config_path(), config).unwrap();
     }
 
@@ -380,7 +372,7 @@ impl Network {
         let hosts = Arc::clone(&self.hosts);
         let has_panicked = Arc::clone(&self.has_panicked);
 
-        Arc::new(move |ssh, _, role| {
+        Box::new(move |ssh, _| {
             // The destination comes before the remote command.
             let name = ssh.arguments[ssh.arguments.len() - 2].clone();
             let hosts = Arc::clone(&hosts);
@@ -428,7 +420,7 @@ impl Network {
 
                     let freeze = Arc::clone(&host.freeze);
                     let condition = host.condition;
-                    let served = tokio::spawn(async move {
+                    host.served = Some(tokio::spawn(async move {
                         if let Condition::Answers(answer) = condition {
                             serve_strangely(reader, writer, &details, answer, &has_panicked).await;
                             return Ok(());
@@ -440,16 +432,11 @@ impl Network {
                             result = &mut served => result,
                             () = freeze.notified() => pending().await,
                         }
-                    });
-
-                    if role == Role::Primary {
-                        host.served = Some(served);
-                    }
+                    }));
                 }
 
                 let details = ClientDetails {
-                    role,
-                    session: SessionId::random(),
+                    role: Role::Primary,
                 };
                 let (reader, mut writer) = split(stream);
                 let reader = Box::pin(TimeoutReader::new(reader));
@@ -654,7 +641,7 @@ fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
             let path = path.as_str();
             is_in(path.as_bytes()).then(|| path.to_owned())
         }
-        Request::FileData { content, .. } | Request::StorePart(FilePart { content, .. }) => {
+        Request::FileData { content, .. } => {
             let content = content.decompress().unwrap();
             is_in(&content).then(|| "a large file".to_owned())
         }

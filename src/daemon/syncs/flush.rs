@@ -542,7 +542,6 @@ impl Syncs {
             left_out: Vec::new(),
             failed: Vec::new(),
             error,
-            connections_error: self.servers.bulk_failure(server),
         };
 
         let sent = std::mem::take(&mut progress.sent);
@@ -678,7 +677,6 @@ fn failed(server: ServerName, error: CliError) -> FlushedCopy {
         left_out: Vec::new(),
         failed: Vec::new(),
         error: Some(error),
-        connections_error: None,
     }
 }
 

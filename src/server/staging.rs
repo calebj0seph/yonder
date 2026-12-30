@@ -7,27 +7,25 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    path::Path,
 };
 
-use cap_std::{ambient_authority, fs::Dir};
+use cap_std::fs::Dir;
 
 use super::{
     directory::Counted,
     system::{self, Status},
     tree,
 };
-use crate::{
-    protocol::message::FilePart,
-    sync::{
-        id::Id,
-        index::{ContentId, Entry},
-        path::WirePath,
-    },
+use crate::sync::{
+    id::Id,
+    index::{ContentId, Entry},
+    path::WirePath,
 };
 
 #[cfg(test)]
 use crate::test_moments::{self, Moment};
+#[cfg(test)]
+use std::path::Path;
 
 #[cfg(test)]
 mod tests;
@@ -89,12 +87,6 @@ impl Staging {
             all.create_dir(id.as_str())?;
         }
 
-        Self::find(private, id)
-    }
-
-    /// Opens an existing staging directory for a sync.
-    fn find(private: &Dir, id: &Id) -> io::Result<Self> {
-        let all = system::open_directory(private, DIRECTORY)?;
         let directory = system::open_directory(&all, id.as_str())?;
 
         Ok(Self {
@@ -240,13 +232,8 @@ impl Staging {
 
     /// Creates an empty staged file expected to grow to `size` bytes.
     pub fn create(&mut self, size: u64) -> io::Result<(File, Staged)> {
-        let name = self.next_name();
-        self.create_as(name, size)
-    }
-
-    /// Like [`create`](Self::create), using a caller-supplied unique `name`.
-    pub fn create_as(&mut self, name: String, size: u64) -> io::Result<(File, Staged)> {
         self.check_room(size)?;
+        let name = self.next_name();
         let file = system::create_file(&self.directory, &name)?;
         Ok((file, Staged { name, size }))
     }
@@ -258,8 +245,8 @@ impl Staging {
         file.write_all(part)
     }
 
-    /// Writes a part of a file whose parts can arrive in any order. Flushes to disk whenever a part crosses
-    /// a multiple of [`MAX_UNFLUSHED`] in the file.
+    /// Writes a part of a file at `offset`. The parts can be written in any order. Flushes to disk whenever a
+    /// part crosses a multiple of [`MAX_UNFLUSHED`] in the file.
     pub fn write_at(&self, file: &mut File, offset: u64, part: &[u8]) -> io::Result<()> {
         file.seek(SeekFrom::Start(offset))?;
         self.write(file, part)?;
@@ -335,18 +322,6 @@ impl Incoming {
     pub fn into_staged(self) -> (WirePath, Staged) {
         (self.path, self.staged)
     }
-}
-
-/// Writes a part of a file that another process created in a sync's staging directory. Because that other
-/// process alone decides whether to move the file into place, no lock is needed here. This never creates a
-/// file, because the caller may be a client that does not own the data root.
-pub fn store(root: &Path, part: &FilePart) -> io::Result<()> {
-    let root = Dir::open_ambient_dir(root, ambient_authority())?;
-    let staging = Staging::find(&root.open_dir(".yonder")?, &part.key.id)?;
-
-    let content = part.content.decompress().map_err(io::Error::other)?;
-    let mut file = system::open_for_writing(&staging.directory, part.name.as_str())?;
-    staging.write_at(&mut file, part.offset, &content)
 }
 
 /// Returns the sync IDs that currently have a staging directory.

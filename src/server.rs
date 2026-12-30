@@ -59,8 +59,7 @@ mod tree;
 mod untracked;
 mod worker;
 
-/// Maximum number of requests handled outside sync workers (requests for no particular sync, or
-/// [`Request::StorePart`]) that can run concurrently.
+/// Maximum number of requests for no particular sync that can run concurrently.
 const MAX_RUNNING: usize = 16;
 
 /// Maximum number of active sync workers. Limits the memory a client can fill when it does not read
@@ -424,16 +423,6 @@ async fn answer(
                 }
             },
 
-            (Request::StorePart(part), None) => {
-                let root = root.to_owned();
-                running.spawn(async move {
-                    let stored = spawn_blocking(move || staging::store(&root, &part)).await;
-                    let stored = stored.expect("storing a part does not panic");
-                    reply(Reply::Stored(stored.is_ok())).await;
-                    Ok(())
-                });
-            }
-
             (_, None) => {
                 let message = "the client has not opened the data root";
                 reply(Reply::Failed(Failure(message.to_owned()))).await;
@@ -512,8 +501,7 @@ impl OpenRoot {
             | Request::AddToRecipe { .. }
             | Request::FileData { .. }
             | Request::EndFile { .. }
-            | Request::GiveUpFile { .. }
-            | Request::StorePart(_) => Reply::RootOpened,
+            | Request::GiveUpFile { .. } => Reply::RootOpened,
         }
     }
 }

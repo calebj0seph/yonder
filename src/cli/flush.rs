@@ -350,7 +350,6 @@ fn flush_json(report: &FlushReport) -> Value {
                 "left_out": copy.left_out,
                 "failed": copy.failed,
                 "error": copy.error.as_ref().map(CliError::json),
-                "connections_error": copy.connections_error.as_ref().map(CliError::json),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "skipped": report.skipped,
@@ -468,15 +467,6 @@ fn copy_lines(copy: &FlushedCopy) -> Vec<String> {
 
     if let (Some(error), true) = (&copy.error, copy.failed.is_empty()) {
         lines.push(format!("  {}", error.message));
-    }
-
-    if let Some(error) = &copy.connections_error {
-        let hint = error.hint.as_deref().unwrap_or_default();
-        lines.push(format!(
-            "  warning: could not open all connections for large files: {}\n  {hint} Then run `yonder server check \
-             {}` so Yonder retries.",
-            error.message, copy.server
-        ));
     }
 
     lines

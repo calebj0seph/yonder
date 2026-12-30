@@ -206,11 +206,6 @@ impl OpenSync {
         self.give_up_file();
         let mut refusal = find_blocked(directory, &self.index, &path, size)?;
 
-        let name = match &transfer {
-            Transfer::Bulk { name, .. } => Some(name.clone()),
-            _ => None,
-        };
-
         self.incoming = match transfer {
             _ if refusal.is_some() => LargeFile::Refused,
             Transfer::Whole => match self.staging.receive(path.clone(), size) {
@@ -221,13 +216,13 @@ impl OpenSync {
                 }
             },
 
-            Transfer::Missing { chunk_count } | Transfer::Bulk { chunk_count, .. } => {
+            Transfer::Missing { chunk_count } => {
                 if chunk_count as usize > MAX_CHUNKS {
                     return Err(io::Error::other("the client announced too many chunks").into());
                 }
 
                 match Arc::clone(recipe_room).try_acquire_many_owned(chunk_count) {
-                    Ok(room) => LargeFile::Recipe(Box::new(Recipe::new(path, size, name, room))),
+                    Ok(room) => LargeFile::Recipe(Box::new(Recipe::new(path, size, room))),
                     Err(_) => {
                         refusal = Some(FailedPath {
                             path,

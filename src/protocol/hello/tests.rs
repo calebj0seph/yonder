@@ -12,8 +12,7 @@ use super::*;
 use crate::protocol::frame::Frame;
 
 const CLIENT: ClientDetails = ClientDetails {
-    role: Role::Bulk,
-    session: SessionId([7; 16]),
+    role: Role::Primary,
 };
 
 fn server_details() -> ServerDetails {
@@ -162,8 +161,7 @@ mod versions {
 
     #[test]
     fn keeps_the_encoding_that_every_version_reads() {
-        let details = [&[1][..], &[7; 16]].concat();
-        let expected = hello(OURS, env!("CARGO_PKG_VERSION"), &details);
+        let expected = hello(OURS, env!("CARGO_PKG_VERSION"), &[0]);
         assert_eq!(encode(MAGIC, &CLIENT).unwrap(), expected);
     }
 

@@ -385,7 +385,7 @@ mod life {
                 number: 1,
                 path: "file".to_owned().try_into().unwrap(),
                 size: 3,
-                transfer: transfer.clone(),
+                transfer,
             };
             workers.send(&keys[0].name, frame(0, start)).unwrap();
             let refused = received.recv().await.unwrap().message;
@@ -402,7 +402,7 @@ mod life {
                     key,
                     content: Compressed::new(b"new"),
                 },
-                Transfer::Missing { .. } | Transfer::Bulk { .. } => Request::AddToRecipe {
+                Transfer::Missing { .. } => Request::AddToRecipe {
                     key,
                     chunks: vec![Chunk::of(b"new")],
                 },

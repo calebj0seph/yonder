@@ -9,7 +9,7 @@ use std::{
 };
 
 use etcetera::BaseStrategy;
-use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use serde::{Deserialize, Serialize, de::Error};
 use toml_edit::{DocumentMut, Item, Table};
 
 use crate::{
@@ -53,34 +53,6 @@ pub struct Server {
     /// command on the server without another login or touching a key that requires one.
     #[serde(default, skip_serializing_if = "ReadyCount::is_zero")]
     pub exec_ready: ReadyCount,
-
-    /// Number of SSH connections for large files, in addition to the primary connection. With 1, the
-    /// primary connection carries large files too.
-    #[serde(
-        default = "one",
-        deserialize_with = "connection_count",
-        skip_serializing_if = "is_one"
-    )]
-    pub connections: u8,
-}
-
-fn one() -> u8 {
-    1
-}
-
-fn is_one(count: &u8) -> bool {
-    *count == 1
-}
-
-/// Validates `connections` (1 to 16). Sixteen connections can saturate even a 1 Gbps, 200 ms link.
-fn connection_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
-    let count = u8::deserialize(deserializer)?;
-    if !(1..=16).contains(&count) {
-        return Err(D::Error::custom(
-            "`connections` must be a number from 1 to 16",
-        ));
-    }
-    Ok(count)
 }
 
 /// Settings that determine which server data root a server name reaches and how it connects. Two routes
@@ -230,7 +202,6 @@ impl Config {
             remote_command,
             ssh: _,
             exec_ready: _,
-            connections: _,
         } = server.clone();
 
         Some(Route {

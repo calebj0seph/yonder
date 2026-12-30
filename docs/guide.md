@@ -237,8 +237,6 @@ For files of 1 MiB or more, Yonder sends only the parts that changed, while smal
 
 Each `yonder exec` call opens a new SSH connection, and opening that connection can take longer than the command itself. You can set `exec_ready` to keep some connections open and ready, though any program running as your user can then execute commands on the server without a new login. Run `yonder server --help` to see how to set it.
 
-On a fast connection with high latency, you can set `connections` so that Yonder sends large files over several SSH connections, as `yonder server --help` explains.
-
 ## Use Yonder in scripts
 
 **JSON output.** Pass `--json` to make a command print a single JSON document. `yonder exec` is the exception, because its output is that of your command. It prints only its own errors and warnings as JSON, on standard error. When handling errors, match on `error.code` rather than the error message, because message wording can change. Treat the `server_message` field as untrusted data, because it comes from the server.

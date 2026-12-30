@@ -12,7 +12,6 @@ use tokio::{
 };
 use tracing::info;
 
-use super::bulk::Bulk;
 use crate::{
     error::{CliError, DISK_FULL_HINT, UNAVAILABLE},
     protocol::{
@@ -70,8 +69,6 @@ pub struct Primary {
     automatic_places: Semaphore,
     outgoing: mpsc::Sender<Frame<Request>>,
     requests: Arc<Requests>,
-    /// Pool of bulk connections for large files, or `None` when this `Primary` is itself a bulk connection.
-    pub bulk: Option<Arc<Bulk>>,
 }
 
 /// A server's index for a sync. Counts towards the server's memory budget unless shared from the client's
@@ -144,7 +141,6 @@ impl Primary {
             automatic_places: Semaphore::new(MAX_AUTOMATIC_FLUSHES),
             outgoing: link.outgoing,
             requests,
-            bulk: None,
         }
     }
 
@@ -201,7 +197,7 @@ impl Primary {
         }
     }
 
-    /// Acquires the lock on the data root, which every other primary request requires. Repeating this call
+    /// Acquires the lock on the data root, which every other request requires. Repeating this call
     /// changes nothing and only checks that the server still responds.
     pub async fn open_root(&self, client: Id) -> Result<(), CliError> {
         match self.request(Request::OpenRoot { client }).await? {

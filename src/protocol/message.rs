@@ -2,10 +2,9 @@
 //!
 //! Each side chooses the request IDs it sends, and each reply repeats its request's ID so several requests
 //! can be in flight concurrently. The server handles requests for the same sync sequentially in the order
-//! received (except [`Request::StorePart`], which runs concurrently on bulk connections), while replies to
-//! requests for different syncs or without a sync can arrive out of order. Multi-part replies occur only for
-//! [`Request::CompareIndex`] and [`Request::AddToRecipe`], and [`Reply::Working`] can precede the final
-//! reply to any request about a sync.
+//! received, while replies to requests for different syncs or without a sync can arrive out of order.
+//! Multi-part replies occur only for [`Request::CompareIndex`] and [`Request::AddToRecipe`], and
+//! [`Reply::Working`] can precede the final reply to any request about a sync.
 //!
 //! From the first release onwards, bump [`PROTOCOL_VERSION`](super::hello::PROTOCOL_VERSION) for every
 //! change here. A side that receives an unrecognised message closes the connection.
@@ -50,8 +49,8 @@ pub enum Request {
     /// Repeating this request changes nothing, so a client can use it to check whether the server still
     /// responds.
     ///
-    /// Every other request except [`StorePart`](Self::StorePart) requires the lock. A client that only
-    /// checks a server does not send this request, so it never waits on another client.
+    /// Every other request requires the lock. A client that only checks a server does not send this request,
+    /// so it never waits on another client.
     OpenRoot { client: Id },
 
     /// Requests the [`ServerSync`] record of every sync in the data root.
@@ -131,10 +130,10 @@ pub enum Request {
         transfer: Transfer,
     },
 
-    /// Appends chunks to the active file's recipe for [`Transfer::Missing`] or [`Transfer::Bulk`]. The
-    /// server replies with [`Reply::Changed`]. Once the chunks' lengths sum to the file's size, the server
-    /// reuses matching chunks from its own existing file at that path and sends [`Reply::Missing`] before
-    /// [`Reply::Changed`] if any chunks are still needed.
+    /// Appends chunks to the active file's recipe for [`Transfer::Missing`]. The server replies with
+    /// [`Reply::Changed`]. Once the chunks' lengths sum to the file's size, the server reuses matching chunks
+    /// from its own existing file at that path and sends [`Reply::Missing`] before [`Reply::Changed`] if any
+    /// chunks are still needed.
     AddToRecipe { key: SyncKey, chunks: Vec<Chunk> },
 
     /// Sends the next part of the file, or the next chunks the server requested, in order and each as a
@@ -148,20 +147,6 @@ pub enum Request {
     /// Aborts the in-flight large file with `number`. If the next flush has already started another file,
     /// this request leaves that newer file untouched. The server replies with [`Reply::FileGivenUp`].
     GiveUpFile { key: SyncKey, number: u64 },
-
-    /// Writes a part of a file started on another connection with [`Transfer::Bulk`]. Only a connection
-    /// that has not opened the data root can send this. The server replies with [`Reply::Stored`].
-    StorePart(FilePart),
-}
-
-/// Part of a large file that can arrive at any time while a [`Transfer::Bulk`] transfer is in progress.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FilePart {
-    pub key: SyncKey,
-    /// Transfer identifier from the file's [`Transfer::Bulk`].
-    pub name: Id,
-    pub offset: u64,
-    pub content: Compressed,
 }
 
 /// Maximum number of syncs a server keeps open concurrently for one client. Requests for other syncs wait
@@ -193,7 +178,6 @@ impl Request {
             | Self::FileData { .. }
             | Self::EndFile { .. }
             | Self::GiveUpFile { .. }
-            | Self::StorePart(_)
             | Self::OpenRoot { .. }
             | Self::ListSyncs
             | Self::CreateSync(_)
@@ -217,8 +201,7 @@ impl Request {
             | Self::AddToRecipe { key, .. }
             | Self::FileData { key, .. }
             | Self::EndFile { key, .. }
-            | Self::GiveUpFile { key, .. }
-            | Self::StorePart(FilePart { key, .. }) => Some(key),
+            | Self::GiveUpFile { key, .. } => Some(key),
         }
     }
 
@@ -264,9 +247,7 @@ impl Request {
             }
             Self::StartFile { path, .. } => path_weight(path),
             Self::AddToRecipe { chunks, .. } => chunks.len() * BYTES_PER_CHUNK,
-            Self::FileData { content, .. } | Self::StorePart(FilePart { content, .. }) => {
-                content.compressed_length()
-            }
+            Self::FileData { content, .. } => content.compressed_length(),
             _ => 0,
         };
 
@@ -275,7 +256,7 @@ impl Request {
 }
 
 /// How the content of a large file is transferred to the server.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Transfer {
     /// The client sends the entire file in sequence.
     Whole,
@@ -286,14 +267,6 @@ pub enum Transfer {
     Missing {
         /// Maximum number of chunks the recipe will contain.
         chunk_count: u32,
-    },
-
-    /// Like [`Missing`](Self::Missing), except missing chunks arrive over separate bulk connections at
-    /// arbitrary offsets and in any order. The client sends [`Request::EndFile`] once all parts are stored.
-    Bulk {
-        chunk_count: u32,
-        /// Identifier distinguishing this in-flight transfer from every other.
-        name: Id,
     },
 }
 
@@ -422,10 +395,6 @@ pub enum Reply {
     /// The request failed for a reason the client cannot handle automatically, only report to the user. The
     /// server may have completed part of the request and has cancelled any in-flight large file.
     Failed(Failure),
-
-    /// Whether the [`FilePart`] was stored. It can be `false`, for example, if the transfer is no longer
-    /// active or the disk is full.
-    Stored(bool),
 }
 
 /// Sync record as reported by the server.

@@ -19,7 +19,6 @@ use directory::StateDirectory;
 use registry::Registry;
 use syncs::Syncs;
 
-mod bulk;
 mod client;
 pub use client::{AnyDaemon, Daemon, connect, start, stop};
 pub mod directory;

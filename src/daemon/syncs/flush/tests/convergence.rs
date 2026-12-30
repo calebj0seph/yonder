@@ -779,8 +779,6 @@ impl World {
     /// Creates the sync from a base whose server copy received the same initial `edits` as the client.
     async fn new(edits: &[Edit]) -> Self {
         let network = network(&["devbox"]);
-        // Allow 1 to 3 connections so some cases send large files over bulk connections.
-        network.allow_connections(1 + edits.len() as u8 % 3);
         bits::prepare(&network.path("my-project"));
 
         let syncs = network.syncs();

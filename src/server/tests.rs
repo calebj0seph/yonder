@@ -10,9 +10,8 @@ use tokio::{
 use super::*;
 use crate::{
     protocol::{
-        content::Compressed,
-        hello::{ClientDetails, Role, SessionId, greet_server},
-        message::{FilePart, SyncKey, Transfer},
+        hello::{ClientDetails, Role, greet_server},
+        message::{SyncKey, Transfer},
     },
     test_directory::TestDirectory,
     transport::link::SILENCE_LIMIT,
@@ -67,7 +66,6 @@ impl Client {
         let (reader, mut writer) = split(client_stream);
         let details = ClientDetails {
             role: Role::Primary,
-            session: SessionId([0; 16]),
         };
         let reader = Box::pin(TimeoutReader::new(reader));
         let greeting = greet_server(reader, &mut writer, &details).await.unwrap();
@@ -781,56 +779,6 @@ mod syncs {
             client.served.await.unwrap().unwrap();
         }
     }
-}
-
-/// `StorePart` must not let a client write outside an existing staged file in its data root.
-#[tokio::test]
-async fn a_part_changes_only_a_file_that_is_on_its_way() {
-    let root = data_root();
-    let key = SyncKey {
-        name: "my-project".to_owned().try_into().unwrap(),
-        id: Id::random(),
-    };
-    let part = FilePart {
-        key: key.clone(),
-        name: Id::random(),
-        offset: 2,
-        content: Compressed::new(b"new"),
-    };
-
-    let all = root.path().join(".yonder/staging");
-    std::fs::create_dir_all(&all).unwrap();
-
-    let mut client = Client::connect(&root).await;
-    let store = Request::StorePart(part.clone());
-
-    // No staging directory exists for this sync ID yet.
-    assert_eq!(client.request(store.clone()).await, Reply::Stored(false));
-    assert_eq!(std::fs::read_dir(&all).unwrap().count(), 0);
-
-    let staging = all.join(key.id.as_str());
-    std::fs::create_dir(&staging).unwrap();
-    assert_eq!(client.request(store.clone()).await, Reply::Stored(false));
-    assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
-
-    let file = staging.join(part.name.as_str());
-    std::fs::write(&file, "0123456").unwrap();
-    assert_eq!(client.request(store.clone()).await, Reply::Stored(true));
-    assert_eq!(std::fs::read(&file).unwrap(), b"01new56");
-
-    #[cfg(has_server)]
-    {
-        let other = root.path().join("other");
-        std::fs::rename(&file, &other).unwrap();
-        std::os::unix::fs::symlink(&other, &file).unwrap();
-        assert_eq!(client.request(store.clone()).await, Reply::Stored(false));
-    }
-
-    client.open_root().await;
-    std::fs::create_dir_all(&staging).unwrap();
-    std::fs::write(&file, "0123456").unwrap();
-    assert_eq!(client.request(store).await, Reply::Stored(false));
-    assert_eq!(std::fs::read(&file).unwrap(), b"0123456");
 }
 
 #[cfg(has_server)]

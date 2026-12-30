@@ -15,7 +15,6 @@ fn copy(server: &str) -> FlushedCopy {
         left_out: Vec::new(),
         failed: Vec::new(),
         error: None,
-        connections_error: None,
     }
 }
 
@@ -95,21 +94,6 @@ fn the_text_names_every_restored_path() {
 }
 
 #[test]
-fn the_text_says_why_large_files_are_slow() {
-    let mut error = CliError::usage("refused".to_owned());
-    error.hint = Some("Try the login.".to_owned());
-    let devbox = FlushedCopy {
-        connections_error: Some(error),
-        ..copy("devbox")
-    };
-
-    let expected =
-        "for large files: refused\n  Try the login. Then run `yonder server check devbox` so";
-    let text = flush_text(&report(vec![devbox]));
-    assert!(text.contains(expected), "{text}");
-}
-
-#[test]
 fn the_text_says_why_a_server_failed() {
     let blocked_path = FailedPath {
         path: "a\u{1b}".to_owned(),
@@ -175,7 +159,6 @@ fn the_json_has_every_part_of_the_report() {
         left_out: vec![skipped],
         failed: vec![failed],
         error: Some(CliError::usage("an error".to_owned())),
-        connections_error: Some(CliError::usage("a refused login".to_owned())),
         ..copy("devbox")
     };
     let report = FlushReport {
@@ -210,11 +193,6 @@ fn the_json_has_every_part_of_the_report() {
                     "hint": "Move it.",
                 }],
                 "error": { "code": "usage", "message": "an error", "hint": null },
-                "connections_error": {
-                    "code": "usage",
-                    "message": "a refused login",
-                    "hint": null,
-                },
             }],
         }],
         "skipped": ["old"],

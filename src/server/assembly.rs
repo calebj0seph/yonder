@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     protocol::recipe::{Chunk, ChunkSet},
-    sync::{chunks, id::Id, index::Entry, path::WirePath},
+    sync::{chunks, index::Entry, path::WirePath},
 };
 
 #[cfg(test)]
@@ -30,8 +30,6 @@ pub struct Recipe {
     pub path: WirePath,
     /// Expected file size announced by the client.
     size: u64,
-    /// Staged filename shared with other connections when they send the chunks.
-    name: Option<Id>,
     /// Total byte length of the chunks added to the recipe so far.
     length: u64,
     chunk_count: usize,
@@ -47,11 +45,10 @@ struct Places {
 }
 
 impl Recipe {
-    pub fn new(path: WirePath, size: u64, name: Option<Id>, room: OwnedSemaphorePermit) -> Self {
+    pub fn new(path: WirePath, size: u64, room: OwnedSemaphorePermit) -> Self {
         Self {
             path,
             size,
-            name,
             length: 0,
             chunk_count: 0,
             places: HashMap::new(),
@@ -112,16 +109,12 @@ impl Assembly {
         let Recipe {
             path,
             size,
-            name,
             places: mut missing,
             room,
             ..
         } = recipe;
 
-        let (mut file, staged) = match name {
-            Some(name) => staging.create_as(name.as_str().to_owned(), size)?,
-            None => staging.create(size)?,
-        };
+        let (mut file, staged) = staging.create(size)?;
 
         for content in old.into_iter().flat_map(chunks::split) {
             let Ok(content) = content else { break };
@@ -174,7 +167,7 @@ impl Assembly {
         Ok(())
     }
 
-    /// Verifies that the assembled file has the announced size and the content hash in `entry`.
+    /// Verifies that the assembled file has the content hash in `entry`, then flushes the file to disk.
     pub fn check(
         &self,
         entry: &Entry,
@@ -182,12 +175,6 @@ impl Assembly {
         steps: &Steps,
     ) -> io::Result<Result<(), &'static str>> {
         let file = system::open_file(&staging.directory, &self.staged.name)?;
-
-        // Another connection could have written far past the end, and hashing all of it would take too long.
-        if file.metadata()?.len() != self.staged.size {
-            return Ok(Err(OTHER_CONTENT));
-        }
-
         let content = Counted { file, steps }.hash()?;
         if !entry.has_content_of(&Entry::file(content)) {
             return Ok(Err(OTHER_CONTENT));

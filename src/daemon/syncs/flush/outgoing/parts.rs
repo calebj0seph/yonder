@@ -1,14 +1,12 @@
 //! Sending a large file by recipe, transferring only the chunks the server does not have.
 
 use std::{
-    collections::HashSet,
     fs::File,
     io::{Read, Seek, SeekFrom},
 };
 
 use super::{Failure, Interrupted, PlannedPut, Sender, Step};
 use crate::{
-    daemon::bulk::{Parts, Upload},
     protocol::{
         content::MAX_CONTENT_LENGTH,
         message::{Request, Transfer},
@@ -76,25 +74,16 @@ impl Recipe {
 impl Sender {
     /// Sends a file's recipe and then the chunks the server asks for. Returns the sent entry, or `None` if
     /// rereading the requested chunks finds that the file changed or moved.
-    ///
-    /// When `parts` is `Some`, chunks go over bulk connections. If storing any part fails, the whole
-    /// transfer is retried over the primary connection instead.
     pub(super) fn send_parts(
         &mut self,
         put: &PlannedPut,
         file: &mut File,
         size: u64,
         recipe: &Recipe,
-        parts: Option<Parts>,
     ) -> Result<Option<Entry>, Failure> {
         let chunks = &recipe.chunks;
-        let chunk_count = chunks.len() as u32;
-
-        let mut upload = parts.map(Upload::new);
-        let name = upload.as_ref().map(|upload| upload.name.clone());
-        let transfer = match name {
-            Some(name) => Transfer::Bulk { chunk_count, name },
-            None => Transfer::Missing { chunk_count },
+        let transfer = Transfer::Missing {
+            chunk_count: chunks.len() as u32,
         };
         let number = self.start_file(put, size, transfer)?;
 
@@ -112,15 +101,10 @@ impl Sender {
         self.send_recipe(last_part, Step::EndRecipe)?;
         let missing = self.missing.blocking_recv().ok_or(Interrupted::Closed)?;
 
-        let has_all = self.send_chunks(number, put, file, chunks, &missing, upload.as_mut())?;
-        let is_stored = upload.is_none_or(Upload::finish);
+        let has_all = self.send_chunks(number, put, file, chunks, &missing)?;
 
         if self.is_refused(number) {
             return Ok(Some(put.entry));
-        }
-
-        if !is_stored {
-            return self.send_parts(put, file, size, recipe, None);
         }
 
         if !has_all {
@@ -141,7 +125,7 @@ impl Sender {
     }
 
     /// Reads the requested chunks again and sends them, stopping early if the server refuses the file.
-    /// Returns `false` if a changed chunk, moved file or failed bulk upload is detected while sending.
+    /// Returns `false` if a changed chunk or moved file is detected while sending.
     fn send_chunks(
         &mut self,
         number: u64,
@@ -149,16 +133,8 @@ impl Sender {
         file: &mut File,
         chunks: &[Chunk],
         missing: &ChunkSet,
-        mut upload: Option<&mut Upload>,
     ) -> Result<bool, Failure> {
-        // `missing` lists each duplicate chunk only at its first position. On the primary connection the
-        // server writes that chunk to all of its offsets, whereas bulk uploads write to one offset at a
-        // time, so track missing chunks to send their later occurrences too.
-        let mut everywhere = HashSet::new();
-        let is_bulk = upload.is_some();
-
         let mut part = Vec::new();
-        let mut part_start = 0;
         let mut offset = 0;
         for (position, chunk) in chunks.iter().enumerate() {
             let start = offset;
@@ -169,25 +145,15 @@ impl Sender {
                 return Ok(true);
             }
 
-            if is_bulk && missing.contains(position) {
-                everywhere.insert(chunk);
-            }
-
-            if !missing.contains(position) && !everywhere.contains(chunk) {
+            if !missing.contains(position) {
                 continue;
             }
 
-            let has_gap = is_bulk && !part.is_empty() && part_start + part.len() as u64 != start;
-            if has_gap || part.len() + chunk.length as usize > MAX_CONTENT_LENGTH {
-                let upload = upload.as_deref_mut().map(|upload| (upload, part_start));
-                if !self.send_data(put, file, &part, upload)? {
+            if part.len() + chunk.length as usize > MAX_CONTENT_LENGTH {
+                if !self.send_data(put, file, &part)? {
                     return Ok(false);
                 }
                 part.clear();
-            }
-
-            if part.is_empty() {
-                part_start = start;
             }
 
             let previous_length = part.len();
@@ -198,7 +164,6 @@ impl Sender {
             }
         }
 
-        let upload = upload.map(|upload| (upload, part_start));
-        Ok(part.is_empty() || self.send_data(put, file, &part, upload)?)
+        Ok(part.is_empty() || self.send_data(put, file, &part)?)
     }
 }

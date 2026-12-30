@@ -26,7 +26,7 @@ use tempfile::TempDir;
 use yonder::{
     protocol::{
         frame::Frame,
-        hello::{ClientDetails, Role, SessionId},
+        hello::{ClientDetails, Role},
         message::{FileCheck, Reply, Request, SyncKey},
     },
     sync::{
@@ -512,7 +512,6 @@ async fn one_connection_can_use_hundreds_of_syncs() {
 
     let details = ClientDetails {
         role: Role::Primary,
-        session: SessionId::random(),
     };
     let root = DataRoot::try_from(root).unwrap();
     // Dropping `connection` closes stdin and terminates the server.

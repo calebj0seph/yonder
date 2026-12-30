@@ -64,28 +64,13 @@ impl Versions {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDetails {
     pub role: Role,
-    pub session: SessionId,
 }
 
-/// Role of a connection within a session.
+/// Role of a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
-    /// Carries every decision and acknowledgement. A session has one primary connection.
+    /// Carries [`Request`](super::message::Request)s and their replies.
     Primary,
-    /// Carries file data only.
-    Bulk,
-}
-
-/// Random identifier grouping all connections that belong to one client session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionId(pub [u8; 16]);
-
-impl SessionId {
-    pub fn random() -> Self {
-        let mut id = [0; 16];
-        getrandom::fill(&mut id).expect("the operating system provides random bytes");
-        Self(id)
-    }
 }
 
 /// Server metadata sent in the server's hello.

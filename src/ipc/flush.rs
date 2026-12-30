@@ -48,9 +48,6 @@ pub struct FlushedCopy {
     pub failed: Vec<FailedPath>,
 
     pub error: Option<CliError>,
-
-    /// Error explaining why a large file did not get all the connections the user allows.
-    pub connections_error: Option<CliError>,
 }
 
 /// Changes a flush made on a server. Directory paths end with `/`.

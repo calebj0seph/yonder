@@ -41,7 +41,6 @@ fn server() -> Server {
         remote_command: RemoteCommand::default(),
         ssh: None,
         exec_ready: ReadyCount::default(),
-        connections: 1,
     }
 }
 
@@ -74,10 +73,6 @@ mod loading {
             (
                 "[servers.a]\ndestination = \"a\"\nroot = \"/srv\"\nexec_ready = 9",
                 "from 0 to 8",
-            ),
-            (
-                "[servers.a]\ndestination = \"a\"\nroot = \"/srv\"\nconnections = 17",
-                "from 1 to 16",
             ),
             (
                 "[servers.a]\ndestination = \"-V\"\nroot = \"/srv\"",

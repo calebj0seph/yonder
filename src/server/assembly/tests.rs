@@ -267,7 +267,7 @@ fn a_disk_that_fills_up_meanwhile_ends_the_file() {
 fn each_place_of_a_chunk_counts_as_a_step() {
     let mut place = with_old(b"");
     let steps = Steps::default();
-    let mut recipe = Recipe::new(path("file"), 500, None, room(MAX_CHUNKS as u32));
+    let mut recipe = Recipe::new(path("file"), 500, room(MAX_CHUNKS as u32));
     recipe.add(&[Chunk::of(b"chunk"); 100]).unwrap();
 
     let old = Some(io::empty());
@@ -289,12 +289,7 @@ fn an_old_version_that_cannot_be_read_to_its_end_gives_what_came_before() {
 
     let content = noise(1, 3 * MAX_LENGTH);
     let (chunks, _) = split(&content);
-    let mut recipe = Recipe::new(
-        path("file"),
-        content.len() as u64,
-        None,
-        room(MAX_CHUNKS as u32),
-    );
+    let mut recipe = Recipe::new(path("file"), content.len() as u64, room(MAX_CHUNKS as u32));
     recipe.add(&chunks).unwrap();
 
     let mut place = with_old(b"");
@@ -418,27 +413,4 @@ mod a_client_that_breaks_the_rules {
 
         assert!(add(&mut place, &[0; MAX_CONTENT_LENGTH]).is_err());
     }
-}
-
-/// Bulk connections write directly to a client-chosen staging filename, so the server must prevent reuse and
-/// reject size mismatches.
-#[test]
-fn a_file_of_other_connections_needs_its_length_and_a_name_of_its_own() {
-    let (mut place, name, steps) = (Place::new(), Id::random(), Steps::default());
-    let mut start = || {
-        let mut recipe = Recipe::new(path("file"), 3, Some(name.clone()), room(1));
-        recipe.add(&[Chunk::of(b"new")]).unwrap();
-        Assembly::start(recipe, None::<io::Empty>, &mut place.sync.staging, &steps)
-    };
-
-    let (assembly, _) = start().unwrap();
-    assert!(start().is_err());
-
-    assembly.file.set_len(1024 * 1024).unwrap();
-    let entry = Entry::file(ContentId::of(b"new"));
-    let checked = assembly.check(&entry, &place.sync.staging, &steps);
-    assert!(checked.unwrap().is_err());
-
-    // Size check failed before reading any bytes from the file.
-    assert_eq!(steps.count(), 0);
 }

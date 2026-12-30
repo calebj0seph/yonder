@@ -74,11 +74,6 @@ pub fn open_file(directory: &Dir, name: &str) -> io::Result<File> {
     Ok(directory.open(name)?.into_std())
 }
 
-pub fn open_for_writing(directory: &Dir, name: &str) -> io::Result<File> {
-    let file = directory.open_with(name, OpenOptions::new().write(true))?;
-    Ok(file.into_std())
-}
-
 pub fn create_file(directory: &Dir, name: &str) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);

@@ -17,14 +17,13 @@ use tokio::sync::mpsc;
 
 use super::plan::{CopySource, Plan, PlannedPut};
 use crate::{
-    daemon::bulk::{self, Bulk, Upload},
     daemon::local::OpenDirectory,
     daemon::primary::requests::memory::Counted,
     daemon::syncs::scan::Seen,
     protocol::{
         change::{Changes, ContentSource, MAX_CHANGES, MAX_PATHS_LENGTH, Put, Removal},
         content::{Compressed, MAX_CONTENT_LENGTH},
-        message::{FilePart, Request, SyncKey, Transfer},
+        message::{Request, SyncKey, Transfer},
         recipe::ChunkSet,
     },
     sync::{
@@ -101,9 +100,6 @@ pub struct Sent {
     /// Paths in `unread` for which we already sent at least one part of a large file before giving up.
     pub given_up: Vec<WirePath>,
 
-    /// Compressed byte count of file parts sent over bulk connections.
-    pub bulk_bytes: u64,
-
     /// Whether sending stopped early because `.yonderignore` no longer matches the scan or could not be
     /// read.
     pub is_outdated: bool,
@@ -145,8 +141,6 @@ pub struct Sender {
     refused: Arc<AtomicU64>,
     /// Receives the missing-chunk set from the server once for each completed recipe.
     missing: mpsc::Receiver<Counted<ChunkSet>>,
-    /// Optional bulk connections to the server for large file parts.
-    pub bulk: Option<Arc<Bulk>>,
     /// Whether a part of the current large file has been sent.
     has_sent_data: bool,
     sent: Sent,
@@ -176,7 +170,6 @@ impl Sender {
             last_file,
             refused,
             missing,
-            bulk: None,
             has_sent_data: false,
             sent: Sent::default(),
         }
@@ -494,15 +487,11 @@ impl Sender {
         // Close cached parent handles because reading the whole file can take a long time.
         self.opener.close();
 
-        // Call `Bulk::parts` before reading so bulk SSH logins can start while we hash the file.
-        let bulk = self.bulk.as_ref().filter(|_| seen.size >= bulk::MIN_SIZE);
-        let parts = bulk.and_then(Bulk::parts);
-
-        if parts.is_some() || put.replaces_file && seen.size >= MIN_COMPARED_FILE {
+        if put.replaces_file && seen.size >= MIN_COMPARED_FILE {
             let is_wanted = || !self.queue.is_closed();
             match Recipe::read(put, &mut file, seen.size, is_wanted)? {
                 Reading::Complete(recipe) => {
-                    return self.send_parts(put, &mut file, seen.size, &recipe, parts);
+                    return self.send_parts(put, &mut file, seen.size, &recipe);
                 }
                 Reading::Changed => return Ok(None),
                 Reading::TooMany => file.rewind()?,
@@ -541,7 +530,7 @@ impl Sender {
         let is_complete = self.read_parts(file, size, |sender, part| {
             hasher.update(part);
             // The reply to `StartFile` or an earlier `FileData` already carries the refusal reason.
-            Ok(!sender.is_refused(number) && sender.send_data(put, &handle, part, None)?)
+            Ok(!sender.is_refused(number) && sender.send_data(put, &handle, part)?)
         })?;
 
         if self.is_refused(number) {
@@ -611,37 +600,24 @@ impl Sender {
     }
 
     /// Sends a part read from a large file. Returns `false` without sending if the file has moved, because
-    /// the user can have changed it afterwards. When `upload` is `Some`, sends the part at its offset over
-    /// bulk connections and also returns `false` if a part is lost.
+    /// the user can have changed it afterwards.
     fn send_data(
         &mut self,
         put: &PlannedPut,
         file: &fs::File,
         content: &[u8],
-        upload: Option<(&mut Upload, u64)>,
     ) -> Result<bool, Failure> {
         if !source::leads_to(self.root.handle(), &put.path, file)? {
             return Ok(false);
         }
 
-        let (key, content) = (self.key.clone(), Compressed::new(content));
-        let Some((upload, offset)) = upload else {
-            self.queue(Request::FileData { key, content }, Step::FilePart)?;
-            self.has_sent_data = true;
-            return Ok(true);
+        let data = Request::FileData {
+            key: self.key.clone(),
+            content: Compressed::new(content),
         };
-
-        self.check_source()?;
+        self.queue(data, Step::FilePart)?;
         self.has_sent_data = true;
-        self.sent.bulk_bytes += content.compressed_length() as u64;
-
-        let name = upload.name.clone();
-        Ok(upload.send(Request::StorePart(FilePart {
-            key,
-            name,
-            offset,
-            content,
-        })))
+        Ok(true)
     }
 
     fn end_file(&mut self, entry: Entry) -> Result<(), Interrupted> {
@@ -677,18 +653,6 @@ impl Sender {
     /// excluded and wrote in between. If the synced directory is still in place, the data was read before
     /// any move, after which no later flush could correct what the server received.
     fn queue(&mut self, request: Request, step: Step) -> Result<(), Interrupted> {
-        self.check_source()?;
-
-        // Close cached parent handles because sending to the connection can block.
-        self.opener.close();
-        self.queue
-            .blocking_send(Outgoing { request, step })
-            .map_err(|_| Interrupted::Closed)
-    }
-
-    /// Returns an error if previously read data can no longer be sent (`.yonderignore` changed or the
-    /// synced directory moved), or if the outgoing queue is closed.
-    fn check_source(&self) -> Result<(), Interrupted> {
         #[cfg(test)]
         test_moments::reach(self.root.path(), Moment::Between);
 
@@ -704,11 +668,11 @@ impl Sender {
         #[cfg(test)]
         test_moments::reach(self.root.path(), Moment::Between);
 
-        if self.queue.is_closed() {
-            return Err(Interrupted::Closed);
-        }
-
-        Ok(())
+        // Close cached parent handles because sending to the connection can block.
+        self.opener.close();
+        self.queue
+            .blocking_send(Outgoing { request, step })
+            .map_err(|_| Interrupted::Closed)
     }
 
     fn report_newer(&mut self, put: &PlannedPut, entry: Entry) {

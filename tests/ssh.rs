@@ -469,7 +469,7 @@ mod connection {
     use yonder::{
         protocol::{
             frame::{Frame, FrameCodec},
-            hello::{ClientDetails, Role, SessionId, greet_server},
+            hello::{ClientDetails, Role, greet_server},
             message::{Message, Reply, Request},
         },
         sync::id::Id,
@@ -485,7 +485,6 @@ mod connection {
     fn details() -> ClientDetails {
         ClientDetails {
             role: Role::Primary,
-            session: SessionId::random(),
         }
     }
 

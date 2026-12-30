@@ -16,7 +16,7 @@ use crate::{
     daemon::{self, directory::StateDirectory},
     error::{CliError, MISSING_SERVER_ADVICE},
     ipc::sync::SyncRequest,
-    protocol::hello::{ClientDetails, PROTOCOL_VERSION, Role, ServerDetails, SessionId},
+    protocol::hello::{ClientDetails, PROTOCOL_VERSION, Role, ServerDetails},
     sync::name::SyncName,
     transport::{
         self,
@@ -147,12 +147,6 @@ pub struct AddArguments {
     /// command in PATH)
     #[arg(long, verbatim_doc_comment, value_name = "PROGRAM", value_parser = parse::<SshProgram>)]
     ssh: Option<SshProgram>,
-
-    /// Connections for large files, up to 16 (see
-    /// `yonder server --help`)
-    #[arg(long, verbatim_doc_comment, value_name = "NUMBER", default_value = "1",
-        value_parser = clap::value_parser!(u8).range(1..=16))]
-    connections: u8,
 }
 
 #[derive(Debug, Args)]
@@ -199,7 +193,6 @@ async fn add(
         root,
         remote_command,
         ssh,
-        connections,
     } = arguments;
     if config.servers.contains_key(&name) {
         return Err(config::ConfigError::ServerExists(name).into());
@@ -211,7 +204,6 @@ async fn add(
         remote_command,
         ssh,
         exec_ready: Default::default(),
-        connections,
     };
 
     let can_ask = !is_json && io::stdin().is_terminal();
@@ -296,7 +288,6 @@ struct Check {
 async fn check(config: &Config, server: &Server) -> Result<Check, ConnectError> {
     let details = ClientDetails {
         role: Role::Primary,
-        session: SessionId::random(),
     };
 
     let start = Instant::now();

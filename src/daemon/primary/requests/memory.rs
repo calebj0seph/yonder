@@ -197,8 +197,7 @@ pub fn size_of_reply(reply: &Reply) -> usize {
         | Reply::Compares(_)
         | Reply::IndexEqual
         | Reply::IndexEnd
-        | Reply::FileGivenUp
-        | Reply::Stored(_) => 0,
+        | Reply::FileGivenUp => 0,
     }
 }
 

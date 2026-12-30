@@ -534,7 +534,6 @@ impl Source<'_> {
         sent.unread.extend(skipped);
 
         failures.changing.extend(std::mem::take(&mut sent.given_up));
-        progress.sent.bytes += sent.bulk_bytes;
         let is_outdated = sent.is_outdated;
 
         let scan = Arc::clone(scanned);
@@ -614,7 +613,7 @@ impl Source<'_> {
         // a message already in `queue` when the queue closes stays buffered there.
         let (missing, awaited) = mpsc::channel(1);
 
-        let mut sender = Sender::new(
+        let sender = Sender::new(
             Arc::clone(self.root),
             ignore_file,
             self.syncs.seen(self.name, self.sync),
@@ -624,7 +623,6 @@ impl Source<'_> {
             Arc::clone(&failures.refused),
             awaited,
         );
-        sender.bulk.clone_from(&primary.bulk);
 
         let read = async {
             match blocking(move || sender.send(plan)).await {
