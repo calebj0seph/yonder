@@ -1269,7 +1269,9 @@ mod replaced_data_root {
     async fn has_no_path_for_a_sync() {
         let (_network, syncs) = replaced().await;
         let path = syncs.path(&name("my-project"), None).await;
-        expect_error(path, "sync-not-created");
+        let hint = expect_error(path, "sync-not-created").hint.unwrap();
+        // The user has chosen that, and the advice must not turn on watching.
+        assert!(hint.contains("--server devbox --no-watch`"), "{hint}");
     }
 
     #[tokio::test]
