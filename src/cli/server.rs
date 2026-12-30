@@ -56,6 +56,7 @@ Error codes (exit code 4):
   server-version-mismatch     The two sides run different builds of Yonder
   server-output-corrupt       Something else, such as a startup file, printed
                               text first
+  server-kernel-too-old       The server runs a Linux before 5.8
   server-sandbox-unavailable  The server's system cannot provide the sandbox
   server-root-unusable        The server cannot use the data root, or refuses to
   server-root-mismatch        The server uses another data root than the

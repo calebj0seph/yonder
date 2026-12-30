@@ -145,6 +145,8 @@ fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
     })?;
     let handle = root::prepare(Path::new(&path), native_home.as_deref())
         .map_err(|error| Refusal::RootUnusable(error.to_string()))?;
+    // Every request that changes files needs this, so nobody should add such a server.
+    system::mount_id(&handle, "").map_err(|error| without_mount_id(&path, error))?;
     let details = ServerDetails {
         root: path,
         home,
@@ -153,6 +155,17 @@ fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
         boot_id: system::boot_id(),
     };
     Ok((details, handle))
+}
+
+/// Tells a kernel that does not know the ID of a mount from one that could not say it now.
+#[cfg(has_server)]
+fn without_mount_id(root: &str, source: io::Error) -> Refusal {
+    // An error of the system itself has a number, and some of those have this kind too.
+    if source.kind() == io::ErrorKind::Unsupported && source.raw_os_error().is_none() {
+        return Refusal::KernelTooOld(source.to_string());
+    }
+    let path = root.into();
+    Refusal::RootUnusable(root::RootError::Io { path, source }.to_string())
 }
 
 /// The directory of a sync in which a program can run.

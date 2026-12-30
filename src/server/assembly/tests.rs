@@ -5,6 +5,7 @@ use tokio::sync::Semaphore;
 
 use super::*;
 use crate::{
+    creation_time,
     protocol::{
         content::{Compressed, MAX_CONTENT_LENGTH},
         message::Transfer,
@@ -221,11 +222,10 @@ fn someone_elses_file_is_no_old_version() {
     let mut place = Place::new();
     let content = noise(1, 300_000);
     fs::write(place.path("file"), &content).unwrap();
-    let created = fs::metadata(place.path("file")).unwrap().created().unwrap();
+    let created = creation_time::at(&place.path("file")).unwrap();
     assert_eq!(send(&mut place, &content), content.len());
     // The file has the right content, so it stays and becomes ours.
-    let now = fs::metadata(place.path("file")).unwrap();
-    assert_eq!(now.created().unwrap(), created);
+    assert_eq!(creation_time::at(&place.path("file")), Some(created));
     assert!(place.sync.index.get(&path("file")).unwrap().is_some());
 }
 

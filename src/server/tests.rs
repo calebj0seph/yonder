@@ -173,6 +173,25 @@ mod connection {
     }
 }
 
+#[cfg(has_server)]
+#[test]
+fn only_a_kernel_without_mount_ids_is_too_old() {
+    use rustix::io::Errno;
+
+    let error = io::Error::new(io::ErrorKind::Unsupported, "reason");
+    let refusal = without_mount_id("/srv/yonder", error);
+    assert_eq!(refusal, Refusal::KernelTooOld("reason".to_owned()));
+
+    for error in [Errno::PERM, Errno::IO, Errno::OPNOTSUPP] {
+        let refusal = without_mount_id("/srv/yonder", error.into());
+        let reason = format!(
+            "could not use the data root `/srv/yonder`: {}",
+            io::Error::from(error)
+        );
+        assert_eq!(refusal, Refusal::RootUnusable(reason));
+    }
+}
+
 mod end {
     use tokio::{
         sync::{Mutex, OwnedMutexGuard, mpsc},

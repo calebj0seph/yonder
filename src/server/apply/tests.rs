@@ -5,6 +5,7 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::test_directory::TestDirectory;
 use crate::{
+    creation_time,
     protocol::{
         change::{Changes, ContentSource, Put},
         content::Compressed,
@@ -439,10 +440,9 @@ mod other_paths {
     fn are_adopted_when_the_file_has_the_new_content() {
         let mut place = Place::new();
         place.write("file", "content");
-        let before = fs::metadata(place.path("file")).unwrap();
+        let before = creation_time::at(&place.path("file")).unwrap();
         place.put(&[("file", File("content"))]);
-        let after = fs::metadata(place.path("file")).unwrap();
-        assert_eq!(after.created().unwrap(), before.created().unwrap());
+        assert_eq!(creation_time::at(&place.path("file")), Some(before));
         assert_eq!(place.indexed(), ["file"]);
         assert_eq!(place.sync.staging.directory.entries().unwrap().count(), 0);
     }

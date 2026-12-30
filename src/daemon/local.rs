@@ -12,7 +12,7 @@ use std::{
 use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 
-use crate::transport::escape_controls;
+use crate::{creation_time, transport::escape_controls};
 
 #[cfg(test)]
 mod tests;
@@ -51,6 +51,7 @@ impl LocalDirectory {
             return Err(io::ErrorKind::NotADirectory.into());
         }
         let (volume, file_id) = place(&path)?;
+        let created = creation_time::at(&path);
         let path = path
             .into_os_string()
             .into_string()
@@ -59,7 +60,7 @@ impl LocalDirectory {
             path,
             volume,
             file_id,
-            created: metadata.created().ok(),
+            created,
         })
     }
 
@@ -87,7 +88,7 @@ impl LocalDirectory {
         };
         // The path can lead to another directory a moment later, so only the handle counts.
         let (_, file_id) = place_of(&handle)?;
-        let created = handle.metadata()?.created().ok();
+        let created = creation_time::of(&handle);
         if (file_id, created) != (self.file_id, self.created) {
             return Ok(None);
         }

@@ -48,10 +48,7 @@ pub struct SyncDirectory {
 
 impl SyncDirectory {
     pub fn open(root: &Dir, name: &SyncName, steps: Arc<Steps>) -> io::Result<Self> {
-        let mount = system::mount_of(root).map_err(|error| {
-            let message = format!("{error}. Without that, Yonder does not change files there");
-            io::Error::new(error.kind(), message)
-        })?;
+        let mount = system::mount_of(root)?;
         let directory = system::open_directory(root, name.as_str()).map_err(|error| {
             let message = match error.kind() {
                 io::ErrorKind::NotFound => format!(

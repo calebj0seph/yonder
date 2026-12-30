@@ -4,13 +4,13 @@ use std::{fs, io, os::fd::AsFd};
 
 use cap_std::fs::Dir;
 use rustix::{
-    fs::{Access, AtFlags, StatxFlags, StatxTimestamp, accessat, makedev, statx},
+    fs::{Access, AtFlags, StatxFlags, StatxTimestamp, accessat, fstat, statx},
     io::Errno,
     path::Arg,
 };
 
 use super::unix::Raw;
-use crate::protocol::message::DirectoryId;
+use crate::{creation_time, protocol::message::DirectoryId};
 
 pub const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 
@@ -23,14 +23,11 @@ pub fn boot_id() -> Option<String> {
 }
 
 pub fn directory_id(directory: &Dir) -> io::Result<DirectoryId> {
-    let wanted = StatxFlags::BASIC_STATS | StatxFlags::BTIME;
-    let status = statx(directory, "", AtFlags::EMPTY_PATH, wanted)?;
-    let has_time = status.stx_mask & StatxFlags::BTIME.bits() != 0;
-    let created_at = (status.stx_btime.tv_sec, status.stx_btime.tv_nsec);
+    let status = fstat(directory)?;
     Ok(DirectoryId {
-        device: makedev(status.stx_dev_major, status.stx_dev_minor),
-        inode: status.stx_ino,
-        created_at: has_time.then_some(created_at),
+        device: status.st_dev,
+        inode: status.st_ino,
+        created_at: creation_time::ask(directory, "")?,
     })
 }
 
@@ -42,10 +39,12 @@ pub fn read_raw(directory: impl AsFd, name: impl Arg) -> io::Result<Raw> {
         Ok(status) if status.stx_mask & StatxFlags::MNT_ID.bits() != 0 => status,
         // Without the sandbox, the kernel can be too old.
         Ok(_) | Err(Errno::NOSYS) => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the server's kernel does not say what is mounted, which Linux does since 5.8",
-            ));
+            let version = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+            let message = format!(
+                "Yonder needs Linux 5.8 or later, and this server has {}, which does not say what is mounted",
+                version.trim_end()
+            );
+            return Err(io::Error::new(io::ErrorKind::Unsupported, message));
         }
         Err(error) => return Err(error.into()),
     };

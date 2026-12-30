@@ -76,6 +76,7 @@ impl ConnectError {
             Self::NoHelper => "exec-unavailable",
             Self::OutputCorrupt(_) => "server-output-corrupt",
             Self::VersionMismatch(_) | Self::UnknownMessage(_) => "server-version-mismatch",
+            Self::Refused(Refusal::KernelTooOld(_)) => "server-kernel-too-old",
             Self::Refused(Refusal::SandboxUnavailable(_)) => "server-sandbox-unavailable",
             Self::Refused(Refusal::RootUnusable(_)) | Self::UnusablePath(_) => {
                 "server-root-unusable"
@@ -130,6 +131,11 @@ impl ConnectError {
             }
             Self::VersionMismatch(_) | Self::UnknownMessage(_) => {
                 "Install the same build of Yonder on this machine and on the server.".to_owned()
+            }
+            Self::Refused(Refusal::KernelTooOld(_)) => {
+                "Use a server with a newer system. Without the sandbox, Yonder works there from Linux 5.8, and \
+                 with it from 6.2."
+                    .to_owned()
             }
             Self::Refused(Refusal::SandboxUnavailable(_)) => {
                 "A Linux server needs version 6.2 or later, with Landlock and seccomp filters \

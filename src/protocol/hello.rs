@@ -106,6 +106,8 @@ pub struct ServerDetails {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum Refusal {
     #[error("{0}")]
+    KernelTooOld(String),
+    #[error("{0}")]
     SandboxUnavailable(String),
     #[error("{0}")]
     RootUnusable(String),

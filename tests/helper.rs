@@ -19,6 +19,7 @@ use tokio::{
     time::{Instant, sleep, timeout, timeout_at},
 };
 use yonder::{
+    creation_time,
     protocol::{
         exec::{
             CHUNK_LENGTH, FlushedDirectory, FromHelper, FromProgram, INPUT_WINDOW, NotStarted,
@@ -97,8 +98,8 @@ impl Root {
 
     fn start(&self, command: &[&str]) -> Start {
         let directory = fs::metadata(self.path("my-project")).unwrap();
-        let created = directory.created().unwrap().duration_since(UNIX_EPOCH);
-        let created = created.unwrap();
+        let created = creation_time::at(&self.path("my-project")).unwrap();
+        let created = created.duration_since(UNIX_EPOCH).unwrap();
         let boot_id = if cfg!(target_os = "macos") {
             output_of("sysctl", &["-n", "kern.bootsessionuuid"])
         } else {

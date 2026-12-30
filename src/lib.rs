@@ -3,6 +3,7 @@
 mod advice;
 pub mod cli;
 pub mod config;
+pub mod creation_time;
 pub mod daemon;
 mod error;
 #[cfg(has_server)]

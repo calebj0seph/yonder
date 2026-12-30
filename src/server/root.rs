@@ -2,13 +2,16 @@
 
 use std::{
     ffi::OsString,
-    fs::{self, DirBuilder, File, Metadata, OpenOptions},
+    fs::{self, DirBuilder, File, Metadata},
     io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
-use rustix::io::Errno;
+use rustix::{
+    fs::{Mode, OFlags, open},
+    io::Errno,
+};
 
 #[cfg(test)]
 mod tests;
@@ -18,9 +21,9 @@ const MAX_LINKS: u32 = 40;
 
 /// Opens a directory that its owner cannot read, so that we can report its mode.
 #[cfg(target_os = "linux")]
-const OPEN_FLAGS: i32 = libc::O_PATH;
+const OPEN_FLAGS: OFlags = OFlags::PATH;
 #[cfg(target_os = "macos")]
-const OPEN_FLAGS: i32 = libc::O_DIRECTORY;
+const OPEN_FLAGS: OFlags = OFlags::DIRECTORY;
 
 /// The reason that a directory cannot be the data root.
 #[derive(Debug, thiserror::Error)]
@@ -88,11 +91,9 @@ pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
             _ => {}
         }
     }
-    let root = OpenOptions::new()
-        .read(true)
-        .custom_flags(OPEN_FLAGS)
-        .open(&real_path)
-        .map_err(io_error)?;
+    // The standard library ignores `O_PATH` in a build with musl.
+    let root = open(&real_path, OPEN_FLAGS | OFlags::CLOEXEC, Mode::empty());
+    let root = File::from(root.map_err(|error| io_error(error.into()))?);
     let metadata = root.metadata().map_err(io_error)?;
     if metadata.uid() != our_user() {
         return Err(RootError::OtherOwner(real_path));
