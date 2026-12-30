@@ -1109,12 +1109,10 @@ impl World {
 
         let mut in_the_way = others.clone();
         // Because the server's index still holds the old capitalisation, it treats an externally modified
-        // entry at that path as blocking the new capitalisation. Our own entry blocks it too while the new
-        // path on the client cannot be read.
+        // entry at that path as blocking the new capitalisation.
         in_the_way.extend(old_spellings.into_iter().filter_map(|(path, our_node)| {
             let found = *copy.get(&path)?;
-            let is_locked = locked.iter().any(|lock| covers(lock, &path));
-            (found != our_node || is_locked).then_some((path, found))
+            (found != our_node).then_some((path, found))
         }));
 
         for result in &results {
@@ -1389,7 +1387,8 @@ impl World {
     }
 
     /// Checks that paths the client could not read still have a record on the server, and that their
-    /// content there is the old one or that of the client.
+    /// content there is the old one or that of the client. A directory whose place such a file has taken
+    /// can be gone, because Yonder deletes the directory before it sends the file.
     fn check_locked(
         &self,
         locked: &[WirePath],
@@ -1409,6 +1408,15 @@ impl World {
             let is_forgotten = is_left_out(&patterns, path, *entry == Entry::Directory)
                 && !expected.contains_key(path);
             if !is_unread || is_forgotten {
+                continue;
+            }
+
+            let is_replaced = locked.iter().any(|lock| {
+                covers(lock, path)
+                    && ours_before.get(lock) == Some(&Entry::Directory)
+                    && matches!(expected.get(lock), Some(Node::File(_)))
+            });
+            if is_replaced && !ours.contains_key(path) {
                 continue;
             }
 
@@ -1748,34 +1756,6 @@ fn config() -> ProptestConfig {
     config
 }
 
-/// The server keeps directory `A` in its index because the file inside `a` cannot be read. On a
-/// case-insensitive server disk, a file placed at `a` then blocks the directory `a`.
-#[cfg(windows)]
-#[tokio::test(start_paused = true)]
-async fn a_new_capitalisation_can_be_blocked_on_a_server_that_ignores_it() {
-    let phase = |client, server, locked| Phase {
-        flush: Flush::Locked {
-            paths: locked,
-            locks_edited: false,
-            is_known: false,
-        },
-        ..phase_with(client, server)
-    };
-
-    let change_kind = |path: &str| Edit::ChangeKind(path.into());
-    let phases = [
-        phase(vec![Edit::Write("A".into(), 0, false)], vec![], vec![]),
-        phase(vec![change_kind("A")], vec![], vec![]),
-        phase(
-            vec![change_kind("a"), change_kind("a")],
-            vec![change_kind("a")],
-            vec!["a/a".into()],
-        ),
-    ];
-
-    World::new(&[]).await.run(&phases).await;
-}
-
 fn phase_with(client: Vec<Edit>, server: Vec<Edit>) -> Phase {
     Phase {
         patterns: None,
@@ -1790,30 +1770,6 @@ fn phase_with(client: Vec<Edit>, server: Vec<Edit>) -> Phase {
         restarts: false,
         base: Vec::new(),
     }
-}
-
-/// The server keeps file `A` while the client cannot read directory `a`, so `A` blocks `a` on a
-/// case-insensitive volume. This exercises that case only on a case-insensitive file system.
-#[cfg(unix)]
-#[tokio::test(start_paused = true)]
-async fn an_unreadable_directory_can_be_blocked_by_a_file_with_another_capitalisation() {
-    let edit = |edit| phase_with(vec![edit], Vec::new());
-    let unreadable = Phase {
-        flush: Flush::Locked {
-            paths: vec!["a".into()],
-            locks_edited: false,
-            is_known: false,
-        },
-        ..edit(Edit::ChangeKind("a".into()))
-    };
-
-    let phases = [
-        edit(Edit::Write("A".into(), 1, false)),
-        unreadable,
-        phase_with(Vec::new(), Vec::new()),
-    ];
-
-    World::new(&[]).await.run(&phases).await;
 }
 
 #[tokio::test(start_paused = true)]

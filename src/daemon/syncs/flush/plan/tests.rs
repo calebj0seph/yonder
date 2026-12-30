@@ -4,7 +4,6 @@ use super::*;
 use crate::sync::{
     ignore::Patterns,
     index::{ContentId, Executable},
-    scan::{LeftOut, Reason},
 };
 
 fn path(path: &str) -> WirePath {
@@ -26,23 +25,11 @@ fn index(paths: &[(&str, &str)]) -> Index {
 #[derive(Default)]
 struct Now {
     existing: Vec<&'static str>,
-    unreadable: Vec<&'static str>,
-    /// Whether the filesystem treats paths as case-insensitive.
-    ignores_case: bool,
 }
 
 impl Client for Now {
     fn find(&self, path: &WirePath) -> io::Result<Option<bool>> {
         Ok(self.existing.contains(&path.as_str()).then_some(true))
-    }
-
-    fn has_other_name(&self, _path: &WirePath) -> bool {
-        self.ignores_case
-    }
-
-    fn read_error(&self, path: &WirePath) -> Option<String> {
-        let is_unreadable = self.unreadable.contains(&path.as_str());
-        is_unreadable.then(|| "locked".to_owned())
     }
 }
 
@@ -88,26 +75,6 @@ fn removes_first_what_changes_between_a_file_and_a_directory() {
     assert_eq!(plan.kept, []);
 }
 
-/// The server would otherwise lose the directory and get nothing in its place.
-#[test]
-fn keeps_a_directory_whose_new_file_cannot_be_read() {
-    let client = scan(index(&[("a", "new"), ("ab", "")]));
-    let server = index(&[("a/", ""), ("a/x", ""), ("b", "")]);
-    let now = Now {
-        unreadable: vec!["a"],
-        ..Now::default()
-    };
-
-    let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
-    assert_eq!(plan.unread.len(), 1);
-    assert_eq!(plan.unread[0].0, path("a"));
-    assert_eq!(removed(&plan), ["b"]);
-    assert_eq!(put(&plan), [("ab", false)]);
-
-    let kept: BTreeSet<_> = plan.kept.into_iter().collect();
-    assert_eq!(kept, BTreeSet::from(["a", "a/x"].map(path)));
-}
-
 /// A switch of branches can bring the directory back after the scan has seen a file there.
 #[test]
 fn keeps_a_directory_that_is_back_in_the_place_of_a_file() {
@@ -115,7 +82,6 @@ fn keeps_a_directory_that_is_back_in_the_place_of_a_file() {
     let server = index(&[("a/", ""), ("a/x", "")]);
     let now = Now {
         existing: vec!["a", "a/x"],
-        ..Now::default()
     };
 
     let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
@@ -197,7 +163,6 @@ fn removes_nothing_that_is_there_after_all() {
     let server = index(&[("a/", ""), ("a/x", ""), ("gone", ""), ("other", "")]);
     let now = Now {
         existing: vec!["a", "a/x"],
-        ..Now::default()
     };
 
     let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
@@ -214,7 +179,6 @@ fn removes_a_file_whose_place_an_ignored_directory_took() {
     client.patterns = Some(Arc::new(Patterns::parse(b"a/\n").unwrap()));
     let now = Now {
         existing: vec!["a"],
-        ..Now::default()
     };
 
     let plan = Plan::new(&client, &index(&[("a", "")]), &BTreeSet::new(), &now);
@@ -249,54 +213,4 @@ fn keeps_a_file_that_the_server_also_has_under_a_name_that_stays() {
     plan.keep_shared_files(&server);
     let expected = ["x", "X"].map(|name| Removal::Forget(path(name)));
     assert_eq!(plan.removals, expected);
-}
-
-/// Renaming a file only in case keeps the file locally, so the server must not remove the old name until it
-/// receives the new one.
-mod another_capitalisation {
-    use super::*;
-
-    #[test]
-    fn keeps_a_file_that_the_scan_could_not_read() {
-        let mut client = scan(index(&[("other", "")]));
-        client.left_out.push(LeftOut {
-            path: "FILE".to_owned(),
-            reason: Reason::Unreadable,
-            message: "locked".to_owned(),
-        });
-
-        let server = index(&[("file", ""), ("gone", ""), ("other", "")]);
-        let mut now = Now {
-            ignores_case: true,
-            ..Now::default()
-        };
-
-        let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
-        assert_eq!(removed(&plan), ["gone"]);
-        assert_eq!(plan.kept, [path("file")]);
-        let reason = Unread::Unreadable("locked".to_owned());
-        assert_eq!(plan.unread, [(path("file"), reason)]);
-
-        // On a case-sensitive filesystem, `file` and `FILE` are separate files, so `file` really is gone.
-        now.ignores_case = false;
-        let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
-        assert_eq!(removed(&plan), ["gone", "file"]);
-    }
-
-    /// The scan can still know the file's content from before another program locked it.
-    #[test]
-    fn keeps_a_file_that_cannot_be_read_any_more() {
-        let client = scan(index(&[("Docs/", ""), ("Docs/a", ""), ("Docs/b", "")]));
-        let server = index(&[("docs/", ""), ("docs/a", ""), ("docs/b", "")]);
-        let now = Now {
-            unreadable: vec!["Docs/a"],
-            ignores_case: true,
-            ..Now::default()
-        };
-
-        let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
-        assert_eq!(removed(&plan), ["docs/b"]);
-        let kept: BTreeSet<_> = plan.kept.into_iter().collect();
-        assert_eq!(kept, BTreeSet::from(["docs", "docs/a"].map(path)));
-    }
 }

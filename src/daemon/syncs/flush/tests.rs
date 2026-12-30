@@ -291,7 +291,7 @@ mod changes {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn keep_a_locked_file_under_another_capitalisation() {
+    async fn copy_a_locked_file_under_another_capitalisation_once_it_can_be_read() {
         use std::os::windows::fs::OpenOptionsExt;
 
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -316,17 +316,15 @@ mod changes {
         let copy = flush(&syncs).await;
         drop(locked);
 
-        assert!(!copy.up_to_date);
+        expect_failure(&copy, "file-unreadable", 6, "close any program");
         let failed: BTreeSet<_> = copy.failed.iter().map(|one| &*one.path).collect();
-        let expected = ["Docs/page", "FILE", "docs/page", "file"];
-        assert_eq!(failed, BTreeSet::from(expected));
+        assert_eq!(failed, BTreeSet::from(["Docs/page", "FILE"]));
 
-        for path in ["file", "docs/page"] {
+        expect_success(&flush(&syncs).await);
+        for path in ["FILE", "Docs/page"] {
             let theirs = network.path("devbox/my-project").join(path);
             assert!(theirs.is_file(), "{path}");
         }
-
-        expect_success(&flush(&syncs).await);
     }
 
     /// Only Linux can have both names in one directory by default.
@@ -1687,8 +1685,7 @@ mod failure {
         expect_success(&flush(&syncs).await);
     }
 
-    /// An earlier scan already cached the file, so this scan reuses that entry. The server keeps the old
-    /// directory because otherwise it would delete the directory without receiving the locked file.
+    /// An earlier scan already cached the file, so this scan reuses that entry.
     #[tokio::test(start_paused = true)]
     async fn names_a_file_in_the_place_of_a_directory_that_a_program_locks() {
         let (network, syncs) = with_sync(&["devbox"]).await;
@@ -1710,10 +1707,10 @@ mod failure {
         };
 
         let copy = flush(&syncs).await;
-        assert!(network.path("devbox/my-project/a/x").exists());
         expect_failure(&copy, "file-unreadable", 6, "close any program");
         assert_eq!(copy.failed.len(), 1);
         assert_eq!(copy.failed[0].path, "a");
+        assert!(!network.path("devbox/my-project/a/x").exists());
 
         drop(locked);
         expect_success(&flush(&syncs).await);

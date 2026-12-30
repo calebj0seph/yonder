@@ -698,38 +698,44 @@ async fn that_lose_a_network_drive_keep_the_file_on_the_server() {
     }
 }
 
-/// The plan keeps the old name because nobody can read the file, but the new name is sent after all. The server
-/// then has both names for one file, and the old one has to go.
+/// Another program can lock the file only while the plan is made. The plan must not keep the old name, because
+/// a server that ignores capitals would then refuse the new one.
 #[cfg(windows)]
 #[tokio::test]
-async fn that_come_after_a_short_lock_on_a_file_with_a_new_capitalisation_keep_it_on_the_server() {
+async fn that_come_after_a_short_lock_on_a_file_with_a_new_capitalisation_copy_it() {
     use std::os::windows::fs::OpenOptionsExt;
 
     for caller in CALLERS {
-        let (network, syncs) = with_sync(&["devbox"]).await;
-        expect_success(&flush(&syncs).await);
-        drop(syncs);
+        for edit in [None, Some("edited")] {
+            let (network, syncs) = with_sync(&["devbox"]).await;
+            expect_success(&flush(&syncs).await);
+            drop(syncs);
 
-        // A new client compares the indexes between the scan and the plan.
-        let syncs = network.syncs();
-        command_connection(&syncs).await;
-        let known = LocalDirectory::find(&network.path("my-project")).unwrap();
-        let file = known.path().join("FILE");
-        fs::rename(known.path().join("file"), &file).unwrap();
+            // A new client compares the indexes between the scan and the plan.
+            let syncs = network.syncs();
+            command_connection(&syncs).await;
+            let known = LocalDirectory::find(&network.path("my-project")).unwrap();
+            let file = known.path().join("FILE");
+            fs::rename(known.path().join("file"), &file).unwrap();
+            if let Some(content) = edit {
+                fs::write(&file, content).unwrap();
+            }
 
-        let root = known.path().to_owned();
-        let is_compare = |request: &Request| matches!(request, Request::CompareIndex { .. });
-        network.before("devbox", is_compare, move || {
-            let lock = fs::File::options().read(true).share_mode(0).open(file);
-            let lock = std::sync::Mutex::new(Some(lock.unwrap()));
-            // The first moment after the plan was made.
-            let release = move |_: Moment| drop(lock.lock().unwrap().take());
-            test_moments::set(&root, Some(Arc::new(release)));
-        });
+            let root = known.path().to_owned();
+            let is_compare = |request: &Request| matches!(request, Request::CompareIndex { .. });
+            network.before("devbox", is_compare, move || {
+                let lock = fs::File::options().read(true).share_mode(0).open(file);
+                let lock = std::sync::Mutex::new(Some(lock.unwrap()));
+                // The first moment after the plan was made.
+                let release = move |_: Moment| drop(lock.lock().unwrap().take());
+                test_moments::set(&root, Some(Arc::new(release)));
+            });
 
-        let copy = flush_as(&syncs, caller).await;
-        test_moments::set(known.path(), None);
-        expect_success(&copy);
-        assert_eq!(on_server(&network, "FILE").as_deref(), Some("content"));
+            let copy = flush_as(&syncs, caller).await;
+            test_moments::set(known.path(), None);
+            expect_success(&copy);
+            let expected = edit.unwrap_or("content");
+            assert_eq!(on_server(&network, "FILE").as_deref(), Some(expected));
+        }
     }
 }

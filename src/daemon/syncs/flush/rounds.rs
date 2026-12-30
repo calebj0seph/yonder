@@ -1038,22 +1038,6 @@ impl Client for Now {
             found => found,
         }
     }
-
-    fn has_other_name(&self, path: &WirePath) -> bool {
-        let looked_up = self.opener.borrow_mut().is_directory(path);
-        match looked_up {
-            Err(error) => !is_gone(&error),
-            Ok(_) => path.with_parents().any(|part| {
-                let part = part.to_owned().try_into();
-                part.is_ok_and(|part| !matches!(self.find(&part), Ok(Some(_))))
-            }),
-        }
-    }
-
-    fn read_error(&self, path: &WirePath) -> Option<String> {
-        let opened = self.opener.borrow_mut().open(path);
-        opened.err().map(|error| error.to_string())
-    }
 }
 
 /// Recorded server-side failure for one path.

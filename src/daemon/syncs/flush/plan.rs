@@ -66,19 +66,12 @@ pub struct CopySource {
     pub is_last_use: bool,
 }
 
-/// Live queries against the client's synced directory needed while building a plan.
+/// Looks up entries in the client's synced directory while a plan is built.
 pub trait Client {
     /// Returns `Some(true)` if `path` is a directory, `Some(false)` if something else has this exact name,
     /// or `None` if nothing does. The parent directory of `path` exists. Fails if the lookup cannot tell,
     /// which never means that the entry is gone.
     fn find(&self, path: &WirePath) -> io::Result<Option<bool>>;
-
-    /// Returns whether `path` resolves to an existing entry under a differently spelled path, such as on a
-    /// case-insensitive file system. Also returns `true` if the lookup fails and cannot tell.
-    fn has_other_name(&self, path: &WirePath) -> bool;
-
-    /// Returns why a file cannot be read, or `None` when it can.
-    fn read_error(&self, path: &WirePath) -> Option<String>;
 }
 
 impl Plan {
@@ -93,11 +86,9 @@ impl Plan {
         let is_directory =
             |index: &Index, path: &WirePath| index.get(path) == Some(&Entry::Directory);
 
-        let mut unread = find_unread_renames(scan, &differences, client);
-
         // An entry can appear after the scan, or the scan can have missed it, so leave it for another scan
         // instead of removing it.
-        unread.extend(find_missed(scan, &differences, client));
+        let mut unread = find_missed(scan, &differences, client);
 
         let mut other_kind = Vec::new();
         for path in &differences.change {
@@ -105,27 +96,13 @@ impl Plan {
                 continue;
             }
 
-            let reason_to_keep = match client.find(path) {
+            match client.find(path) {
                 // What the server has can be back since the scan, so leave it for another scan.
                 Ok(Some(is_directory_now)) if is_directory_now == is_directory(server, path) => {
-                    Some(Unread::Changing)
+                    unread.push((path.clone(), Unread::Changing));
                 }
-                Ok(_) => None,
-                Err(error) => Some(Unread::Unreadable(error.to_string())),
-            };
-            if let Some(reason) = reason_to_keep {
-                unread.push((path.clone(), reason));
-                continue;
-            }
-
-            // Skip replacing the server's directory if the new file is unreadable, because otherwise the
-            // server would remove the directory and receive nothing in its place.
-            if matches!(scan.index[path], Entry::File { .. })
-                && let Some(error) = client.read_error(path)
-            {
-                unread.push((path.clone(), Unread::Unreadable(error)));
-            } else {
-                other_kind.push(path);
+                Ok(_) => other_kind.push(path),
+                Err(error) => unread.push((path.clone(), Unread::Unreadable(error.to_string()))),
             }
         }
 
@@ -276,52 +253,6 @@ fn find_copies(
             });
         }
     }
-}
-
-/// Returns the old paths of entries that were renamed only in capitalisation and cannot be read. Without
-/// this, the server would delete the old entry and receive nothing in its place.
-fn find_unread_renames(
-    scan: &Scan,
-    differences: &Differences,
-    client: &impl Client,
-) -> Vec<(WirePath, Unread)> {
-    if differences.remove.is_empty() {
-        return Vec::new();
-    }
-
-    let removed: HashMap<_, _> = differences
-        .remove
-        .iter()
-        .map(|path| (fold(path.as_str()), path))
-        .collect();
-
-    let in_scan = scan
-        .left_out
-        .iter()
-        .filter(|one| one.reason.is_unread())
-        .map(|one| (one.path.as_str(), Some(one.message.clone())));
-    let after_scan = differences
-        .create
-        .iter()
-        .filter(|path| matches!(scan.index[*path], Entry::File { .. }))
-        .map(|path| (path.as_str(), None));
-
-    let mut unread = Vec::new();
-    for (new, error) in in_scan.chain(after_scan) {
-        let Some(old) = removed
-            .get(&fold(new))
-            .filter(|old| client.has_other_name(old))
-        else {
-            continue;
-        };
-
-        let error = error.or_else(|| client.read_error(&new.to_owned().try_into().ok()?));
-        if let Some(error) = error {
-            unread.push(((*old).clone(), Unread::Unreadable(error)));
-        }
-    }
-
-    unread
 }
 
 /// Returns the entries that a plan would remove although they exist in the local directory and the scan does

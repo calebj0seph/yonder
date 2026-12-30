@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    daemon::local::LocalDirectory, sync::index::ContentId, test_directory::TestDirectory,
-    test_moments,
-};
+use crate::sync::index::ContentId;
 
 /// Index comparison can succeed while out of sync unless an unread path accounts for every entry kept from
 /// the server.
@@ -68,20 +65,4 @@ fn a_large_file_counts_as_sent_from_its_first_content() {
 
     assert_eq!(sent.paths, ["broken-off"]);
     assert!(sent.bytes > 0);
-}
-
-/// Otherwise a file that has only a new capitalisation could be deleted on the server.
-#[test]
-fn an_entry_that_cannot_be_looked_up_can_have_another_name() {
-    const FILE: &str = "with-a-failed-look";
-
-    let directory = TestDirectory::new();
-    let local = LocalDirectory::find(directory.path()).unwrap();
-    let now = Now::new(&local.open().unwrap().unwrap());
-    let path = FILE.to_owned().try_into().unwrap();
-    assert!(!now.has_other_name(&path));
-
-    test_moments::fail_looks(FILE, Some(test_moments::TOO_MANY_OPEN_FILES));
-    assert!(now.has_other_name(&path));
-    test_moments::fail_looks(FILE, None);
 }
