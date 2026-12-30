@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read},
     vec,
 };
 
@@ -173,11 +173,13 @@ impl Assembly {
             return Ok(Err(OTHER_CONTENT));
         }
         let content = Counted { file, steps }.hash()?;
-        Ok(if entry.has_content_of(&Entry::file(content)) {
-            Ok(())
-        } else {
-            Err(OTHER_CONTENT)
-        })
+        if !entry.has_content_of(&Entry::file(content)) {
+            return Ok(Err(OTHER_CONTENT));
+        }
+        // After a power cut, the file could otherwise have its full size and miss parts in the middle, which only
+        // `yonder verify` would find.
+        self.file.sync_data()?;
+        Ok(Ok(()))
     }
 
     /// Closes the file.
@@ -196,8 +198,7 @@ fn write(
 ) -> io::Result<()> {
     for offset in &places.offsets {
         steps.add();
-        file.seek(SeekFrom::Start(*offset))?;
-        staging.write(file, content)?;
+        staging.write_at(file, *offset, content)?;
     }
     Ok(())
 }

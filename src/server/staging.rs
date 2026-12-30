@@ -59,6 +59,10 @@ pub const OTHER_CONTENT: &str = "the content is not what the client announced";
 /// The most bytes of a file that a copy holds in memory.
 const COPY_BUFFER: u64 = 256 * 1024;
 
+/// How much of a file that is put together from parts can wait for the disk, in bytes. On a slow disk, the client would
+/// otherwise get no answer for so long at the end of the file that it gives up.
+const MAX_UNFLUSHED: u64 = 64 * 1024 * 1024;
+
 /// The staged files of one sync.
 pub struct Staging {
     pub directory: Dir,
@@ -233,6 +237,17 @@ impl Staging {
         file.write_all(part)
     }
 
+    /// Writes a part of a file whose parts come in any order.
+    pub fn write_at(&self, file: &mut File, offset: u64, part: &[u8]) -> io::Result<()> {
+        file.seek(SeekFrom::Start(offset))?;
+        self.write(file, part)?;
+        let end = offset + part.len() as u64;
+        if offset / MAX_UNFLUSHED != end / MAX_UNFLUSHED {
+            file.sync_data()?;
+        }
+        Ok(())
+    }
+
     /// Fails as on a full disk if new content of this size would not leave the [`RESERVE`].
     pub fn check_room(&self, size: u64) -> io::Result<()> {
         let room = system::free_space(&self.directory)?.saturating_sub(RESERVE);
@@ -301,8 +316,7 @@ pub fn store(root: &Path, part: &FilePart) -> io::Result<()> {
     let staging = Staging::find(&root.open_dir(".yonder")?, &part.key.id)?;
     let content = part.content.decompress().map_err(io::Error::other)?;
     let mut file = system::open_for_writing(&staging.directory, part.name.as_str())?;
-    file.seek(SeekFrom::Start(part.offset))?;
-    staging.write(&mut file, &content)
+    staging.write_at(&mut file, part.offset, &content)
 }
 
 /// Returns the syncs that have a staging directory.
