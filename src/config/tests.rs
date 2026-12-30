@@ -288,6 +288,19 @@ mod removing {
     }
 
     #[test]
+    fn keeps_the_comments_at_the_top() {
+        let top = "# For every machine.\n\n# ssh = \"other-ssh\"\n\n";
+        let [first, second] = ["old", "kept"].map(|name| {
+            format!("[servers.{name}]\ndestination = \"{name}\"\nroot = \"~/yonder\"\n")
+        });
+        let fixture = Fixture::new(&format!("{top}{first}{second}"));
+        remove_server(&fixture.path, &name("old")).unwrap();
+        assert_eq!(fixture.text(), format!("{top}{second}"));
+        remove_server(&fixture.path, &name("kept")).unwrap();
+        assert_eq!(fixture.text(), top);
+    }
+
+    #[test]
     fn reports_an_unknown_name() {
         let fixture = Fixture::without_file();
         let error = remove_server(&fixture.path, &name("devbox")).unwrap_err();

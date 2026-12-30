@@ -278,10 +278,18 @@ pub fn add_server(path: &Path, name: &ServerName, server: &Server) -> Result<(),
 pub fn remove_server(path: &Path, name: &ServerName) -> Result<(), ConfigError> {
     edit(path, |config, document| {
         config.server(name)?;
-        document["servers"]
+        let text = document.to_string();
+        let removed = document["servers"]
             .as_table_like_mut()
             .expect("the file has been parsed as a configuration")
             .remove(name.as_str());
+        // The comments at the top of the file belong to the first table, and are about more than its server.
+        let comments = removed
+            .as_ref()
+            .and_then(|item| item.as_table()?.decor().prefix()?.as_str());
+        if let Some(comments) = comments.filter(|comments| text.starts_with(comments)) {
+            document.decor_mut().set_prefix(comments);
+        }
         Ok(())
     })
 }
