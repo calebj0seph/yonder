@@ -420,13 +420,17 @@ mod start {
     #[tokio::test]
     async fn runs_in_the_directory_although_a_startup_file_replaces_pwd() {
         let root = Root::new();
-        let profile = "pwd() { echo /; }; export -f pwd";
+        let profile = "pwd() { echo /; }; export -f pwd; echo profile";
         fs::write(root.home.path().join(".bash_profile"), profile).unwrap();
         let directory = root.path("my-project").canonicalize().unwrap();
         let ran = run_text(&root, "echo \"$PWD\"", yonder_with("SHELL=/bin/bash")).await;
         assert_eq!(
             ran,
-            (format!("{}\n", directory.display()), String::new(), 0)
+            (
+                format!("profile\n{}\n", directory.display()),
+                String::new(),
+                0
+            )
         );
     }
 

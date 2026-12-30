@@ -278,9 +278,12 @@ fn start_program(
     let path = processes::path_of(&directory.directory);
     // `sshd` always sets it, to the shell of the account.
     let shell = PathBuf::from(std::env::var_os("SHELL").unwrap_or_default());
+    let shell_name = shell.file_name().unwrap_or_default();
     // The minus sign tells every shell that it is a login shell, and not every shell has an option for that.
     let mut name = OsString::from("-");
-    name.push(shell.file_name().unwrap_or_default());
+    name.push(shell_name);
+    // Some builds of `bash`, such as those of macOS and Alpine, ignore the minus sign together with `-c`.
+    let login_option = (shell_name == "bash").then_some("-l");
     let (arguments, text, words) = match &start.command {
         // `fish` does not know `$@`.
         ShellCommand::Text(text) => ("", &text[..], &[][..]),
@@ -293,6 +296,7 @@ fn start_program(
     let mut command = std::process::Command::new(&shell);
     command
         .arg0(&name)
+        .args(login_option)
         .arg("-c")
         .arg(format!("{REPLACE_LOGIN_SHELL}{arguments}"))
         .arg(&name)
