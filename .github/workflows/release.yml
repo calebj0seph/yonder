@@ -67,6 +67,26 @@ jobs:
         run: |
           cp "target/release/yonder${{ matrix.suffix }}" "$BINARY"
           "./$BINARY" --version
+      - name: Check which systems the binary runs on
+        run: |
+          # Without `--target`, Cargo builds for the processor of the toolchain, which can be an emulated one.
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          if [[ $BINARY != *-${host%%-*}* ]]; then
+            echo "::error::$BINARY was built for $host"
+            exit 1
+          fi
+
+          if [ "$RUNNER_OS" = macOS ]; then
+            architecture=$(lipo -archs "$BINARY")
+            oldest=$(otool -l "$BINARY" | awk '$1 == "minos" { print $2 }')
+            if [ "$architecture" != "$(uname -m)" ] || [ "$oldest" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+              echo "::error::$BINARY is for $architecture from macOS $oldest"
+              exit 1
+            fi
+          elif grep -ai 'vcruntime[0-9_]*\.dll' "$BINARY" > /dev/null; then
+            echo "::error::$BINARY needs the Visual C++ runtime"
+            exit 1
+          fi
       - name: Upload the binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
