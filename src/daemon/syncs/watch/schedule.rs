@@ -133,12 +133,15 @@ impl Schedule {
 
         self.waiting = None;
 
-        let previous = self.failure.take();
-        let previous = previous.filter(|previous| previous.count == count);
+        let previous_retry = self
+            .failure
+            .take()
+            .filter(|previous| previous.count == count)
+            .map(|previous| previous.retry);
         self.failure = (ending != Ending::UpToDate).then(|| Failure {
             count,
             at: now,
-            retry: next_retry(previous.map(|previous| previous.retry)),
+            retry: next_retry(previous_retry),
             ending,
         });
     }
@@ -152,8 +155,9 @@ impl Schedule {
 
     /// Returns whether the schedule is waiting to retry after a lost or failed connection.
     pub fn waits_for_server(&self) -> bool {
-        let failure = self.failure.as_ref();
-        failure.is_some_and(|failure| matches!(failure.ending, Ending::Lost | Ending::Unreachable))
+        self.failure
+            .as_ref()
+            .is_some_and(|failure| matches!(failure.ending, Ending::Lost | Ending::Unreachable))
     }
 
     /// Clears any pending retry delay and unreachable backoff so the next attempt can run immediately.

@@ -54,12 +54,12 @@ async fn is_tried_once_for_each_file() {
     assert_eq!(world.on("devbox", "small").as_deref(), Some("content"));
 
     // Plus 1 request for the small file.
-    let automatic = world.network.change_count("devbox");
-    assert_eq!(automatic - before, 10 + 1);
+    let after_automatic = world.network.change_count("devbox");
+    assert_eq!(after_automatic - before, 10 + 1);
 
     let failed = world.flush().await.failed;
     assert_eq!(failed.len(), 10);
-    assert_eq!(world.network.change_count("devbox") - automatic, 10);
+    assert_eq!(world.network.change_count("devbox") - after_automatic, 10);
 }
 
 /// Small files share one `Apply` request, and another round must not resend the refused ones.
@@ -84,8 +84,8 @@ async fn takes_the_small_files_that_still_fit() {
     }
     assert_eq!(world.network.change_count("devbox") - before, 1);
 
-    let failed = world.flush().await.failed;
-    let failed: Vec<_> = failed.iter().map(|one| &*one.path).collect();
+    let flushed = world.flush().await;
+    let failed: Vec<_> = flushed.failed.iter().map(|one| &*one.path).collect();
     assert_eq!(failed, ["b", "d"]);
 }
 

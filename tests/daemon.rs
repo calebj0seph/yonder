@@ -178,8 +178,8 @@ mod start {
     #[test]
     fn ends_the_output_of_the_command() {
         let user = User::new();
-        let mut command = user.command(&["start"]);
-        let mut command = command.stdout(Stdio::piped()).spawn().unwrap();
+        let mut start = user.command(&["start"]);
+        let mut command = start.stdout(Stdio::piped()).spawn().unwrap();
         let mut output = command.stdout.take().unwrap();
 
         let (ended, end) = mpsc::channel();
@@ -208,9 +208,10 @@ mod start {
             .unwrap();
         let id = process_id(&result(&output));
 
-        let open = fs::read_dir(format!("/proc/{id}/fd")).unwrap();
         // The daemon can close a file while we look, but not one that it has inherited.
-        open.filter_map(|entry| fs::read_link(entry.unwrap().path()).ok())
+        fs::read_dir(format!("/proc/{id}/fd"))
+            .unwrap()
+            .filter_map(|entry| fs::read_link(entry.unwrap().path()).ok())
             .collect()
     }
 
@@ -312,8 +313,11 @@ mod restart {
     fn replaces_a_daemon_from_another_build() {
         let user = User::new();
         let other_build = other_build(user.0.path());
-        let mut start = user.command_of(&other_build);
-        let output = start.args(["daemon", "start", "--json"]).output().unwrap();
+        let output = user
+            .command_of(&other_build)
+            .args(["daemon", "start", "--json"])
+            .output()
+            .unwrap();
         let other = process_id(&result(&output));
 
         let (exit_code, document) = user.run("status");

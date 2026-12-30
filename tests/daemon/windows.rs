@@ -11,8 +11,11 @@ use win32job::{ExtendedLimitInfo, Job};
 use super::*;
 
 fn icacls(path: &Path, arguments: &[&str]) -> String {
-    let output = Command::new("icacls").arg(path).args(arguments).output();
-    let output = output.unwrap();
+    let output = Command::new("icacls")
+        .arg(path)
+        .args(arguments)
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{output:?}");
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -66,8 +69,8 @@ fn takes_access_from_another_account_that_had_it() {
         .args(["/user", "/fo", "csv", "/nh"])
         .output()
         .unwrap();
-    let output = String::from_utf8_lossy(&output.stdout).into_owned();
-    let us = output.trim().trim_matches('"').rsplit('"').next().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let us = text.trim().trim_matches('"').rsplit('"').next().unwrap();
 
     for path in files.iter().chain([&directory]) {
         assert_eq!(accounts(path), ["OW", us], "{}", path.display());
@@ -83,8 +86,11 @@ fn starts_from_a_path_that_is_not_valid_unicode() {
     let program = directory.join("yonder.exe");
     fs::copy(env!("CARGO_BIN_EXE_yonder"), &program).unwrap();
 
-    let mut start = user.command_of(&program);
-    let output = start.args(["daemon", "start", "--json"]).output().unwrap();
+    let output = user
+        .command_of(&program)
+        .args(["daemon", "start", "--json"])
+        .output()
+        .unwrap();
     assert_eq!(process_id(&result(&output)), user.start("status"));
 }
 

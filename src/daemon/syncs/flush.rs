@@ -91,25 +91,25 @@ impl Syncs {
 
         let mut running = Vec::new();
         for (key, sync) in selected {
-            let on_servers: Vec<_> = sync
+            let flushes: Vec<_> = sync
                 .servers
                 .keys()
                 .filter(|server| servers.is_empty() || servers.contains(server))
                 .map(|server| (server.clone(), self.start_flush(&key, server)))
                 .collect();
-            running.push((key.name, sync, on_servers));
+            running.push((key.name, sync, flushes));
         }
 
         let mut flushed = Vec::new();
-        for (name, sync, on_servers) in running {
+        for (name, sync, flushes) in running {
             let mut copies = Vec::new();
-            for (server, flush) in on_servers {
-                let done = match deadline {
+            for (server, flush) in flushes {
+                let finished = match deadline {
                     None => Ok(flush.await),
                     Some((deadline, limit)) => timeout_at(deadline, flush).await.map_err(|_| limit),
                 };
-                copies.push(match done {
-                    Ok((done, ..)) => done,
+                copies.push(match finished {
+                    Ok((copy, ..)) => copy,
                     Err(limit) => failed(server.clone(), timed_out(&name, &server, limit)),
                 });
             }
@@ -141,8 +141,9 @@ impl Syncs {
         let flush = tokio::spawn({
             let (syncs, key, server) = (Arc::clone(self), key.clone(), server.clone());
             async move {
-                let flush = syncs.flush_copy(&key, &server, Caller::Command, &abandoned);
-                flush.await
+                syncs
+                    .flush_copy(&key, &server, Caller::Command, &abandoned)
+                    .await
             }
         });
 
@@ -200,8 +201,9 @@ impl Syncs {
                 let shown = escape_controls(&directory.display().to_string());
 
                 let found = blocking(move || {
-                    let mut known = known.into_iter();
-                    known.find(|(_, sync)| sync.directory.holds(&directory))
+                    known
+                        .into_iter()
+                        .find(|(_, sync)| sync.directory.holds(&directory))
                 });
                 let (name, sync) = found.await.ok_or_else(|| {
                     CliError::new(
@@ -228,11 +230,12 @@ impl Syncs {
                     })
                     .partition(|(_, sync)| sync.state.is_started());
 
-                let started = started
+                let selected = started
                     .into_iter()
-                    .map(|(name, sync)| (sync.key(&name), sync));
-                let others = others.into_iter().map(|(name, _)| name);
-                return Ok((started.collect(), others.collect()));
+                    .map(|(name, sync)| (sync.key(&name), sync))
+                    .collect();
+                let skipped = others.into_iter().map(|(name, _)| name).collect();
+                return Ok((selected, skipped));
             }
         }
 
@@ -278,7 +281,7 @@ impl Syncs {
     ) -> Result<(OpenDirectory, bool), CliError> {
         let (turns, seen) = (self.turns.of(&sync.id), self.seen(name, sync));
         let directory = sync.directory.clone();
-        let opened = blocking(move || {
+        let opening = blocking(move || {
             let Some(root) = turns.open_root(&directory)? else {
                 return Ok(None);
             };
@@ -286,7 +289,7 @@ impl Syncs {
             Ok(Some((root, is_there)))
         });
 
-        let opened = opened
+        let opened = opening
             .await
             .map_err(|error| scan_failed(name, sync, &error))?;
         opened.ok_or_else(|| self.root_missing(name, sync))
@@ -398,7 +401,7 @@ impl Syncs {
                 };
 
                 let index = known.take().and_then(|known| known.from(&primary));
-                let change_count = progress.change_count;
+                let change_count_before = progress.change_count;
                 let result = {
                     // Lock order: acquire a flush place only after holding the sync's turn, and never wait
                     // for a sync turn while holding a flush place.
@@ -440,7 +443,7 @@ impl Syncs {
                     Err(error) => error,
                 };
 
-                if progress.change_count > change_count {
+                if progress.change_count > change_count_before {
                     reconnections = 0;
                 }
 
@@ -448,9 +451,9 @@ impl Syncs {
                     return Err(self.explain(server, &source, error).await);
                 }
 
-                if ![CONNECTION_LOST, ROOT_REPLACED].contains(&&*error.code)
-                    || reconnections == MAX_RECONNECTIONS
-                {
+                let is_worth_reconnecting =
+                    [CONNECTION_LOST, ROOT_REPLACED].contains(&&*error.code);
+                if !is_worth_reconnecting || reconnections == MAX_RECONNECTIONS {
                     return Err(error);
                 }
 
@@ -493,24 +496,30 @@ impl Syncs {
                 return Err(error);
             }
 
-            let boot_id = primary.boot_id.clone();
-            let directory = boot_id.zip(progress.directory);
+            let directory = primary
+                .boot_id
+                .clone()
+                .zip(progress.directory)
+                .map(|(boot_id, id)| FlushedDirectory { boot_id, id });
             Ok(Flushed {
-                directory: directory.map(|(boot_id, id)| FlushedDirectory { boot_id, id }),
+                directory,
                 primary: Arc::downgrade(&primary),
             })
         });
 
-        let error = flushed.as_ref().err().cloned();
-        if error.is_none() && caller == Caller::Command {
+        let flush_error = flushed.as_ref().err().cloned();
+        if flush_error.is_none() && caller == Caller::Command {
             server_copy.automatic.lock().unwrap().forget_failure();
         }
 
         // Only report unclear executable bits to a command. The server already has every file, and another
         // automatic flush could not do more until something changes.
-        let error = error.or_else(|| {
-            let problem = progress.executable_problem.as_ref();
-            failure::executable_bits(name, server, problem.filter(|_| !caller.is_automatic()))
+        let error = flush_error.or_else(|| {
+            let problem = progress
+                .executable_problem
+                .as_ref()
+                .filter(|_| !caller.is_automatic());
+            failure::executable_bits(name, server, problem)
         });
 
         match &error {
@@ -554,8 +563,7 @@ impl Syncs {
     /// Checks whether a server failure happened because the server no longer has the sync, returning
     /// `not_created` if so.
     async fn explain(&self, server: &ServerName, source: &Source<'_>, error: CliError) -> CliError {
-        let primary = self.primary(server, source.caller).await;
-        let Ok(primary) = primary else {
+        let Ok(primary) = self.primary(server, source.caller).await else {
             return error;
         };
 
@@ -578,40 +586,49 @@ fn finish(
     registry: &tokio::sync::Mutex<Registry>,
 ) -> FlushedCopy {
     let empty = Arc::default();
-    let index = progress.last.as_ref().or(progress.first.as_ref());
-    let index = index.unwrap_or(&empty);
+    let index = progress
+        .last
+        .as_ref()
+        .or(progress.first.as_ref())
+        .unwrap_or(&empty);
 
-    let failed = progress.failed.iter().map(|one| one.path.as_str());
-    let failed: HashSet<_> = failed.collect();
-
-    let sent_again = progress.sent_again.iter();
-    let sent_again = sent_again.filter(|path| {
+    let failed_paths: HashSet<_> = progress
+        .failed
+        .iter()
+        .map(|one| one.path.as_str())
+        .collect();
+    let maybe_restored = progress.sent_again.iter().filter(|path| {
         !progress.failed_again.contains(path)
-            && !path.with_parents().any(|part| failed.contains(part))
+            && !path.with_parents().any(|part| failed_paths.contains(part))
     });
 
-    let restored: BTreeSet<_> = progress
+    let restored_paths: BTreeSet<_> = progress
         .restored
         .iter()
-        .chain(sent_again)
+        .chain(maybe_restored)
         .cloned()
         .collect();
-    let restored = texts(restored, index);
+    let restored_texts = texts(restored_paths, index);
     let restored = registry
         .blocking_lock()
-        .add_unseen(key, &copy.server, restored);
+        .add_unseen(key, &copy.server, restored_texts);
 
-    let changes = progress.first.as_ref().zip(progress.last.as_ref());
-    let left_out = progress.left_out.iter();
+    let changes = progress
+        .first
+        .as_ref()
+        .zip(progress.last.as_ref())
+        .map(|(first, last)| changes_between(first, last, &progress.forgotten, restored));
+    let left_out = progress
+        .left_out
+        .iter()
+        .filter(|one| !one.reason.is_unread())
+        .cloned()
+        .collect();
     progress.failed.truncate(failure::MAX_FAILED);
 
     FlushedCopy {
-        changes: changes
-            .map(|(first, last)| changes_between(first, last, &progress.forgotten, restored)),
-        left_out: left_out
-            .filter(|one| !one.reason.is_unread())
-            .cloned()
-            .collect(),
+        changes,
+        left_out,
         failed: progress.failed,
         ..copy
     }
@@ -650,11 +667,13 @@ fn changes_between(
 
 /// Formats paths for display, appending `/` to directories present in `index`.
 pub(super) fn texts(paths: impl IntoIterator<Item = WirePath>, index: &Index) -> Vec<String> {
-    let texts = paths.into_iter().map(|path| match index.get(&path) {
-        Some(Entry::Directory) => format!("{}/", path.as_str()),
-        _ => path.as_str().to_owned(),
-    });
-    texts.collect()
+    paths
+        .into_iter()
+        .map(|path| match index.get(&path) {
+            Some(Entry::Directory) => format!("{}/", path.as_str()),
+            _ => path.as_str().to_owned(),
+        })
+        .collect()
 }
 
 fn failed(server: ServerName, error: CliError) -> FlushedCopy {

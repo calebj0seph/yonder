@@ -45,14 +45,14 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
 
     let copy = turns.copy(&server);
     let find_copied = || {
-        let current = syncs.upgrade()?.servers.current(&server);
-        let copied = copy.copied(current.as_ref());
+        let connection = syncs.upgrade()?.servers.current(&server);
+        let copied = copy.copied(connection.as_ref());
 
         // When a connection ends, `servers.current` still holds the closed connection whose `ended()` future
         // is already ready, while the `ended` branch below resets `copied` to 0. Filtering on `copied > 0`
         // keeps that branch from firing repeatedly in a tight loop until another flush succeeds.
-        let current = current.filter(|_| copied > 0);
-        Some((copied, current.map(|current| current.ended())))
+        let connection = connection.filter(|_| copied > 0);
+        Some((copied, connection.map(|connection| connection.ended())))
     };
 
     let mut changes = turns.changes.subscribe();
@@ -66,9 +66,9 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
 
         let due = schedule.due(count, copied);
         let is_check = due.is_none();
-        let at = due.unwrap_or_else(|| {
-            let compared = copy.compared_at();
-            compared.unwrap_or_else(Instant::now) + interval
+        let flush_at = due.unwrap_or_else(|| {
+            let compared_at = copy.compared_at().unwrap_or_else(Instant::now);
+            compared_at + interval
         });
 
         select! {
@@ -76,7 +76,7 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
             // before `ended` so a command notification from before the disconnect is consumed first rather
             // than triggering an immediate reconnect afterwards.
             biased;
-            () = sleep_until(at) => {}
+            () = sleep_until(flush_at) => {}
             _ = changes.changed() => continue,
             () = copy.repaired.notified() => {
                 schedule.retry_now();
@@ -113,8 +113,10 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
         if *watching.borrow_and_update() != Watching::On {
             // While watching is not active, only commands copy. When the watch restarts, it bumps the change
             // count so we scan again.
-            let is_on = watching.wait_for(|watching| *watching == Watching::On);
-            is_on.await.expect("the sender outlives this");
+            watching
+                .wait_for(|watching| *watching == Watching::On)
+                .await
+                .expect("the sender outlives this");
             continue;
         }
 
@@ -125,8 +127,10 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
 
         let watch_ended = CancellationToken::new();
         let watch_ends = async {
-            let is_off = watching.wait_for(|watching| *watching != Watching::On);
-            is_off.await.expect("the sender outlives this");
+            watching
+                .wait_for(|watching| *watching != Watching::On)
+                .await
+                .expect("the sender outlives this");
             watch_ended.cancel();
             pending::<Infallible>().await
         };
@@ -176,8 +180,10 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
 
         let is_worth_telling = |error: &CliError| error.code != NOT_USED;
         if flushed.error.as_ref().is_none_or(is_worth_telling) {
-            let error = flushed.error.take();
-            let error = error.map(|error| with_retry(error, name, &server));
+            let error = flushed
+                .error
+                .take()
+                .map(|error| with_retry(error, name, &server));
             let mut history = copy.automatic.lock().unwrap();
             history.add_flush(error);
         }

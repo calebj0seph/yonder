@@ -39,8 +39,10 @@ mod daemon {
         let program = async {
             let mut connection = endpoint.open().await?;
             connection.send(&CHALLENGE).await?;
-            let greeting = connection.receive().await?;
-            let greeting: Greeting = greeting.ok_or(io::ErrorKind::UnexpectedEof)?;
+            let greeting: Greeting = connection
+                .receive()
+                .await?
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
             connection.send(&proof(&greeting)).await?;
             Ok(connection)
         };
@@ -78,12 +80,12 @@ mod daemon {
         let (_directory, endpoint, mut listener) = listening();
 
         let mut earlier = [0; 32];
-        let exchanged = exchange_proofs(&endpoint, &mut listener, |greeting| {
+        let first_exchange = exchange_proofs(&endpoint, &mut listener, |greeting| {
             let proof = endpoint.proof(Side::Command, &CHALLENGE, &greeting.challenge);
             earlier = proof.into();
             earlier
         });
-        exchanged.await.unwrap();
+        first_exchange.await.unwrap();
 
         let exchanged = exchange_proofs(&endpoint, &mut listener, |_| earlier).await;
         assert_refused(exchanged);

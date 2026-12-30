@@ -44,18 +44,20 @@ impl Walk {
     /// Visits a directory and its contents. `path` is its display path for error messages.
     fn visit(&self, parent: &Dir, name: &Path, path: &Path, pass: Pass) -> io::Result<()> {
         let directory = self.open(parent, name, path)?;
-        for (name, is_directory) in entries(&directory).map_err(|error| explain(path, &error))? {
-            let (name, path) = (Path::new(&name), path.join(&name));
+        let entries = entries(&directory).map_err(|error| explain(path, &error))?;
+        for (entry_name, is_directory) in entries {
+            let entry_name = Path::new(&entry_name);
+            let entry_path = path.join(entry_name);
             if is_directory {
-                self.visit(&directory, name, &path, pass)?;
+                self.visit(&directory, entry_name, &entry_path, pass)?;
                 continue;
             }
 
             match pass {
-                Pass::Check => self.refuse_mount(&directory, name, &path)?,
+                Pass::Check => self.refuse_mount(&directory, entry_name, &entry_path)?,
                 Pass::Delete => directory
-                    .remove_file(name)
-                    .map_err(|error| explain_removal(&path, &error))?,
+                    .remove_file(entry_name)
+                    .map_err(|error| explain_removal(&entry_path, &error))?,
             }
         }
 
@@ -71,16 +73,18 @@ impl Walk {
     /// permissions on it.
     pub(super) fn open(&self, parent: &Dir, name: &Path, path: &Path) -> io::Result<Dir> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let directory = openat(parent, name, flags, Mode::empty());
-        let directory = File::from(directory.map_err(|error| explain(path, &error.into()))?);
+        let opened = openat(parent, name, flags, Mode::empty())
+            .map_err(|error| explain(path, &error.into()))?;
+        let directory = File::from(opened);
         self.refuse_mount(&directory, Path::new(""), path)?;
 
         // The Linux sandbox only allows changing permissions through an open descriptor.
         let mut permissions = directory.metadata()?.permissions();
         if permissions.mode() & 0o700 != 0o700 {
             permissions.set_mode(permissions.mode() | 0o700);
-            let changed = directory.set_permissions(permissions);
-            changed.map_err(|error| explain(path, &error))?;
+            directory
+                .set_permissions(permissions)
+                .map_err(|error| explain(path, &error))?;
         }
 
         Ok(Dir::from_std_file(directory))
@@ -102,21 +106,23 @@ impl Walk {
 
 /// Reads all entries of `directory` before recursing so a deep tree holds only one open descriptor per level.
 fn entries(directory: &Dir) -> io::Result<Vec<(OsString, bool)>> {
-    let entries = directory.entries()?.map(|entry| {
-        let entry = entry?;
-        let kind = entry.file_type()?;
+    directory
+        .entries()?
+        .map(|entry| {
+            let entry = entry?;
+            let kind = entry.file_type()?;
 
-        // Some file systems, such as those mounted with `sshfs`, do not report the type of an entry in a
-        // listing.
-        let is_directory = if kind == FileType::unknown() {
-            entry.metadata()?.is_dir()
-        } else {
-            kind.is_dir()
-        };
+            // Some file systems, such as those mounted with `sshfs`, do not report the type of an entry in a
+            // listing.
+            let is_directory = if kind == FileType::unknown() {
+                entry.metadata()?.is_dir()
+            } else {
+                kind.is_dir()
+            };
 
-        Ok((entry.file_name(), is_directory))
-    });
-    entries.collect()
+            Ok((entry.file_name(), is_directory))
+        })
+        .collect()
 }
 
 /// Reports the parent directory on `PermissionDenied` when removing `path`, because the parent directory's

@@ -24,10 +24,11 @@ async fn waits_longer_after_each_attempt() {
     let mut waits = Vec::new();
     for _ in 0..8 {
         postponed.update(failed(), true);
-        waits.push(postponed.until().unwrap() - Instant::now());
+        let wait = postponed.until().unwrap() - Instant::now();
+        waits.push(wait);
         assert_eq!(postponed.files(), failed());
 
-        sleep(waits[waits.len() - 1]).await;
+        sleep(wait).await;
         assert!(postponed.files().is_empty());
     }
 

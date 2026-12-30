@@ -11,23 +11,22 @@ use crate::{protocol::message::DirectoryId, sync::source::nanoseconds};
 pub use crate::sync::source::open_directory;
 
 pub fn status(directory: &Dir, name: &str) -> io::Result<Option<Status>> {
-    match directory.symlink_metadata(name) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-        Ok(metadata) => Ok(Some(new_status(
-            if metadata.is_file() {
-                Kind::File
-            } else if metadata.is_dir() {
-                Kind::Directory
-            } else if metadata.is_symlink() {
-                Kind::Symlink
-            } else {
-                Kind::Special
-            },
-            metadata.len(),
-            metadata.modified()?.into_std(),
-        ))),
-    }
+    let metadata = match directory.symlink_metadata(name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        metadata => metadata?,
+    };
+    let kind = if metadata.is_file() {
+        Kind::File
+    } else if metadata.is_dir() {
+        Kind::Directory
+    } else if metadata.is_symlink() {
+        Kind::Symlink
+    } else {
+        Kind::Special
+    };
+
+    let modified = metadata.modified()?.into_std();
+    Ok(Some(new_status(kind, metadata.len(), modified)))
 }
 
 pub fn status_of_open(file: &File) -> io::Result<Status> {
@@ -92,9 +91,9 @@ pub fn set_mode(_directory: &Dir, _name: &str, _mode: u32) -> io::Result<()> {
 
 /// Copies a file's modification time. Directories keep the modification time of the new copy.
 pub fn copy_attributes(from: &File, to: &File, _has_same_time: bool) -> io::Result<()> {
-    let from = from.metadata()?;
-    if !from.is_dir() {
-        to.set_modified(from.modified()?)?;
+    let metadata = from.metadata()?;
+    if !metadata.is_dir() {
+        to.set_modified(metadata.modified()?)?;
     }
     Ok(())
 }

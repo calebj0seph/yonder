@@ -128,12 +128,12 @@ fn keeps_few_directories_open_in_a_deep_tree() {
         "file".to_owned(),
     ];
     for file in &paths {
-        let place: PathBuf = root
+        let on_disk: PathBuf = root
             .iter()
             .chain(file.split('/').map(AsRef::as_ref))
             .collect();
-        fs::create_dir_all(place.parent().unwrap()).unwrap();
-        fs::write(place, file).unwrap();
+        fs::create_dir_all(on_disk.parent().unwrap()).unwrap();
+        fs::write(on_disk, file).unwrap();
     }
 
     let mut opener = Opener::new(&open(&root));

@@ -268,11 +268,11 @@ impl Requests {
         let State::Open(open) = &mut *state else {
             return Ok(());
         };
-        let Some(answered) = open.waiting.get_mut(&request_id) else {
+        let Some(request) = open.waiting.get_mut(&request_id) else {
             return Ok(());
         };
 
-        let sync = answered.sync.clone();
+        let sync = request.sync.clone();
         let no_room = || self.no_room();
         let is_expected = match message {
             Reply::Working => true,
@@ -280,20 +280,22 @@ impl Requests {
             | Reply::Drifted(_)
             | Reply::OtherModes(_)
             | Reply::IndexPart(_)
-            | Reply::Missing(_) => answered.add(message, &self.budget, no_room),
+            | Reply::Missing(_) => request.add(message, &self.budget, no_room),
             last => {
-                answered.finish(last, &self.budget, no_room);
+                request.finish(last, &self.budget, no_room);
                 open.waiting.remove(&request_id);
                 true
             }
         };
         if !is_expected {
             drop(state);
-            let message = format!(
-                "{} sent an unexpected reply part for the request",
-                self.server
+            let error = CliError::unexpected(
+                super::SERVER_FAILED,
+                format!(
+                    "{} sent an unexpected reply part for the request",
+                    self.server
+                ),
             );
-            let error = CliError::unexpected(super::SERVER_FAILED, message);
 
             self.end_with(error.clone());
             return Err(error);
@@ -389,12 +391,11 @@ impl Requests {
 impl State {
     fn unfinished_changes(&self) -> BTreeSet<SyncKey> {
         match self {
-            Self::Open(open) => {
-                let waiting = open.waiting.values();
-                waiting
-                    .filter_map(|waiting| waiting.changed_sync.clone())
-                    .collect()
-            }
+            Self::Open(open) => open
+                .waiting
+                .values()
+                .filter_map(|waiting| waiting.changed_sync.clone())
+                .collect(),
             Self::Ended(_, unfinished) => unfinished.clone(),
         }
     }
@@ -438,9 +439,11 @@ impl Open {
 
     /// Returns the deadline for queuing a request, based on the last sign of progress.
     fn deadline(&self, sync: Option<&SyncName>, started: Instant) -> Instant {
-        let mut of_sync = self.waiting.values();
         // The oldest waiting request for this sync is the one the server is currently processing.
-        let oldest = of_sync.find(|waiting| sync.is_some() && waiting.sync.as_ref() == sync);
+        let oldest = self
+            .waiting
+            .values()
+            .find(|waiting| sync.is_some() && waiting.sync.as_ref() == sync);
         let last_progress = match oldest {
             Some(oldest) => oldest.last_progress,
             None => self.last_reply.max(started),
@@ -470,8 +473,11 @@ impl Waiting {
             }
             _ => false,
         };
-        if !is_expected || self.asker.is_none() {
-            return is_expected;
+        if !is_expected {
+            return false;
+        }
+        if self.asker.is_none() {
+            return true;
         }
 
         let Some(memory) = budget.reserve(size_of_reply(&part)) else {
@@ -553,8 +559,8 @@ impl Pending {
     }
 
     fn check(&self, answered: Answered) -> Answered {
-        let answered = answered?;
-        if answered.0 == Reply::RootReplaced {
+        let (last, answer) = answered?;
+        if last == Reply::RootReplaced {
             let message = format!(
                 "the data root `{}` was deleted or replaced",
                 self.requests.root
@@ -574,7 +580,7 @@ impl Pending {
             ));
         }
 
-        Ok(answered)
+        Ok((last, answer))
     }
 
     fn lost(&self) -> CliError {

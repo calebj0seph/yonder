@@ -56,8 +56,8 @@ mod from_the_file_system {
         assert!(!is_executable(&world, "script"));
 
         let status = world.syncs.status(name("my-project")).await.unwrap();
-        let differences = status.syncs[0].servers[0].differences.as_ref();
-        assert_eq!(differences.unwrap().change, ["script"]);
+        let differences = status.syncs[0].servers[0].differences.as_ref().unwrap();
+        assert_eq!(differences.change, ["script"]);
 
         let flushed = world.flush().await;
         assert!(flushed.up_to_date, "{flushed:?}");
@@ -176,8 +176,8 @@ mod from_git {
 
     /// Returns the server index cached by the daemon for the next flush.
     async fn kept(world: &World) -> Arc<crate::sync::index::Index> {
-        let copy = world.syncs.turns.of(&world.id().await);
-        let copy = copy.copy(&server("devbox"));
+        let turns = world.syncs.turns.of(&world.id().await);
+        let copy = turns.copy(&server("devbox"));
         let known = copy.known.lock().await;
         Arc::clone(&known.as_ref().unwrap().index)
     }
@@ -208,7 +208,8 @@ mod from_git {
 
         world.edit("file", "new");
         sleep(SOON).await;
-        let (before, index) = (world.automatic().await.unwrap(), kept(&world).await);
+        let before = world.automatic().await.unwrap();
+        let index = kept(&world).await;
         let change_count = world.network.change_count("devbox");
 
         sleep(HOUR).await;
@@ -229,14 +230,8 @@ mod from_git {
         let sync = name("my-project");
         let status = world.syncs.status(sync.clone()).await.unwrap();
         let shown = &status.syncs[0];
-        assert!(
-            shown
-                .local_files
-                .as_ref()
-                .unwrap()
-                .executable_problem
-                .is_some()
-        );
+        let local_files = shown.local_files.as_ref().unwrap();
+        assert!(local_files.executable_problem.is_some());
         let differences = shown.servers[0].differences.as_ref().unwrap();
         assert_eq!(*differences, Default::default());
 

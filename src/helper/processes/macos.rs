@@ -47,14 +47,14 @@ impl Process {
 pub fn in_session(leader: Pid) -> Vec<Process> {
     // Without the process list, every process would appear to have exited. Retry briefly in case the error is
     // transient.
-    let ids = (0..5).find_map(|_| {
-        let ids = process_ids().inspect_err(|_| thread::sleep(INTERVAL));
-        ids.ok()
-    });
+    let ids = (0..5).find_map(|_| process_ids().inspect_err(|_| thread::sleep(INTERVAL)).ok());
 
-    let others = ids.into_iter().flatten().filter(|id| *id != leader);
-    let processes = others.map(|id| Process { id, leader });
-    processes.filter(Process::is_in_session).collect()
+    ids.into_iter()
+        .flatten()
+        .filter(|id| *id != leader)
+        .map(|id| Process { id, leader })
+        .filter(Process::is_in_session)
+        .collect()
 }
 
 /// Returns the current path to an open directory, or its last path if the directory has been deleted.

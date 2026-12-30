@@ -113,7 +113,7 @@ impl Assembly {
             path,
             size,
             name,
-            mut places,
+            places: mut missing,
             room,
             ..
         } = recipe;
@@ -125,7 +125,7 @@ impl Assembly {
 
         for content in old.into_iter().flat_map(chunks::split) {
             let Ok(content) = content else { break };
-            if let Some(places) = places.remove(&Chunk::of(&content))
+            if let Some(places) = missing.remove(&Chunk::of(&content))
                 && let Err(error) = write(&mut file, &content, &places, staging, steps)
             {
                 drop(file);
@@ -133,17 +133,17 @@ impl Assembly {
                 return Err(error);
             }
 
-            if places.is_empty() {
+            if missing.is_empty() {
                 break;
             }
         }
 
-        let mut missing: Vec<_> = places.into_iter().collect();
+        let mut missing: Vec<_> = missing.into_iter().collect();
         missing.sort_unstable_by_key(|(_, places)| places.first_position);
 
-        let mut set = ChunkSet::default();
+        let mut missing_positions = ChunkSet::default();
         for (_, places) in &missing {
-            set.insert(places.first_position);
+            missing_positions.insert(places.first_position);
         }
 
         let assembly = Self {
@@ -154,7 +154,7 @@ impl Assembly {
             _room: room,
         };
 
-        Ok((assembly, set))
+        Ok((assembly, missing_positions))
     }
 
     /// Writes the next missing chunks from `content` into the staged file.

@@ -39,9 +39,14 @@ impl Budget {
     /// Reserves `size` bytes from the budget, or returns `None` if doing so would exceed [`MAX_MEMORY`].
     pub fn reserve(&self, size: usize) -> Option<Reserved> {
         let add = |used: usize| Some(used + size).filter(|used| *used <= MAX_MEMORY);
-        let (order, budget) = (Ordering::Relaxed, self.clone());
-        self.0.try_update(order, order, add).ok()?;
-        Some(Reserved { size, budget })
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, add)
+            .ok()?;
+
+        Some(Reserved {
+            size,
+            budget: self.clone(),
+        })
     }
 
     /// Collects items from `parts` into a sorted collection `C`, returning `None` if the budget lacks room
@@ -172,8 +177,9 @@ pub fn size_of_reply(reply: &Reply) -> usize {
             size_of_list(syncs) + texts.sum::<usize>()
         }
         Reply::SyncCreated(left_out) => {
-            let texts = left_out.iter();
-            let texts = texts.map(|one| allocated(one.path.len()) + allocated(one.message.len()));
+            let texts = left_out
+                .iter()
+                .map(|one| allocated(one.path.len()) + allocated(one.message.len()));
             size_of_list(left_out) + texts.sum::<usize>()
         }
         Reply::IndexLost(reason) | Reply::DiskFull(reason) | Reply::Failed(reason) => {

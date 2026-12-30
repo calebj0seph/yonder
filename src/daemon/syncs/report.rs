@@ -30,17 +30,19 @@ impl Holdings {
     /// Returns the remote directory path for `copy` if the server holds a created record for it. Something
     /// else can hold `name` when the server refused the sync or its directory is gone.
     fn path(&self, name: &SyncName, copy: &Id) -> Option<String> {
-        let mut syncs = self.syncs.iter();
-        let has_directory =
-            syncs.any(|sync| sync.key.id == *copy && sync.state == RecordState::Created);
+        let has_directory = self
+            .syncs
+            .iter()
+            .any(|sync| sync.key.id == *copy && sync.state == RecordState::Created);
         has_directory.then(|| remote_path(&self.root, name))
     }
 
     /// Finds any copy belonging to `sync` on this server, even if it was registered under another server
     /// name.
     fn find_copy(&self, sync: &Sync) -> Option<&ServerSync> {
-        let mut syncs = self.syncs.iter();
-        syncs.find(|held| sync.servers.values().any(|copy| *copy == held.key.id))
+        self.syncs
+            .iter()
+            .find(|held| sync.servers.values().any(|copy| *copy == held.key.id))
     }
 }
 
@@ -62,10 +64,9 @@ impl Syncs {
 
         let (after, owed_deletions, known_after) = {
             let registry = self.registry.lock().await;
-            let owed_deletions = registry.owed_deletions().to_vec();
             (
                 registry.syncs().clone(),
-                owed_deletions,
+                registry.owed_deletions().to_vec(),
                 registry.known_copies(),
             )
         };
@@ -77,13 +78,13 @@ impl Syncs {
             reports.push(report);
         }
 
-        for owed in &owed_deletions {
-            let OwedDeletion {
-                key,
-                directory,
-                server,
-                ..
-            } = owed;
+        for OwedDeletion {
+            key,
+            directory,
+            server,
+            ..
+        } in &owed_deletions
+        {
             let copies = [(server, &key.id)];
             reports.push(self.report_deletion(&key.name, &key.id, directory, copies, &answers));
         }
@@ -187,14 +188,14 @@ pub(super) fn report_with(
             State::Connected if turns.copy(server).is_flushing() => State::Flushing,
             state => state,
         };
-        let automatic = turns.copy(server).automatic.lock().unwrap().report();
+        let automatic_flushes = turns.copy(server).automatic.lock().unwrap().report();
 
         ServerReport {
             server: server.clone(),
             state,
             path: holdings.and_then(|holdings| holdings.path(name, copy)),
             differences: None,
-            automatic_flushes: automatic,
+            automatic_flushes,
             deletion_error: None,
         }
     });
@@ -245,19 +246,21 @@ fn in_use(sync: &Sync, answers: &Answers) -> Vec<ServerReport> {
     let others = answers
         .iter()
         .filter(|(server, _)| !sync.servers.contains_key(server));
-    let reports = others.filter_map(|(server, answer)| {
-        let holdings = answer.as_ref().ok()?;
-        let ServerSync { key, .. } = holdings.find_copy(sync)?;
-        Some(ServerReport {
-            server: server.clone(),
-            state: State::InUse,
-            path: holdings.path(&key.name, &key.id),
-            differences: None,
-            automatic_flushes: None,
-            deletion_error: None,
+
+    others
+        .filter_map(|(server, answer)| {
+            let holdings = answer.as_ref().ok()?;
+            let ServerSync { key, .. } = holdings.find_copy(sync)?;
+            Some(ServerReport {
+                server: server.clone(),
+                state: State::InUse,
+                path: holdings.path(&key.name, &key.id),
+                differences: None,
+                automatic_flushes: None,
+                deletion_error: None,
+            })
         })
-    });
-    reports.collect()
+        .collect()
 }
 
 /// Returns server copies that were unknown to the registry both before and after querying the servers.

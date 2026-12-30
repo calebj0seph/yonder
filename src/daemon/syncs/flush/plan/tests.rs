@@ -13,13 +13,13 @@ fn path(path: &str) -> WirePath {
 
 /// Builds an [`Index`] from `(path, content)` pairs, treating paths ending in `/` as directories.
 fn index(paths: &[(&str, &str)]) -> Index {
-    let entries = paths
+    paths
         .iter()
         .map(|(text, content)| match text.strip_suffix('/') {
             Some(directory) => (path(directory), Entry::Directory),
             None => (path(text), Entry::file(ContentId::of(content.as_bytes()))),
-        });
-    entries.collect()
+        })
+        .collect()
 }
 
 /// The client's directory after the scan.
@@ -58,13 +58,16 @@ fn scan(index: Index) -> Scan {
 }
 
 fn removed(plan: &Plan) -> Vec<&str> {
-    let removals = plan.removals.iter();
-    removals.map(|removal| removal.path().as_str()).collect()
+    plan.removals
+        .iter()
+        .map(|removal| removal.path().as_str())
+        .collect()
 }
 
 fn put(plan: &Plan) -> Vec<(&str, bool)> {
-    let puts = plan.puts.iter();
-    puts.map(|put| (put.path.as_str(), put.replaces_file))
+    plan.puts
+        .iter()
+        .map(|put| (put.path.as_str(), put.replaces_file))
         .collect()
 }
 
@@ -160,10 +163,15 @@ fn copies_a_large_file_unless_something_that_goes_is_in_its_way() {
 
     let plan = Plan::new(&client, &server, &drifted, &Now::default());
 
-    let puts = plan.puts.iter();
-    let copies = puts.filter_map(|put| Some((put.path.as_str(), put.copied_from.as_ref()?)));
-    let copies = copies.map(|(path, source)| (path, source.is_last_use));
-    assert_eq!(copies.collect::<Vec<_>>(), [("a", false), ("b", true)]);
+    let copies: Vec<_> = plan
+        .puts
+        .iter()
+        .filter_map(|put| {
+            let source = put.copied_from.as_ref()?;
+            Some((put.path.as_str(), source.is_last_use))
+        })
+        .collect();
+    assert_eq!(copies, [("a", false), ("b", true)]);
 }
 
 /// The scan can miss a path while another file is being moved into its place.

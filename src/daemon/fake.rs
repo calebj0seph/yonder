@@ -68,7 +68,7 @@ impl Drop for Network {
     }
 }
 
-/// Active fake watches and the error, if any, that the next watch attempt returns.
+/// Active fake watches and the error, if any, that new watch attempts return.
 #[derive(Clone, Default)]
 pub struct FakeWatchers(Arc<Mutex<Watched>>);
 
@@ -174,10 +174,13 @@ impl Network {
 
     /// Writes a configuration file containing only `names`.
     pub fn configure(&self, names: &[&str]) {
-        let servers = names.iter().map(|name| {
-            format!("[servers.{name}]\ndestination = \"{name}\"\nroot = \"/srv/yonder\"\n")
-        });
-        fs::write(self.config_path(), servers.collect::<String>()).unwrap();
+        let config: String = names
+            .iter()
+            .map(|name| {
+                format!("[servers.{name}]\ndestination = \"{name}\"\nroot = \"/srv/yonder\"\n")
+            })
+            .collect();
+        fs::write(self.config_path(), config).unwrap();
     }
 
     /// Sets the `connections` limit for bulk transfers on every configured server.
@@ -348,8 +351,8 @@ impl Network {
 
     /// Aborts the primary server task for `name` if one is currently running.
     pub async fn cut_if_connected(&self, name: &str) {
-        let served = self.hosts.lock().unwrap()[name].served.is_some();
-        if served {
+        let is_connected = self.hosts.lock().unwrap()[name].served.is_some();
+        if is_connected {
             self.cut(name).await;
         }
     }
@@ -370,8 +373,8 @@ impl Network {
             let has_panicked = Arc::clone(&has_panicked);
 
             Box::pin(async move {
-                let hangs = matches!(hosts.lock().unwrap()[&name].condition, Condition::Hangs);
-                if hangs {
+                let is_hanging = matches!(hosts.lock().unwrap()[&name].condition, Condition::Hangs);
+                if is_hanging {
                     hosts.lock().unwrap().get_mut(&name).unwrap().login_count += 1;
                     sleep(CONNECT_TIME_LIMIT).await;
                     return Err(ConnectError::Closed(Default::default()));
@@ -395,15 +398,18 @@ impl Network {
 
                     let details = server_details(&host.root, host.boot_id.as_deref());
                     let (reader, writer) = split(server);
-                    let left = host.cuts.pop_front().unwrap_or(u64::MAX);
-                    let count = |transferred: &Arc<AtomicU64>| {
+                    let bytes_until_cut = host.cuts.pop_front().unwrap_or(u64::MAX);
+                    let count_into = |transferred: &Arc<AtomicU64>| {
                         let transferred = Arc::clone(transferred);
                         move |bytes: &[u8]| {
                             transferred.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                         }
                     };
-                    let reader = InspectReader::new(reader.take(left), count(&host.transferred));
-                    let writer = InspectWriter::new(writer, count(&host.transferred));
+                    let reader = InspectReader::new(
+                        reader.take(bytes_until_cut),
+                        count_into(&host.transferred),
+                    );
+                    let writer = InspectWriter::new(writer, count_into(&host.transferred));
 
                     let freeze = Arc::clone(&host.freeze);
                     let condition = host.condition;
@@ -432,60 +438,26 @@ impl Network {
                 };
                 let (reader, mut writer) = split(stream);
                 let reader = Box::pin(TimeoutReader::new(reader));
-                let greeting = greet_server(reader, &mut writer, &details).await;
-                let greeting = greeting.map_err(|_| ConnectError::Closed(Default::default()))?;
+                let greeting = greet_server(reader, &mut writer, &details)
+                    .await
+                    .map_err(|_| ConnectError::Closed(Default::default()))?;
 
                 let (mut link, carry) = link(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
-                let (outgoing, mut requests) = mpsc::channel::<Frame<Request>>(1);
-                let sent = std::mem::replace(&mut link.outgoing, outgoing);
+                let (outgoing, requests) = mpsc::channel::<Frame<Request>>(1);
+                let to_server = std::mem::replace(&mut link.outgoing, outgoing);
 
-                let count = Arc::clone(&hosts.lock().unwrap()[&name].change_count);
-                let (depart, mut on_the_way) = mpsc::unbounded_channel::<(_, Frame<Request>)>();
-                let held = hosts.lock().unwrap()[&name].holds_deletions.subscribe();
+                let change_count = Arc::clone(&hosts.lock().unwrap()[&name].change_count);
+                let (depart, on_the_way) = mpsc::unbounded_channel::<(_, Frame<Request>)>();
+                let holds_deletions = hosts.lock().unwrap()[&name].holds_deletions.subscribe();
 
-                tokio::spawn(async move {
-                    while let Some((at, request)) = on_the_way.recv().await {
-                        sleep_until(at).await;
-                        if *held.borrow() && matches!(request.message, Request::DeleteSync(_)) {
-                            let (mut held, sent) = (held.clone(), sent.clone());
-                            tokio::spawn(async move {
-                                let _ = held.wait_for(|is_held| !is_held).await;
-                                let _ = sent.send(request).await;
-                            });
-                            continue;
-                        }
-
-                        let _ = sent.send(request).await;
-                    }
-                });
-
-                tokio::spawn(async move {
-                    while let Some(request) = requests.recv().await {
-                        if let Request::Apply { .. } | Request::StartFile { .. } = request.message {
-                            count.fetch_add(1, Ordering::Relaxed);
-                        }
-
-                        let (delay, action) = {
-                            let mut hosts = hosts.lock().unwrap();
-                            let host = hosts.get_mut(&name).unwrap();
-                            if let Some(forbidden) = host.forbidden {
-                                let found = find_forbidden(&request.message, forbidden);
-                                let mut leak = host.leak.lock().unwrap();
-                                *leak = leak.take().or(found);
-                            }
-
-                            let before = &mut host.before;
-                            let action = before.take_if(|(is_meant, _)| is_meant(&request.message));
-                            (host.delay, action)
-                        };
-
-                        if let Some((_, action)) = action {
-                            action();
-                        }
-
-                        let _ = depart.send((Instant::now() + delay, request));
-                    }
-                });
+                tokio::spawn(send_when_due(on_the_way, holds_deletions, to_server));
+                tokio::spawn(process_requests(
+                    requests,
+                    change_count,
+                    hosts,
+                    name,
+                    depart,
+                ));
 
                 Ok(Connection {
                     software_version: greeting.software_version,
@@ -500,10 +472,72 @@ impl Network {
     }
 }
 
+/// Sends each request to the server once its time has come. Requests to delete a sync wait in a task of their
+/// own while `holds_deletions` is `true`.
+async fn send_when_due(
+    mut on_the_way: mpsc::UnboundedReceiver<(Instant, Frame<Request>)>,
+    holds_deletions: watch::Receiver<bool>,
+    to_server: mpsc::Sender<Frame<Request>>,
+) {
+    while let Some((due, request)) = on_the_way.recv().await {
+        sleep_until(due).await;
+
+        if *holds_deletions.borrow() && matches!(request.message, Request::DeleteSync(_)) {
+            let (mut holds_deletions, to_server) = (holds_deletions.clone(), to_server.clone());
+            tokio::spawn(async move {
+                let _ = holds_deletions.wait_for(|is_held| !is_held).await;
+                let _ = to_server.send(request).await;
+            });
+            continue;
+        }
+
+        let _ = to_server.send(request).await;
+    }
+}
+
+/// Checks each request of the client, counts those that start a change, runs the [`Network::before`] hook that
+/// matches, and passes the request to `depart` with the time at which it is due.
+async fn process_requests(
+    mut requests: mpsc::Receiver<Frame<Request>>,
+    change_count: Arc<AtomicUsize>,
+    hosts: Arc<Mutex<BTreeMap<String, Host>>>,
+    name: String,
+    depart: mpsc::UnboundedSender<(Instant, Frame<Request>)>,
+) {
+    while let Some(request) = requests.recv().await {
+        if let Request::Apply { .. } | Request::StartFile { .. } = request.message {
+            change_count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let (delay, action) = {
+            let mut hosts = hosts.lock().unwrap();
+            let host = hosts.get_mut(&name).unwrap();
+            if let Some(forbidden) = host.forbidden {
+                let found = find_forbidden(&request.message, forbidden);
+                let mut leak = host.leak.lock().unwrap();
+                *leak = leak.take().or(found);
+            }
+
+            let before = &mut host.before;
+            let action = before.take_if(|(is_meant, _)| is_meant(&request.message));
+            (host.delay, action)
+        };
+
+        if let Some((_, action)) = action {
+            action();
+        }
+
+        let _ = depart.send((Instant::now() + delay, request));
+    }
+}
+
 impl FakeWatchers {
     pub fn start(&self) -> StartWatcher {
         /// Ends the watch of a directory when it is dropped.
-        struct Watching(FakeWatchers, usize);
+        struct Watching {
+            watchers: FakeWatchers,
+            number: usize,
+        }
 
         impl Watch for Watching {
             fn finish_new_watches(&mut self) {}
@@ -511,7 +545,8 @@ impl FakeWatchers {
 
         impl Drop for Watching {
             fn drop(&mut self) {
-                self.0.0.lock().unwrap().running.remove(&self.1);
+                let mut watched = self.watchers.0.lock().unwrap();
+                watched.running.remove(&self.number);
             }
         }
 
@@ -527,7 +562,10 @@ impl FakeWatchers {
             let watch = (root.to_owned(), on_notice);
             watched.running.insert(number, watch);
 
-            Ok(Box::new(Watching(watchers.clone(), number)))
+            Ok(Box::new(Watching {
+                watchers: watchers.clone(),
+                number,
+            }))
         })
     }
 
@@ -625,14 +663,13 @@ async fn serve_strangely(
     let greeting = greet_client(reader, &mut writer, details).await.unwrap();
     let (mut link, carry): (Link<Reply, Request>, _) = link(greeting.frames, writer, QUEUE_LENGTH);
 
-    let answered = async {
+    let answering = async {
         let mut is_open = false;
         while let Some(request) = link.incoming.recv().await {
             let is_opening = matches!(request.message, Request::OpenRoot { .. });
             let mut replies = Vec::new();
             if is_open || !is_opening {
-                let answered = catch_unwind(|| answer(&request.message));
-                replies = answered.unwrap_or_else(|panic| {
+                replies = catch_unwind(|| answer(&request.message)).unwrap_or_else(|panic| {
                     has_panicked.store(true, Ordering::Relaxed);
                     resume_unwind(panic)
                 });
@@ -652,24 +689,26 @@ async fn serve_strangely(
                 let _ = link.outgoing.send(reply).await;
 
                 if is_working {
-                    let (outgoing, request_id) = (link.outgoing.clone(), request.request_id);
-                    tokio::spawn(async move {
-                        loop {
-                            sleep(Duration::from_secs(10)).await;
-                            let message = Reply::Working;
-                            let reply = Frame {
-                                request_id,
-                                message,
-                            };
-                            if outgoing.send(reply).await.is_err() {
-                                return;
-                            }
-                        }
-                    });
+                    tokio::spawn(keep_working(link.outgoing.clone(), request.request_id));
                 }
             }
         }
     };
 
-    let _ = tokio::join!(answered, carry);
+    let _ = tokio::join!(answering, carry);
+}
+
+/// Sends [`Reply::Working`] for `request_id` every 10 seconds until the connection ends.
+async fn keep_working(outgoing: mpsc::Sender<Frame<Reply>>, request_id: u64) {
+    loop {
+        sleep(Duration::from_secs(10)).await;
+
+        let reply = Frame {
+            request_id,
+            message: Reply::Working,
+        };
+        if outgoing.send(reply).await.is_err() {
+            return;
+        }
+    }
 }

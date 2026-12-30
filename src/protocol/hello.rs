@@ -184,8 +184,10 @@ where
     let greeting: Greeting<Result<_, _>, _, _> = exchange(reader, writer, details).await?;
     let details: ServerDetails = greeting.details.map_err(HelloError::Refused)?;
 
-    let is_unusable = |path: &String| path.contains(char::is_control);
-    if is_unusable(&details.root) || details.home.as_ref().is_some_and(is_unusable) {
+    let has_control_character = |path: &String| path.contains(char::is_control);
+    if has_control_character(&details.root)
+        || details.home.as_ref().is_some_and(has_control_character)
+    {
         return Err(HelloError::ControlCharacter);
     }
 
@@ -301,8 +303,8 @@ impl<D: DeserializeOwned> Decoder for HelloDecoder<D> {
     fn decode(&mut self, buffer: &mut BytesMut) -> Result<Option<(String, D)>, HelloError> {
         // Check the prefix of `magic` immediately so short unexpected output fails right away instead of
         // waiting for more bytes that may never arrive.
-        let (magic, rest) = buffer.split_at(buffer.len().min(self.magic.len()));
-        if !self.magic.starts_with(magic) {
+        let (start, rest) = buffer.split_at(buffer.len().min(self.magic.len()));
+        if !self.magic.starts_with(start) {
             let sample = buffer[..buffer.len().min(MAX_SAMPLE_LENGTH)].to_vec();
             return Err(HelloError::NotHello { sample });
         }
@@ -315,13 +317,13 @@ impl<D: DeserializeOwned> Decoder for HelloDecoder<D> {
             return Ok(None);
         };
 
-        let (theirs, details) = postcard::take_from_bytes::<Versions>(body)?;
+        let (theirs, encoded_details) = postcard::take_from_bytes::<Versions>(body)?;
         let ours = Versions::ours();
         if theirs.protocol != ours.protocol {
             return Err(HelloError::VersionMismatch { ours, theirs });
         }
 
-        let details = decode_exact(details)?;
+        let details = decode_exact(encoded_details)?;
         buffer.advance(self.magic.len() + size_of::<u16>() + length);
         Ok(Some((theirs.software, details)))
     }

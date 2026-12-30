@@ -51,7 +51,8 @@ impl StateDirectory {
 
         let metadata = fs::metadata(&self.0)?;
         let user = rustix::process::geteuid().as_raw();
-        if metadata.uid() != user || metadata.mode() & 0o077 != 0 {
+        let is_private = metadata.uid() == user && metadata.mode() & 0o077 == 0;
+        if !is_private {
             let message = "the directory belongs to another user, or other users can access it";
             return Err(io::Error::other(message));
         }

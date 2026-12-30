@@ -63,14 +63,14 @@ async fn replace_at_every_moment<T>(
             return;
         }
 
-        let mut replaced = pin!(replace(&world, &["devbox"], is_watched));
+        let mut replacement = pin!(replace(&world, &["devbox"], is_watched));
         // If `command` holds a lock needed by `replace`, drive both concurrently.
-        let replaced = match timeout(HOUR, &mut replaced).await {
+        let replaced = match timeout(HOUR, &mut replacement).await {
             Ok(replaced) => {
                 command.await;
                 replaced
             }
-            Err(_) => tokio::join!(command, replaced).1,
+            Err(_) => tokio::join!(command, replacement).1,
         };
 
         replaced.unwrap();
@@ -160,13 +160,13 @@ async fn is_the_reason_that_a_deletion_fails() {
     world.network.set("devbox", Condition::Hangs);
     world.network.cut("devbox").await;
 
-    let replace = async {
+    let replacement = async {
         sleep(Duration::from_secs(1)).await;
         replace(&world, &["buildbox"], false).await.unwrap();
     };
 
-    let deleted = world.syncs.delete(name(SYNC), false, true);
-    let (deleted, ()) = tokio::join!(deleted, replace);
+    let deletion = world.syncs.delete(name(SYNC), false, true);
+    let (deleted, ()) = tokio::join!(deletion, replacement);
     let error = expect_error(deleted, "sync-not-found");
     let error = format!("{error:?}");
     assert!(

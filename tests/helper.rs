@@ -105,8 +105,10 @@ impl Root {
 
     fn start(&self, command: &[&str]) -> Start {
         let directory = fs::metadata(self.path("my-project")).unwrap();
-        let created = creation_time::at(&self.path("my-project")).unwrap();
-        let created = created.duration_since(UNIX_EPOCH).unwrap();
+        let created = creation_time::at(&self.path("my-project"))
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap();
 
         let boot_id = if cfg!(target_os = "macos") {
             output_of("sysctl", &["-n", "kern.bootsessionuuid"])
@@ -217,8 +219,10 @@ impl Helper {
     /// Returns the next message from the helper, failing if [`READING_TIME_LIMIT`] or [`MAX_OUTPUT`] is
     /// exceeded.
     async fn receive(&mut self) -> Option<FromHelper> {
-        let received = timeout_at(self.deadline, self.link.incoming.recv()).await;
-        let message = received.expect("the helper takes too long")?.message;
+        let message = timeout_at(self.deadline, self.link.incoming.recv())
+            .await
+            .expect("the helper takes too long")?
+            .message;
 
         if let FromHelper::FromProgram(FromProgram::Output(bytes) | FromProgram::Errors(bytes)) =
             &message
@@ -238,18 +242,20 @@ impl Helper {
     /// Reads and parses the first line of process IDs. Any output after the first newline in the same
     /// chunk is discarded.
     async fn read_ids(&mut self) -> Vec<Pid> {
-        let mut line = Vec::new();
-        while !line.contains(&b'\n') {
+        let mut output = Vec::new();
+        while !output.contains(&b'\n') {
             match self.receive().await {
-                Some(FromHelper::FromProgram(FromProgram::Output(bytes))) => line.extend(bytes),
+                Some(FromHelper::FromProgram(FromProgram::Output(bytes))) => output.extend(bytes),
                 other => panic!("{other:?}"),
             }
         }
 
-        let line = line.split(|byte| *byte == b'\n').next().unwrap();
-        let line = str::from_utf8(line).unwrap();
-        let ids = line.split_whitespace().map(|id| id.parse().unwrap());
-        ids.map(|id| Pid::from_raw(id).unwrap()).collect()
+        let line = output.split(|byte| *byte == b'\n').next().unwrap();
+        str::from_utf8(line)
+            .unwrap()
+            .split_whitespace()
+            .map(|id| Pid::from_raw(id.parse().unwrap()).unwrap())
+            .collect()
     }
 
     /// Returns the output, the errors and the status.
@@ -689,18 +695,20 @@ mod input {
         helper.expect_start().await;
 
         let mut window = INPUT_WINDOW;
-        let (mut unsent, mut received) = (200, 0);
-        while received < 200 * CHUNK_LENGTH {
-            while unsent > 0 && window > 0 {
+        let mut unsent_chunks = 200;
+        let mut received_bytes = 0;
+        while received_bytes < 200 * CHUNK_LENGTH {
+            while unsent_chunks > 0 && window > 0 {
                 helper.send(ToProgram::Input(vec![7; CHUNK_LENGTH])).await;
-                (unsent, window) = (unsent - 1, window - 1);
+                unsent_chunks -= 1;
+                window -= 1;
             }
 
             match helper.receive().await.unwrap() {
                 FromHelper::FromProgram(FromProgram::InputTaken) => window += 1,
                 FromHelper::FromProgram(FromProgram::Output(bytes)) => {
                     assert!(bytes.iter().all(|byte| *byte == 7));
-                    received += bytes.len();
+                    received_bytes += bytes.len();
                 }
                 other => panic!("{other:?}"),
             }
@@ -905,16 +913,10 @@ mod early_end {
             yonder.args(["-c", script, env!("CARGO_BIN_EXE_yonder")]);
 
             let helper = root.connect(yonder).await;
-            let guard = helper.guard.id().unwrap();
-            let child = if cfg!(target_os = "macos") {
-                output_of("pgrep", &["-P", &guard.to_string()])
-            } else {
-                fs::read_to_string(format!("/proc/{guard}/task/{guard}/children")).unwrap()
-            };
-            let [guard, child] = [guard.cast_signed(), child.trim().parse().unwrap()]
-                .map(|id| Pid::from_raw(id).unwrap());
+            let guard_id = Pid::from_raw(helper.guard.id().unwrap().cast_signed()).unwrap();
+            let helper_id = child_of(guard_id);
 
-            kill_process(guard, Signal::STOP).unwrap();
+            kill_process(guard_id, Signal::STOP).unwrap();
             let start = root.start(&["touch", "started"]);
             helper.request(ToHelper::Start(start)).await;
             while !root.path(".yonder/programs").exists() {
@@ -924,7 +926,7 @@ mod early_end {
             let pause = Duration::from_millis(50);
             sleep(pause).await;
             if is_helper_stopped {
-                kill_process(child, Signal::STOP).unwrap();
+                kill_process(helper_id, Signal::STOP).unwrap();
             }
             if is_cancelled {
                 helper.request(ToHelper::End).await;
@@ -938,9 +940,9 @@ mod early_end {
             };
 
             sleep(pause).await;
-            kill_process(guard, Signal::CONT).unwrap();
+            kill_process(guard_id, Signal::CONT).unwrap();
             sleep(pause).await;
-            kill_process(child, Signal::CONT).ok();
+            kill_process(helper_id, Signal::CONT).ok();
 
             let ended = timeout(TIME_LIMIT, process.wait()).await;
             ended.expect("it still runs").unwrap();
@@ -948,6 +950,16 @@ mod early_end {
             let has_started = root.path("my-project/started").exists();
             assert!(!has_started, "{is_cancelled} {is_helper_stopped}");
         }
+    }
+
+    /// Returns the process ID of the only child of `parent`.
+    fn child_of(parent: Pid) -> Pid {
+        let child = if cfg!(target_os = "macos") {
+            output_of("pgrep", &["-P", &parent.to_string()])
+        } else {
+            fs::read_to_string(format!("/proc/{parent}/task/{parent}/children")).unwrap()
+        };
+        Pid::from_raw(child.trim().parse().unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -986,12 +998,7 @@ mod early_end {
     async fn ends_the_program_when_the_client_asks() {
         let root = Root::new();
         let (mut helper, ids) = root.run_script("echo $$; exec sleep 1000").await;
-        helper
-            .link
-            .outgoing
-            .send(frame(ToHelper::End))
-            .await
-            .unwrap();
+        helper.request(ToHelper::End).await;
         expect_gone(&mut helper.guard, &ids).await;
 
         // Closing the connection signals that the program has exited.
@@ -1022,15 +1029,15 @@ mod early_end {
 #[tokio::test]
 async fn is_not_what_yonder_serve_answers_as() {
     let root = Root::new();
-    let mut server = Command::new(env!("CARGO_BIN_EXE_yonder"));
-    server
+    let mut command = Command::new(env!("CARGO_BIN_EXE_yonder"));
+    command
         .args(["serve", "--stdio", "--no-sandbox", "--root"])
         .arg(root.directory.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut server = one_at_a_time(|| server.spawn()).unwrap();
+    let mut server = one_at_a_time(|| command.spawn()).unwrap();
     let answer = receive_banner::<_, ToHelper>(server.stdout.take().unwrap()).await;
     assert!(answer.unwrap_err().is_from_server());
 }

@@ -79,8 +79,7 @@ impl Cache {
 
     /// Returns the cached entry if its `stat` and kind (file vs symlink) still match.
     pub fn get(&self, path: &WirePath, stat: Stat, is_symlink: bool) -> Option<Known> {
-        let known = self.files.get(path).copied();
-        known.filter(|known| {
+        self.files.get(path).copied().filter(|known| {
             known.stat == stat && matches!(known.entry, Entry::Symlink(_)) == is_symlink
         })
     }

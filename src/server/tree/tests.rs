@@ -41,8 +41,8 @@ impl Place {
     fn expect_removed(&self) {
         self.remove().unwrap();
         assert_eq!(fs::read_dir(self.path("root")).unwrap().count(), 0);
-        let outside = fs::read_to_string(self.path("outside/file"));
-        assert_eq!(outside.unwrap(), "content");
+        let outside_content = fs::read_to_string(self.path("outside/file")).unwrap();
+        assert_eq!(outside_content, "content");
     }
 }
 
@@ -145,9 +145,8 @@ mod on_a_server {
         symlink(place.path("outside"), nested.join("link")).unwrap();
 
         set_mode(&nested.join("file"), 0o400);
-        for (path, mode) in [(&*nested, 0o500), (nested.parent().unwrap(), 0o400)] {
-            set_mode(path, mode);
-        }
+        set_mode(&nested, 0o500);
+        set_mode(nested.parent().unwrap(), 0o400);
         set_mode(&place.path("root/tree"), 0o500);
         set_mode(&place.path("outside"), 0o500);
 
@@ -168,13 +167,9 @@ mod on_a_server {
         symlink("sibling", place.path("root/link")).unwrap();
 
         let root = Dir::open_ambient_dir(place.path("root"), ambient_authority()).unwrap();
+        let walk = walk::Walk::new(&root).unwrap();
         let link = Path::new("link");
-        assert!(
-            walk::Walk::new(&root)
-                .unwrap()
-                .open(&root, link, link)
-                .is_err()
-        );
+        assert!(walk.open(&root, link, link).is_err());
 
         let mode = fs::metadata(place.path("root/sibling")).unwrap().mode();
         assert_eq!(mode & 0o777, 0o500);

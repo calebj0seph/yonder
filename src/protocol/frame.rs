@@ -93,10 +93,10 @@ impl<M: DeserializeOwned> Decoder for FrameCodec<M> {
         };
         self.is_inside_frame = false;
 
-        let (request_id, encoded) = postcard::take_from_bytes(&encoded)?;
-        let message = decode_exact(encoded).map_err(|_| FrameError::UnknownMessage {
+        let (request_id, encoded_message) = postcard::take_from_bytes(&encoded)?;
+        let message = decode_exact(encoded_message).map_err(|_| FrameError::UnknownMessage {
             request_id,
-            start: encoded[..encoded.len().min(MAX_SAMPLE_LENGTH)].to_vec(),
+            start: encoded_message[..encoded_message.len().min(MAX_SAMPLE_LENGTH)].to_vec(),
         })?;
 
         Ok(Some(Frame {

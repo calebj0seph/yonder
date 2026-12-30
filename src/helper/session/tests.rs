@@ -31,8 +31,10 @@ impl Leader {
         output.read_line(&mut line).unwrap();
         assert!(!line.is_empty(), "no program printed an ID: {script}");
 
-        let ids = line.split_whitespace().map(|id| id.parse().unwrap());
-        let ids = ids.map(|id| Pid::from_raw(id).unwrap()).collect();
+        let ids = line
+            .split_whitespace()
+            .map(|id| Pid::from_raw(id.parse().unwrap()).unwrap())
+            .collect();
         (leader, ids)
     }
 
@@ -134,10 +136,9 @@ async fn ends_a_process_that_starts_during_the_end() {
     let (leader, _) = Leader::start(&script);
 
     end(leader.id()).await;
-    let id = std::fs::read_to_string(file).unwrap();
-    assert!(!is_running(
-        Pid::from_raw(id.trim().parse().unwrap()).unwrap()
-    ));
+    let printed = std::fs::read_to_string(file).unwrap();
+    let id = Pid::from_raw(printed.trim().parse().unwrap()).unwrap();
+    assert!(!is_running(id));
 }
 
 #[tokio::test]
@@ -155,6 +156,7 @@ async fn leaves_a_process_that_started_its_own_session() {
 async fn does_not_wait_for_a_process_that_has_ended() {
     let (leader, _) = Leader::start("true & echo $!");
 
-    let ended = tokio::time::timeout(Duration::from_secs(4), end(leader.id()));
-    ended.await.expect("it waits for a process without an end");
+    tokio::time::timeout(Duration::from_secs(4), end(leader.id()))
+        .await
+        .expect("it waits for a process without an end");
 }

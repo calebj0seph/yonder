@@ -23,13 +23,13 @@ pub fn replace_and_keep_access(path: &Path, content: &[u8]) -> io::Result<()> {
 fn replace_with(
     path: &Path,
     content: &[u8],
-    move_over: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    move_into_place: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let target = match fs::canonicalize(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
             path.to_owned()
         }
-        target => target?,
+        resolved => resolved?,
     };
 
     let directory = target.parent().expect("a file has a parent directory");
@@ -43,7 +43,7 @@ fn replace_with(
 
     temporary.write_all(content)?;
     temporary.as_file().sync_all()?;
-    move_over(&temporary.into_temp_path(), &target)?;
+    move_into_place(&temporary.into_temp_path(), &target)?;
 
     // Without syncing the directory, a power cut could bring the old file back. Windows does not support
     // syncing directories.

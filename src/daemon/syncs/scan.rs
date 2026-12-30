@@ -83,8 +83,11 @@ impl Syncs {
         loop {
             turns.command_scans.none().await;
             let scan = async {
-                let permit = self.automatic_scans.acquire().await;
-                let _permit = permit.expect("nothing closes the semaphore");
+                let _permit = self
+                    .automatic_scans
+                    .acquire()
+                    .await
+                    .expect("nothing closes the semaphore");
                 self.scan_since(asked, name, sync, Reads::Changed, Threads::One)
                     .await
             };
@@ -117,7 +120,7 @@ impl Syncs {
             return Ok(Some(scanned));
         }
 
-        let own = self.own_directories.clone();
+        let own_directories = self.own_directories.clone();
         let directory = sync.directory.clone();
         let cache = self.cache(sync);
         let seen = self.seen(name, sync);
@@ -125,18 +128,18 @@ impl Syncs {
         let stop = CancellationToken::new();
         let _stops_when_dropped = stop.clone().drop_guard();
 
-        let scan = blocking(move || {
+        let scanning = blocking(move || {
             let started = Instant::now();
             let changes = turns.changes.start_scan();
 
             let Some(root) = turns.open_root(&directory)? else {
                 return Ok(None);
             };
-            if let Some(own) = directory.find_overlap(&own) {
+            if let Some(own) = directory.find_overlap(&own_directories) {
                 return Err(NotScanned::Reserved(own.to_owned()));
             }
 
-            let scan = Scan::run(
+            let scan_result = Scan::run(
                 Root {
                     handle: root.handle(),
                     path: root.path(),
@@ -154,7 +157,7 @@ impl Syncs {
                 return Ok(None);
             }
 
-            let mut scan = scan?;
+            let mut scan = scan_result?;
             let git = if cfg!(windows) {
                 git::read(
                     directory.display_path().as_ref(),
@@ -181,7 +184,7 @@ impl Syncs {
             Ok(Some(scanned))
         });
 
-        scan.await.map_err(|error| match error {
+        scanning.await.map_err(|error| match error {
             NotScanned::Reserved(own) => reserved(&sync.directory, &own),
             NotScanned::Failed(error) => scan_failed(name, sync, &error),
         })
@@ -198,11 +201,11 @@ impl Syncs {
     /// replace a file's content without changing its size or modification time.
     pub(super) async fn forget_scanned(&self, sync: &Sync, files: Vec<WirePath>) {
         // Lock out concurrent scans so a running scan cannot overwrite the cache with stale entries.
-        let scan = Arc::clone(&self.turns.of(&sync.id).scan).lock_owned().await;
+        let last_scan = Arc::clone(&self.turns.of(&sync.id).scan).lock_owned().await;
         let cache = self.cache(sync);
         blocking(move || {
             forget_in_cache(&cache, &files);
-            drop(scan);
+            drop(last_scan);
         })
         .await;
     }

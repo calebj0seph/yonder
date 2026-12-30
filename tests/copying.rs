@@ -80,18 +80,6 @@ struct World {
     source: PathBuf,
 }
 
-/// Builds a file large enough for chunked transfer where only the middle differs between versions.
-fn large(version: &str) -> String {
-    let lines = |numbers: Range<u32>| -> String {
-        numbers.map(|number| format!("line {number}\n")).collect()
-    };
-
-    lines(0..60_000) + version + &lines(60_000..120_000)
-}
-
-/// Map from relative path to file content or symlink target, or `None` for directories.
-type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
-
 impl World {
     /// Creates a world whose pending local changes exercise every kind of sync operation.
     fn new() -> Self {
@@ -262,6 +250,18 @@ impl Drop for World {
     }
 }
 
+/// Builds a file large enough for chunked transfer where only the middle differs between versions.
+fn large(version: &str) -> String {
+    let lines = |numbers: Range<u32>| -> String {
+        numbers.map(|number| format!("line {number}\n")).collect()
+    };
+
+    lines(0..60_000) + version + &lines(60_000..120_000)
+}
+
+/// Map from relative path to file content or symlink target, or `None` for directories.
+type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
 fn read_tree(root: &Path) -> Tree {
     let mut tree = Tree::new();
     let mut directories = vec![root.to_owned()];
@@ -363,8 +363,9 @@ fn create_during_flush(world: &World, path: &str, number: usize) -> String {
         let document = flushed.expect_err("the file is in the way");
 
         let copy = &document["syncs"][0]["servers"][0];
-        let failed = copy["failed"].as_array().unwrap();
-        let failed: Vec<_> = failed
+        let failed: Vec<_> = copy["failed"]
+            .as_array()
+            .unwrap()
             .iter()
             .map(|one| (&one["path"], &one["code"]))
             .collect();
@@ -453,9 +454,8 @@ async fn one_connection_can_use_hundreds_of_syncs() {
         session: SessionId::random(),
     };
     let root = DataRoot::try_from(root).unwrap();
-    let connection = transport::connect(&command, &root, &details).await;
     // Dropping `connection` closes stdin and terminates the server.
-    let mut connection = connection.unwrap();
+    let mut connection = transport::connect(&command, &root, &details).await.unwrap();
 
     let link = &mut connection.link;
     let mut request = async |message| {

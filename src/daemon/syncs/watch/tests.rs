@@ -131,8 +131,7 @@ impl World {
         let names = FlushedSyncs::Named(BTreeSet::from([name("my-project")]));
         let servers = BTreeSet::from([server(on)]);
 
-        let flushed = self.syncs.flush(names, servers, None).await;
-        let mut flushed = flushed.unwrap();
+        let mut flushed = self.syncs.flush(names, servers, None).await.unwrap();
         flushed.syncs.remove(0).servers.remove(0)
     }
 
@@ -148,8 +147,11 @@ impl World {
     }
 
     async fn stop(&self) -> Vec<ServerName> {
-        let stopped = self.syncs.stop(&name("my-project")).await;
-        stopped.unwrap().unfinished_servers
+        self.syncs
+            .stop(&name("my-project"))
+            .await
+            .unwrap()
+            .unfinished_servers
     }
 
     async fn report(&self) -> SyncReport {
@@ -255,8 +257,8 @@ mod changes {
         world.syncs.stop(&name("my-project")).await.unwrap();
         fs::write(world.network.path("my-project/file"), "new").unwrap();
 
-        let watching = world.syncs.start(&name("my-project"), true).await;
-        assert_eq!(watching.unwrap().watching, Watching::On);
+        let started = world.syncs.start(&name("my-project"), true).await;
+        assert_eq!(started.unwrap().watching, Watching::On);
         sleep(SOON).await;
         assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
     }
@@ -595,8 +597,12 @@ mod commands {
         sleep(SOON).await;
 
         let name = name("my-project");
-        let scanned = world.syncs.scan(&name, &sync, Reads::Changed).await;
-        let scanned = scanned.unwrap().unwrap();
+        let scanned = world
+            .syncs
+            .scan(&name, &sync, Reads::Changed)
+            .await
+            .unwrap()
+            .unwrap();
         world.syncs.automatic_scans.add_permits(1);
 
         let shared = automatic.await.unwrap().unwrap().unwrap();
@@ -775,8 +781,11 @@ mod commands {
         world.edit("file", "new");
         sleep(SOON).await;
 
-        let deleted = world.syncs.delete(name("my-project"), false, true).await;
-        deleted.unwrap();
+        world
+            .syncs
+            .delete(name("my-project"), false, true)
+            .await
+            .unwrap();
 
         let limit = Some(WatchError::TooManyDirectories);
         world.network.watchers.set_error(limit);
@@ -795,8 +804,8 @@ mod commands {
         let error = expect_error(world.create(&["devbox"], false).await, "sync-exists");
         assert!(error.hint.unwrap().contains("--no-watch"));
 
-        let watching = world.syncs.start(&name("my-project"), false).await;
-        assert_eq!(watching.unwrap().watching, Watching::Off);
+        let started = world.syncs.start(&name("my-project"), false).await;
+        assert_eq!(started.unwrap().watching, Watching::Off);
 
         let created = world.create(&["devbox"], false).await.unwrap();
         assert_eq!(created.sync.watching, Some(Watching::Off));
@@ -845,12 +854,12 @@ mod watch {
         assert_eq!(error.code, "watch-limit");
 
         let hint = error.hint.unwrap();
-        let limit = if cfg!(target_os = "macos") {
+        let limit_setting = if cfg!(target_os = "macos") {
             "ulimit -n"
         } else {
             "fs.inotify.max_user_watches"
         };
-        assert!(hint.contains(limit), "{hint}");
+        assert!(hint.contains(limit_setting), "{hint}");
 
         sleep(schedule::FIRST_RETRY / 2).await;
         assert_eq!(world.on("devbox", "file"), None);
@@ -869,8 +878,8 @@ mod watch {
         world.create(&["devbox"], true).await.unwrap();
 
         world.network.watchers.set_error(None);
-        let watching = world.syncs.start(&name("my-project"), true).await;
-        assert_eq!(watching.unwrap().watching, Watching::On);
+        let started = world.syncs.start(&name("my-project"), true).await;
+        assert_eq!(started.unwrap().watching, Watching::On);
     }
 
     #[tokio::test(start_paused = true)]
@@ -972,15 +981,19 @@ mod watch {
         fs::rename(world.network.path("my-project"), &renamed).unwrap();
 
         let servers = BTreeSet::from([server("devbox")]);
-        let create = world.syncs.create(
-            name("my-project"),
-            renamed.clone(),
-            servers,
-            true,
-            None,
-            None,
-        );
-        assert!(!create.await.unwrap().is_new);
+        let created = world
+            .syncs
+            .create(
+                name("my-project"),
+                renamed.clone(),
+                servers,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!created.is_new);
 
         // Wait out the post-rename flush so the next edit proves the watcher is watching the renamed path.
         sleep(SOON).await;
@@ -1015,8 +1028,11 @@ mod watch {
         fs::rename(world.network.path("my-project"), &renamed).unwrap();
 
         let (name, servers) = (name("my-project"), BTreeSet::from([server("devbox")]));
-        let create = world.syncs.create(name, renamed, servers, true, None, None);
-        create.await.unwrap();
+        world
+            .syncs
+            .create(name, renamed, servers, true, None, None)
+            .await
+            .unwrap();
 
         fs::write(world.network.path("renamed/new"), "new").unwrap();
         world
@@ -1057,8 +1073,10 @@ async fn a_line_break_in_the_name_of_the_directory_ends_no_line_of_a_message() {
     let syncs = network.syncs();
 
     let servers = BTreeSet::from([server("devbox")]);
-    let created = syncs.create(name("my-project"), root, servers, true, None, None);
-    created.await.unwrap();
+    syncs
+        .create(name("my-project"), root, servers, true, None, None)
+        .await
+        .unwrap();
     sleep(SOON).await;
 
     let report = syncs.list().await.unwrap().syncs.remove(0);
@@ -1112,8 +1130,9 @@ async fn an_automatic_flush_does_not_cause_the_next_one() {
             sleep(Duration::from_millis(10)).await;
         }
     };
-    let flushed = tokio::time::timeout(Duration::from_secs(20), flushed).await;
-    flushed.expect("no automatic flush has ended");
+    tokio::time::timeout(Duration::from_secs(20), flushed)
+        .await
+        .expect("no automatic flush has ended");
 
     let file = world.on("devbox", "directory/file");
     assert_eq!(file.as_deref(), Some("content"));
@@ -1122,8 +1141,9 @@ async fn an_automatic_flush_does_not_cause_the_next_one() {
     // for flush events that can arrive out of order.
     fs::write(root.join("ignored"), "").unwrap();
     let last = async { while reported.recv().await.unwrap().as_os_str() != "ignored" {} };
-    let last = tokio::time::timeout(Duration::from_secs(20), last).await;
-    last.expect("nobody reported the last change");
+    tokio::time::timeout(Duration::from_secs(20), last)
+        .await
+        .expect("nobody reported the last change");
     late_reports().await;
 
     let turns = world.syncs.turns.of(&world.id().await);
@@ -1180,8 +1200,9 @@ async fn a_directory_whose_report_was_lost_is_watched_later() {
     // The flush alone does not prove the watcher has restarted yet.
     sleep(schedule::PAUSE).await;
     fs::write(root.join("new/second"), "").unwrap();
-    let copied = tokio::time::timeout(Duration::from_secs(20), copied("new/second"));
-    copied.await.expect("nothing watches the new directory");
+    tokio::time::timeout(Duration::from_secs(20), copied("new/second"))
+        .await
+        .expect("nothing watches the new directory");
 }
 
 /// Returns a real watcher that blocks on a change notice for `path`, stalling new directory watches until
@@ -1197,7 +1218,7 @@ fn busy_after(
     let (busy, idle) = std::sync::mpsc::channel();
     let idle = Arc::new(std::sync::Mutex::new(idle));
 
-    let start_watcher = Box::new(
+    let start_busy_watcher = Box::new(
         move |root: &std::path::Path, on_notice: crate::daemon::watcher::OnNotice| {
             let idle = Arc::clone(&idle);
             let on_notice = move |notice| {
@@ -1211,7 +1232,7 @@ fn busy_after(
         },
     );
 
-    (start_watcher, busy)
+    (start_busy_watcher, busy)
 }
 
 /// Writes a file in `new` once the server receives that directory, then unblocks the watcher and waits for
@@ -1223,8 +1244,9 @@ async fn expect_copied_from_new(world: &World, busy: std::sync::mpsc::Sender<()>
             sleep(Duration::from_millis(1)).await;
         }
     };
-    let copied = tokio::time::timeout(Duration::from_secs(15), copied).await;
-    copied.expect("nobody noticed the directory");
+    tokio::time::timeout(Duration::from_secs(15), copied)
+        .await
+        .expect("nobody noticed the directory");
 
     fs::write(world.network.path("my-project/new/file"), "").unwrap();
     drop(busy);
@@ -1234,8 +1256,9 @@ async fn expect_copied_from_new(world: &World, busy: std::sync::mpsc::Sender<()>
             sleep(Duration::from_millis(10)).await;
         }
     };
-    let copied = tokio::time::timeout(Duration::from_secs(15), copied).await;
-    copied.expect("nobody noticed the file");
+    tokio::time::timeout(Duration::from_secs(15), copied)
+        .await
+        .expect("nobody noticed the file");
 }
 
 /// Installing watches on a large tree can take longer than `PAUSE`.

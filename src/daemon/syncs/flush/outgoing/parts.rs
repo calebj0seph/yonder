@@ -65,11 +65,11 @@ impl Recipe {
             chunks.push(Chunk::of(&content));
         }
 
-        Ok(if put.has_hash(&hasher) {
-            Reading::Complete(Self { chunks })
-        } else {
-            Reading::Changed
-        })
+        if !put.has_hash(&hasher) {
+            return Ok(Reading::Changed);
+        }
+
+        Ok(Reading::Complete(Self { chunks }))
     }
 }
 
@@ -98,9 +98,9 @@ impl Sender {
         };
         let number = self.start_file(put, size, transfer)?;
 
-        let mut parts = chunks.chunks(CHUNKS_PER_MESSAGE);
-        let last = parts.next_back().unwrap_or_default();
-        for part in parts {
+        let mut recipe_parts = chunks.chunks(CHUNKS_PER_MESSAGE);
+        let last_part = recipe_parts.next_back().unwrap_or_default();
+        for part in recipe_parts {
             if self.is_refused(number) {
                 // The reply to `StartFile` already carries the failure reason.
                 return Ok(Some(put.entry));
@@ -109,7 +109,7 @@ impl Sender {
             self.send_recipe(part, Step::FilePart)?;
         }
 
-        self.send_recipe(last, Step::EndRecipe)?;
+        self.send_recipe(last_part, Step::EndRecipe)?;
         let missing = self.missing.blocking_recv().ok_or(Interrupted::Closed)?;
 
         let has_all = self.send_chunks(number, put, file, chunks, &missing, upload.as_mut())?;
@@ -190,10 +190,10 @@ impl Sender {
                 part_start = start;
             }
 
-            let part_length = part.len();
+            let previous_length = part.len();
             file.seek(SeekFrom::Start(start))?;
             file.by_ref().take(length).read_to_end(&mut part)?;
-            if Chunk::of(&part[part_length..]) != *chunk {
+            if Chunk::of(&part[previous_length..]) != *chunk {
                 return Ok(false);
             }
         }

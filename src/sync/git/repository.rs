@@ -121,9 +121,11 @@ fn leaves_machine(path: &Path, root: &Path) -> bool {
 /// path if a link is encountered along the way.
 fn walk(path: &Path, root: &Path) -> io::Result<Result<(PathBuf, File), PathBuf>> {
     // Start from the deepest ancestor shared with `root`, because `root`'s path contains no links.
-    let mut starts = path.ancestors();
-    let start = starts.find(|start| root.starts_with(start) || start.parent().is_none());
-    let mut place = start.expect("the last one has no parent").to_owned();
+    let mut place = path
+        .ancestors()
+        .find(|start| root.starts_with(start) || start.parent().is_none())
+        .expect("the last one has no parent")
+        .to_owned();
 
     let mut parts = path
         .strip_prefix(&place)
@@ -145,27 +147,26 @@ fn walk(path: &Path, root: &Path) -> io::Result<Result<(PathBuf, File), PathBuf>
             Component::Normal(name) => {
                 let directory = directories.last().expect("one is left");
                 let is_last = parts.as_path().as_os_str().is_empty();
-                match open_part(directory, name, is_last)? {
+                let file = match open_part(directory, name, is_last)? {
                     Part::Link(target) => {
                         return Ok(Err(place.join(target).join(parts.as_path())));
                     }
-                    Part::Other(file) => {
-                        place.push(name);
+                    Part::Other(file) => file,
+                };
+                place.push(name);
 
-                        #[cfg(windows)]
-                        if is_last && has_replaced_content(&file.metadata()?) {
-                            let message = "Windows stores a file's content externally, for \
-                                           example due to deduplication, and Yonder cannot read it";
-                            return Err(io::Error::other(message));
-                        }
-
-                        if is_last {
-                            return Ok(Ok((place, file)));
-                        }
-
-                        directories.push(Dir::from_std_file(file));
-                    }
+                #[cfg(windows)]
+                if is_last && has_replaced_content(&file.metadata()?) {
+                    let message = "Windows stores a file's content externally, for \
+                                   example due to deduplication, and Yonder cannot read it";
+                    return Err(io::Error::other(message));
                 }
+
+                if is_last {
+                    return Ok(Ok((place, file)));
+                }
+
+                directories.push(Dir::from_std_file(file));
             }
 
             Component::CurDir | Component::Prefix(_) | Component::RootDir => {}

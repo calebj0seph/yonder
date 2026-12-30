@@ -1,6 +1,6 @@
 //! Adding and removing servers on an existing sync without disturbing copies on other servers.
 
-use std::pin::pin;
+use std::{path::PathBuf, pin::pin};
 
 use super::{a_replaced_sync::wait_times, *};
 use crate::daemon::syncs::tests::states;
@@ -24,20 +24,35 @@ async fn change(world: &World, what: &str) -> Result<(), CliError> {
         on => BTreeSet::from([server(on)]),
     };
 
-    let deleted = world
+    world
         .syncs
-        .delete_on(name("my-project"), servers, false, true);
-    deleted.await.map(drop)
+        .delete_on(name("my-project"), servers, false, true)
+        .await
+        .map(drop)
 }
 
 /// Calls `create` with the new local directory and `buildbox` as the only server.
-async fn rename_to(world: &World, directory: &str, is_watched: bool) -> Result<(), CliError> {
-    let (directory, servers) = (world.network.path(directory), [server("buildbox")].into());
+async fn create_after_rename(
+    world: &World,
+    directory: &str,
+    is_watched: bool,
+) -> Result<(), CliError> {
     let name = name("my-project");
-    let renamed = world
+    let directory = world.network.path(directory);
+    let servers = BTreeSet::from([server("buildbox")]);
+
+    world
         .syncs
-        .create(name, directory, servers, is_watched, None, None);
-    renamed.await.map(drop)
+        .create(name, directory, servers, is_watched, None, None)
+        .await
+        .map(drop)
+}
+
+/// Renames the local directory `my-project` to `directory` and returns its new path.
+fn rename_directory(world: &World, directory: &str) -> PathBuf {
+    let renamed = world.network.path(directory);
+    fs::rename(world.network.path("my-project"), &renamed).unwrap();
+    renamed
 }
 
 /// Waits for pending work to settle, asserts the copies on disk and in `list` match the registry, and returns
@@ -56,11 +71,12 @@ async fn expect_settled(world: &World) -> Vec<&'static str> {
     }
 
     let servers: Vec<_> = BOTH.into_iter().filter(is_on).collect();
-    let connected = servers
+    let expected_states: Vec<_> = servers
         .iter()
-        .map(|on| ("my-project", *on, State::Connected));
+        .map(|on| ("my-project", *on, State::Connected))
+        .collect();
     let reports = world.syncs.list().await.unwrap();
-    assert_eq!(states(&reports), connected.collect::<Vec<_>>());
+    assert_eq!(states(&reports), expected_states);
 
     servers
 }
@@ -74,11 +90,10 @@ async fn expect_deleting(world: &World) {
 
 /// Returns the expected server set after applying `what` to `servers`.
 fn after(servers: &[&'static str], what: &str) -> Vec<&'static str> {
-    let left = servers.iter().copied().filter(|on| *on != what);
     match what {
         "add" => BOTH.to_vec(),
         "delete" => Vec::new(),
-        _ => left.collect(),
+        _ => servers.iter().copied().filter(|on| *on != what).collect(),
     }
 }
 
@@ -154,8 +169,9 @@ mod removal {
         let servers = BTreeSet::from([server("devbox")]);
         let deleted = world
             .syncs
-            .delete_on(name("my-project"), servers, false, false);
-        let error = expect_error(deleted.await, "confirmation-required");
+            .delete_on(name("my-project"), servers, false, false)
+            .await;
+        let error = expect_error(deleted, "confirmation-required");
         assert!(error.message.contains("devbox") && !error.message.contains("buildbox"));
 
         change(&world, "devbox").await.unwrap();
@@ -210,12 +226,8 @@ mod removal {
             };
 
             let error = expect_error(delete(false).await, "confirmation-required");
-            assert!(
-                error
-                    .hint
-                    .unwrap()
-                    .contains("as soon as it is reachable again")
-            );
+            let hint = error.hint.unwrap();
+            assert!(hint.contains("as soon as it is reachable again"));
 
             let deletion = delete(true).await.unwrap();
             assert_eq!(deletion.skipped, [server("devbox")]);
@@ -245,10 +257,11 @@ mod removal {
         world.network.configure(&["buildbox"]);
 
         let servers = BTreeSet::from([server("devbox")]);
-        let deleted = world
+        let deletion = world
             .syncs
-            .delete_on(name("my-project"), servers, true, true);
-        let deletion = deleted.await.unwrap();
+            .delete_on(name("my-project"), servers, true, true)
+            .await
+            .unwrap();
         assert_eq!(deletion.skipped, [server("devbox")]);
         assert_eq!(deletion.owing, []);
         assert!(world.on("devbox", "file").is_some());
@@ -258,10 +271,11 @@ mod removal {
         let reports = world.syncs.list().await.unwrap();
         assert!(states(&reports).contains(&("my-project", "devbox", State::Orphan)));
 
-        let orphan = world
+        world
             .syncs
-            .delete_orphan(name("my-project"), server("devbox"), true);
-        orphan.await.unwrap();
+            .delete_orphan(name("my-project"), server("devbox"), true)
+            .await
+            .unwrap();
 
         change(&world, "add").await.unwrap();
         assert_eq!(expect_settled(&world).await, BOTH);
@@ -272,19 +286,17 @@ mod removal {
     async fn forgets_what_belonged_to_the_copy() {
         let world = watched_on(&BOTH).await;
 
-        let (key, on) = (
-            key(&world.syncs, "my-project").await.unwrap(),
-            server("devbox"),
-        );
-        let change = world.syncs.change(move |content| {
+        let key = key(&world.syncs, "my-project").await.unwrap();
+        let on = server("devbox");
+        let setup = world.syncs.change(move |content| {
             let sync = content.sync_mut(&key).unwrap();
             sync.base.insert(on.clone(), sync.copy(&key.name, &on));
             sync.unseen.insert(on, Default::default());
         });
-        change.await.unwrap();
+        setup.await.unwrap();
         assert!(world.automatic().await.is_some());
 
-        super::change(&world, "devbox").await.unwrap();
+        change(&world, "devbox").await.unwrap();
         assert!(world.automatic().await.is_none());
         let sync = world.registered().await;
         assert!(sync.base.is_empty() && sync.unseen.is_empty(), "{sync:?}");
@@ -296,8 +308,9 @@ mod removal {
     async fn leaves_the_copy_of_another_server_alone_that_got_the_name() {
         let mut world = watched_on(&BOTH).await;
 
-        let config = fs::read_to_string(world.network.config_path()).unwrap();
-        let config = config.replace("\"devbox\"", "\"buildbox\"");
+        let config = fs::read_to_string(world.network.config_path())
+            .unwrap()
+            .replace("\"devbox\"", "\"buildbox\"");
         fs::write(world.network.config_path(), config).unwrap();
         world.restart().await;
         world.network.cut_if_connected("buildbox").await;
@@ -327,14 +340,12 @@ mod removal {
     async fn names_the_servers_that_did_not_have_the_copy() {
         let mut world = watched_on(&BOTH).await;
 
-        let config = fs::read_to_string(world.network.config_path()).unwrap();
-        let config = config.replace("\"devbox\"", "\"other\"");
-        let config = config.replace("\"buildbox\"", "\"devbox\"");
-        fs::write(
-            world.network.config_path(),
-            config.replace("\"other\"", "\"buildbox\""),
-        )
-        .unwrap();
+        let config = fs::read_to_string(world.network.config_path())
+            .unwrap()
+            .replace("\"devbox\"", "\"other\"")
+            .replace("\"buildbox\"", "\"devbox\"")
+            .replace("\"other\"", "\"buildbox\"");
+        fs::write(world.network.config_path(), config).unwrap();
 
         for on in BOTH {
             world.network.cut_if_connected(on).await;
@@ -345,8 +356,11 @@ mod removal {
         let expected = BOTH.map(|on| ("my-project", on, State::InUse));
         assert_eq!(states(&reports), expected);
 
-        let deletion = world.syncs.delete(name("my-project"), false, true).await;
-        let deletion = deletion.unwrap();
+        let deletion = world
+            .syncs
+            .delete(name("my-project"), false, true)
+            .await
+            .unwrap();
         assert_eq!(deletion.missing, BOTH.map(server));
         assert!(deletion.deleted.is_empty());
 
@@ -363,8 +377,8 @@ mod removal {
         // Pause the first removal once it has checked the sync's servers and is probing `devbox`.
         let is_check = |request: &Request| matches!(request, Request::OpenRoot { .. });
         let (ask, asked) = tokio::sync::oneshot::channel();
-        let ask = move || ask.send(()).unwrap();
-        world.network.before("devbox", is_check, ask);
+        let on_check = move || ask.send(()).unwrap();
+        world.network.before("devbox", is_check, on_check);
 
         let mut command = pin!(change(&world, "devbox"));
         tokio::select! {
@@ -430,19 +444,21 @@ mod addition {
 
     /// Calls `create` with both servers at `directory` and optional `base`.
     async fn add_from(world: &World, directory: &str, base: Option<&str>) -> Result<(), CliError> {
-        let (directory, servers) = (world.network.path(directory), BOTH.map(server).into());
-        let (name, base) = (name("my-project"), base.map(name));
-        let created = world
+        let directory = world.network.path(directory);
+        let servers = BOTH.map(server).into();
+        let base = base.map(name);
+
+        world
             .syncs
-            .create(name, directory, servers, true, base, None);
-        created.await.map(drop)
+            .create(name("my-project"), directory, servers, true, base, None)
+            .await
+            .map(drop)
     }
 
     #[tokio::test(start_paused = true)]
     async fn comes_only_after_a_rename() {
         let world = watched_on(&["buildbox"]).await;
-        let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
-        fs::rename(old, &renamed).unwrap();
+        let renamed = rename_directory(&world, "renamed");
         fs::write(renamed.join("file"), "new").unwrap();
 
         let added = add_from(&world, "renamed", None).await;
@@ -454,7 +470,7 @@ mod addition {
         sleep(HOUR).await;
         assert_eq!(world.on("buildbox", "file").as_deref(), Some("content"));
 
-        rename_to(&world, "renamed", true).await.unwrap();
+        create_after_rename(&world, "renamed", true).await.unwrap();
         add_from(&world, "renamed", None).await.unwrap();
         sleep(SOON).await;
         for on in BOTH {
@@ -466,19 +482,14 @@ mod addition {
     #[tokio::test(start_paused = true)]
     async fn keeps_no_watch_in_the_advice_after_a_rename() {
         let world = watched_on(&["buildbox"]).await;
-        let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
-        fs::rename(old, &renamed).unwrap();
+        let renamed = rename_directory(&world, "renamed");
 
-        let created = world.syncs.create(
-            name("my-project"),
-            renamed,
-            BOTH.map(server).into(),
-            false,
-            None,
-            None,
-        );
-        let hint = expect_error(created.await, "local-root-missing").hint;
-        let hint = hint.unwrap();
+        let servers = BOTH.map(server).into();
+        let created = world
+            .syncs
+            .create(name("my-project"), renamed, servers, false, None, None)
+            .await;
+        let hint = expect_error(created, "local-root-missing").hint.unwrap();
         assert!(hint.contains("--server buildbox --no-watch`"), "{hint}");
     }
 
@@ -565,8 +576,9 @@ mod addition {
         assert!(foreign.is_dir());
         assert_eq!(expect_settled(&world).await, ["buildbox"]);
 
-        let config = fs::read_to_string(world.network.config_path()).unwrap();
-        let config = config.replace("\"devbox\"", "\"buildbox\"");
+        let config = fs::read_to_string(world.network.config_path())
+            .unwrap()
+            .replace("\"devbox\"", "\"buildbox\"");
         fs::write(world.network.config_path(), config).unwrap();
         world.restart().await;
 
@@ -581,14 +593,13 @@ mod rename {
     #[tokio::test(start_paused = true)]
     async fn contacts_no_server_and_can_end_the_watch() {
         let world = watched_on(&["buildbox"]).await;
-        let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
-        fs::rename(old, &renamed).unwrap();
+        let renamed = rename_directory(&world, "renamed");
         fs::write(renamed.join("file"), "new").unwrap();
 
         // Renaming a local directory does not need to contact any server.
         world.network.set("buildbox", Condition::Down);
         world.network.cut("buildbox").await;
-        rename_to(&world, "renamed", false).await.unwrap();
+        create_after_rename(&world, "renamed", false).await.unwrap();
 
         world.network.set("buildbox", Condition::Up);
         world.syncs.list().await.unwrap();
@@ -604,10 +615,9 @@ mod rename {
     async fn leaves_the_directory_to_a_sync_that_was_faster() {
         for count in 1.. {
             let world = watched_on(&["buildbox"]).await;
-            let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
-            fs::rename(old, &renamed).unwrap();
+            let renamed = rename_directory(&world, "renamed");
 
-            let mut command = pin!(rename_to(&world, "renamed", true));
+            let mut command = pin!(create_after_rename(&world, "renamed", true));
             if !wait_times(command.as_mut(), count).await {
                 return;
             }
@@ -616,8 +626,8 @@ mod rename {
             let other = world
                 .syncs
                 .create(name("other"), renamed, servers, false, None, None);
-            let (added, created) = tokio::join!(command, other);
-            assert_ne!(added.is_ok(), created.is_ok(), "{count}");
+            let (rename_result, other_result) = tokio::join!(command, other);
+            assert_ne!(rename_result.is_ok(), other_result.is_ok(), "{count}");
         }
     }
 
@@ -626,12 +636,11 @@ mod rename {
     #[tokio::test(start_paused = true)]
     async fn names_the_reason_when_something_has_the_old_path() {
         let world = watched_on(&["buildbox"]).await;
-        let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
-        fs::rename(&old, renamed).unwrap();
-        fs::create_dir(old).unwrap();
+        rename_directory(&world, "renamed");
+        fs::create_dir(world.network.path("my-project")).unwrap();
 
-        let renamed = rename_to(&world, "renamed", true).await;
-        let hint = expect_error(renamed, "local-root-missing").hint.unwrap();
+        let result = create_after_rename(&world, "renamed", true).await;
+        let hint = expect_error(result, "local-root-missing").hint.unwrap();
         assert!(hint.contains("something else is at"), "{hint}");
         assert!(!hint.contains("yonder sync create"), "{hint}");
     }

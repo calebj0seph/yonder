@@ -43,8 +43,9 @@ impl ChunkSet {
     }
 
     pub fn contains(&self, position: usize) -> bool {
-        let byte = self.0.get(position / 8);
-        byte.is_some_and(|byte| byte & (1 << (position % 8)) != 0)
+        self.0
+            .get(position / 8)
+            .is_some_and(|byte| byte & (1 << (position % 8)) != 0)
     }
 
     /// Returns the encoded byte length of the bitset.

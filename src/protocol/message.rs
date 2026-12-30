@@ -236,32 +236,33 @@ impl Request {
     /// Returns the approximate memory weight in bytes of this request while unanswered. Both sides must
     /// compute the same value, so in-memory Rust type sizes are not used.
     pub fn weight(&self) -> usize {
-        const REQUEST: usize = 1024;
-        const CHANGE: usize = 128;
-        const CHUNK: usize = 40;
+        const BYTES_PER_REQUEST: usize = 1024;
+        const BYTES_PER_PATH: usize = 128;
+        const BYTES_PER_CHUNK: usize = 40;
 
         let content = match self {
             Self::Apply { changes, .. } => {
-                let removed = changes.removals.iter().map(Removal::path);
-                let sources = changes.puts.iter().filter_map(|put| match &put.source {
+                let removed_paths = changes.removals.iter().map(Removal::path);
+                let put_paths = changes.puts.iter().map(|put| &put.path);
+                let copy_sources = changes.puts.iter().filter_map(|put| match &put.source {
                     ContentSource::Copy { from, .. } => Some(from),
                     _ => None,
                 });
-                let puts = changes.puts.iter().map(|put| &put.path);
 
-                let paths = removed.chain(puts).chain(sources);
-                let paths = paths.map(|path| CHANGE + path.as_str().len());
-                changes.contents.compressed_length() + paths.sum::<usize>()
+                let paths = removed_paths.chain(put_paths).chain(copy_sources);
+                let paths_weight: usize =
+                    paths.map(|path| BYTES_PER_PATH + path.as_str().len()).sum();
+                changes.contents.compressed_length() + paths_weight
             }
 
-            Self::AddToRecipe { chunks, .. } => chunks.len() * CHUNK,
+            Self::AddToRecipe { chunks, .. } => chunks.len() * BYTES_PER_CHUNK,
             Self::FileData { content, .. } | Self::StorePart(FilePart { content, .. }) => {
                 content.compressed_length()
             }
             _ => 0,
         };
 
-        REQUEST + content
+        BYTES_PER_REQUEST + content
     }
 }
 

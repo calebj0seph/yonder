@@ -223,9 +223,10 @@ impl Scan {
         threads: Threads,
         stop: &CancellationToken,
     ) -> Result<Self, ScanError> {
-        let patterns = ignore_file.as_ref();
-        let patterns = patterns.map(|file| Patterns::parse(&file.content));
-        let patterns = patterns.transpose()?;
+        let patterns = ignore_file
+            .as_ref()
+            .map(|file| Patterns::parse(&file.content))
+            .transpose()?;
 
         let walk = Walk {
             root: &root.place(),
@@ -270,12 +271,12 @@ impl Scan {
     /// Returns whether the scan left out `path` or `.yonderignore` excludes it, assuming its parent
     /// directories are included.
     pub fn leaves_out(&self, path: &WirePath, is_directory: bool) -> bool {
-        let left_out = &self.left_out;
-        let patterns = self.patterns.as_ref();
-        left_out
+        let is_left_out = self
+            .left_out
             .binary_search_by(|one| one.path.as_str().cmp(path.as_str()))
-            .is_ok()
-            || patterns.is_some_and(|patterns| {
+            .is_ok();
+        is_left_out
+            || self.patterns.as_ref().is_some_and(|patterns| {
                 patterns.leaves_out_entry(path.as_str().as_ref(), is_directory)
             })
     }
@@ -294,11 +295,11 @@ impl Scan {
                 return Absence::Unread;
             }
 
-            let is_directory = is_directory || part.len() < path.as_str().len();
-            let patterns = self.patterns.as_ref();
-            if patterns
-                .is_some_and(|patterns| patterns.leaves_out_entry(part.as_ref(), is_directory))
-            {
+            let is_part_directory = is_directory || part.len() < path.as_str().len();
+            let is_excluded = self.patterns.as_ref().is_some_and(|patterns| {
+                patterns.leaves_out_entry(part.as_ref(), is_part_directory)
+            });
+            if is_excluded {
                 return Absence::LeftOut;
             }
         }
@@ -360,12 +361,12 @@ impl Walk<'_> {
         let cache = Cache::open(cache);
         let mut directories = vec![String::new()];
 
-        let mut files = Vec::new();
+        let mut known_files = Vec::new();
         let mut left_out = Vec::new();
         let mut index = Index::new();
         for found in self.start(&cache) {
             match found {
-                Found::File { path, known } => files.push((path, known)),
+                Found::File { path, known } => known_files.push((path, known)),
                 Found::Directory(path) => {
                     directories.push(path.as_str().to_owned());
                     index.insert(path, Entry::Directory);
@@ -380,24 +381,29 @@ impl Walk<'_> {
         }
 
         left_out.sort();
-        files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        known_files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
-        let size = files.iter().map(|(_, known)| known.stat.size).sum();
-        let large = files.iter();
-        let large = large.filter(|(_, known)| known.stat.size > MAX_SMALL_FILE);
-        let large = large.map(|(path, known)| (path.clone(), known.stat));
-        let large = large.collect();
+        let size = known_files.iter().map(|(_, known)| known.stat.size).sum();
+        let large = known_files
+            .iter()
+            .filter(|(_, known)| known.stat.size > MAX_SMALL_FILE)
+            .map(|(path, known)| (path.clone(), known.stat))
+            .collect();
 
         // A file modified within `TIME_RESOLUTION` of `started` could still be edited again within the same
         // timestamp step, so omit it from the cache and re-read it on the next scan.
         let settled = nanoseconds(started - TIME_RESOLUTION);
         cache.save(
-            files
+            known_files
                 .iter()
                 .filter(|(_, known)| known.stat.modified < settled),
         );
 
-        index.extend(files.into_iter().map(|(path, known)| (path, known.entry)));
+        index.extend(
+            known_files
+                .into_iter()
+                .map(|(path, known)| (path, known.entry)),
+        );
         let mut files = Files {
             index,
             size,
@@ -446,8 +452,11 @@ impl Walk<'_> {
                     return false;
                 };
 
-                let mut names = listing.names.iter();
-                if names.any(|name| self.is_missed(&Path::new(directory).join(name), files)) {
+                let has_missed_entry = listing
+                    .names
+                    .iter()
+                    .any(|name| self.is_missed(&Path::new(directory).join(name), files));
+                if has_missed_entry {
                     incomplete.push(directory.clone());
                     return false;
                 }
@@ -462,9 +471,11 @@ impl Walk<'_> {
     /// Returns whether an entry exists at `path` that the walk should have recorded but missed.
     fn is_missed(&self, path: &Path, files: &Files) -> bool {
         let text = wire_text(path);
-        let left_out = &files.left_out;
-        if left_out.binary_search_by(|one| one.path.cmp(&text)).is_ok()
-            || WirePath::try_from(text).is_ok_and(|path| files.index.contains_key(&path))
+        let is_left_out = files
+            .left_out
+            .binary_search_by(|one| one.path.cmp(&text))
+            .is_ok();
+        if is_left_out || WirePath::try_from(text).is_ok_and(|path| files.index.contains_key(&path))
         {
             return false;
         }
@@ -477,7 +488,7 @@ impl Walk<'_> {
 
     /// Walks the directory using [`Threads`], also hashing files that can have changed.
     fn start(&self, cache: &Cache) -> mpsc::Receiver<Found> {
-        let (sender, found) = mpsc::channel();
+        let (sender, receiver) = mpsc::channel();
 
         let mut walk = WalkBuilder::new(self.root);
         // Disable the walker's built-in filters (such as `.gitignore` and hidden files), which are not ours.
@@ -523,7 +534,7 @@ impl Walk<'_> {
         });
 
         drop(sender);
-        found
+        receiver
     }
 
     /// Inspects a directory entry, returning `None` if `.yonderignore` excludes it or it disappeared in the
@@ -581,13 +592,13 @@ impl Walk<'_> {
         };
 
         let known = Stat::of(&metadata).and_then(|stat| {
-            let known = match self.reads {
+            let cached = match self.reads {
                 Reads::Changed => cache
                     .get(&path, stat, kind.is_symlink())
                     .map(|known| known.with_executable(source::executable(&metadata))),
                 Reads::All => None,
             };
-            match known {
+            match cached {
                 Some(known) => Ok(Some(known)),
                 None => self.read(opener, &path, kind.is_symlink()),
             }
@@ -707,26 +718,27 @@ fn describe_error(root: &Path, error: &ignore::Error) -> Option<Found> {
     // Use the underlying I/O error message when available, because `ignore::Error` repeats the path.
     let message = io_error.map_or_else(|| error.to_string(), io::Error::to_string);
 
-    let Some(path) = place(error).filter(|path| *path != root) else {
+    let Some(path) = path_of(error).filter(|path| *path != root) else {
         let kind = io_error.map_or(io::ErrorKind::Other, io::Error::kind);
         return Some(Found::Failed(io::Error::new(kind, message)));
     };
 
-    let is_gone = io_error.is_some_and(|error| error.kind() == io::ErrorKind::NotFound);
-    (!is_gone).then(|| {
-        Found::LeftOut(LeftOut {
-            path: wire_text(relative(root, path)),
-            reason: Reason::Unreadable,
-            message,
-        })
-    })
+    if io_error.is_some_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return None;
+    }
+
+    Some(Found::LeftOut(LeftOut {
+        path: wire_text(relative(root, path)),
+        reason: Reason::Unreadable,
+        message,
+    }))
 }
 
 /// Extracts the path associated with a walker error, if any.
-fn place(error: &ignore::Error) -> Option<&Path> {
+fn path_of(error: &ignore::Error) -> Option<&Path> {
     match error {
         ignore::Error::WithPath { path, .. } => Some(path),
-        ignore::Error::WithDepth { err, .. } => place(err),
+        ignore::Error::WithDepth { err, .. } => path_of(err),
         _ => None,
     }
 }

@@ -196,21 +196,19 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if self
-            .directory
-            .path()
-            .join("state/yonder/daemon.json")
-            .exists()
-        {
-            self.run(&["daemon", "stop"]);
+        let daemon_file = self.directory.path().join("state/yonder/daemon.json");
+        if !daemon_file.exists() {
+            return;
+        }
 
-            // On Windows, an exiting `ssh` process can briefly hold the daemon's directory open.
-            for _ in 0..200 {
-                if fs::remove_dir_all(self.directory.path()).is_ok() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
+        self.run(&["daemon", "stop"]);
+
+        // On Windows, an exiting `ssh` process can briefly hold the daemon's directory open.
+        for _ in 0..200 {
+            if fs::remove_dir_all(self.directory.path()).is_ok() {
+                break;
             }
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -430,8 +428,8 @@ mod daemon {
         on_server(&client, "chmod 711 ~ ~/refuses ~/refuses/yonder");
 
         let connect = |user: &str| {
-            let id = Command::new("id").args(["-u", user]).output().unwrap();
-            let id = String::from_utf8(id.stdout)
+            let id_output = Command::new("id").args(["-u", user]).output().unwrap();
+            let id = String::from_utf8(id_output.stdout)
                 .unwrap()
                 .trim()
                 .parse()
@@ -539,15 +537,18 @@ mod connection {
         let ssh = client.ssh("yonder serve --stdio --root ~/frozen");
         let mut process = SshProcess::start(&ssh, Pipes::Ordinary).await.unwrap();
         let details = details();
-        let greeting = greet_server(process.stdout, &mut process.stdin, &details);
-        let greeting = greeting.await.unwrap();
+        let greeting = greet_server(process.stdout, &mut process.stdin, &details)
+            .await
+            .unwrap();
 
         let started = Instant::now();
         // From here the client neither reads nor writes, and `ssh` still runs.
         let _frames: FramedRead<_, FrameCodec<Message<Reply>>> = greeting.frames;
 
-        let status = timeout(Duration::from_secs(20), process.child.wait()).await;
-        let status = status.expect("the server process still runs").unwrap();
+        let status = timeout(Duration::from_secs(20), process.child.wait())
+            .await
+            .expect("the server process still runs")
+            .unwrap();
         assert_eq!(status.code(), Some(1));
         assert!(started.elapsed() > Duration::from_secs(14));
 
@@ -801,8 +802,8 @@ mod failure {
         let client = Client::new();
         client.add("tester@devbox", &[]);
 
-        let started = client.run(&["daemon", "start", "--json"]);
-        let started: Value = serde_json::from_slice(&started.stdout).unwrap();
+        let start_output = client.run(&["daemon", "start", "--json"]);
+        let started: Value = serde_json::from_slice(&start_output.stdout).unwrap();
 
         let signal = |name: &str| {
             let id = started["process_id"].to_string();

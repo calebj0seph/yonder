@@ -46,14 +46,16 @@ impl TestDirectory {
 
 impl Drop for TestDirectory {
     fn drop(&mut self) {
-        if thread::panicking() {
-            // The test is already panicking, so ignore cleanup errors that would hide the original failure.
-            let _ = CREATED.try_with(|created| {
-                for path in created.borrow_mut().0.drain(..) {
-                    let _ = fs::remove_dir_all(path);
-                }
-            });
+        if !thread::panicking() {
+            return;
         }
+
+        // The test is already panicking, so ignore cleanup errors that would hide the original failure.
+        let _ = CREATED.try_with(|created| {
+            for path in created.borrow_mut().0.drain(..) {
+                let _ = fs::remove_dir_all(path);
+            }
+        });
     }
 }
 
@@ -93,8 +95,9 @@ pub fn link_directory(target: &Path, link: &Path) {
         .args(["/d", "/c", "mklink", "/J"])
         // `mklink` treats `/` as the start of an option.
         .args([link, target].map(|path| path.to_str().unwrap().replace('/', r"\")))
-        .output();
-    assert!(output.unwrap().status.success());
+        .output()
+        .unwrap();
+    assert!(output.status.success());
 }
 
 #[cfg(unix)]

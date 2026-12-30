@@ -75,8 +75,8 @@ fn needs_handle_types(version: &str) -> bool {
     let mut numbers = version
         .split(|c: char| !c.is_ascii_digit())
         .map_while(|number| number.parse::<u32>().ok());
-    let numbers = [(); 3].map(|()| numbers.next().unwrap_or(0));
-    numbers < [9, 8, 2]
+    let first_three = [(); 3].map(|()| numbers.next().unwrap_or(0));
+    first_three < [9, 8, 2]
 }
 
 enum Direction {

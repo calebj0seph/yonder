@@ -31,28 +31,30 @@ fn expect_copy(network: &Network, large: &Path) {
     assert!(fs::read(copy).unwrap() == fs::read(large).unwrap());
 
     let staging = network.path("devbox/.yonder/staging");
-    let staged = fs::read_dir(staging).unwrap();
-    let count = staged.map(|sync| fs::read_dir(sync.unwrap().path()).unwrap().count());
-    assert_eq!(count.sum::<usize>(), 0);
+    let staged_count: usize = fs::read_dir(staging)
+        .unwrap()
+        .map(|sync| fs::read_dir(sync.unwrap().path()).unwrap().count())
+        .sum();
+    assert_eq!(staged_count, 0);
 }
 
 /// Records whether any part of a large file is sent over the primary connection.
 fn watch_primary(network: &Network) -> Arc<AtomicBool> {
     let is_meant = |request: &Request| matches!(request, Request::FileData { .. });
-    let is_seen = Arc::new(AtomicBool::new(false));
-    let seen = Arc::clone(&is_seen);
+    let is_primary_used = Arc::new(AtomicBool::new(false));
+    let is_used = Arc::clone(&is_primary_used);
 
     network.before("devbox", is_meant, move || {
-        seen.store(true, Ordering::Relaxed);
+        is_used.store(true, Ordering::Relaxed);
     });
 
-    is_seen
+    is_primary_used
 }
 
 #[tokio::test]
 async fn no_file_parts_go_over_the_primary_connection() {
     let (network, syncs, large) = with_large_file().await;
-    let is_seen = watch_primary(&network);
+    let is_primary_used = watch_primary(&network);
 
     expect_success(&flush(&syncs).await);
     expect_copy(&network, &large);
@@ -68,7 +70,7 @@ async fn no_file_parts_go_over_the_primary_connection() {
     expect_copy(&network, &large);
     assert!(network.transferred("devbox") - before < 1_000_000);
 
-    assert!(!is_seen.load(Ordering::Relaxed));
+    assert!(!is_primary_used.load(Ordering::Relaxed));
     assert_eq!(network.login_count("devbox"), 1 + 3);
 }
 
@@ -78,12 +80,14 @@ async fn file_parts_go_over_the_primary_connection_when_bulk_connections_end() {
     for cuts in [&[400_000][..], &[400_000; 3]] {
         let (network, syncs, large) = with_large_file().await;
         network.cut_after("devbox", cuts);
-        let is_seen = watch_primary(&network);
+        let is_primary_used = watch_primary(&network);
 
-        let flushed = timeout(TIME_LIMIT, flush(&syncs)).await;
-        expect_success(&flushed.expect("the flush hangs"));
+        let copy = timeout(TIME_LIMIT, flush(&syncs))
+            .await
+            .expect("the flush hangs");
+        expect_success(&copy);
         expect_copy(&network, &large);
-        assert!(is_seen.load(Ordering::Relaxed));
+        assert!(is_primary_used.load(Ordering::Relaxed));
     }
 }
 
@@ -159,8 +163,8 @@ async fn a_file_that_cannot_be_read_holds_up_no_other_one() {
     expect_failure(&copy, "file-unreadable", 6, "");
     // One `Apply` for the directory and one `StartFile` for each file.
     assert_eq!(network.change_count("devbox") - before, 3);
-    let copy = fs::read(network.path("devbox/my-project/b")).unwrap();
-    assert!(copy == noise(5, 80_000));
+    let content = fs::read(network.path("devbox/my-project/b")).unwrap();
+    assert!(content == noise(5, 80_000));
 }
 
 /// Each bulk connection is a login and a process on both sides.

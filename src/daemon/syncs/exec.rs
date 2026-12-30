@@ -73,7 +73,7 @@ impl Syncs {
         self.primary(server, Caller::Command).await?;
 
         let flush = self.start_flush(key, server);
-        let flush = async {
+        let finish_flush = async {
             let (copy, _, flushed) = flush.await;
             let Flushed { directory, primary } = flushed?;
             let directory = directory.ok_or_else(|| machine_unknown(server))?;
@@ -82,7 +82,7 @@ impl Syncs {
         };
 
         let ((warning, directory, primary), mut helper) =
-            tokio::try_join!(flush, self.servers.helper(server))?;
+            tokio::try_join!(finish_flush, self.servers.helper(server))?;
 
         // The server can close the helper connection during a long flush. Because we have not sent the start
         // request yet, reconnecting cannot run the program twice.
@@ -128,9 +128,13 @@ impl Syncs {
         // daemon was suspended), letting the caller notice if the CLI command has disconnected.
         yield_now().await;
 
-        let sent = helper.link.outgoing.send(frame(ToHelper::Start(start)));
         // From here on, we cannot tell whether the start request reached the helper.
-        sent.await.map_err(|_| lost_before(&request.server))?;
+        helper
+            .link
+            .outgoing
+            .send(frame(ToHelper::Start(start)))
+            .await
+            .map_err(|_| lost_before(&request.server))?;
 
         Ok(Starting {
             helper,

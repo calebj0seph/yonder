@@ -1,14 +1,18 @@
-use crate::daemon::syncs::flush::tests::TIME_LIMIT;
-use crate::sync::source::{Stat, tests::plain_file};
 use std::{fs, thread};
 
 use super::*;
 use crate::{
-    daemon::syncs::flush::outgoing::{
-        Outgoing, Sent, Unread,
-        tests::{CHANGED, Place, path},
+    daemon::syncs::flush::{
+        outgoing::{
+            Outgoing, Sent, Unread,
+            tests::{CHANGED, Place, path},
+        },
+        tests::TIME_LIMIT,
     },
-    sync::chunks::{MAX_LENGTH, tests::noise},
+    sync::{
+        chunks::{MAX_LENGTH, tests::noise},
+        source::{Stat, tests::plain_file},
+    },
 };
 
 /// Messages and reconstructed data received by the simulated server.

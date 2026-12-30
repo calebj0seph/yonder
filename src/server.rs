@@ -340,14 +340,14 @@ async fn answer(
         let worker_count = opened.as_ref().map_or(0, |(_, workers)| workers.count());
         let can_start = running.len() < MAX_RUNNING && worker_count < MAX_WORKERS;
 
-        let ended = async { opened.as_mut()?.1.ended().await };
+        let worker_ended = async { opened.as_mut()?.1.ended().await };
         let frame = tokio::select! {
             frame = link.incoming.recv(), if can_start => frame,
             Some(finished) = running.join_next() => {
                 finished.expect("a request does not panic")?;
                 continue;
             }
-            Some(ended) = ended => {
+            Some(ended) = worker_ended => {
                 ended?;
                 continue;
             }
@@ -380,23 +380,8 @@ async fn answer(
                     opened = Some((root, workers));
                     reply(Reply::RootOpened).await;
                 }
-
                 Err(error) => {
-                    reply(match &error {
-                        ServeError::Lock(LockError::Held { process_id }) => Reply::RootLocked {
-                            process_id: *process_id,
-                        },
-                        ServeError::OtherClient => Reply::RootOfOtherClient,
-                        ServeError::Lock(LockError::Io { source, .. })
-                        | ServeError::Records(source)
-                            if is_disk_full(source) =>
-                        {
-                            Reply::DiskFull(Failure(error.to_string()))
-                        }
-                        _ => Reply::Failed(Failure(error.to_string())),
-                    })
-                    .await;
-
+                    reply(root_not_opened(&error)).await;
                     return Err(error);
                 }
             },
@@ -418,8 +403,9 @@ async fn answer(
                 None => {
                     let root = Arc::clone(root);
                     running.spawn(async move {
-                        let answered = spawn_blocking(move || root.answer(&request)).await;
-                        let answer = answered.expect("a request does not panic");
+                        let answer = spawn_blocking(move || root.answer(&request))
+                            .await
+                            .expect("a request does not panic");
 
                         let is_replaced = answer == Reply::RootReplaced;
                         reply(answer).await;
@@ -450,6 +436,22 @@ async fn answer(
     }
 }
 
+/// Returns the reply that tells the client why the data root could not be opened.
+fn root_not_opened(error: &ServeError) -> Reply {
+    match error {
+        ServeError::Lock(LockError::Held { process_id }) => Reply::RootLocked {
+            process_id: *process_id,
+        },
+        ServeError::OtherClient => Reply::RootOfOtherClient,
+        ServeError::Lock(LockError::Io { source, .. }) | ServeError::Records(source)
+            if is_disk_full(source) =>
+        {
+            Reply::DiskFull(Failure(error.to_string()))
+        }
+        _ => Reply::Failed(Failure(error.to_string())),
+    }
+}
+
 async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoot, ServeError> {
     let lock = RootLock::take(root).await?;
     let (root, working) = (root.to_owned(), working.clone());
@@ -457,7 +459,7 @@ async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoo
     // Disk work here can be slow, so run it off the async runtime to keep answering pings. The task holds
     // `_lock` until it finishes so that if the connection ends in the meantime, clearing staging cannot
     // delete files from the next connection.
-    let opened = spawn_blocking(move || {
+    let opening = spawn_blocking(move || {
         let opened = OpenRoot {
             records: Records::open(&root)?,
             client,
@@ -475,7 +477,7 @@ async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoo
         Ok(opened)
     });
 
-    opened.await.expect("opening the data root does not panic")
+    opening.await.expect("opening the data root does not panic")
 }
 
 impl OpenRoot {

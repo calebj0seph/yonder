@@ -25,9 +25,10 @@ fn drifted(place: &Place, reads_all: bool) -> Vec<String> {
         };
         drifted.extend(paths);
         true
-    });
+    })
+    .unwrap();
 
-    assert_eq!(digest.unwrap(), index.digest().unwrap());
+    assert_eq!(digest, index.digest().unwrap());
     index.set_all(&learned.confirmed).unwrap();
     index.set_all(&learned.disproved).unwrap();
 

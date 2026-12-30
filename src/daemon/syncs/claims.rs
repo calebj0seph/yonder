@@ -25,9 +25,11 @@ impl Claims {
     }
 
     async fn wait_for(&self, condition: impl Fn(usize) -> bool) {
-        let mut count = self.0.subscribe();
-        let waited = count.wait_for(|count| condition(*count)).await;
-        waited.expect("this holds the sender");
+        let mut counter = self.0.subscribe();
+        counter
+            .wait_for(|count| condition(*count))
+            .await
+            .expect("this holds the sender");
     }
 }
 

@@ -234,12 +234,12 @@ mod interruption {
             interrupt(&client);
 
             let expected = FILE_COUNT * round;
-            let count = format!("find {copy} -type f | wc -l");
+            let count_files = format!("find {copy} -type f | wc -l");
             let started = Instant::now();
             loop {
                 // A new daemon connects only after a command has reached the server.
                 let list = client.succeed(&["sync", "list"]);
-                let count: usize = client.on_server(&count).trim().parse().unwrap();
+                let count: usize = client.on_server(&count_files).trim().parse().unwrap();
                 if count == expected {
                     break;
                 }
@@ -262,8 +262,8 @@ mod interruption {
     #[ignore = "needs tests/ssh/run.sh"]
     fn leaves_no_name_without_a_file_when_the_daemon_is_killed() {
         expect_complete_copy_after("killed", |client| {
-            let daemon = read(&client.directory.path().join("state/yonder/daemon.log"));
-            let id = daemon.split(" as process ").nth(1).unwrap();
+            let log = read(&client.directory.path().join("state/yonder/daemon.log"));
+            let id = log.split(" as process ").nth(1).unwrap();
             kill("-9", id.lines().next().unwrap());
         });
     }

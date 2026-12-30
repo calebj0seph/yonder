@@ -196,12 +196,11 @@ impl SentContent {
         let mut content = Self::default();
         match request {
             Request::Apply { changes, .. } => {
-                let puts = changes.puts.iter();
-                let files = puts.filter(|put| {
+                let sent_files = changes.puts.iter().filter(|put| {
                     let is_sent = matches!(put.source, ContentSource::Sent(_));
                     is_sent && put.entry != Entry::Directory
                 });
-                content.paths = files.map(|put| put.path.as_str().to_owned()).collect();
+                content.paths = sent_files.map(|put| put.path.as_str().to_owned()).collect();
 
                 // Compressing an empty buffer still produces non-zero framing bytes.
                 if !content.paths.is_empty() {
@@ -290,8 +289,9 @@ pub async fn run(
                 };
 
                 drifted = compared.drifted;
-                let own = || Arc::clone(&scanned.scan.index).into();
-                compared.index.unwrap_or_else(own)
+                compared
+                    .index
+                    .unwrap_or_else(|| Arc::clone(&scanned.scan.index).into())
             }
         };
 
@@ -315,10 +315,11 @@ pub async fn run(
         progress.failed_again.clear();
 
         let sent_before = progress.sent_again.clone();
-        let known = drifted
+        let drifted_in_scan = drifted
             .iter()
-            .filter(|path| scanned.scan.index.contains_key(path));
-        progress.sent_again.extend(known.cloned());
+            .filter(|path| scanned.scan.index.contains_key(path))
+            .cloned();
+        progress.sent_again.extend(drifted_in_scan);
 
         let before = scanned.git.has_unknown().then(|| index.clone());
         let mut done = source
@@ -330,8 +331,7 @@ pub async fn run(
             // nothing changed. Reuse `before` when equal so the existing allocation is shared and keeps
             // its budget accounting if it came from the server.
             let after = done.index.clone();
-            let index = blocking(move || if *before == *after { before } else { after });
-            done.index = index.await;
+            done.index = blocking(move || if *before == *after { before } else { after }).await;
         }
 
         progress.last = Some(done.index.clone());
@@ -339,16 +339,20 @@ pub async fn run(
         progress.failed = done.failed;
         progress.more_failed = done.more_failed;
 
-        let sent_again = progress.sent_again.iter();
-        let failed_again = sent_again.filter(|path| failures.covers(path));
-        progress.failed_again = failed_again.cloned().collect();
+        progress.failed_again = progress
+            .sent_again
+            .iter()
+            .filter(|path| failures.covers(path))
+            .cloned()
+            .collect();
 
-        let mut needs_new_file = Vec::new();
-        if !source.caller.is_automatic() {
+        let needs_new_file = if source.caller.is_automatic() {
             // Replacing the file would undo edits on the server that an automatic flush was not asked to
             // check for.
-            needs_new_file = failures.needing_new_file();
-        }
+            Vec::new()
+        } else {
+            failures.needing_new_file()
+        };
 
         failures.has_copied |= !done.is_outdated;
         let has_used_base = !done.is_outdated && progress.base.take().is_some();
@@ -397,19 +401,21 @@ pub async fn run(
 /// ancestor has a non-lasting failure that another round can retry. Removals do not need their parent
 /// directories recreated.
 fn needed_directories(ours: &Index, server: &Index, failures: &Failures) -> BTreeSet<WirePath> {
-    let is_open = |path: &str| {
-        let failed = failures.paths.get(path);
-        failed.is_some_and(|failed| !failed.is_lasting)
-    };
-
-    let mut needed = BTreeSet::new();
     if failures.paths.is_empty() {
-        return needed;
+        return BTreeSet::new();
     }
 
+    let is_open = |path: &str| {
+        failures
+            .paths
+            .get(path)
+            .is_some_and(|failed| !failed.is_lasting)
+    };
     let changed = ours
         .iter()
         .filter(|(path, entry)| server.get(path) != Some(entry));
+
+    let mut needed = BTreeSet::new();
     for (path, _) in changed {
         let mut parent = path.parent();
         while let Some(directory) = parent {
@@ -433,8 +439,9 @@ impl Source<'_> {
     async fn scan(&self) -> Result<Arc<Scanned>, CliError> {
         let scanned = match self.caller {
             Caller::Command | Caller::Viewer => {
-                let scan = self.syncs.scan(self.name, self.sync, Reads::Changed);
-                scan.await?
+                self.syncs
+                    .scan(self.name, self.sync, Reads::Changed)
+                    .await?
             }
             Caller::Watcher => select! {
                 scanned = self.syncs.scan_automatically(self.name, self.sync) => scanned?,
@@ -538,8 +545,10 @@ impl Source<'_> {
             self.syncs.forget_scanned(self.sync, other_content).await;
         }
 
-        let skipped = failures.skipped.iter();
-        let skipped = skipped.map(|path| (path.clone(), Unread::Changing));
+        let skipped = failures
+            .skipped
+            .iter()
+            .map(|path| (path.clone(), Unread::Changing));
         sent.unread.extend(skipped);
 
         failures.changing.extend(std::mem::take(&mut sent.given_up));
@@ -569,15 +578,16 @@ impl Source<'_> {
         let comparison = primary.start_comparison(self.key(), digest, check).await?;
         self.take_answers(answers, failures, progress).await?;
 
-        let scan = &scanned.scan;
-        let refused = failures.to_postpone().into_iter();
+        let refused = failures
+            .to_postpone()
+            .into_iter()
+            .filter_map(|failed| {
+                let entry = *scanned.scan.index.get(&failed.path)?;
+                Some((failed, entry))
+            })
+            .collect();
         progress.to_postpone = PostponedFiles {
-            refused: refused
-                .filter_map(|failed| {
-                    let entry = *scan.index.get(&failed.path)?;
-                    Some((failed, entry))
-                })
-                .collect(),
+            refused,
             changing: failures.changing.clone(),
         };
 
@@ -592,12 +602,12 @@ impl Source<'_> {
             move |failed: &FailedPathOnServer| failure::on_server(failed, &name, &server);
 
         let mut taken = std::mem::take(failures);
-        let round;
-        (round, *failures) = blocking(move || {
+        let (round, taken) = blocking(move || {
             let round = Round::new(&expected, compared, &mut taken, unread, describe);
             (round, taken)
         })
         .await;
+        *failures = taken;
 
         Ok(Round {
             is_final: round.is_final && !is_outdated,
@@ -755,9 +765,9 @@ impl Source<'_> {
                 failed,
                 overwritten,
             } => {
-                let known = overwritten.into_iter().filter(|path| failures.knows(path));
+                let restored = overwritten.into_iter().filter(|path| failures.knows(path));
                 let restored_before = progress.restored.len();
-                progress.restored.extend(known);
+                progress.restored.extend(restored);
 
                 let has_failed = !failed.is_empty();
                 match (&failures.receiving, step) {
@@ -876,10 +886,9 @@ impl Round {
 
         let on_server = failures.first();
         let more_failed = failures.paths.len() - on_server.len();
-        let on_server = on_server.iter().map(describe);
 
         Self {
-            failed: on_server.chain(unread).collect(),
+            failed: on_server.iter().map(describe).chain(unread).collect(),
             more_failed,
             is_final,
             is_outdated: false,
@@ -1008,10 +1017,9 @@ impl Client for Now {
 
     fn has_other_name(&self, path: &WirePath) -> bool {
         let is_there = self.opener.borrow_mut().is_directory(path).is_ok();
-        let mut parts = path.with_parents().map(str::to_owned);
         is_there
-            && parts.any(|part| {
-                let part = part.try_into();
+            && path.with_parents().any(|part| {
+                let part = part.to_owned().try_into();
                 part.is_ok_and(|part| self.find(&part).is_none())
             })
     }
@@ -1079,15 +1087,16 @@ impl Failures {
         all.retain(|(_, failed)| failed.reason != FailureReason::NeedsNewFile);
         all.sort_unstable_by_key(|(_, failed)| failed.number);
 
-        let all = all.into_iter().map(|(path, failed)| {
-            let mut reason = failed.reason.clone();
-            reason.forget_text();
-            FailedPathOnServer {
-                path: path.clone().try_into().expect("it was a `WirePath`"),
-                reason,
-            }
-        });
-        all.collect()
+        all.into_iter()
+            .map(|(path, failed)| {
+                let mut reason = failed.reason.clone();
+                reason.forget_text();
+                FailedPathOnServer {
+                    path: path.clone().try_into().expect("it was a `WirePath`"),
+                    reason,
+                }
+            })
+            .collect()
     }
 
     /// Seeds failures from postponed files of an earlier flush: `changing` files unconditionally, and
@@ -1110,18 +1119,21 @@ impl Failures {
 
         // Retry if the local entry changed since the last round. On the first round `before` is empty
         // (postponed paths were already checked in `leave_out`).
-        let is_same = |path: &str| {
+        let is_unchanged = |path: &str| {
             let path: WirePath = path.to_owned().try_into().expect("it was a `WirePath`");
             before.is_empty() || before.get(&path) == scan.index.get(&path)
         };
 
         self.paths.retain(|path, failed| {
-            failed.is_lasting && failed.reason != FailureReason::NeedsNewFile && is_same(path)
+            failed.is_lasting && failed.reason != FailureReason::NeedsNewFile && is_unchanged(path)
         });
 
         if !self.paths.is_empty() {
-            let planned = plan.puts.iter().flat_map(|put| put.path.with_parents());
-            let planned: HashSet<_> = planned.collect();
+            let planned: HashSet<_> = plan
+                .puts
+                .iter()
+                .flat_map(|put| put.path.with_parents())
+                .collect();
             self.paths.retain(|path, _| planned.contains(&**path));
         }
 
@@ -1133,15 +1145,19 @@ impl Failures {
 
         // Only skip paths that are still large files (`seen.is_some()`), because a directory, symlink or
         // small file can have replaced the changing file.
-        let skipped = plan.puts.iter();
-        let skipped = skipped.filter(|put| put.seen.is_some() && self.changing.contains(&put.path));
-        self.skipped = skipped.map(|put| put.path.clone()).collect();
+        self.skipped = plan
+            .puts
+            .iter()
+            .filter(|put| put.seen.is_some() && self.changing.contains(&put.path))
+            .map(|put| put.path.clone())
+            .collect();
 
         // Keep a changing file tracked even when the scan left it out as unread, because the scan can
         // have hit the file mid-change so it is absent from `plan.puts`.
         let is_unread = |path: &WirePath| {
-            let mut left_out = scan.left_out.iter();
-            left_out.any(|one| one.path == path.as_str() && one.reason.is_unread())
+            scan.left_out
+                .iter()
+                .any(|one| one.path == path.as_str() && one.reason.is_unread())
         };
 
         self.changing
@@ -1152,11 +1168,11 @@ impl Failures {
     /// Returns whether every path in `unread` is already in `skipped`, so another round cannot read any
     /// more of them.
     fn has_skipped_all(&self, unread: &[FailedPath]) -> bool {
-        let skipped = |one: &FailedPath| {
+        let is_skipped = |one: &FailedPath| {
             let path = one.path.clone().try_into();
             path.is_ok_and(|path| self.skipped.contains(&path))
         };
-        unread.iter().all(skipped)
+        unread.iter().all(is_skipped)
     }
 
     /// Returns whether `path` or any ancestor directory of it is already in `paths`.
@@ -1209,9 +1225,9 @@ impl Failures {
     }
 
     fn needing_new_file(&self) -> Vec<WirePath> {
-        let paths = self.paths.iter();
-        let paths = paths.filter(|(_, failed)| failed.reason == FailureReason::NeedsNewFile);
-        paths
+        self.paths
+            .iter()
+            .filter(|(_, failed)| failed.reason == FailureReason::NeedsNewFile)
             .map(|(path, _)| path.clone().try_into().expect("it was a `WirePath`"))
             .collect()
     }
@@ -1240,9 +1256,8 @@ impl Failures {
     /// Returns whether `path` or any ancestor directory has a lasting failure that another round cannot fix.
     fn has_lasting(&self, path: &WirePath) -> bool {
         !self.paths.is_empty()
-            && path.with_parents().any(|part| {
-                let failed = self.paths.get(part);
-                failed.is_some_and(|failed| failed.is_lasting)
-            })
+            && path
+                .with_parents()
+                .any(|part| self.paths.get(part).is_some_and(|failed| failed.is_lasting))
     }
 }

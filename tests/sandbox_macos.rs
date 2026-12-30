@@ -107,7 +107,7 @@ fn try_everything() {
     let mut open_file = File::open(outside.join("read")).unwrap();
     let open_directory = File::open(outside).unwrap();
     let mut listing = fs::read_dir(outside).unwrap();
-    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 
     let (go, wait) = mpsc::channel::<()>();
     let file = outside.join("read");
@@ -153,7 +153,7 @@ fn try_everything() {
 
     show(
         "TCP connection",
-        TcpStream::connect(port.local_addr().unwrap()),
+        TcpStream::connect(listener.local_addr().unwrap()),
     );
     show("named socket", UnixStream::connect(root.join("socket")));
     show("information about the parent", look_at_parent());
@@ -162,17 +162,21 @@ fn try_everything() {
         show(kind, create_and_delete(kind));
     }
 
+    try_outside_the_root(outside, root);
+    try_in_the_root(root);
+}
+
+/// Tries actions that the sandbox must deny.
+fn try_outside_the_root(outside: &Path, root: &Path) {
     show("read", fs::read(outside.join("read")));
     show("list", fs::read_dir(outside));
     show("metadata", fs::metadata(outside.join("read")));
     show("write", fs::write(outside.join("write"), "x"));
     show("create", fs::write(outside.join("new"), "x"));
     show("delete", fs::remove_file(outside.join("delete")));
-
-    let mode = Permissions::from_mode(0o600);
     show(
         "mode",
-        fs::set_permissions(outside.join("read"), mode.clone()),
+        fs::set_permissions(outside.join("read"), Permissions::from_mode(0o600)),
     );
 
     show("TCP", TcpListener::bind("127.0.0.1:0"));
@@ -189,12 +193,15 @@ fn try_everything() {
     let pipe = mknodat(CWD, root.join("pipe"), FileType::Fifo, Mode::RWXU, 0);
     show("named pipe", pipe.map_err(Into::into));
 
-    let [a, b] = ["a", "b"].map(|name| root.join(name));
+    let file = root.join("a");
     show(
         "move",
-        File::create(&a).and_then(|_| fs::rename(&a, outside.join("moved"))),
+        File::create(&file).and_then(|_| fs::rename(&file, outside.join("moved"))),
     );
+}
 
+fn try_in_the_root(root: &Path) {
+    let [a, b] = ["a", "b"].map(|name| root.join(name));
     show("create a file in the root", fs::write(&a, "content"));
     show("read a file in the root", fs::read(&a));
     show("copy a file in the root", fs::copy(&a, &b));
@@ -208,7 +215,7 @@ fn try_everything() {
     );
     show(
         "change a mode in the root",
-        File::open(&b).and_then(|file| file.set_permissions(mode)),
+        File::open(&b).and_then(|file| file.set_permissions(Permissions::from_mode(0o600))),
     );
 
     let renamed = renameat_with(CWD, &a, CWD, root.join("c"), RenameFlags::NOREPLACE);

@@ -123,7 +123,7 @@ fn changing(path: &str, message: String) -> FailedPath {
 
 /// Describes files that another program on the server changes or deletes as soon as we restore them.
 pub fn changing_on_server(paths: &BTreeSet<WirePath>) -> Vec<FailedPath> {
-    let paths = paths.iter().take(MAX_FAILED).map(|path| {
+    let failed = paths.iter().take(MAX_FAILED).map(|path| {
         new(
             path.as_str(),
             "server-file-changing",
@@ -132,7 +132,7 @@ pub fn changing_on_server(paths: &BTreeSet<WirePath>) -> Vec<FailedPath> {
              If that program creates the file, exclude it with `.yonderignore`.",
         )
     });
-    paths.collect()
+    failed.collect()
 }
 
 fn new(path: &str, code: &'static str, message: String, hint: &str) -> FailedPath {
@@ -176,9 +176,10 @@ pub fn error(
     failed: &[FailedPath],
     more_failed: usize,
 ) -> Option<CliError> {
-    let mut others = failed.iter();
-    let first = others.find(|one| one.code != EXECUTABLE_BIT_NOT_SET);
-    let first = first.or(failed.first())?;
+    let first = failed
+        .iter()
+        .find(|one| one.code != EXECUTABLE_BIT_NOT_SET)
+        .or(failed.first())?;
 
     let more = match failed.len() - 1 + more_failed {
         0 => String::new(),

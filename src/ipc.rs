@@ -164,8 +164,10 @@ impl Endpoint {
     }
 
     async fn exchange_proofs(&self, connection: &mut Connection<ServerStream>) -> io::Result<()> {
-        let theirs = connection.receive().await?;
-        let theirs: Challenge = theirs.ok_or(io::ErrorKind::UnexpectedEof)?;
+        let theirs: Challenge = connection
+            .receive()
+            .await?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
 
         let ours = random_bytes()?;
         let greeting = Greeting {
@@ -175,13 +177,15 @@ impl Endpoint {
         };
         connection.send(&greeting).await?;
 
-        let proof = connection.receive().await?;
-        let proof: [u8; 32] = proof.ok_or(io::ErrorKind::UnexpectedEof)?;
-        if self.proof(Side::Command, &theirs, &ours) == proof {
-            Ok(())
-        } else {
-            Err(wrong_proof())
+        let proof: [u8; 32] = connection
+            .receive()
+            .await?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        if self.proof(Side::Command, &theirs, &ours) != proof {
+            return Err(wrong_proof());
         }
+
+        Ok(())
     }
 
     /// Connects to the endpoint address without running the authentication handshake.
@@ -199,8 +203,10 @@ impl Endpoint {
         let ours = random_bytes()?;
         connection.send(&ours).await?;
 
-        let greeting = connection.receive().await?;
-        let greeting: Greeting = greeting.ok_or(io::ErrorKind::UnexpectedEof)?;
+        let greeting: Greeting = connection
+            .receive()
+            .await?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
         let theirs = greeting.challenge;
         if self.proof(Side::Daemon, &ours, &theirs) != greeting.proof {
             return Err(wrong_proof());
@@ -208,8 +214,10 @@ impl Endpoint {
 
         let proof = self.proof(Side::Command, &ours, &theirs);
         connection.send(proof.as_bytes()).await?;
-        let confirmed: Option<()> = connection.receive().await?;
-        confirmed.ok_or(io::ErrorKind::UnexpectedEof)?;
+        connection
+            .receive::<()>()
+            .await?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
 
         *connection.0.codec_mut() = LinesCodec::new();
         Ok((connection, greeting.build))

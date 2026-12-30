@@ -38,11 +38,10 @@ use crate::{
 
 use parts::{Reading, Recipe};
 
-mod parts;
-
 #[cfg(test)]
 use crate::test_moments::{self, Moment};
 
+mod parts;
 #[cfg(test)]
 pub mod tests;
 
@@ -199,12 +198,17 @@ impl Sender {
 
         // Send server-side copies (and their parent directories) before removals, because the server can
         // only copy a source file while it still exists.
-        let copies = plan.puts.iter().filter(|put| put.copied_from.is_some());
-        let parts = copies.flat_map(|put| put.path.with_parents().map(str::to_owned));
-        let first: HashSet<_> = parts.collect();
-        let puts = plan.puts.into_iter();
-        let (copies, puts) = puts.partition(|put| first.contains(put.path.as_str()));
-        self.send_puts(copies)?;
+        let first_paths: HashSet<_> = plan
+            .puts
+            .iter()
+            .filter(|put| put.copied_from.is_some())
+            .flat_map(|put| put.path.with_parents().map(str::to_owned))
+            .collect();
+        let (first_puts, other_puts) = plan
+            .puts
+            .into_iter()
+            .partition(|put| first_paths.contains(put.path.as_str()));
+        self.send_puts(first_puts)?;
 
         for removal in plan.removals {
             self.remove(removal)?;
@@ -214,7 +218,7 @@ impl Sender {
         // message before deleting anything, so on a full disk removals must not wait for space that only
         // they can free.
         self.send_batch()?;
-        self.send_puts(puts)
+        self.send_puts(other_puts)
     }
 
     fn send_puts(&mut self, puts: Vec<PlannedPut>) -> Result<(), Interrupted> {
@@ -519,11 +523,22 @@ impl Sender {
             file.rewind()?;
         }
 
-        let number = self.start_file(put, seen.size, Transfer::Whole)?;
+        self.send_whole(put, &mut file, seen.size)
+    }
+
+    /// Sends the first `size` bytes of a large file without a recipe. Returns the entry if the file was sent
+    /// or the server refused it, or `None` if the file changed or moved.
+    fn send_whole(
+        &mut self,
+        put: &PlannedPut,
+        file: &mut fs::File,
+        size: u64,
+    ) -> Result<Option<Entry>, Failure> {
+        let number = self.start_file(put, size, Transfer::Whole)?;
 
         let mut hasher = blake3::Hasher::new();
         let handle = file.try_clone()?;
-        let is_complete = self.read_parts(&mut file, seen.size, |sender, part| {
+        let is_complete = self.read_parts(file, size, |sender, part| {
             hasher.update(part);
             // The reply to `StartFile` or an earlier `FileData` already carries the refusal reason.
             Ok(!sender.is_refused(number) && sender.send_data(put, &handle, part, None)?)
@@ -550,20 +565,20 @@ impl Sender {
         size: u64,
         mut use_part: impl FnMut(&mut Self, &[u8]) -> Result<bool, Failure>,
     ) -> Result<bool, Failure> {
-        let mut missing = size;
-        while missing > 0 {
+        let mut remaining = size;
+        while remaining > 0 {
             if self.queue.is_closed() {
                 return Err(Interrupted::Closed.into());
             }
 
-            let limit = missing.min(MAX_CONTENT_LENGTH as u64);
+            let limit = remaining.min(MAX_CONTENT_LENGTH as u64);
             let mut part = Vec::with_capacity(limit as usize);
             file.by_ref().take(limit).read_to_end(&mut part)?;
             if (part.len() as u64) < limit || !use_part(self, &part)? {
                 return Ok(false);
             }
 
-            missing -= limit;
+            remaining -= limit;
         }
 
         Ok(true)
@@ -764,9 +779,9 @@ struct Batch {
 }
 
 impl Batch {
-    fn has_room(&self, path: &WirePath, content: usize) -> bool {
+    fn has_room(&self, path: &WirePath, content_length: usize) -> bool {
         self.removals.len().max(self.puts.len()) < MAX_CHANGES
             && self.paths_length + path.as_str().len() <= MAX_PATHS_LENGTH
-            && self.contents.len() + content <= MAX_CONTENT_LENGTH
+            && self.contents.len() + content_length <= MAX_CONTENT_LENGTH
     }
 }

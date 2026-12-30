@@ -120,8 +120,7 @@ impl OpenSync {
                         .find(&put.path)
                         .is_ok_and(|place| place.found.is_some());
 
-                    let staging = &mut self.staging;
-                    match copy_file(staging, base, &put.path, put, *size, !is_replaced) {
+                    match copy_file(&mut self.staging, base, &put.path, put, *size, !is_replaced) {
                         Ok(None) => {}
                         Ok(Some(staged)) => new.push(New::of(put, Some(staged))),
                         Err(error) => refused.push(disk_full(&put.path, &error).ok_or(error)?),
@@ -147,29 +146,7 @@ impl OpenSync {
                 );
             };
 
-            let staged = match put.entry {
-                Entry::Directory => Ok(None),
-                Entry::File { content: id, .. } | Entry::Symlink(id)
-                    if id != ContentId::of(content) =>
-                {
-                    Err(failed(&put.path, OTHER_CONTENT.to_owned()))
-                }
-                _ => match self.staging.add(&put.entry, content) {
-                    Ok(staged) => Ok(Some(staged)),
-                    Err(error) => match (disk_full(&put.path, &error), put.entry) {
-                        (Some(failure), _) => Err(failure),
-                        // Linux rejects some byte sequences as symlink targets, so report a
-                        // per-path failure instead of aborting the message.
-                        (None, Entry::Symlink(_)) => {
-                            let reason = format!("could not create the symlink: {error}");
-                            Err(failed(&put.path, reason))
-                        }
-                        (None, _) => return Err(error.into()),
-                    },
-                },
-            };
-
-            match staged {
+            match self.stage_sent(put, content)? {
                 Ok(staged) => new.push(New::of(put, staged)),
                 Err(failure) => refused.push(failure),
             }
@@ -180,6 +157,42 @@ impl OpenSync {
         }
 
         Ok((new, refused))
+    }
+
+    /// Stages the content the client sent for `put`, returning `None` for a directory, or the failure when
+    /// only this path is affected.
+    fn stage_sent(
+        &mut self,
+        put: &Put,
+        content: &[u8],
+    ) -> io::Result<Result<Option<Staged>, FailedPath>> {
+        match put.entry {
+            Entry::Directory => return Ok(Ok(None)),
+            Entry::File { content: id, .. } | Entry::Symlink(id)
+                if id != ContentId::of(content) =>
+            {
+                return Ok(Err(failed(&put.path, OTHER_CONTENT.to_owned())));
+            }
+            _ => {}
+        }
+
+        let error = match self.staging.add(&put.entry, content) {
+            Ok(staged) => return Ok(Ok(Some(staged))),
+            Err(error) => error,
+        };
+
+        if let Some(failure) = disk_full(&put.path, &error) {
+            return Ok(Err(failure));
+        }
+
+        // Linux rejects some byte sequences as symlink targets, so report a per-path failure instead of
+        // aborting the message.
+        if let Entry::Symlink(_) = put.entry {
+            let reason = format!("could not create the symlink: {error}");
+            return Ok(Err(failed(&put.path, reason)));
+        }
+
+        Err(error)
     }
 
     /// Starts receiving a large file unless something blocks its path or there is no room for its recipe or
@@ -264,17 +277,16 @@ impl OpenSync {
         let mut position = directory.position();
         let place = position.find(&path);
         // If no readable Yonder-owned file exists at this path, every chunk is missing.
-        let old = place
+        let old_file = place
             .as_ref()
             .ok()
             .filter(|_| is_ours)
             .and_then(|place| place.open_file(path.name()).ok()?);
 
         // Cap reads at the initial size because another program could append faster than we read.
-        let old = old.map(|(file, status)| file.take(status.size));
+        let old_content = old_file.map(|(file, status)| file.take(status.size));
 
-        let steps = &directory.steps;
-        match Assembly::start(*recipe, old, &mut self.staging, steps) {
+        match Assembly::start(*recipe, old_content, &mut self.staging, &directory.steps) {
             Ok((assembly, missing)) => {
                 self.incoming = LargeFile::Assembly(Box::new(assembly));
                 Ok((missing, Applied::default()))
@@ -412,8 +424,8 @@ fn copy_file(
     // Use the client's executable bit when specified. Otherwise preserve the source mode only for a base
     // copy at the same path, because a file copied from another path only happens to share content. Keep
     // owner read permission so Yonder can read the file later.
-    let is_unknown = put.entry.executable() == Executable::NotSpecified;
-    let keeps_mode = is_unknown && matches!(put.source, ContentSource::Base(_));
+    let is_executable_unspecified = put.entry.executable() == Executable::NotSpecified;
+    let keeps_mode = is_executable_unspecified && matches!(put.source, ContentSource::Base(_));
     let mode = status.mode.filter(|_| keeps_mode).map(|mode| mode | 0o400);
     staging.copy(file, &status, &put.entry, mode, keeps_time)
 }

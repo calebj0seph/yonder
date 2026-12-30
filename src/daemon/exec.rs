@@ -69,8 +69,8 @@ impl End {
 impl Commands {
     pub fn add(&self, sync: &Id, server: &ServerName) -> End {
         let mut ends = self.ends.lock().unwrap();
-        let end = ends.entry((sync.clone(), server.clone()));
-        End(end.or_default().subscribe())
+        let sender = ends.entry((sync.clone(), server.clone())).or_default();
+        End(sender.subscribe())
     }
 
     /// Cancels queued flushes for `sync` and any `yonder exec` commands whose program has not started yet.
@@ -99,12 +99,14 @@ pub async fn run<S: AsyncRead + AsyncWrite>(
     syncs: &Arc<Syncs>,
 ) {
     // Returns `Err(None)` when the command disconnects, and `Err(Some(error))` for a failure to report.
-    let started = async {
+    let startup = async {
         let (key, mut end) = syncs.add_exec(&request).await.map_err(Some)?;
 
-        let start = async {
-            let prepared = syncs.prepare_exec(&key, &request.server).await;
-            let mut prepared = prepared.map_err(Some)?;
+        let prepare_and_start = async {
+            let mut prepared = syncs
+                .prepare_exec(&key, &request.server)
+                .await
+                .map_err(Some)?;
 
             // Ignore send errors here because sending `Answer::Starting` immediately below will fail as well.
             if let Some(warning) = prepared.warning.take() {
@@ -112,21 +114,26 @@ pub async fn run<S: AsyncRead + AsyncWrite>(
             }
 
             // Tell the command that startup is beginning before sending the start request to the helper.
-            let sent = command.outgoing.send(frame(Answer::Starting)).await;
-            sent.map_err(|_| None)?;
+            command
+                .outgoing
+                .send(frame(Answer::Starting))
+                .await
+                .map_err(|_| None)?;
 
-            let started = syncs.start_program(&request, &key, prepared).await;
-            started.map_err(Some)
+            syncs
+                .start_program(&request, &key, prepared)
+                .await
+                .map_err(Some)
         };
 
-        let started = select! {
+        let starting = select! {
             // When both are ready, a program must not start for a sync that was stopped.
             biased;
             () = end.stopped() => return Err(Some(syncs.not_started(&key, &request.server).await)),
-            started = start => started,
+            starting = prepare_and_start => starting,
         };
 
-        Ok((started?, end))
+        Ok((starting?, end))
     };
 
     let last = select! {
@@ -134,7 +141,7 @@ pub async fn run<S: AsyncRead + AsyncWrite>(
         biased;
         // The command sends nothing before the program starts, so `next` finishing means it disconnected.
         _ = next(&mut command.incoming) => None,
-        started = started => match started {
+        started = startup => match started {
             Ok((starting, end)) => {
                 info!("running a program in {} on {}", request.sync, request.server);
                 relay(starting, end, &request, &mut command, syncs).await
@@ -246,14 +253,14 @@ async fn relay<S: AsyncRead + AsyncWrite>(
         Ending::SyncDeleted => Some(Answer::Failed(deleted(&request.sync))),
     };
 
-    let ended = async {
+    let end_program = async {
         let _ = outgoing.send(frame(ToHelper::End)).await;
         // Drain remaining output so the helper is not blocked writing while trying to end the program.
         while incoming.recv().await.is_some() {}
     };
 
     // If the server stops responding, the helper ends the program on its own.
-    let _ = timeout(END_TIME_LIMIT, ended).await;
+    let _ = timeout(END_TIME_LIMIT, end_program).await;
     drop(ssh);
 
     last

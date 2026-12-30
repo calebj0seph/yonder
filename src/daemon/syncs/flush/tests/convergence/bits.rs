@@ -27,15 +27,17 @@ pub fn set(root: &Path, number: usize, is_executable: Option<bool>) {
 pub fn find(root: &Path, number: usize) -> Option<WirePath> {
     let mut files = files(root);
     files.retain(|file| file.as_str() != IGNORE_FILE);
-    let number = number.checked_rem(files.len())?;
-    Some(files[number].clone())
+    let index = number.checked_rem(files.len())?;
+    Some(files[index].clone())
 }
 
 /// Returns the executable bit of each file on the client.
 pub fn on_client(root: &Path) -> BTreeMap<WirePath, Executable> {
     let bit = system::reader(root);
-    let files = files(root).into_iter();
-    files.map(|path| (path.clone(), bit(&path))).collect()
+    files(root)
+        .into_iter()
+        .map(|path| (path.clone(), bit(&path)))
+        .collect()
 }
 
 pub use system::{on_server, prepare};
@@ -77,8 +79,8 @@ mod system {
             return BTreeMap::new();
         }
 
-        let files = files(root).into_iter();
-        files
+        files(root)
+            .into_iter()
             .map(|path| (path.clone(), is_executable(root, &path)))
             .collect()
     }
@@ -104,11 +106,12 @@ mod system {
     /// Loads the tracked files, keyed by their lower-case paths relative to the repository root.
     fn load(root: &Path) -> BTreeMap<String, (String, bool)> {
         let text = fs::read_to_string(repository(root).join("tracked")).unwrap();
-        let files = text.lines().map(|line| {
-            let (bit, path) = line.split_at(1);
-            (path.to_lowercase(), (path.to_owned(), bit == "x"))
-        });
-        files.collect()
+        text.lines()
+            .map(|line| {
+                let (bit, path) = line.split_at(1);
+                (path.to_lowercase(), (path.to_owned(), bit == "x"))
+            })
+            .collect()
     }
 
     /// Replaces the git index as git does, so no reader sees a partial index.
@@ -116,21 +119,27 @@ mod system {
         let mut files: Vec<_> = tracked.values().collect();
         files.sort();
 
-        let entries = files.iter().map(|(path, is_executable)| {
-            let mode = if *is_executable { 0o100_755 } else { 0o100_644 };
-            (mode, 0, path.as_str())
-        });
-        let index = write(&entries.collect::<Vec<_>>(), true, 20);
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(path, is_executable)| {
+                let mode = if *is_executable { 0o100_755 } else { 0o100_644 };
+                (mode, 0, path.as_str())
+            })
+            .collect();
+        let index = write(&entries, true, 20);
 
         let repository = repository(root);
         fs::write(repository.join("index.lock"), index).unwrap();
         fs::rename(repository.join("index.lock"), repository.join("index")).unwrap();
 
-        let lines = files.iter().map(|(path, is_executable)| {
-            let bit = if *is_executable { "x" } else { "-" };
-            format!("{bit}{path}\n")
-        });
-        fs::write(repository.join("tracked"), lines.collect::<String>()).unwrap();
+        let lines: String = files
+            .iter()
+            .map(|(path, is_executable)| {
+                let bit = if *is_executable { "x" } else { "-" };
+                format!("{bit}{path}\n")
+            })
+            .collect();
+        fs::write(repository.join("tracked"), lines).unwrap();
     }
 
     pub fn set(root: &Path, path: &WirePath, is_executable: Option<bool>) {

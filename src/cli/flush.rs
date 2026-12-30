@@ -3,7 +3,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use clap::Args;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     HELP_TEMPLATE, Output, parse,
@@ -168,30 +168,11 @@ pub struct VerifyArguments {
 type Result = std::result::Result<(Output, Option<CliError>), CliError>;
 
 pub async fn flush(arguments: FlushArguments) -> Result {
-    let syncs = if arguments.without_ignore_file {
-        let Ok([name]) = <[_; 1]>::try_from(arguments.names) else {
-            let message = "`--without-ignore-file` requires exactly one sync name";
-            return Err(CliError::usage(message.to_owned()));
-        };
-        FlushedSyncs::WithoutIgnoreFile(name)
-    } else if arguments.all {
-        FlushedSyncs::All
-    } else if arguments.names.is_empty() {
-        let directory = std::env::current_dir().map_err(|error| {
-            CliError::usage(format!(
-                "could not determine the current directory: {error}"
-            ))
-        })?;
-        if directory.to_str().is_none() {
-            let message =
-                "the current directory path is not valid Unicode, so specify the sync name";
-            return Err(CliError::usage(message.to_owned()));
-        }
-        FlushedSyncs::Around(directory)
-    } else {
-        FlushedSyncs::Named(arguments.names.into_iter().collect())
-    };
-
+    let syncs = selected_syncs(
+        arguments.names,
+        arguments.all,
+        arguments.without_ignore_file,
+    )?;
     let request = SyncRequest::Flush {
         syncs,
         servers: arguments.servers.into_iter().collect(),
@@ -202,30 +183,48 @@ pub async fn flush(arguments: FlushArguments) -> Result {
     let report: FlushReport = daemon.ask(request).await?;
     daemon.confirm().await;
 
-    let copies = report.syncs.iter().flat_map(|sync| &sync.servers);
-    let error = copies.filter_map(|copy| copy.error.clone()).next();
-
+    let first_error = report
+        .syncs
+        .iter()
+        .flat_map(|sync| &sync.servers)
+        .find_map(|copy| copy.error.clone());
     let output = Output {
         text: flush_text(&report),
-        json: json!({
-            "syncs": report.syncs.iter().map(|sync| json!({
-                "name": sync.name,
-                "directory": sync.directory,
-                "servers": sync.servers.iter().map(|copy| json!({
-                    "server": copy.server,
-                    "up_to_date": copy.up_to_date,
-                    "changes": copy.changes,
-                    "left_out": copy.left_out,
-                    "failed": copy.failed,
-                    "error": copy.error.as_ref().map(CliError::json),
-                    "connections_error": copy.connections_error.as_ref().map(CliError::json),
-                })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
-            "skipped": report.skipped,
-        }),
+        json: flush_json(&report),
     };
+    Ok((output, first_error))
+}
 
-    Ok((output, error))
+/// Returns the syncs that the arguments of `yonder flush` select.
+fn selected_syncs(
+    names: Vec<SyncName>,
+    all: bool,
+    without_ignore_file: bool,
+) -> std::result::Result<FlushedSyncs, CliError> {
+    if without_ignore_file {
+        let Ok([name]) = <[_; 1]>::try_from(names) else {
+            let message = "`--without-ignore-file` requires exactly one sync name";
+            return Err(CliError::usage(message.to_owned()));
+        };
+        return Ok(FlushedSyncs::WithoutIgnoreFile(name));
+    }
+    if all {
+        return Ok(FlushedSyncs::All);
+    }
+    if !names.is_empty() {
+        return Ok(FlushedSyncs::Named(names.into_iter().collect()));
+    }
+
+    let directory = std::env::current_dir().map_err(|error| {
+        CliError::usage(format!(
+            "could not determine the current directory: {error}"
+        ))
+    })?;
+    if directory.to_str().is_none() {
+        let message = "the current directory path is not valid Unicode, so specify the sync name";
+        return Err(CliError::usage(message.to_owned()));
+    }
+    Ok(FlushedSyncs::Around(directory))
 }
 
 pub async fn verify(arguments: VerifyArguments) -> Result {
@@ -238,21 +237,8 @@ pub async fn verify(arguments: VerifyArguments) -> Result {
 
     let output = Output {
         text: verify_text(&verification),
-        json: json!({
-            "name": verification.name,
-            "directory": verification.directory,
-            "local_files": verification.local_files,
-            "servers": verification.servers.iter().map(|copy| json!({
-                "server": copy.server,
-                "result": copy.result,
-                "differences": copy.differences,
-                "changed_on_server": copy.changed_on_server,
-                "changed_on_both": copy.changed_on_both,
-                "error": copy.error.as_ref().map(CliError::json),
-            })).collect::<Vec<_>>(),
-        }),
+        json: verify_json(&verification),
     };
-
     Ok((output, verify_error(&verification, &servers)))
 }
 
@@ -261,16 +247,20 @@ pub async fn verify(arguments: VerifyArguments) -> Result {
 fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) -> Option<CliError> {
     let name = &verification.name;
 
-    let mut errors = verification
+    let first_error = verification
         .servers
         .iter()
-        .filter_map(|copy| copy.error.clone());
-    if let Some(error) = errors.next() {
-        return Some(error);
+        .find_map(|copy| copy.error.clone());
+    if first_error.is_some() {
+        return first_error;
     }
 
-    let mut left_out = verification.local_files.left_out.iter();
-    if let Some(unread) = left_out.find(|one| one.reason.is_unread()) {
+    let unread = verification
+        .local_files
+        .left_out
+        .iter()
+        .find(|left_out| left_out.reason.is_unread());
+    if let Some(unread) = unread {
         return Some(CliError::new(
             "file-unreadable",
             6,
@@ -284,23 +274,27 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
         ));
     }
 
-    let with = |result| {
-        let servers = verification.servers.iter();
-        let servers = servers.filter(|copy| copy.result == result);
-        let servers: Vec<_> = servers.map(|copy| copy.server.as_str()).collect();
+    let servers_with = |result| {
+        let servers: Vec<_> = verification
+            .servers
+            .iter()
+            .filter(|copy| copy.result == result)
+            .map(|copy| copy.server.as_str())
+            .collect();
         (!servers.is_empty()).then(|| servers.join(", "))
     };
 
-    let (code, message) = if let Some(servers) = with(VerificationResult::Different) {
+    let (code, message) = if let Some(servers) = servers_with(VerificationResult::Different) {
         (
             "files-differ",
             format!("files in `{name}` on {servers} differ from this machine"),
         )
     } else {
-        let servers = with(VerificationResult::Unclear)?;
+        let servers = servers_with(VerificationResult::Unclear)?;
 
-        let problem = verification.local_files.executable_problem.as_ref();
-        if let Some(problem) = problem.filter(|problem| problem.hides_bits) {
+        if let Some(problem) = &verification.local_files.executable_problem
+            && problem.hides_bits
+        {
             return Some(CliError {
                 code: "executable-bits-unclear".into(),
                 message: format!(
@@ -321,20 +315,42 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
         )
     };
 
-    let options = selected.iter().map(|server| format!(" --server {server}"));
-    let flush = format!("yonder flush {name}{}", options.collect::<String>());
+    let server_options: String = selected
+        .iter()
+        .map(|server| format!(" --server {server}"))
+        .collect();
+    let flush_command = format!("yonder flush {name}{server_options}");
     let hint = if verification.is_stopped {
         format!(
-            "The sync is stopped. {} After that, run `{flush}` to bring the copies in line with \
+            "The sync is stopped. {} After that, run `{flush_command}` to bring the copies in line with \
              this machine.",
             how_to_start(name)
         )
     } else {
-        format!("Run `{flush}` to bring the copies in line with this machine.")
+        format!("Run `{flush_command}` to bring the copies in line with this machine.")
     };
 
     let message = format!("{message}. No files were changed");
     Some(CliError::new(code, 6, message, hint))
+}
+
+fn flush_json(report: &FlushReport) -> Value {
+    json!({
+        "syncs": report.syncs.iter().map(|sync| json!({
+            "name": sync.name,
+            "directory": sync.directory,
+            "servers": sync.servers.iter().map(|copy| json!({
+                "server": copy.server,
+                "up_to_date": copy.up_to_date,
+                "changes": copy.changes,
+                "left_out": copy.left_out,
+                "failed": copy.failed,
+                "error": copy.error.as_ref().map(CliError::json),
+                "connections_error": copy.connections_error.as_ref().map(CliError::json),
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "skipped": report.skipped,
+    })
 }
 
 fn flush_text(report: &FlushReport) -> String {
@@ -360,18 +376,19 @@ fn flushed_sync_text(sync: &FlushedSync) -> String {
         .iter()
         .map(|copy| {
             let count = |list: fn(&CopyChanges) -> &PathList| {
-                let changes = copy.changes.as_ref();
-                changes.map_or("-".to_owned(), |changes| list(changes).count.to_string())
+                copy.changes
+                    .as_ref()
+                    .map_or("-".to_owned(), |changes| list(changes).count.to_string())
             };
 
+            let result = if copy.up_to_date {
+                "up to date"
+            } else {
+                "failed"
+            };
             [
                 copy.server.to_string(),
-                if copy.up_to_date {
-                    "up to date"
-                } else {
-                    "failed"
-                }
-                .to_owned(),
+                result.to_owned(),
                 count(|changes| &changes.copied),
                 count(|changes| &changes.changed),
                 count(|changes| &changes.removed),
@@ -392,9 +409,13 @@ fn flushed_sync_text(sync: &FlushedSync) -> String {
         }
     }
 
-    let mut left_out = sync.servers.iter().map(|copy| &copy.left_out);
     // Every server gets the same files, so one list is enough.
-    if let Some(left_out) = left_out.find(|left_out| !left_out.is_empty()) {
+    let left_out = sync
+        .servers
+        .iter()
+        .map(|copy| &copy.left_out)
+        .find(|left_out| !left_out.is_empty());
+    if let Some(left_out) = left_out {
         text += &left_out_text("this machine", left_out);
     }
 
@@ -457,6 +478,22 @@ fn copy_lines(copy: &FlushedCopy) -> Vec<String> {
     lines
 }
 
+fn verify_json(verification: &Verification) -> Value {
+    json!({
+        "name": verification.name,
+        "directory": verification.directory,
+        "local_files": verification.local_files,
+        "servers": verification.servers.iter().map(|copy| json!({
+            "server": copy.server,
+            "result": copy.result,
+            "differences": copy.differences,
+            "changed_on_server": copy.changed_on_server,
+            "changed_on_both": copy.changed_on_both,
+            "error": copy.error.as_ref().map(CliError::json),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 fn verify_text(verification: &Verification) -> String {
     let rows: Vec<_> = verification
         .servers
@@ -512,7 +549,7 @@ fn verify_text(verification: &Verification) -> String {
 
 /// Parses a duration such as `90`, `90s`, `5m` or `1h`, defaulting to seconds when no unit is given.
 fn parse_time(text: &str) -> std::result::Result<Duration, String> {
-    let (number, seconds) = match text.char_indices().last() {
+    let (number, seconds_per_unit) = match text.char_indices().last() {
         Some((end, 's')) => (&text[..end], 1),
         Some((end, 'm')) => (&text[..end], 60),
         Some((end, 'h')) => (&text[..end], 60 * 60),
@@ -522,5 +559,5 @@ fn parse_time(text: &str) -> std::result::Result<Duration, String> {
     let number: u32 = number.parse().map_err(
         |_| "expected a whole number with an optional `s`, `m` or `h` suffix, such as `90s`",
     )?;
-    Ok(Duration::from_secs(u64::from(number) * seconds))
+    Ok(Duration::from_secs(u64::from(number) * seconds_per_unit))
 }

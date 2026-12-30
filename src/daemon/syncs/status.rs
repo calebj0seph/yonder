@@ -56,8 +56,12 @@ impl Syncs {
 
         let report = &mut reports.syncs[0];
         // A server has a path only if it has the sync's directory.
-        let servers = report.servers.iter().filter(|server| server.path.is_some());
-        let servers: Vec<_> = servers.map(|server| server.server.clone()).collect();
+        let servers: Vec<_> = report
+            .servers
+            .iter()
+            .filter(|on_server| on_server.path.is_some())
+            .map(|on_server| on_server.server.clone())
+            .collect();
 
         let compared = self
             .ask(&servers, Caller::Viewer, async |server, primary| {
@@ -70,7 +74,7 @@ impl Syncs {
                     .await?;
 
                 let scanned = Arc::clone(&scanned);
-                let compare = move || {
+                let find_differences = move || {
                     let mut differences = index.map_or_else(DifferentPaths::default, |index| {
                         different_paths(&scanned.for_server(&index).scan, &index)
                     });
@@ -87,13 +91,14 @@ impl Syncs {
                     differences
                 };
 
-                Ok(blocking(compare).await)
+                Ok(blocking(find_differences).await)
             })
             .await;
 
         for (server, answer) in compared {
-            let mut servers = report.servers.iter_mut();
-            let on_server = servers
+            let on_server = report
+                .servers
+                .iter_mut()
                 .find(|on_server| on_server.server == server)
                 .expect("we asked only servers of the report");
 
@@ -120,10 +125,12 @@ impl Syncs {
         // The user may have deleted the local directory while the servers replied.
         self.sync(&key).await?;
 
-        for on in &mut reports.syncs[0].servers {
-            let is_watched = sync.state == SyncState::Started && on.state == State::Connected;
-            if is_watched && !self.servers.is_used(&on.server) {
-                on.state = State::NotTried;
+        for on_server in &mut reports.syncs[0].servers {
+            let is_not_tried = sync.state == SyncState::Started
+                && on_server.state == State::Connected
+                && !self.servers.is_used(&on_server.server);
+            if is_not_tried {
+                on_server.state = State::NotTried;
             }
         }
 

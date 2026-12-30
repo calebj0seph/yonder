@@ -46,8 +46,7 @@ const PATTERNS: [&str; 5] = ["# none\n", "z\n", "zz\n", "m/\n", "/b\nz\nm/\n"];
 const LARGE: usize = 150_000;
 
 fn is_left_out(patterns: &str, file: &str) -> bool {
-    let mut lines = patterns.lines();
-    lines.any(|line| match line {
+    patterns.lines().any(|line| match line {
         "m/" => file.starts_with("m/"),
         "/b" => file == "b",
         line => file == line,
@@ -172,8 +171,8 @@ enum Taker {
 }
 
 fn content(is_large: bool, seed: usize, is_forbidden: bool) -> Vec<u8> {
-    let line = if is_forbidden { MARK } else { "allowed" };
-    let line = format!("{line} {seed}\n");
+    let word = if is_forbidden { MARK } else { "allowed" };
+    let line = format!("{word} {seed}\n");
     let length = if is_large { LARGE } else { line.len() };
     line.bytes().cycle().take(length).collect()
 }
@@ -212,9 +211,11 @@ impl Client {
 
             Action::Hide(number) => {
                 let (file, _) = FILES[number];
-                let mut all = PATTERNS.iter();
-                let patterns = all.find(|patterns| is_left_out(patterns, file));
-                if self.set_patterns(&mut state, patterns.expect("one leaves it out")) {
+                let patterns = PATTERNS
+                    .iter()
+                    .find(|patterns| is_left_out(patterns, file))
+                    .expect("one leaves it out");
+                if self.set_patterns(&mut state, patterns) {
                     self.write(&mut state, number);
                 }
             }
@@ -264,8 +265,9 @@ impl Client {
     fn write(&self, state: &mut State, number: usize) {
         let (file, is_large) = FILES[number];
         state.write_count += 1;
-        let patterns = state.patterns;
-        let is_forbidden = patterns.is_some_and(|patterns| is_left_out(patterns, file));
+        let is_forbidden = state
+            .patterns
+            .is_some_and(|patterns| is_left_out(patterns, file));
         let content = content(is_large, state.write_count, is_forbidden);
 
         // Windows can refuse the write while a flush is reading the file.
@@ -289,9 +291,9 @@ impl Client {
         let ignore_file = place.join(IGNORE_FILE);
         let _ = fs::remove_dir(&ignore_file);
 
-        let whole = self.away.with_file_name("patterns");
-        fs::write(&whole, new).unwrap();
-        let is_set = fs::rename(&whole, &ignore_file).is_ok();
+        let new_ignore_file = self.away.with_file_name("patterns");
+        fs::write(&new_ignore_file, new).unwrap();
+        let is_set = fs::rename(&new_ignore_file, &ignore_file).is_ok();
         if is_set {
             state.patterns = Some(new);
         }
@@ -323,8 +325,10 @@ impl Client {
 
         // Tokio forbids calling `block_on` on its own runtime thread.
         let accepted = thread::scope(|scope| {
-            let accept = scope.spawn(|| self.runtime.block_on(accept));
-            accept.join().unwrap()
+            scope
+                .spawn(|| self.runtime.block_on(accept))
+                .join()
+                .unwrap()
         });
 
         // `accept_missing_ignore_file` fails while the synced directory is not at `root`.
@@ -339,11 +343,10 @@ impl Client {
         let state = self.state.lock().unwrap();
         let patterns = state.patterns.unwrap_or_default();
 
-        let files = FILES
-            .iter()
-            .filter(|(file, _)| !is_left_out(patterns, file));
         let place = self.place(&state);
-        files
+        FILES
+            .iter()
+            .filter(|(file, _)| !is_left_out(patterns, file))
             .filter_map(|(file, is_large)| {
                 Some((*file, *is_large, fs::read(place.join(file)).ok()?))
             })
@@ -380,28 +383,30 @@ fn listen(client: &Arc<Client>, known: &Path, during: &[(usize, Vec<Action>)]) {
     let client = Arc::clone(client);
 
     let mut at = 0;
-    let during = during.iter().map(|(wait, actions)| {
-        at += wait;
-        (at, actions.clone())
-    });
-    let during: Vec<_> = during.collect();
+    let scheduled: Vec<_> = during
+        .iter()
+        .map(|(wait, actions)| {
+            at += wait;
+            (at, actions.clone())
+        })
+        .collect();
 
     let count = AtomicUsize::new(0);
-    let action = move |moment| {
+    let on_moment = move |moment| {
         if moment == Moment::IgnoreFileFound {
             client.state.lock().unwrap().is_seen = true;
             return;
         }
 
         let now = count.fetch_add(1, Ordering::Relaxed);
-        for (_, actions) in during.iter().filter(|(at, _)| *at == now) {
+        for (_, actions) in scheduled.iter().filter(|(at, _)| *at == now) {
             for action in actions {
                 client.act(*action);
             }
         }
     };
 
-    test_moments::set(known, Some(Arc::new(action)));
+    test_moments::set(known, Some(Arc::new(on_moment)));
 }
 
 struct World {
@@ -476,8 +481,8 @@ impl World {
     }
 
     async fn restart(&mut self) {
-        let sync = key(&self.syncs, "my-project").await.unwrap().id;
-        let turn = self.syncs.turn(&sync).await;
+        let sync_id = key(&self.syncs, "my-project").await.unwrap().id;
+        let turn = self.syncs.turn(&sync_id).await;
         self.syncs.watches.lock().unwrap().clear();
         drop(turn);
         drop(self.syncs.registry.lock().await);
@@ -485,7 +490,7 @@ impl World {
         self.syncs = self.network.syncs();
         self.client.state.lock().unwrap().syncs = Arc::clone(&self.syncs);
         self.syncs.watch_all().await;
-        self.syncs.watching(&sync).await;
+        self.syncs.watching(&sync_id).await;
     }
 
     /// Waits for automatic flushes when the sync is watched, or runs a manual flush otherwise.

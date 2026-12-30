@@ -54,21 +54,22 @@ impl Place {
         let servers = servers.iter().map(|one| server(one)).collect();
         let directory = self.network.path("my-feature");
 
-        let created = self.syncs.create(
-            name("my-feature"),
-            directory,
-            servers,
-            is_watched,
-            Some(name(base)),
-            None,
-        );
-        created.await.map(drop)
+        self.syncs
+            .create(
+                name("my-feature"),
+                directory,
+                servers,
+                is_watched,
+                Some(name(base)),
+                None,
+            )
+            .await
+            .map(drop)
     }
 
     /// Creates `my-feature` from `my-project` without a watch.
     async fn create_feature(&self) {
-        let created = self.create(&["devbox"], "my-project", false).await;
-        created.unwrap();
+        self.create(&["devbox"], "my-project", false).await.unwrap();
     }
 
     /// Flushes `my-feature` to `devbox`, checks the copy matches, and returns the bytes transferred.
@@ -84,16 +85,18 @@ impl Place {
         let ours = self.network.path("my-feature");
         let theirs = self.network.path(server).join("my-feature");
 
-        let names = (0..COUNT).map(|number| format!("src/{number}"));
-        for name in names.chain(["large".to_owned()]) {
+        let names = (0..COUNT)
+            .map(|number| format!("src/{number}"))
+            .chain(["large".to_owned()]);
+        for name in names {
             let is_equal = fs::read(ours.join(&name)).ok() == fs::read(theirs.join(&name)).ok();
             assert!(is_equal, "{name}");
         }
     }
 
     fn has_base(&self, sync: &str) -> bool {
-        let registry = fs::read_to_string(self.network.path("client/syncs.json")).unwrap();
-        let registry: serde_json::Value = serde_json::from_str(&registry).unwrap();
+        let text = fs::read_to_string(self.network.path("client/syncs.json")).unwrap();
+        let registry: serde_json::Value = serde_json::from_str(&text).unwrap();
         registry["syncs"][sync]["base"] != serde_json::json!({})
     }
 }
@@ -181,13 +184,13 @@ async fn goes_on_with_the_base_after_a_lost_connection_and_a_restart() {
 async fn goes_on_with_the_base_after_an_interruption() {
     let place = Place::new(&["devbox"]).await;
     let before = place.network.transferred("devbox");
-    let syncs = Arc::clone(&place.syncs);
 
     // Interrupt at the initial comparison, before any files are sent.
     let is_meant = |request: &Request| matches!(request, Request::CompareIndex { .. });
     let (stop, stopped) = tokio::sync::oneshot::channel();
     place.network.set_delay("devbox", Duration::from_secs(1));
     let runtime = tokio::runtime::Handle::current();
+    let syncs = Arc::clone(&place.syncs);
     place.network.before("devbox", is_meant, move || {
         runtime.spawn(async move {
             syncs.stop(&name("my-feature")).await.unwrap();
@@ -195,12 +198,10 @@ async fn goes_on_with_the_base_after_an_interruption() {
         });
     });
 
-    let created = place.create(&["devbox"], "my-project", true).await;
-    created.unwrap();
+    place.create(&["devbox"], "my-project", true).await.unwrap();
     stopped.await.unwrap();
 
-    let started = place.syncs.start(&name("my-feature"), true).await;
-    started.unwrap();
+    place.syncs.start(&name("my-feature"), true).await.unwrap();
     sleep(Duration::from_secs(30)).await;
 
     place.expect_equal("devbox");
@@ -213,8 +214,11 @@ async fn sends_every_file_when_the_base_was_deleted_after_the_creation() {
     let place = Place::new(&["devbox"]).await;
     place.create_feature().await;
 
-    let deleted = place.syncs.delete(name("my-project"), false, true).await;
-    deleted.unwrap();
+    place
+        .syncs
+        .delete(name("my-project"), false, true)
+        .await
+        .unwrap();
 
     assert!(place.send().await > (COUNT * SIZE) as u64);
     assert!(!place.has_base("my-feature"));
@@ -246,8 +250,7 @@ async fn sends_what_the_base_lacks_in_the_same_automatic_flush() {
         fs::write(file, noise(seed, 200_000)).unwrap();
     }
 
-    let created = place.create(&["devbox"], "my-project", true).await;
-    created.unwrap();
+    place.create(&["devbox"], "my-project", true).await.unwrap();
     sleep(Duration::from_secs(5)).await;
     place.expect_equal("devbox");
 
@@ -301,8 +304,7 @@ async fn goes_on_with_the_base_after_something_was_in_the_way() {
 async fn an_automatic_flush_leaves_edits_on_the_server_alone() {
     for restarts in [false, true] {
         let mut place = Place::new(&["devbox"]).await;
-        let created = place.create(&["devbox"], "my-project", true).await;
-        created.unwrap();
+        place.create(&["devbox"], "my-project", true).await.unwrap();
 
         let theirs = place.network.path("devbox/my-feature");
         fs::write(theirs.join("large"), "someone's").unwrap();
@@ -314,8 +316,7 @@ async fn an_automatic_flush_leaves_edits_on_the_server_alone() {
 
         if restarts {
             place.syncs = place.network.syncs();
-            let started = place.syncs.start(&name("my-feature"), true).await;
-            started.unwrap();
+            place.syncs.start(&name("my-feature"), true).await.unwrap();
         } else {
             let watchers = &place.network.watchers;
             watchers.report_in("my-feature", || Notice::Lost);
@@ -367,8 +368,7 @@ async fn automatic_flushes_go_on_with_the_base_after_a_full_disk() {
     let before = place.network.transferred("devbox");
 
     place.network.set_room("devbox", Some(SIZE as u64 / 2));
-    let created = place.create(&["devbox"], "my-project", true).await;
-    created.unwrap();
+    place.create(&["devbox"], "my-project", true).await.unwrap();
     sleep(Duration::from_secs(60)).await;
     assert!(!place.network.path("devbox/my-feature/large").exists());
 
@@ -402,13 +402,19 @@ async fn patterns_of_each_side_count_only_there() {
 #[tokio::test]
 async fn uses_the_base_on_each_server_until_that_has_every_file() {
     let place = Place::new(&["buildbox", "devbox"]).await;
-    let base = place.create(&["buildbox", "devbox"], "my-project", false);
-    base.await.unwrap();
+    place
+        .create(&["buildbox", "devbox"], "my-project", false)
+        .await
+        .unwrap();
 
     let before = place.network.transferred("buildbox");
-    let only = BTreeSet::from([server("devbox")]);
-    let flushed = place.syncs.flush(named(&["my-feature"]), only, None).await;
-    expect_success(&flushed.unwrap().syncs[0].servers[0]);
+    let only_devbox = BTreeSet::from([server("devbox")]);
+    let flushed = place
+        .syncs
+        .flush(named(&["my-feature"]), only_devbox, None)
+        .await
+        .unwrap();
+    expect_success(&flushed.syncs[0].servers[0]);
     assert!(place.has_base("my-feature"));
 
     // A file copied from the base inherits the base file's modification time.
@@ -416,22 +422,24 @@ async fn uses_the_base_on_each_server_until_that_has_every_file() {
     for root in ["buildbox", "devbox"] {
         let path = place.network.path(root).join("my-project/late");
         fs::write(&path, "late").unwrap();
-        let file = fs::File::options().write(true).open(path);
-        file.unwrap().set_modified(old).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(old).unwrap();
     }
 
     fs::write(place.network.path("my-feature/late"), "late").unwrap();
 
     let flushed = place
         .syncs
-        .flush(named(&["my-feature"]), BTreeSet::new(), None);
-    for copy in &flushed.await.unwrap().syncs[0].servers {
+        .flush(named(&["my-feature"]), BTreeSet::new(), None)
+        .await
+        .unwrap();
+    for copy in &flushed.syncs[0].servers {
         expect_success(copy);
     }
 
     let is_from_base = ["buildbox", "devbox"].map(|root| {
-        let late = fs::metadata(place.network.path(root).join("my-feature/late"));
-        late.unwrap().modified().unwrap() == old
+        let late = place.network.path(root).join("my-feature/late");
+        fs::metadata(late).unwrap().modified().unwrap() == old
     });
     assert_eq!(is_from_base, [true, false]);
 
@@ -460,8 +468,7 @@ mod creation {
     #[tokio::test(start_paused = true)]
     async fn refuses_a_base_whose_directory_was_deleted() {
         let mut place = Place::new(&["devbox"]).await;
-        let started = place.syncs.start(&name("my-project"), true).await;
-        started.unwrap();
+        place.syncs.start(&name("my-project"), true).await.unwrap();
         fs::remove_dir_all(place.network.path("my-project")).unwrap();
 
         for moment in 0..3 {
@@ -486,7 +493,8 @@ mod creation {
     async fn succeeds_when_the_base_is_deleted_meanwhile() {
         let place = Place::new(&["devbox"]).await;
 
-        let (syncs, runtime) = (Arc::clone(&place.syncs), tokio::runtime::Handle::current());
+        let syncs = Arc::clone(&place.syncs);
+        let runtime = tokio::runtime::Handle::current();
         let (done, deleted) = tokio::sync::oneshot::channel();
         let is_meant = |request: &Request| matches!(request, Request::CreateSync(_));
         place.network.before("devbox", is_meant, move || {
@@ -510,8 +518,8 @@ mod creation {
         let syncs = network.syncs();
 
         let servers = ["buildbox", "devbox"];
-        let base = create(&network, &syncs, "my-project", &servers).await;
-        expect_error(base, "server-directory-exists");
+        let base_result = create(&network, &syncs, "my-project", &servers).await;
+        expect_error(base_result, "server-directory-exists");
 
         let place = Place { network, syncs };
         let created = place.create(&servers, "my-project", false).await;
@@ -530,8 +538,7 @@ mod creation {
         let place = Place::new(&["devbox"]).await;
         place.create_feature().await;
 
-        let again = place.create(&["devbox"], "missing", false).await;
-        again.unwrap();
+        place.create(&["devbox"], "missing", false).await.unwrap();
         assert!(place.has_base("my-feature"));
     }
 

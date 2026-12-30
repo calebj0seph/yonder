@@ -23,9 +23,12 @@ impl Client {
     }
 
     pub fn json(&self, arguments: &[&str]) -> (i32, Value) {
-        let mut command = self.command(arguments);
-        let output = command.arg("--json").current_dir(self.directory.path());
-        let output = output.output().unwrap();
+        let output = self
+            .command(arguments)
+            .arg("--json")
+            .current_dir(self.directory.path())
+            .output()
+            .unwrap();
         let document = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|error| panic!("{error} in {output:?}"));
 
@@ -67,8 +70,8 @@ impl Client {
     /// appears, or to ask only for a confirmation.
     #[track_caller]
     pub fn run_commands_in(&self, hint: &str) {
-        let commands = hint.split('`').skip(1).step_by(2);
-        for command in commands.filter_map(|command| command.strip_prefix("yonder ")) {
+        let quoted = hint.split('`').skip(1).step_by(2);
+        for command in quoted.filter_map(|text| text.strip_prefix("yonder ")) {
             let words = command.split('"').enumerate().flat_map(|(index, part)| {
                 if index % 2 == 1 {
                     vec![part]
@@ -91,8 +94,10 @@ impl Client {
     /// Runs a script on the server, and returns the bytes that it prints.
     pub fn read_on_server(&self, script: &str) -> Vec<u8> {
         let ssh = self.ssh(script);
-        let output = Command::new(ssh.program).args(ssh.arguments).output();
-        let output = output.unwrap();
+        let output = Command::new(ssh.program)
+            .args(ssh.arguments)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{script}: {output:?}");
         output.stdout
     }

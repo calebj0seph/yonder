@@ -4,8 +4,11 @@ use super::*;
 use crate::{test_directory::TestDirectory, windows::current_user};
 
 pub fn icacls(path: &Path, arguments: &[&str]) {
-    let output = Command::new("icacls").arg(path).args(arguments).output();
-    let output = output.unwrap();
+    let output = Command::new("icacls")
+        .arg(path)
+        .args(arguments)
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{output:?}");
 }
 
@@ -16,8 +19,12 @@ pub fn rules(path: &Path) -> String {
     icacls(path, &["/save", saved.to_str().unwrap()]);
 
     let bytes = fs::read(saved).unwrap();
-    let units = bytes.as_chunks().0.iter();
-    let units: Vec<_> = units.map(|unit| u16::from_le_bytes(*unit)).collect();
+    let units: Vec<_> = bytes
+        .as_chunks()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .collect();
     let text = String::from_utf16(&units).unwrap();
 
     // The first line is the name.
@@ -56,8 +63,8 @@ fn fails_for_a_path_that_it_cannot_open() {
         ("missing", io::ErrorKind::NotFound),
         ("with\0zero", io::ErrorKind::InvalidInput),
     ] {
-        let error = set_security_info(&directory.path().join(name), &dacl);
-        assert_eq!(error.unwrap_err().kind(), kind, "{name:?}");
+        let error = set_security_info(&directory.path().join(name), &dacl).unwrap_err();
+        assert_eq!(error.kind(), kind, "{name:?}");
     }
 }
 

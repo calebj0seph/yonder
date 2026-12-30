@@ -70,7 +70,7 @@ pub fn install() -> Result<(), seccompiler::Error> {
     // neither reading nor writing. `fchmod` accepts such a file.
     // `libc::O_ACCMODE` has more bits than these with musl.
     const WITHOUT_ACCESS: u64 = 3;
-    let without_access = |argument| {
+    let deny_without_access = |argument| {
         deny_when(
             argument,
             SeccompCmpOp::MaskedEq(WITHOUT_ACCESS),
@@ -79,38 +79,38 @@ pub fn install() -> Result<(), seccompiler::Error> {
     };
 
     #[cfg(target_arch = "x86_64")]
-    rules.insert(libc::SYS_open, vec![without_access(1)?]);
-    rules.insert(libc::SYS_openat, vec![without_access(2)?]);
+    rules.insert(libc::SYS_open, vec![deny_without_access(1)?]);
+    rules.insert(libc::SYS_openat, vec![deny_without_access(2)?]);
 
     // Without a path, the call changes the times of an open file.
-    let with_path = deny_when(1, SeccompCmpOp::Ne, 0)?;
-    rules.insert(libc::SYS_utimensat, vec![with_path]);
+    let deny_with_path = deny_when(1, SeccompCmpOp::Ne, 0)?;
+    rules.insert(libc::SYS_utimensat, vec![deny_with_path]);
 
     // Tokio needs a pair of stream sockets, which can only reach each other. A socket of another
     // type could still send to any Unix socket by its path.
     // The bits above the type are flags, such as `SOCK_CLOEXEC`.
     const TYPE_MASK: u64 = 0xf;
-    let is_type = |kind| deny_when(1, SeccompCmpOp::MaskedEq(TYPE_MASK), kind as u64);
-    let pairs = vec![
+    let deny_type = |kind| deny_when(1, SeccompCmpOp::MaskedEq(TYPE_MASK), kind as u64);
+    let denied_pairs = vec![
         deny_when(0, SeccompCmpOp::Ne, libc::AF_UNIX as u64)?,
-        is_type(libc::SOCK_DGRAM)?,
-        is_type(libc::SOCK_RAW)?,
-        is_type(libc::SOCK_SEQPACKET)?,
+        deny_type(libc::SOCK_DGRAM)?,
+        deny_type(libc::SOCK_RAW)?,
+        deny_type(libc::SOCK_SEQPACKET)?,
     ];
-    rules.insert(libc::SYS_socketpair, pairs);
+    rules.insert(libc::SYS_socketpair, denied_pairs);
 
     // x86-64 kernels can have a second table, called x32, whose numbers have this bit.
     if cfg!(target_arch = "x86_64") {
         const X32_BIT: i64 = 0x4000_0000;
         let x32: Vec<_> = rules
             .iter()
-            .map(|(call, rules)| (call | X32_BIT, rules.clone()))
+            .map(|(call, call_rules)| (call | X32_BIT, call_rules.clone()))
             .collect();
         rules.extend(x32);
     }
 
-    let denied = SeccompAction::Errno(libc::EPERM as u32);
-    let filter = SeccompFilter::new(rules, SeccompAction::Allow, denied, ARCH.try_into()?)?;
+    let deny = SeccompAction::Errno(libc::EPERM as u32);
+    let filter = SeccompFilter::new(rules, SeccompAction::Allow, deny, ARCH.try_into()?)?;
     seccompiler::apply_filter(&BpfProgram::try_from(filter)?)
 }
 

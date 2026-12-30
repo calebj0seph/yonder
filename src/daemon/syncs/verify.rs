@@ -62,18 +62,20 @@ impl Syncs {
         let verified = join_all(servers.iter().map(async |server| {
             let copy = turns.copy(server);
             let _flushes = copy.known.lock().await;
-            let scanned = self.scan(name, &sync, Reads::All).await?;
-            let scanned = scanned.ok_or_else(|| self.root_missing(name, &sync))?;
+            let scanned = self
+                .scan(name, &sync, Reads::All)
+                .await?
+                .ok_or_else(|| self.root_missing(name, &sync))?;
 
             let compare = async |primary: Arc<Primary>| {
-                let compared =
-                    primary.compare_index(sync.copy(name, server), scanned.digest, FileCheck::All);
                 let Compared {
                     drifted,
                     other_modes,
                     index,
                     ..
-                } = compared.await?;
+                } = primary
+                    .compare_index(sync.copy(name, server), scanned.digest, FileCheck::All)
+                    .await?;
 
                 let scanned = Arc::clone(&scanned);
                 let judge = move || {
@@ -89,16 +91,15 @@ impl Syncs {
                 Ok(blocking(judge).await)
             };
 
-            let (mut judgement, error) = match self.ask_one(server, Caller::Viewer, &compare).await
-            {
+            let answer = self.ask_one(server, Caller::Viewer, &compare).await;
+            let (mut judgement, error) = match answer {
                 Ok(judgement) => (judgement, None),
                 Err(error) => (Judgement::default(), Some(error)),
             };
 
-            let problem = scanned.git.problem.as_ref();
-            if judgement.result == Some(VerificationResult::Equal)
-                && problem.is_some_and(|problem| problem.hides_bits)
-            {
+            let git_problem = scanned.git.problem.as_ref();
+            let hides_bits = git_problem.is_some_and(|problem| problem.hides_bits);
+            if judgement.result == Some(VerificationResult::Equal) && hides_bits {
                 judgement.result = Some(VerificationResult::Unclear);
             }
 
@@ -113,29 +114,34 @@ impl Syncs {
 
             Ok::<_, CliError>((copy, scanned.local_files()))
         }))
-        .await;
-        let verified = verified.into_iter().collect::<Result<Vec<_>, _>>()?;
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
 
         // The user may have deleted the local directory while the servers replied.
         self.sync(&key).await?;
 
-        let (servers, local_files): (_, Vec<_>) = verified.into_iter().unzip();
+        let (copies, local_files_of_scans): (_, Vec<_>) = verified.into_iter().unzip();
+        let executable_problem = local_files_of_scans
+            .iter()
+            .find_map(|local_files| local_files.executable_problem.clone());
 
         // Servers may have used different scans, so pick the one with the most left-out paths because it
         // explains the most.
-        let mut problems = local_files.iter().map(|one| &one.executable_problem);
-        let problem = problems.find_map(Clone::clone);
-        let local_files = local_files.into_iter().max_by_key(|one| one.left_out.len());
+        let local_files = local_files_of_scans
+            .into_iter()
+            .max_by_key(|local_files| local_files.left_out.len())
+            .expect("a sync has a server");
 
         Ok(Verification {
             name: name.clone(),
             directory: sync.directory.display_path(),
             is_stopped: sync.state == SyncState::Stopped,
             local_files: LocalFiles {
-                executable_problem: problem,
-                ..local_files.expect("a sync has a server")
+                executable_problem,
+                ..local_files
             },
-            servers,
+            servers: copies,
         })
     }
 }
@@ -165,26 +171,28 @@ impl Judgement {
             ours.is_none_or(|entry| entry.executable() != Executable::NotSpecified)
         };
         let other_modes = other_modes.iter().filter(is_specified);
-        let drifted: BTreeSet<_> = drifted.iter().chain(other_modes).collect();
+        let changed: BTreeSet<_> = drifted.iter().chain(other_modes).collect();
 
         // If a path was skipped or unreadable during the scan, the client may still match `index`, so keep
         // it out of `on_both`.
-        let (known, unknown): (Vec<_>, Vec<_>) = drifted.into_iter().partition(|path| {
+        let (known, unknown): (Vec<_>, Vec<_>) = changed.into_iter().partition(|path| {
             scan.index.contains_key(path)
                 || index
                     .get(path)
                     .is_none_or(|entry| scan.absence(path, entry) == Absence::Gone)
         });
 
+        let is_changed_locally = |path: &&WirePath| {
+            let entries = (scan.index.get(*path), index.get(*path));
+            match entries {
+                (Some(ours), Some(theirs)) => !ours.looks_like(theirs),
+                (ours, theirs) => ours.is_some() || theirs.is_some(),
+            }
+        };
         // Paths where both sides differ from the server's index have not been compared directly against each
         // other.
         let (on_both, mut on_server): (Vec<_>, Vec<_>) =
-            known
-                .into_iter()
-                .partition(|path| match (scan.index.get(path), index.get(path)) {
-                    (Some(ours), Some(theirs)) => !ours.looks_like(theirs),
-                    (ours, theirs) => ours.is_some() || theirs.is_some(),
-                });
+            known.into_iter().partition(is_changed_locally);
 
         let on_both_paths: HashSet<_> = on_both.iter().map(|path| path.as_str()).collect();
         let mut differences = different_paths(scan, index);
@@ -192,13 +200,16 @@ impl Judgement {
             paths.retain(|path| !on_both_paths.contains(path.trim_end_matches('/')));
         }
 
-        let is_unread = scan.left_out.iter().any(|one| one.reason.is_unread());
+        let has_unread_paths = scan.left_out.iter().any(|one| one.reason.is_unread());
         let result = if !on_server.is_empty()
             || !differences.change.is_empty()
             || !differences.remove.is_empty()
         {
             VerificationResult::Different
-        } else if is_unread || !on_both.is_empty() || differences != DifferentPaths::default() {
+        } else if has_unread_paths
+            || !on_both.is_empty()
+            || differences != DifferentPaths::default()
+        {
             VerificationResult::Unclear
         } else {
             VerificationResult::Equal

@@ -39,15 +39,7 @@ pub fn read_raw(directory: impl AsFd, name: impl Arg) -> io::Result<Raw> {
     let status = match statx(directory, name, flags, wanted) {
         Ok(status) if status.stx_mask & StatxFlags::MNT_ID.bits() != 0 => status,
         // Without the sandbox, the kernel can be too old.
-        Ok(_) | Err(Errno::NOSYS) => {
-            let version = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-            let message = format!(
-                "Yonder needs Linux 5.8 or later, but this server runs {}, which does not report \
-                 mount points",
-                version.trim_end()
-            );
-            return Err(io::Error::new(io::ErrorKind::Unsupported, message));
-        }
+        Ok(_) | Err(Errno::NOSYS) => return Err(kernel_too_old()),
         Err(error) => return Err(error.into()),
     };
 
@@ -64,6 +56,16 @@ pub fn read_raw(directory: impl AsFd, name: impl Arg) -> io::Result<Raw> {
         // The device number is not enough, because a bind mount can come from the same file system.
         mount: status.stx_mnt_id,
     })
+}
+
+fn kernel_too_old() -> io::Error {
+    let version = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let message = format!(
+        "Yonder needs Linux 5.8 or later, but this server runs {}, which does not report \
+         mount points",
+        version.trim_end()
+    );
+    io::Error::new(io::ErrorKind::Unsupported, message)
 }
 
 /// Returns whether this process can execute a file owned by another user.

@@ -29,8 +29,12 @@ async fn flushed() -> (Network, Arc<Syncs>) {
 }
 
 async fn verify(syncs: &Syncs) -> VerifiedCopy {
-    let verified = syncs.verify(&name("my-project"), BTreeSet::new()).await;
-    verified.unwrap().servers.remove(0)
+    syncs
+        .verify(&name("my-project"), BTreeSet::new())
+        .await
+        .unwrap()
+        .servers
+        .remove(0)
 }
 
 #[tokio::test]
@@ -66,7 +70,7 @@ fn ignores_a_changed_bit_only_where_the_client_does_not_specify_it() {
     };
 
     let server = index(Executable::Yes);
-    let drifted = BTreeSet::from([path.clone()]);
+    let script = BTreeSet::from([path.clone()]);
 
     let judge = |ours, drifted: &_, other_modes: &_| {
         let scan = Scan {
@@ -86,9 +90,9 @@ fn ignores_a_changed_bit_only_where_the_client_does_not_specify_it() {
     let different = (VerificationResult::Different, vec!["script".to_owned()]);
     let equal = (VerificationResult::Equal, Vec::new());
 
-    assert_eq!(judge(Executable::NotSpecified, &none, &drifted), equal);
-    assert_eq!(judge(Executable::Yes, &none, &drifted), different);
-    assert_eq!(judge(Executable::NotSpecified, &drifted, &none), different);
+    assert_eq!(judge(Executable::NotSpecified, &none, &script), equal);
+    assert_eq!(judge(Executable::Yes, &none, &script), different);
+    assert_eq!(judge(Executable::NotSpecified, &script, &none), different);
 }
 
 /// Both sides end up equal, and because Yonder compares each side only against the last synced index, it

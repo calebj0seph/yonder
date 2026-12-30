@@ -136,10 +136,8 @@ async fn are_sent_again_when_the_user_moves_what_is_blocked() {
 
     world.edit("a/large", "content");
     sleep(SOON).await;
-    assert_eq!(
-        world.automatic().await.unwrap().error.unwrap().code,
-        "path-blocked"
-    );
+    let error = world.automatic().await.unwrap().error.unwrap();
+    assert_eq!(error.code, "path-blocked");
 
     let [old, new] = ["my-project/a", "my-project/b"].map(|path| world.network.path(path));
     fs::rename(old, new).unwrap();
@@ -175,10 +173,10 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
         let answer = |request: &Request| {
             let failed = match request {
                 Request::CompareIndex { .. } => {
-                    let old = crate::sync::index::ContentId::of(b"old");
-                    let old = crate::sync::index::Entry::file(old);
-                    let entry = |path: &str| (path.to_owned().try_into().unwrap(), old);
-                    return vec![Reply::IndexPart(vec![entry("file")]), Reply::IndexEnd];
+                    let path = "file".to_owned().try_into().unwrap();
+                    let old_content = crate::sync::index::ContentId::of(b"old");
+                    let old_entry = crate::sync::index::Entry::file(old_content);
+                    return vec![Reply::IndexPart(vec![(path, old_entry)]), Reply::IndexEnd];
                 }
                 Request::Apply { .. } => {
                     COUNTS.with_borrow_mut(|counts| counts[1] += 1);
@@ -186,14 +184,13 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
                 }
                 Request::StartFile { path, .. } => {
                     COUNTS.with_borrow_mut(|counts| counts[0] += 1);
-                    let reason = FailureReason::NoRoom;
-                    let path = path.clone();
-                    let failed = FailedPath { path, reason };
-
                     if FULL.with_borrow(|is_full| *is_full) {
                         Vec::new()
                     } else {
-                        vec![failed]
+                        vec![FailedPath {
+                            path: path.clone(),
+                            reason: FailureReason::NoRoom,
+                        }]
                     }
                 }
                 Request::FileData { .. } if FULL.with_borrow(|is_full| *is_full) => {
@@ -218,8 +215,8 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
         world.edit("file", "new");
         sleep(SOON).await;
 
-        let [large, others] = COUNTS.with_borrow(|counts| *counts);
-        assert_eq!(large, 1);
+        let [start_count, apply_count] = COUNTS.with_borrow(|counts| *counts);
+        assert_eq!(start_count, 1);
         let code = if is_full {
             "server-disk-full"
         } else {
@@ -232,9 +229,9 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
             sleep(SOON).await;
         }
 
-        let [large, others_now] = COUNTS.with_borrow(|counts| *counts);
-        assert_eq!(large, 1, "while the disk is full: {is_full}");
-        assert!(others_now >= others + 3);
+        let [start_count, apply_count_now] = COUNTS.with_borrow(|counts| *counts);
+        assert_eq!(start_count, 1, "while the disk is full: {is_full}");
+        assert!(apply_count_now >= apply_count + 3);
         assert_eq!(world.automatic().await.unwrap().error.unwrap().code, code);
 
         sleep(schedule::FIRST_RETRY).await;
@@ -275,8 +272,8 @@ async fn that_failed_do_not_hold_up_smaller_ones() {
     let error = world.automatic().await.unwrap().error.unwrap();
     assert_eq!(error.code, "server-disk-full");
 
-    let copy = world.flush().await;
-    assert_eq!(copy.error.unwrap().code, "server-disk-full");
+    let flushed = world.flush().await;
+    assert_eq!(flushed.error.unwrap().code, "server-disk-full");
 
     world.network.set_room("devbox", None);
     sleep(schedule::LAST_RETRY + SOON).await;
@@ -293,10 +290,10 @@ fn while_it_is_read(
 ) {
     let root = world.network.path("my-project");
     let known = LocalDirectory::find(&root).unwrap();
-    let file = root.join(file);
+    let path = root.join(file);
 
-    let change = move |moment| change(moment, &file);
-    test_moments::set(known.path(), Some(Arc::new(change)));
+    let action = move |moment| change(moment, &path);
+    test_moments::set(known.path(), Some(Arc::new(action)));
 }
 
 /// A continuously growing file (such as a log) copies up to the scanned length, and subsequent flushes send

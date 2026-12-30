@@ -191,19 +191,19 @@ impl Patterns {
         let mut rules = Vec::new();
         let mut wildcards = 0;
         // Unlike `str::lines`, git also drops a carriage return at the end of the file.
-        for (index, text) in text.split('\n').enumerate() {
+        for (index, line_text) in text.split('\n').enumerate() {
             let line = index + 1;
-            let text = text.strip_suffix('\r').unwrap_or(text);
-            if text.starts_with('#') {
+            let line_text = line_text.strip_suffix('\r').unwrap_or(line_text);
+            if line_text.starts_with('#') {
                 continue;
             }
 
-            wildcards += text.matches(['*', '?', '[']).count();
+            wildcards += line_text.matches(['*', '?', '[']).count();
             if wildcards > MAX_WILDCARDS {
                 return Err(IgnoreFileError::TooManyWildcards);
             }
 
-            let parsed = pattern::parse(line, text);
+            let parsed = pattern::parse(line, line_text);
             match parsed.map_err(|error| IgnoreFileError::Pattern { line, error })? {
                 None => {}
                 Some((rule, Paths::Named(name))) => names.entry(name).or_default().push(rule),
@@ -221,13 +221,15 @@ impl Patterns {
             .which_captures(WhichCaptures::None)
             .nfa_size_limit(Some(MAX_EXPRESSION))
             .hybrid_cache_capacity(MAX_CACHE);
-        let mut builder = meta::Regex::builder();
-        let built = builder.configure(config).build_many_from_hir(&expressions);
+        let expression = meta::Regex::builder()
+            .configure(config)
+            .build_many_from_hir(&expressions)
+            .map_err(|_| IgnoreFileError::TooLong)?;
 
         Ok(Self {
             names,
             paths,
-            expression: built.map_err(|_| IgnoreFileError::TooLong)?,
+            expression,
             rules,
         })
     }
@@ -249,24 +251,25 @@ impl Patterns {
             }
         }
 
-        let name = text.rsplit(|byte| *byte == b'/').next().unwrap_or(&text);
-
         let mut found = PatternSet::new(self.rules.len());
         let input = Input::new(&*text);
         self.expression
             .which_overlapping_matches(&input, &mut found);
 
-        let found = found.iter().map(|pattern| &self.rules[pattern.as_usize()]);
-        let literal = self
+        let wildcard_rules = found.iter().map(|pattern| &self.rules[pattern.as_usize()]);
+
+        let name = text.rsplit(|byte| *byte == b'/').next().unwrap_or(&text);
+        let literal_rules = self
             .names
             .get(name)
             .into_iter()
-            .chain(self.paths.get(&*text));
-        let rules = found.chain(literal.flatten());
+            .chain(self.paths.get(&*text))
+            .flatten();
 
-        let last = rules
+        let last_rule = wildcard_rules
+            .chain(literal_rules)
             .filter(|rule| is_directory || !rule.is_for_directories)
             .max_by_key(|rule| rule.line);
-        last.is_some_and(|rule| !rule.is_negative)
+        last_rule.is_some_and(|rule| !rule.is_negative)
     }
 }

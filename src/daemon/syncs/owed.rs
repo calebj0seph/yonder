@@ -86,12 +86,13 @@ impl Syncs {
     /// Creates background deletion tasks for `owed` and registers their [`Attempt`] entries so any later
     /// caller deleting the same copy shares the result.
     pub(super) fn prepare_deletion(&self, owed: &[OwedDeletion]) -> Vec<KeepDeleting> {
-        let deletions = owed.iter().map(|owed| KeepDeleting {
-            key: owed.key.clone(),
-            server: owed.server.clone(),
-            attempt: self.attempts.of(&owed.key.id),
-        });
-        deletions.collect()
+        owed.iter()
+            .map(|owed| KeepDeleting {
+                key: owed.key.clone(),
+                server: owed.server.clone(),
+                attempt: self.attempts.of(&owed.key.id),
+            })
+            .collect()
     }
 
     /// Spawns background tasks that retry each owed deletion until it settles, returning a receiver for the
@@ -103,14 +104,15 @@ impl Syncs {
         let mut deletions = self.deletions.lock().unwrap();
         while deletions.try_join_next().is_some() {}
 
-        let first_attempts = on_servers.into_iter().map(|task| {
-            let (first, result) = oneshot::channel();
-            let server = task.server.clone();
-            deletions.spawn(task.run(Arc::downgrade(self), first));
-            (server, result)
-        });
-
-        first_attempts.collect()
+        on_servers
+            .into_iter()
+            .map(|task| {
+                let (first, result) = oneshot::channel();
+                let server = task.server.clone();
+                deletions.spawn(task.run(Arc::downgrade(self), first));
+                (server, result)
+            })
+            .collect()
     }
 
     /// Runs pending deletions for any older sync named `name` on `servers`.
@@ -145,8 +147,8 @@ impl Syncs {
         caller: Caller,
     ) -> Result<Settled, CliError> {
         let mut settled = attempt.settled.lock().await;
-        if let Some(settled) = &*settled {
-            return Ok(settled.clone());
+        if let Some(outcome) = &*settled {
+            return Ok(outcome.clone());
         }
 
         let delete = async |primary: Arc<Primary>| {
@@ -180,15 +182,17 @@ impl Syncs {
 
         self.attempts.forget(&key.id);
         // Ignore any error if the deletion is no longer owed.
-        let deleted = deleted.unwrap_or(Settled::NotOwed);
-        *settled = Some(deleted.clone());
-        Ok(deleted)
+        let outcome = deleted.unwrap_or(Settled::NotOwed);
+        *settled = Some(outcome.clone());
+        Ok(outcome)
     }
 
     async fn is_owed(&self, key: &SyncKey) -> bool {
         let registry = self.registry.lock().await;
-        let mut owed = registry.owed_deletions().iter();
-        owed.any(|owed| owed.key == *key)
+        registry
+            .owed_deletions()
+            .iter()
+            .any(|owed| owed.key == *key)
     }
 
     /// Removes a completed deletion from the registry's owed list.
@@ -202,8 +206,9 @@ impl Syncs {
 
     /// Returns a not-found error for `name`, including any known reason why the previous sync is gone.
     pub(super) fn not_found(&self, name: &SyncName, registry: &Registry) -> CliError {
-        let owed = registry.owed_deletions().iter();
-        let owed: Vec<_> = owed
+        let owed: Vec<_> = registry
+            .owed_deletions()
+            .iter()
             .filter(|owed| owed.key.name == *name)
             .map(|owed| (&owed.server, &owed.key.id))
             .collect();
@@ -240,12 +245,14 @@ impl Syncs {
         error: &mut CliError,
         copies: impl IntoIterator<Item = (&'a ServerName, &'a Id)>,
     ) {
-        let errors = copies.into_iter().filter_map(|(server, copy)| {
-            let error = self.attempts.last_error(copy)?;
-            let next_step = error.hint.unwrap_or_default();
-            Some(format!("{server}: {}\n{next_step}", error.message))
-        });
-        let errors: Vec<_> = errors.collect();
+        let errors: Vec<_> = copies
+            .into_iter()
+            .filter_map(|(server, copy)| {
+                let last_error = self.attempts.last_error(copy)?;
+                let next_step = last_error.hint.unwrap_or_default();
+                Some(format!("{server}: {}\n{next_step}", last_error.message))
+            })
+            .collect();
         if !errors.is_empty() {
             error.hint = Some(format!(
                 "The last attempt failed. Run `yonder sync list` to see where a deletion is still \

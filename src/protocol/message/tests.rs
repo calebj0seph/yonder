@@ -1,6 +1,8 @@
 use super::*;
-use crate::sync::index::ContentId;
-use crate::{protocol::change::MAX_CHANGES, sync::scan::Reason};
+use crate::{
+    protocol::change::MAX_CHANGES,
+    sync::{index::ContentId, scan::Reason},
+};
 
 #[test]
 fn escapes_control_characters_in_the_reason_for_a_failure() {

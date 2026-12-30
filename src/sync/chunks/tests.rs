@@ -29,11 +29,13 @@ fn an_insertion_changes_only_the_chunks_near_it() {
     let mut new = old.clone();
     new.insert(1_000_000, 7);
 
-    let known: HashSet<_> = split_all(&old).into_iter().collect();
-    let new = split_all(&new);
-    let changed = new.iter().filter(|chunk| !known.contains(*chunk));
+    let old_chunks: HashSet<_> = split_all(&old).into_iter().collect();
+    let new_chunks = split_all(&new);
+    let changed = new_chunks
+        .iter()
+        .filter(|chunk| !old_chunks.contains(*chunk));
 
-    assert!(new.len() > 20);
+    assert!(new_chunks.len() > 20);
     assert!(changed.count() <= 2);
 }
 
@@ -42,7 +44,9 @@ fn an_insertion_changes_only_the_chunks_near_it() {
 /// the first release, bump the protocol version.
 #[test]
 fn the_ends_of_the_chunks_never_move_within_a_protocol_version() {
-    let lengths = split_all(&noise(1, 500_000)).into_iter();
-    let lengths: Vec<_> = lengths.map(|chunk| chunk.len()).collect();
+    let lengths: Vec<_> = split_all(&noise(1, 500_000))
+        .into_iter()
+        .map(|chunk| chunk.len())
+        .collect();
     assert_eq!(lengths, [76660, 159933, 188476, 66903, 8028]);
 }

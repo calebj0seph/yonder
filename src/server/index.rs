@@ -208,23 +208,22 @@ impl ServerIndex {
             Ok(database)
         };
 
-        match open() {
-            Ok(database) => Ok(Self {
-                place,
-                inode,
-                database,
-            }),
-            Err(error) => Err(unusable(&place, error)),
-        }
+        let database = open().map_err(|error| unusable(&place, error))?;
+        Ok(Self {
+            place,
+            inode,
+            database,
+        })
     }
 
     /// Returns whether the index path still refers to the file we opened. Records written to an unlinked
     /// file would be lost when the connection closes.
     pub fn is_in_place(&self, private: &Dir) -> bool {
         let (directory, name) = self.place.split_once('/').expect("it is in a directory");
-        let directory = private.open_dir(directory);
-        let found = directory.and_then(|directory| system::status(&directory, name));
-        found.is_ok_and(|found| found.is_some_and(|found| found.inode == self.inode))
+        let status = private
+            .open_dir(directory)
+            .and_then(|directory| system::status(&directory, name));
+        status.is_ok_and(|status| status.is_some_and(|status| status.inode == self.inode))
     }
 
     /// Applies changes in a single transaction and returns once they are durable on disk. If `change` fails,
@@ -241,8 +240,9 @@ impl ServerIndex {
 
         let changed = {
             let open = |table| {
-                let table = transaction.open_table(table);
-                table.map_err(|error| unusable(error.into()))
+                transaction
+                    .open_table(table)
+                    .map_err(|error| unusable(error.into()))
             };
 
             let mut entries = Entries {
@@ -254,8 +254,11 @@ impl ServerIndex {
                     .map_err(|error| unusable(error.into()))?,
             };
 
-            let removed = entries.unplaced.remove(()).map(drop);
-            removed.map_err(|error| unusable(error.into()))?;
+            entries
+                .unplaced
+                .remove(())
+                .map(drop)
+                .map_err(|error| unusable(error.into()))?;
 
             change(&mut entries)?
         };
@@ -303,10 +306,8 @@ impl ServerIndex {
                 .map(|record| record.value().to_vec()))
         };
 
-        let record = read().map_err(|error| unusable(&self.place, error))?;
-        record
-            .map(|record| decode(&self.place, &record))
-            .transpose()
+        let bytes = read().map_err(|error| unusable(&self.place, error))?;
+        bytes.map(|bytes| decode(&self.place, &bytes)).transpose()
     }
 
     /// Returns the list stored by [`Entries::set_unplaced`], or an empty vector if none is stored.
@@ -316,8 +317,8 @@ impl ServerIndex {
             Ok(table.get(())?.map(|unplaced| unplaced.value().to_vec()))
         };
 
-        let unplaced = read().map_err(|error| unusable(&self.place, error))?;
-        unplaced.map_or(Ok(Vec::new()), |unplaced| decode(&self.place, &unplaced))
+        let bytes = read().map_err(|error| unusable(&self.place, error))?;
+        bytes.map_or(Ok(Vec::new()), |bytes| decode(&self.place, &bytes))
     }
 
     pub fn digest(&self) -> Result<Digest, IndexError> {
@@ -385,8 +386,9 @@ impl ServerIndex {
             let (path, record) = item.map_err(|error| unusable(error.into()))?;
             let path = WirePath::try_from(path.value().to_owned())
                 .map_err(|error| damaged(&self.place, &error))?;
+            let record = decode(&self.place, record.value())?;
 
-            if !visit(path, decode(&self.place, record.value())?)? {
+            if !visit(path, record)? {
                 break;
             }
         }
@@ -418,8 +420,9 @@ impl Entries<'_> {
         table: &Table<'_, &'static str, &'static [u8]>,
         path: &WirePath,
     ) -> Result<Option<Record>, IndexError> {
-        let record = table.get(path.as_str());
-        let record = record.map_err(|error| unusable(self.place, error.into()))?;
+        let record = table
+            .get(path.as_str())
+            .map_err(|error| unusable(self.place, error.into()))?;
         record
             .map(|record| decode(self.place, record.value()))
             .transpose()
@@ -436,9 +439,11 @@ impl Entries<'_> {
 
     /// Records the staged files to be moved into place after this transaction commits.
     pub fn set_unplaced(&mut self, unplaced: &[Unplaced]) -> Result<(), IndexError> {
-        let unplaced = postcard::to_stdvec(unplaced).expect("the value has a fixed shape");
-        let set = self.unplaced.insert((), unplaced.as_slice()).map(drop);
-        set.map_err(|error| unusable(self.place, error.into()))
+        let bytes = postcard::to_stdvec(unplaced).expect("the value has a fixed shape");
+        self.unplaced
+            .insert((), bytes.as_slice())
+            .map(drop)
+            .map_err(|error| unusable(self.place, error.into()))
     }
 
     /// Returns whether `directory` contains any recorded path.
@@ -448,10 +453,11 @@ impl Entries<'_> {
             .table
             .range(start.as_str()..end.as_str())
             .map_err(|error| unusable(self.place, error.into()))?;
-        let first = range.next().transpose();
-        Ok(first
-            .map_err(|error| unusable(self.place, error.into()))?
-            .is_some())
+        let first = range
+            .next()
+            .transpose()
+            .map_err(|error| unusable(self.place, error.into()))?;
+        Ok(first.is_some())
     }
 
     /// Updates a path's record. Passing `None` removes the path's record and every record below it.
@@ -480,8 +486,8 @@ fn set(
 ) -> Result<(), IndexError> {
     let changed = match record {
         Some(record) => {
-            let record = postcard::to_stdvec(record).expect("the value has a fixed shape");
-            table.insert(path.as_str(), record.as_slice()).map(drop)
+            let bytes = postcard::to_stdvec(record).expect("the value has a fixed shape");
+            table.insert(path.as_str(), bytes.as_slice()).map(drop)
         }
         None => table.remove(path.as_str()).map(drop),
     };

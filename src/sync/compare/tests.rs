@@ -47,8 +47,10 @@ fn absence(path: &WirePath, _: &Entry) -> Absence {
 #[track_caller]
 fn expect(client: &[(&str, Entry)], server: &[(&str, Entry)], expected: [&[&str]; 5]) {
     let index = |entries: &[(&str, Entry)]| {
-        let entries = entries.iter().map(|&(text, entry)| (path(text), entry));
-        entries.collect::<Index>()
+        entries
+            .iter()
+            .map(|&(text, entry)| (path(text), entry))
+            .collect::<Index>()
     };
     let differences = compare(&index(client), &index(server), absence);
 

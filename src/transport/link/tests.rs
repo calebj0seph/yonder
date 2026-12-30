@@ -58,7 +58,8 @@ mod heartbeat {
     #[tokio::test(start_paused = true)]
     async fn keeps_an_idle_connection_open() {
         let (near, far) = duplex(1024);
-        let ((_near, carry_near), (_far, carry_far)) = (start(near), start(far));
+        let (_near, carry_near) = start(near);
+        let (_far, carry_far) = start(far);
 
         tokio::select! {
             result = carry_near => panic!("the near side ended: {result:?}"),
@@ -73,8 +74,9 @@ mod heartbeat {
         let (_link, carry) = start(near);
 
         let started = Instant::now();
-        let result = timeout(2 * SILENCE_LIMIT, carry).await;
-        let result = result.expect("the connection stays open");
+        let result = timeout(2 * SILENCE_LIMIT, carry)
+            .await
+            .expect("the connection stays open");
 
         assert!(matches!(result, Err(LinkError::Silent)));
         assert_eq!(started.elapsed().as_secs(), 15);
@@ -108,7 +110,8 @@ mod heartbeat {
     async fn survives_a_side_that_takes_its_messages_late() {
         // Keep the duplex buffer small enough to exert backpressure on the sender as well.
         let (near, far) = duplex(64);
-        let ((near, carry_near), (mut far, carry_far)) = (start(near), start(far));
+        let (near, carry_near) = start(near);
+        let (mut far, carry_far) = start(far);
 
         let count = 4 * QUEUE_LENGTH as u64;
         let send = async {
@@ -154,7 +157,8 @@ mod heartbeat {
     #[tokio::test(start_paused = true)]
     async fn asks_at_once_for_a_sign_of_life() {
         let (near, far) = duplex(1024);
-        let ((mut link, carry), mut peer) = (start(near), Peer::new(far));
+        let (mut link, carry) = start(near);
+        let mut peer = Peer::new(far);
         tokio::spawn(carry);
 
         // The first ping is sent automatically. Its late pong does not prove the peer is still alive now.
@@ -179,7 +183,8 @@ mod heartbeat {
     #[tokio::test(start_paused = true)]
     async fn ignores_an_answer_to_a_ping_that_was_never_sent() {
         let (near, far) = duplex(1024);
-        let ((mut link, carry), mut peer) = (start(near), Peer::new(far));
+        let (mut link, carry) = start(near);
+        let mut peer = Peer::new(far);
         tokio::spawn(carry);
 
         let early = frame(u64::MAX, Message::Pong);
@@ -256,8 +261,9 @@ mod full_queues {
         tokio::spawn(fill(link.outgoing, far_writer));
 
         let started = Instant::now();
-        let result = timeout(4 * SILENCE_LIMIT, carry).await;
-        let result = result.expect("the connection stays open");
+        let result = timeout(4 * SILENCE_LIMIT, carry)
+            .await
+            .expect("the connection stays open");
 
         assert!(matches!(result, Err(LinkError::Silent)));
         assert_eq!(started.elapsed().as_secs(), 15);

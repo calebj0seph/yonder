@@ -94,13 +94,15 @@ impl Place {
     /// Applies `removals` and `new` entries, updating the index with corrections and returning any failed
     /// paths.
     fn apply(&mut self, removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Vec<FailedPath> {
-        let applied = self.sync.apply(
-            &self.directory(),
-            None,
-            &changes(removals, new),
-            &mut Vec::new(),
-        );
-        let applied = applied.unwrap();
+        let applied = self
+            .sync
+            .apply(
+                &self.directory(),
+                None,
+                &changes(removals, new),
+                &mut Vec::new(),
+            )
+            .unwrap();
         self.sync.index.set_all(&applied.corrections).unwrap();
         applied.failed
     }
@@ -138,24 +140,27 @@ pub fn path(path: &str) -> WirePath {
 
 fn changes(removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Changes {
     let mut contents = Vec::new();
-    let puts = new.iter().map(|(name, new)| {
-        let (entry, content) = match new {
-            File(content) => (Entry::file(ContentId::of(content.as_bytes())), *content),
-            #[cfg(has_server)]
-            Wanted::Link(target) => (Entry::Symlink(ContentId::of(target.as_bytes())), *target),
-            Directory => (Entry::Directory, ""),
-        };
+    let puts = new
+        .iter()
+        .map(|(name, wanted)| {
+            let (entry, content) = match wanted {
+                File(content) => (Entry::file(ContentId::of(content.as_bytes())), *content),
+                #[cfg(has_server)]
+                Wanted::Link(target) => (Entry::Symlink(ContentId::of(target.as_bytes())), *target),
+                Directory => (Entry::Directory, ""),
+            };
 
-        contents.extend_from_slice(content.as_bytes());
-        Put {
-            path: path(name),
-            entry,
-            source: ContentSource::Sent(content.len() as u32),
-        }
-    });
+            contents.extend_from_slice(content.as_bytes());
+            Put {
+                path: path(name),
+                entry,
+                source: ContentSource::Sent(content.len() as u32),
+            }
+        })
+        .collect();
 
     Changes {
-        puts: puts.collect(),
+        puts,
         removals: removals.to_vec(),
         contents: Compressed::new(&contents),
     }
@@ -403,8 +408,11 @@ mod our_paths {
             let mut place = Place::with(&[("file", File("content"))]);
 
             let set_time = |place: &Place| {
-                let file = fs::File::options().write(true).open(place.path("file"));
-                file.unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+                let file = fs::File::options()
+                    .write(true)
+                    .open(place.path("file"))
+                    .unwrap();
+                file.set_modified(std::time::UNIX_EPOCH).unwrap();
             };
             set_time(&place);
 
@@ -427,10 +435,11 @@ mod our_paths {
             place.expect_blocked(&[], &[("file", Directory)], "file");
 
             let (directory, room) = (place.directory(), Arc::clone(&place.recipe_room));
-            let large = place
+            let failed = place
                 .sync
-                .start_file(&directory, path("file"), 99, Transfer::Whole, &room);
-            let failed = large.unwrap().failed;
+                .start_file(&directory, path("file"), 99, Transfer::Whole, &room)
+                .unwrap()
+                .failed;
             assert!(matches!(failed[0].reason, FailureReason::Blocked(_)));
 
             assert_eq!(place.read("file"), "someone");
@@ -658,12 +667,10 @@ mod failures {
             too_short,
             too_long,
         ] {
-            assert!(
-                place
-                    .sync
-                    .apply(&place.directory(), None, &changes, &mut Vec::new())
-                    .is_err()
-            );
+            let applied = place
+                .sync
+                .apply(&place.directory(), None, &changes, &mut Vec::new());
+            assert!(applied.is_err());
             assert_eq!(place.read("b"), "old");
         }
     }
@@ -683,9 +690,10 @@ fn only_what_is_replaced_counts_as_overwritten() {
     let mut overwritten = Vec::new();
     let applied = place
         .sync
-        .apply(&place.directory(), None, &changes, &mut overwritten);
+        .apply(&place.directory(), None, &changes, &mut overwritten)
+        .unwrap();
 
-    assert_eq!(applied.unwrap().failed[0].path, path("kept"));
+    assert_eq!(applied.failed[0].path, path("kept"));
     assert_eq!(overwritten, [path("replaced")]);
 }
 
@@ -701,11 +709,11 @@ mod large_files {
 
         let directory = place.directory();
         let is_blocked = |name: &str, place: &mut Place| {
-            let started =
-                place
-                    .sync
-                    .start_file(&directory, path(name), 9, Whole, &place.recipe_room);
-            let failed = started.unwrap().failed;
+            let failed = place
+                .sync
+                .start_file(&directory, path(name), 9, Whole, &place.recipe_room)
+                .unwrap()
+                .failed;
             let is_accepted = matches!(place.sync.incoming, LargeFile::Whole(_));
             assert_eq!(is_accepted, failed.is_empty());
             !failed.is_empty()
@@ -740,23 +748,16 @@ mod large_files {
         }
 
         let entry = Entry::file(ContentId::of(b"new"));
-        assert_eq!(
-            place
-                .sync
-                .end_file(&directory, entry, &mut Vec::new())
-                .unwrap()
-                .failed,
-            []
-        );
+        let ended = place
+            .sync
+            .end_file(&directory, entry, &mut Vec::new())
+            .unwrap();
+        assert_eq!(ended.failed, []);
         assert_eq!(place.read("file"), "someone's");
         assert_eq!(place.indexed(), [""; 0]);
 
-        assert!(
-            place
-                .sync
-                .end_file(&directory, entry, &mut Vec::new())
-                .is_err()
-        );
+        let ended_again = place.sync.end_file(&directory, entry, &mut Vec::new());
+        assert!(ended_again.is_err());
     }
 
     #[test]
@@ -765,14 +766,17 @@ mod large_files {
         let directory = place.directory();
 
         for content in ["first", "last"] {
-            let started = place.sync.start_file(
-                &directory,
-                path("file"),
-                content.len() as u64,
-                Whole,
-                &place.recipe_room,
-            );
-            assert_eq!(started.unwrap().failed, []);
+            let started = place
+                .sync
+                .start_file(
+                    &directory,
+                    path("file"),
+                    content.len() as u64,
+                    Whole,
+                    &place.recipe_room,
+                )
+                .unwrap();
+            assert_eq!(started.failed, []);
 
             place
                 .sync
@@ -781,14 +785,11 @@ mod large_files {
         }
 
         let entry = Entry::file(ContentId::of(b"last"));
-        assert_eq!(
-            place
-                .sync
-                .end_file(&directory, entry, &mut Vec::new())
-                .unwrap()
-                .failed,
-            []
-        );
+        let ended = place
+            .sync
+            .end_file(&directory, entry, &mut Vec::new())
+            .unwrap();
+        assert_eq!(ended.failed, []);
 
         assert_eq!(place.read("file"), "last");
         assert_eq!(place.sync.staging.directory.entries().unwrap().count(), 0);
@@ -971,8 +972,8 @@ mod executable_bits {
             let directory = self.directory();
             let applied = self
                 .sync
-                .apply(&directory, None, &changes, &mut overwritten);
-            let applied = applied.unwrap();
+                .apply(&directory, None, &changes, &mut overwritten)
+                .unwrap();
             self.sync.index.set_all(&applied.corrections).unwrap();
 
             (applied.failed, overwritten)
@@ -1025,10 +1026,10 @@ mod executable_bits {
         let mut place = Place::new();
         let directory = place.directory();
         let room = Arc::clone(&place.recipe_room);
-        let started = place
+        place
             .sync
-            .start_file(&directory, path("file"), 3, Transfer::Whole, &room);
-        started.unwrap();
+            .start_file(&directory, path("file"), 3, Transfer::Whole, &room)
+            .unwrap();
 
         let content = Compressed::new(b"new");
         place.sync.add_to_file(&directory, &content).unwrap();
@@ -1037,9 +1038,12 @@ mod executable_bits {
             content: ContentId::of(b"new"),
             executable: Yes,
         };
-        let ended = place.sync.end_file(&directory, entry, &mut Vec::new());
+        let ended = place
+            .sync
+            .end_file(&directory, entry, &mut Vec::new())
+            .unwrap();
 
-        assert_eq!(ended.unwrap().failed, []);
+        assert_eq!(ended.failed, []);
         assert_eq!(place.mode() & 0o100, 0o100);
     }
 
@@ -1250,9 +1254,12 @@ mod executable_bits {
         place.expect_sent("one", No, true);
 
         let set_time = |place: &Place| {
-            let file = fs::File::options().write(true).open(place.path("file"));
+            let file = fs::File::options()
+                .write(true)
+                .open(place.path("file"))
+                .unwrap();
             let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-            file.unwrap().set_modified(old).unwrap();
+            file.set_modified(old).unwrap();
         };
         set_time(&place);
         assert!(!place.has_drifted());
@@ -1361,8 +1368,11 @@ mod executable_bits {
         place.expect_sent("one", No, true);
 
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-        let file = fs::File::options().write(true).open(place.path("file"));
-        file.unwrap().set_modified(old).unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .open(place.path("file"))
+            .unwrap();
+        file.set_modified(old).unwrap();
         assert!(!place.has_drifted());
 
         place.set_mode(0o000);

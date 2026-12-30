@@ -135,8 +135,8 @@ mod exchange {
                 ..server_details()
             },
         ] {
-            let details = postcard::to_stdvec(&Ok::<_, Refusal>(details)).unwrap();
-            let hello = hello(OURS, "0.1.0", &details);
+            let encoded_details = postcard::to_stdvec(&Ok::<_, Refusal>(details)).unwrap();
+            let hello = hello(OURS, "0.1.0", &encoded_details);
             let error = greet_server_that_sends(&hello).await.unwrap_err();
             assert!(matches!(error, HelloError::ControlCharacter));
         }
@@ -230,9 +230,9 @@ mod other_output {
                 [MAGIC, &length, &content].concat(),
             ] {
                 let mut decoder = HelloDecoder::<ClientDetails> {
-        magic: MAGIC,
-        details: PhantomData,
-    };
+                    magic: MAGIC,
+                    details: PhantomData,
+                };
                 let _ = decoder.decode(&mut BytesMut::from(&bytes[..]));
             }
         }

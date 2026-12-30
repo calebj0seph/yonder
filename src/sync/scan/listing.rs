@@ -41,8 +41,9 @@ pub fn list(directory: &Path) -> io::Result<Listing> {
     let before = changed(directory)?;
     let age = nanoseconds(std::time::SystemTime::now()) - before;
 
-    let names = fs::read_dir(directory)?.map(|entry| Ok(entry?.file_name()));
-    let names = names.collect::<io::Result<_>>()?;
+    let names = fs::read_dir(directory)?
+        .map(|entry| Ok(entry?.file_name()))
+        .collect::<io::Result<_>>()?;
 
     Ok(Listing {
         names,

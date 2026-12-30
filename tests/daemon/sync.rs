@@ -17,9 +17,14 @@ fn user() -> User {
 }
 
 fn run(user: &User, arguments: &[&str]) -> (i32, Value) {
-    let mut command = user.command_of(env!("CARGO_BIN_EXE_yonder").as_ref());
-    let command = command.args(arguments).arg("--json");
-    result(&command.current_dir(user.0.path()).output().unwrap())
+    let output = user
+        .command_of(env!("CARGO_BIN_EXE_yonder").as_ref())
+        .args(arguments)
+        .arg("--json")
+        .current_dir(user.0.path())
+        .output()
+        .unwrap();
+    result(&output)
 }
 
 #[track_caller]
@@ -110,11 +115,11 @@ mod server_removal {
     /// Otherwise the daemon would still delete the copy on `devbox` if the user later adds `devbox` again.
     #[test]
     fn ends_a_deletion_although_no_daemon_runs() {
-        let (user, registry) = owing();
+        let (user, registry_path) = owing();
         let (exit_code, document) = run(&user, &["server", "remove", "devbox"]);
         assert_eq!(exit_code, 0, "{document}");
 
-        let registry: Value = serde_json::from_slice(&fs::read(registry).unwrap()).unwrap();
+        let registry: Value = serde_json::from_slice(&fs::read(registry_path).unwrap()).unwrap();
         assert_eq!(registry["owed_deletions"], serde_json::json!([]));
         assert_eq!(document["syncs"], serde_json::json!([]));
 
@@ -124,8 +129,8 @@ mod server_removal {
 
     #[test]
     fn says_what_is_not_certain_when_the_daemon_cannot_start() {
-        let (user, registry) = owing();
-        fs::write(registry, "{").unwrap();
+        let (user, registry_path) = owing();
+        fs::write(registry_path, "{").unwrap();
 
         let (exit_code, document) = run(&user, &["server", "remove", "devbox"]);
         assert_eq!(exit_code, 0, "{document}");

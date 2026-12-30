@@ -136,11 +136,11 @@ impl Place {
     /// the first few writes can be missed.
     #[track_caller]
     fn expect_watched(&self, directory: &str) {
-        let files = format!("{directory}/later-");
+        let prefix = format!("{directory}/later-");
         let is_reported = (0..1000).any(|number| {
-            fs::write(self.root().join(format!("{files}{number}")), "new").unwrap();
+            fs::write(self.root().join(format!("{prefix}{number}")), "new").unwrap();
             // On macOS, an event for an earlier write may only arrive on a later iteration.
-            self.changes().iter().any(|path| path.starts_with(&files))
+            self.changes().iter().any(|path| path.starts_with(&prefix))
         });
         assert!(is_reported, "{directory} is not watched");
     }

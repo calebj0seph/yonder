@@ -110,8 +110,11 @@ fn visit(
     hash_length: usize,
     mut visit_one: impl FnMut(&str, Tracked),
 ) -> Result<(), Unusable> {
-    let end = content.len().checked_sub(hash_length);
-    let mut rest = Bytes(&content[..end.ok_or(Unusable::Damaged)?]);
+    let hash_start = content
+        .len()
+        .checked_sub(hash_length)
+        .ok_or(Unusable::Damaged)?;
+    let mut rest = Bytes(&content[..hash_start]);
     if rest.take(4)? != b"DIRC" {
         return Err(Unusable::Damaged);
     }
@@ -141,10 +144,10 @@ fn visit(
         } else {
             0
         };
-        let end = rest.until_nul()?;
-        let length = kept + end.len();
-        if length > MAX_PATH_LENGTH
-            || length.min(PATH_LENGTH_MASK.into()) != usize::from(flags & PATH_LENGTH_MASK)
+        let suffix = rest.until_nul()?;
+        let path_length = kept + suffix.len();
+        if path_length > MAX_PATH_LENGTH
+            || path_length.min(PATH_LENGTH_MASK.into()) != usize::from(flags & PATH_LENGTH_MASK)
         {
             return Err(Unusable::Damaged);
         }
@@ -152,16 +155,16 @@ fn visit(
         if version < 4 {
             // Entries are padded to an 8-byte boundary with 1 to 8 NUL bytes, and `until_nul` already
             // consumed one.
-            let length = entry.len() - rest.0.len();
-            rest.take(length.next_multiple_of(8) - length)?;
+            let entry_length = entry.len() - rest.0.len();
+            rest.take(entry_length.next_multiple_of(8) - entry_length)?;
         }
 
         let stage = (flags >> 12) & 3;
-        let order = end.cmp(&path[kept..]);
+        let order = suffix.cmp(&path[kept..]);
         let is_in_order = order.is_gt() || order.is_eq() && stage > last_stage;
         // Split-index entries can have empty paths, and the `link` extension that rejects them appears
         // later.
-        if !is_in_order && length > 0 {
+        if !is_in_order && path_length > 0 {
             return Err(Unusable::Damaged);
         }
 
@@ -171,7 +174,7 @@ fn visit(
         let is_other_side = stage == 1 || stage == 3 && order.is_eq() && last_stage == 2;
 
         path.truncate(kept);
-        path.extend_from_slice(end);
+        path.extend_from_slice(suffix);
         last_stage = stage;
 
         let tracked = match mode & 0o170_000 {
@@ -190,6 +193,11 @@ fn visit(
         }
     }
 
+    check_extensions(rest)
+}
+
+/// Checks the extensions between the entries and the hash at the end of the file.
+fn check_extensions(mut rest: Bytes<'_>) -> Result<(), Unusable> {
     while !rest.0.is_empty() {
         let name = rest.take(4)?;
         let length = rest.number()?;
@@ -255,9 +263,13 @@ impl<'a> Bytes<'a> {
     /// Reads bytes up to and excluding the next NUL byte, consuming the NUL byte.
     fn until_nul(&mut self) -> Result<&'a [u8], Unusable> {
         // Stop looking for the NUL byte once the path would exceed `MAX_PATH_LENGTH`.
-        let mut start = self.0.iter().take(MAX_PATH_LENGTH + 1);
-        let length = start.position(|byte| *byte == 0);
-        let found = self.take(length.ok_or(Unusable::Damaged)?)?;
+        let length = self
+            .0
+            .iter()
+            .take(MAX_PATH_LENGTH + 1)
+            .position(|byte| *byte == 0)
+            .ok_or(Unusable::Damaged)?;
+        let found = self.take(length)?;
         self.take(1)?;
         Ok(found)
     }

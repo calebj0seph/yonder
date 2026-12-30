@@ -26,11 +26,12 @@ fn kinds(exists: bool, are_combined: bool) -> Vec<ChangeKind> {
         notices(directory.path(), Ok(event), are_combined)
     });
 
-    let kinds = notices.map(|notice| match notice {
-        Notice::Change(change) => change.kind,
-        other => panic!("{other:?}"),
-    });
-    kinds.collect()
+    notices
+        .map(|notice| match notice {
+            Notice::Change(change) => change.kind,
+            other => panic!("{other:?}"),
+        })
+        .collect()
 }
 
 const IN_ORDER: [ChangeKind; 4] = [

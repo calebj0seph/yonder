@@ -55,7 +55,8 @@ fn on_server(network: &Network, path: &str) -> Option<String> {
 const CALLERS: [Caller; 2] = [Caller::Command, Caller::Watcher];
 
 async fn flush_as(syncs: &Arc<Syncs>, caller: Caller) -> FlushedCopy {
-    let (key, server) = (key(syncs, "my-project").await.unwrap(), server("devbox"));
+    let key = key(syncs, "my-project").await.unwrap();
+    let server = server("devbox");
     syncs
         .flush_copy(&key, &server, caller, &CancellationToken::new())
         .await
@@ -140,7 +141,8 @@ async fn that_add_an_ignore_file_for_a_moment_end_the_flush_after_another_scan()
         let (network, syncs) = with_large_change(&["z"]).await;
         fs::write(network.path("my-project/z"), "new").unwrap();
 
-        let (runtime, others) = (tokio::runtime::Handle::current(), Arc::clone(&syncs));
+        let runtime = tokio::runtime::Handle::current();
+        let others = Arc::clone(&syncs);
         during_large_change(&network, move |root| {
             fs::write(root.join(".yonderignore"), "z\n").unwrap();
             fs::write(root.join("z"), SECRET).unwrap();
@@ -269,8 +271,7 @@ async fn that_leave_out_some_of_many_failures_change_their_number() {
     });
 
     let copy = flush_as(&syncs, Caller::Command).await;
-    let error = expect_failure(&copy, "server-disk-full", 6, "Free some space");
-    let message = error.message;
+    let message = expect_failure(&copy, "server-disk-full", 6, "Free some space").message;
     assert!(message.ends_with("and 1100 more paths failed"), "{message}");
 
     assert_eq!(copy.failed.len(), MAX_FAILED);
@@ -392,25 +393,23 @@ async fn flush_while_large_file_changes(count: usize) -> (Arc<Network>, FlushedC
     let (network, syncs) = with_sync(&["devbox"]).await;
     expect_success(&flush(&syncs).await);
 
-    let file = network.path("my-project/large");
-    fs::write(&file, noise(1, MANY_PARTS)).unwrap();
+    let large = network.path("my-project/large");
+    fs::write(&large, noise(1, MANY_PARTS)).unwrap();
 
     let network = Arc::new(network);
     let before = network.change_count("devbox");
     let known = LocalDirectory::find(&network.path("my-project")).unwrap();
     let change_count = AtomicUsize::new(0);
     let watched = Arc::clone(&network);
-    test_moments::set(
-        known.path(),
-        Some(Arc::new(move |_| {
-            let uploads = watched.change_count("devbox") - before;
-            if uploads <= count && change_count.fetch_max(uploads, Ordering::Relaxed) < uploads {
-                let mut file = fs::File::options().write(true).open(&file).unwrap();
-                file.seek(SeekFrom::End(-1)).unwrap();
-                file.write_all(&[uploads as u8]).unwrap();
-            }
-        })),
-    );
+    let change_end = move |_| {
+        let uploads = watched.change_count("devbox") - before;
+        if uploads <= count && change_count.fetch_max(uploads, Ordering::Relaxed) < uploads {
+            let mut file = fs::File::options().write(true).open(&large).unwrap();
+            file.seek(SeekFrom::End(-1)).unwrap();
+            file.write_all(&[uploads as u8]).unwrap();
+        }
+    };
+    test_moments::set(known.path(), Some(Arc::new(change_end)));
 
     let copy = flush(&syncs).await;
     test_moments::set(known.path(), None);
@@ -494,8 +493,8 @@ async fn that_move_the_directory_away_end_the_flush() {
         let copy = flush(&syncs).await;
         expect_failure(&copy, "local-root-missing", 6, "");
 
-        for file in fs::read_dir(network.path("devbox/my-project")).unwrap() {
-            let file = file.unwrap().path();
+        for entry in fs::read_dir(network.path("devbox/my-project")).unwrap() {
+            let file = entry.unwrap().path();
             assert!(!fs::read(&file).unwrap().starts_with(b"xxxx"), "{file:?}");
         }
     }
@@ -562,8 +561,8 @@ mod with_only_a_new_executable_bit {
 
                 // Status still reports `0` as changed because the server does not have the executable bit.
                 let status = syncs.status(name("my-project")).await.unwrap();
-                let differences = status.syncs[0].servers[0].differences.as_ref();
-                assert_eq!(differences.unwrap().change, ["0"]);
+                let differences = status.syncs[0].servers[0].differences.as_ref().unwrap();
+                assert_eq!(differences.change, ["0"]);
             }
         }
     }

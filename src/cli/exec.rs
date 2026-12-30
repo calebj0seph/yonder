@@ -171,8 +171,8 @@ pub async fn exec(arguments: ExecArguments, is_json: bool) -> ExitCode {
     };
 
     let is_in_line = Cell::new(false);
-    let status = run(request, is_json, &is_in_line).await;
-    let status = status.unwrap_or_else(|error| {
+    let result = run(request, is_json, &is_in_line).await;
+    let status = result.unwrap_or_else(|error| {
         if is_in_line.get() {
             let _ = writeln!(io::stderr());
         }
@@ -256,10 +256,14 @@ fn is_bare_shell(command: &ShellCommand) -> bool {
     let name = words.next().and_then(|shell| shell.rsplit('/').next());
     let options: Vec<_> = words.collect();
 
-    let is_known = |word: &&str| {
+    let is_shell =
+        name.is_some_and(|name| ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(&name));
+
+    let is_option_without_command = |word: &&str| {
         let letters = word.strip_prefix('-').unwrap_or_default();
-        let has_letters = letters.bytes().all(|byte| byte.is_ascii_alphabetic());
-        *word == "pipefail" || !letters.is_empty() && has_letters && !letters.contains('c')
+        let has_only_letters =
+            !letters.is_empty() && letters.bytes().all(|byte| byte.is_ascii_alphabetic());
+        *word == "pipefail" || (has_only_letters && !letters.contains('c'))
     };
 
     // `bash -o` lists the settings.
@@ -267,9 +271,7 @@ fn is_bare_shell(command: &ShellCommand) -> bool {
         .last()
         .is_some_and(|word| word.ends_with(['o', 'O']));
 
-    name.is_some_and(|name| ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(&name))
-        && options.iter().all(is_known)
-        && !lists_settings
+    is_shell && options.iter().all(is_option_without_command) && !lists_settings
 }
 
 /// Reads the command from standard input, capping the read at twice the maximum command length plus
@@ -292,8 +294,9 @@ fn read_command(has_input: bool) -> Result<Vec<u8>, CliError> {
     let mut command = Vec::new();
     // Account for an optional 3-byte UTF-8 BOM and at most one stripped `\r` per remaining byte.
     let mut input = io::stdin().take(3 + 2 * MAX_COMMAND_LENGTH as u64);
-    let read = input.read_to_end(&mut command);
-    read.map_err(|error| CliError::usage(format!("could not read standard input ({error})")))?;
+    input
+        .read_to_end(&mut command)
+        .map_err(|error| CliError::usage(format!("could not read standard input ({error})")))?;
 
     Ok(command)
 }
@@ -302,8 +305,8 @@ fn read_command(has_input: bool) -> Result<Vec<u8>, CliError> {
 /// treat both as part of a word and continue running after `cd` fails.
 fn unix_text(text: &[u8]) -> Vec<u8> {
     let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
-    let lines = text.split(|byte| *byte == b'\n');
-    let lines: Vec<_> = lines
+    let lines: Vec<_> = text
+        .split(|byte| *byte == b'\n')
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
         .collect();
     lines.join(&b'\n')
@@ -345,8 +348,8 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
     let window = Semaphore::new(0);
 
     let output = async {
-        let mut output = Output::new(tokio::io::stdout(), io::stdout().is_terminal());
-        let mut errors = Output::new(tokio::io::stderr(), io::stderr().is_terminal());
+        let mut stdout = Output::new(tokio::io::stdout(), io::stdout().is_terminal());
+        let mut stderr = Output::new(tokio::io::stderr(), io::stderr().is_terminal());
 
         let print = async {
             while let Some(answer) = next::<_, Answer>(&mut incoming).await {
@@ -369,10 +372,10 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
                         window.add_permits(INPUT_WINDOW);
                         Ok(())
                     }
-                    FromProgram::Output(bytes) => output.write(&bytes).await,
+                    FromProgram::Output(bytes) => stdout.write(&bytes).await,
                     FromProgram::Errors(bytes) => {
                         is_in_line.set(bytes.last().is_some_and(|last| *last != b'\n'));
-                        errors.write(&bytes).await
+                        stderr.write(&bytes).await
                     }
                     FromProgram::InputTaken => {
                         window.add_permits(1);
@@ -396,17 +399,12 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
                 return Err(outcome_unknown("the daemon stopped"));
             }
 
-            Err(CliError::new(
-                "daemon-stopped",
-                7,
-                "the daemon stopped before starting the command on the server".to_owned(),
-                "Nothing has run. Run the command again.".to_owned(),
-            ))
+            Err(daemon_stopped_before_start())
         };
 
         let ended = print.await;
-        output.finish().await;
-        errors.finish().await;
+        stdout.finish().await;
+        stderr.finish().await;
         ended
     };
 
@@ -445,6 +443,15 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
         cause = input => Err(outcome_unknown(&cause)),
         () = interrupted => Ok(INTERRUPTED),
     }
+}
+
+fn daemon_stopped_before_start() -> CliError {
+    CliError::new(
+        "daemon-stopped",
+        7,
+        "the daemon stopped before starting the command on the server".to_owned(),
+        "Nothing has run. Run the command again.".to_owned(),
+    )
 }
 
 /// Reads the next chunk of standard input, returning an empty vector at EOF. Waits indefinitely when
@@ -508,12 +515,13 @@ impl<W: AsyncWrite + Unpin> Output<W> {
 
 /// Returns the prefix length of `bytes` excluding any trailing incomplete UTF-8 sequence.
 fn end_of_characters(bytes: &[u8]) -> usize {
-    let starts = bytes.len().saturating_sub(3)..bytes.len();
-    let mut starts = starts.filter(|start| {
+    let mut starts = bytes.len().saturating_sub(3)..bytes.len();
+    let is_incomplete_from = |start: &usize| {
         let error = str::from_utf8(&bytes[*start..]).err();
         error.is_some_and(|error| error.valid_up_to() == 0 && error.error_len().is_none())
-    });
-    starts.next().unwrap_or(bytes.len())
+    };
+
+    starts.find(is_incomplete_from).unwrap_or(bytes.len())
 }
 
 #[cfg(unix)]
@@ -525,11 +533,13 @@ fn into_bytes(argument: OsString) -> Result<Vec<u8>, CliError> {
 
 #[cfg(windows)]
 fn into_bytes(argument: OsString) -> Result<Vec<u8>, CliError> {
-    let text = argument.into_string();
-    text.map(String::into_bytes).map_err(|argument| {
-        let argument = argument.display();
-        CliError::usage(format!("`{argument}` is not valid Unicode"))
-    })
+    argument
+        .into_string()
+        .map(String::into_bytes)
+        .map_err(|original| {
+            let argument = original.display();
+            CliError::usage(format!("`{argument}` is not valid Unicode"))
+        })
 }
 
 /// Runs the exec-helper guard, or the session-leading helper when `--new-session` is passed.

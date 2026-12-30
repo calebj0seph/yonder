@@ -13,11 +13,13 @@ use crate::{
 
 /// Builds an [`Index`] from `(path, content)` pairs.
 fn index(files: &[(&str, &str)]) -> Index {
-    let files = files.iter().map(|&(path, content)| {
-        let path = path.to_owned().try_into().unwrap();
-        (path, plain_file(content.as_bytes()))
-    });
-    files.collect()
+    files
+        .iter()
+        .map(|&(path, content)| {
+            let path = path.to_owned().try_into().unwrap();
+            (path, plain_file(content.as_bytes()))
+        })
+        .collect()
 }
 
 /// A network with the sync `my-project` on `devbox`, whose directory has the files `a` and `b`.
@@ -119,11 +121,8 @@ mod differences {
             fs::write(ours.join(file), "content").unwrap();
         }
 
-        let flushed = FlushedSyncs::Named([name("my-project")].into());
-        syncs
-            .flush(flushed, Default::default(), None)
-            .await
-            .unwrap();
+        let names = FlushedSyncs::Named([name("my-project")].into());
+        syncs.flush(names, Default::default(), None).await.unwrap();
         assert_eq!(
             paths(&status(&syncs).await),
             [const { Vec::<&str>::new() }; 4]
@@ -248,8 +247,11 @@ mod index_on_the_server {
         ];
         assert_eq!(states(&reports), expected);
 
-        let differences = reports.syncs[0].servers.iter();
-        let is_compared: Vec<_> = differences.map(|on| on.differences.is_some()).collect();
+        let is_compared: Vec<_> = reports.syncs[0]
+            .servers
+            .iter()
+            .map(|on| on.differences.is_some())
+            .collect();
         assert_eq!(is_compared, [true, false]);
 
         let error = &reports.unavailable_servers[0].error;

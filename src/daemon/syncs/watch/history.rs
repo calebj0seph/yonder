@@ -77,8 +77,10 @@ impl History {
             return None;
         }
 
-        let paths = self.paths.iter().filter(|(_, count)| **count > 1);
-        let mut most_sent: Vec<_> = paths
+        let mut most_sent: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(_, count)| **count > 1)
             .map(|(path, count)| SentPath {
                 path: path.clone(),
                 count: *count,

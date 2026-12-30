@@ -87,30 +87,39 @@ impl Place {
 
     /// Applies `files` to `key` via `Request::Apply`, treating `"directory"` as a directory entry.
     fn put(worker: &mut Worker, key: &SyncKey, files: &[(&str, &str)]) -> Reply {
-        let puts = files.iter().map(|(path, content)| Put {
-            path: wire_path(path),
-            entry: match *content {
-                "directory" => Entry::Directory,
-                content => Entry::File {
-                    content: ContentId::of(content.as_bytes()),
-                    executable: Executable::No,
-                },
-            },
-            source: ContentSource::Sent(match *content {
-                "directory" => 0,
-                content => content.len() as u32,
-            }),
-        });
+        let puts: Vec<_> = files
+            .iter()
+            .map(|(path, content)| {
+                let (entry, length) = match *content {
+                    "directory" => (Entry::Directory, 0),
+                    content => {
+                        let entry = Entry::File {
+                            content: ContentId::of(content.as_bytes()),
+                            executable: Executable::No,
+                        };
+                        (entry, content.len() as u32)
+                    }
+                };
+                Put {
+                    path: wire_path(path),
+                    entry,
+                    source: ContentSource::Sent(length),
+                }
+            })
+            .collect();
 
-        let contents = files.iter().filter(|(_, content)| *content != "directory");
-        let contents = contents.map(|(_, content)| *content).collect::<String>();
+        let contents: String = files
+            .iter()
+            .filter(|(_, content)| *content != "directory")
+            .map(|(_, content)| *content)
+            .collect();
 
         let apply = Request::Apply {
             key: key.clone(),
             base: None,
             changes: Changes {
                 removals: Vec::new(),
-                puts: puts.collect(),
+                puts,
                 contents: Compressed::new(contents.as_bytes()),
             },
         };
@@ -168,8 +177,8 @@ fn left_out(created: Reply) -> Vec<(String, String)> {
     let Reply::SyncCreated(left_out) = created else {
         panic!("{created:?}");
     };
-    let left_out = left_out.into_iter();
     left_out
+        .into_iter()
         .map(|LeftOut { path, message, .. }| (path, message))
         .collect()
 }
@@ -196,10 +205,12 @@ async fn keeps_the_time_of_each_file() {
     place.write("base/build/deep/result");
 
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
-    let result = fs::File::options()
+    fs::File::options()
         .write(true)
-        .open(place.path("base/build/deep/result"));
-    result.unwrap().set_modified(old).unwrap();
+        .open(place.path("base/build/deep/result"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
 
     assert_eq!(place.copy(&[]), []);
     for sync in ["base", "new"] {
@@ -415,8 +426,10 @@ mod before_the_first_flush {
         place.copy(&[]);
 
         let time = |place: &Place| {
-            let file = fs::metadata(place.path("new/shared/file"));
-            file.unwrap().modified().unwrap()
+            fs::metadata(place.path("new/shared/file"))
+                .unwrap()
+                .modified()
+                .unwrap()
         };
         let before = time(&place);
 
@@ -481,8 +494,10 @@ mod with_other_spellings {
 
             assert_eq!(place.copy(&[&format!("{new}/log")]), []);
 
-            let names = fs::read_dir(place.path("new").join(old)).unwrap();
-            let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+            let mut names: Vec<_> = fs::read_dir(place.path("new").join(old))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
             names.sort();
 
             let expected: &[_] = match is_one_directory {
@@ -613,11 +628,13 @@ mod on_a_server {
         let mut place = Place::new().await;
         place.write("base/late");
 
-        let late = fs::File::options()
-            .write(true)
-            .open(place.path("base/late"));
         let tomorrow = SystemTime::now() + Duration::from_hours(24);
-        late.unwrap().set_modified(tomorrow).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(place.path("base/late"))
+            .unwrap()
+            .set_modified(tomorrow)
+            .unwrap();
 
         let message = "`late` has a modification time in the future";
         assert_eq!(place.copy(&[]), [("late".to_owned(), message.to_owned())]);
@@ -675,9 +692,13 @@ mod on_a_server {
             }),
             ("replaced by an old file", "deep/a", |unit| {
                 fs::write(unit.join("other"), "new").unwrap();
-                let file = fs::File::options().write(true).open(unit.join("other"));
                 let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
-                file.unwrap().set_modified(old).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(unit.join("other"))
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
                 fs::rename(unit.join("other"), unit.join("deep/a")).unwrap();
             }),
             ("removed", "deep", |unit| {
@@ -724,10 +745,10 @@ mod on_a_server {
         let mut place = Place::new().await;
         place.put_into_base(&[("src", "directory")]);
 
-        let long = [0xff; 200];
+        let long_name = [0xff; 200];
         for unit in ["unit", "src"] {
             place.write(&format!("base/{unit}/\u{fffd}"));
-            for name in [&b"\xff"[..], &long] {
+            for name in [&b"\xff"[..], &long_name] {
                 let path = place.path("base").join(unit).join(OsStr::from_bytes(name));
                 fs::write(path, "").unwrap();
             }
@@ -739,8 +760,8 @@ mod on_a_server {
             (unit.to_owned(), cause)
         };
 
-        let in_src = ["src/\u{fffd}", &format!("src/{long}")].map(|path| invalid(path, path));
-        let [first, second] = in_src;
+        let [first, second] =
+            ["src/\u{fffd}", &format!("src/{long}")].map(|path| invalid(path, path));
         let in_unit = invalid("unit", "unit/\u{fffd}");
 
         assert_eq!(place.copy(&[]), [first, second, in_unit]);
@@ -758,9 +779,9 @@ mod on_a_server {
         for (count, depth) in [(101, 0), (100, 14)] {
             let mut place = Place::new().await;
 
-            let ways: Vec<_> = (1..=depth).map(|depth| names[..depth].join("/")).collect();
-            let ways: Vec<_> = ways.iter().map(|way| (&**way, "directory")).collect();
-            place.put_into_base(&ways);
+            let paths: Vec<_> = (1..=depth).map(|depth| names[..depth].join("/")).collect();
+            let directories: Vec<_> = paths.iter().map(|path| (&**path, "directory")).collect();
+            place.put_into_base(&directories);
             place.list();
 
             let directory = place.path("base").join(names[..depth].join("/"));
@@ -773,10 +794,11 @@ mod on_a_server {
             assert_eq!(left_out[0], (".".to_owned(), message.to_owned()));
             assert!(left_out[1].0.ends_with("100"), "{left_out:?}");
 
-            let lengths = left_out
+            let length: usize = left_out
                 .iter()
-                .map(|(path, message)| path.len() + message.len());
-            assert!(left_out.len() <= 1 + 100 && lengths.sum::<usize>() < 300 * 1024);
+                .map(|(path, message)| path.len() + message.len())
+                .sum();
+            assert!(left_out.len() <= 1 + 100 && length < 300 * 1024);
         }
     }
 
@@ -788,8 +810,8 @@ mod on_a_server {
         let path = |name: &str, depth: usize| vec![name; depth].join("/");
 
         let ours: Vec<_> = (1..=150).map(|depth| path("a", depth)).collect();
-        let ours: Vec<_> = ours.iter().map(|path| (&**path, "directory")).collect();
-        place.put_into_base(&ours);
+        let directories: Vec<_> = ours.iter().map(|path| (&**path, "directory")).collect();
+        place.put_into_base(&directories);
         fs::create_dir_all(place.path("base").join(path("b", 150))).unwrap();
 
         let too_deep = |unit: String, name| {
@@ -822,8 +844,8 @@ mod on_a_server {
         assert_eq!(units, expected[usize::from(is_root)..]);
 
         let causes: Vec<_> = left_out.iter().map(|(_, cause)| cause.as_str()).collect();
-        let pipe = "`pipe/deep/pipe` is a socket, a named pipe or a device";
-        assert!(causes.ends_with(&[pipe]), "{causes:?}");
+        let pipe_cause = "`pipe/deep/pipe` is a socket, a named pipe or a device";
+        assert!(causes.ends_with(&[pipe_cause]), "{causes:?}");
 
         assert!(place.path("new/whole/deep/file").exists());
         assert!(!place.path("new/pipe").exists());

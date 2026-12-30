@@ -129,8 +129,8 @@ pub fn read(root: &Path, index: &mut Index) -> Findings {
                     Some(place.clone())
                 }
                 Tracked::Submodule | Tracked::Collapsed => {
-                    let path = strip_directory(path.trim_end_matches('/'), &tree.prefix);
-                    path.and_then(|path| directories.find(index, &format!("{place}{path}")))
+                    strip_directory(path.trim_end_matches('/'), &tree.prefix)
+                        .and_then(|below| directories.find(index, &format!("{place}{below}")))
                 }
             };
             let Some(directory) = directory else { return };
@@ -157,15 +157,15 @@ fn files_in<'a>(index: &'a mut Index, directory: &'a str) -> impl Iterator<Item 
         Err(_) => Bound::Unbounded,
     };
 
-    let entries = index
+    index
         .range_mut((from, Bound::Unbounded))
         // Sibling names such as `library-2` sort before entries inside `library/`.
         .skip_while(move |(path, _)| path.as_str() < directory)
-        .map_while(move |(path, entry)| Some((path.as_str().strip_prefix(directory)?, entry)));
-    entries.filter_map(|(path, entry)| match entry {
-        Entry::File { executable, .. } => Some((path, executable)),
-        Entry::Symlink(_) | Entry::Directory => None,
-    })
+        .map_while(move |(path, entry)| Some((path.as_str().strip_prefix(directory)?, entry)))
+        .filter_map(|(path, entry)| match entry {
+            Entry::File { executable, .. } => Some((path, executable)),
+            Entry::Symlink(_) | Entry::Directory => None,
+        })
 }
 
 /// Scan directories indexed by lower-case path, mapping to `None` when several differ only in case.
@@ -183,8 +183,10 @@ impl Directories {
 
         let names = self.0.get_or_insert_with(|| {
             let mut names = HashMap::new();
-            let entries = index.iter();
-            for (path, _) in entries.filter(|(_, entry)| **entry == Entry::Directory) {
+            let directories = index
+                .iter()
+                .filter(|(_, entry)| **entry == Entry::Directory);
+            for (path, _) in directories {
                 names
                     .entry(path.as_str().to_lowercase())
                     .and_modify(|name| *name = None)
@@ -229,11 +231,11 @@ impl WorkingTree {
         let path = git_directory.join("index");
         index_files.push(path.clone());
 
-        let content = open(&path, root).and_then(|(_, file)| Ok(index_file::read(file)?));
-        let content = match content {
+        let content = match open(&path, root).and_then(|(_, file)| Ok(index_file::read(file)?)) {
+            Ok(content) => content,
             // A new repository has no index file before its first `git add`.
             Err(Refused::Io(error)) if is_missing(&error) => return Ok(None),
-            content => content.map_err(|refused| explain(&top, refused))?,
+            Err(refused) => return Err(explain(&top, refused)),
         };
 
         let index = IndexFile::new(content).map_err(|error| unusable(&path, error))?;
@@ -243,24 +245,23 @@ impl WorkingTree {
         } else {
             Path::new("")
         };
-        let names = below.iter().map(|name| name.to_string_lossy() + "/");
+        let prefix = below
+            .iter()
+            .map(|name| name.to_string_lossy() + "/")
+            .collect();
 
-        Ok(Some(Self {
-            prefix: names.collect(),
-            top,
-            index,
-        }))
+        Ok(Some(Self { top, prefix, index }))
     }
 
     /// Sets the executable bits of the tracked files under `place`.
     fn apply(&self, place: &str, index: &mut Index) {
         let mut files: Vec<_> = files_in(index, place).collect();
-        let mut is_one_missing = false;
+        let mut has_unmatched = false;
         self.for_each_file(&mut files, |files, found, _, executable| match found {
             Some(number) => *files[number].1 = executable,
-            None => is_one_missing = true,
+            None => has_unmatched = true,
         });
-        if !is_one_missing {
+        if !has_unmatched {
             return;
         }
 
@@ -282,8 +283,8 @@ impl WorkingTree {
 
         self.for_each_file(&mut files, |files, found, path, executable| {
             if found.is_none()
-                && let Some(path) = strip_directory(path, &self.prefix)
-                && let Some((number, is_taken)) = names.get_mut(&path.to_lowercase())
+                && let Some(below) = strip_directory(path, &self.prefix)
+                && let Some((number, is_taken)) = names.get_mut(&below.to_lowercase())
             {
                 // Multiple entries differing only in case can have different executable bits, so leave
                 // ambiguous matches unspecified.
@@ -306,18 +307,19 @@ impl WorkingTree {
     ) {
         let mut next = 0;
         self.index.for_each(|path, tracked| {
-            if let Tracked::File(executable) = tracked {
-                let below = path.strip_prefix(&self.prefix);
-                let found = below.and_then(|below| {
-                    while files.get(next).is_some_and(|(other, _)| *other < below) {
-                        next += 1;
-                    }
-                    let is_found = files.get(next).is_some_and(|(other, _)| *other == below);
-                    is_found.then_some(next)
-                });
+            let Tracked::File(executable) = tracked else {
+                return;
+            };
 
-                visit(files, found, path, executable);
-            }
+            let found = path.strip_prefix(&self.prefix).and_then(|below| {
+                while files.get(next).is_some_and(|(other, _)| *other < below) {
+                    next += 1;
+                }
+                let is_found = files.get(next).is_some_and(|(other, _)| *other == below);
+                is_found.then_some(next)
+            });
+
+            visit(files, found, path, executable);
         });
     }
 }

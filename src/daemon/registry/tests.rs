@@ -110,9 +110,12 @@ fn stays_in_its_place_when_the_daemon_dies_during_a_change() {
     let test = "daemon::registry::tests::stays_in_its_place_when_the_daemon_dies_during_a_change";
     for number in 0..30 {
         let before = fs::read(&registry.path).unwrap();
-        let mut daemon = Command::new(std::env::current_exe().unwrap());
-        daemon.args(["--exact", test]).env(PATH, &registry.path);
-        let mut daemon = daemon.stdout(Stdio::null()).spawn().unwrap();
+        let mut daemon = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(PATH, &registry.path)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
 
         while fs::read(&registry.path).is_ok_and(|now| now == before) {
             assert_eq!(daemon.try_wait().unwrap(), None, "it changed nothing");

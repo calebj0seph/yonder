@@ -73,20 +73,20 @@ impl Place {
 
 /// Returns the paths in the index, except those of directories.
 fn files(scan: &Scan) -> Vec<&str> {
-    let files = scan
-        .index
+    scan.index
         .iter()
-        .filter(|(_, entry)| **entry != Entry::Directory);
-    files.map(|(path, _)| path.as_str()).collect()
+        .filter(|(_, entry)| **entry != Entry::Directory)
+        .map(|(path, _)| path.as_str())
+        .collect()
 }
 
 /// Returns the paths of the directories in the index.
 fn directories(scan: &Scan) -> Vec<&str> {
-    let directories = scan
-        .index
+    scan.index
         .iter()
-        .filter(|(_, entry)| **entry == Entry::Directory);
-    directories.map(|(path, _)| path.as_str()).collect()
+        .filter(|(_, entry)| **entry == Entry::Directory)
+        .map(|(path, _)| path.as_str())
+        .collect()
 }
 
 /// Returns the reason that a file is not in the index.
@@ -96,8 +96,8 @@ fn absence(scan: &Scan, file: &str) -> Absence {
 
 /// Returns each path that the scan left out, with the reason.
 fn left_out(scan: &Scan) -> Vec<(&str, Reason)> {
-    let left_out = scan.left_out.iter();
-    left_out
+    scan.left_out
+        .iter()
         .map(|one| (one.path.as_str(), one.reason))
         .collect()
 }
@@ -190,9 +190,10 @@ mod repeated {
         place.write("file", content);
         let file = fs::OpenOptions::new()
             .write(true)
-            .open(place.root().join("file"));
+            .open(place.root().join("file"))
+            .unwrap();
         let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        file.unwrap().set_modified(long_ago).unwrap();
+        file.set_modified(long_ago).unwrap();
     }
 
     /// Keeping the same size and modification time tests whether the scan re-reads the file.
@@ -275,16 +276,20 @@ mod repeated {
         write_old(&place, "old");
 
         let mut walk = WalkBuilder::new(place.root()).build();
-        let listed = walk.find(|entry| entry.as_ref().unwrap().depth() == 1);
-        let listed = listed.unwrap().unwrap();
+        let listed = walk
+            .find(|entry| entry.as_ref().unwrap().depth() == 1)
+            .unwrap()
+            .unwrap();
         listed.metadata().unwrap();
 
         place.write("file", "other");
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .open(place.root().join("file"));
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000);
-        file.unwrap().set_modified(time).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(place.root().join("file"))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
 
         let cache = Cache::open(&place.cache());
         let scan = Walk {
@@ -400,9 +405,11 @@ mod left_out {
     fn has_a_junction() {
         let place = Place::new(&["directory/file"]);
 
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/c", "mklink", "/J", "link", "directory"]);
-        let output = command.current_dir(place.root()).output().unwrap();
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", "link", "directory"])
+            .current_dir(place.root())
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{output:?}");
 
         let scan = place.scan();
@@ -419,9 +426,9 @@ mod left_out {
         let place = Place::new(&["file", "locked"]);
         let mut options = fs::OpenOptions::new();
         options.read(true).share_mode(0);
-        let locked = options.open(place.root().join("locked"));
+        let locked = options.open(place.root().join("locked")).unwrap();
         let scan = place.scan();
-        drop(locked.unwrap());
+        drop(locked);
 
         assert_eq!(files(&scan), ["file"]);
         assert_eq!(left_out(&scan), [("locked", Reason::Unreadable)]);
@@ -429,9 +436,9 @@ mod left_out {
 
         // The directory-only pattern matches the server's directory, not the unreadable local file.
         place.write(".yonderignore", "locked/\n");
-        let locked = options.open(place.root().join("locked"));
+        let locked = options.open(place.root().join("locked")).unwrap();
         let scan = place.scan();
-        drop(locked.unwrap());
+        drop(locked);
 
         let directory = scan.absence(&path("locked"), &Entry::Directory);
         assert_eq!(directory, Absence::Unread);
@@ -577,9 +584,14 @@ mod changing_patterns {
             || read_ignore_file(&handle),
             |ignore_file| {
                 let stop = CancellationToken::new();
-                let (cache, reads) = (place.cache(), Reads::Changed);
-                let scan =
-                    Scan::with_patterns(root, &cache, ignore_file, reads, Threads::Many, &stop);
+                let scan = Scan::with_patterns(
+                    root,
+                    &place.cache(),
+                    ignore_file,
+                    Reads::Changed,
+                    Threads::Many,
+                    &stop,
+                );
 
                 if let Some(content) = contents.next() {
                     place.write(".yonderignore", content);
@@ -734,8 +746,11 @@ fn reads_a_file_that_shows_no_change_only_when_it_reads_all() {
     let place = Place::new(&[]);
     let write = |content| {
         place.write("file", content);
-        let file = File::options().write(true).open(place.root().join("file"));
-        file.unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let file = File::options()
+            .write(true)
+            .open(place.root().join("file"))
+            .unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
     };
 
     write("old");

@@ -215,8 +215,9 @@ async fn log_in(
 /// Asserts that the daemon closes the helper connection without sending a request.
 async fn expect_closed(helper: &mut Helper) {
     // A silent connection would close on its own after a longer wait.
-    let received = timeout(LOGIN_TIME, helper.incoming.recv()).await;
-    let received = received.expect("the connection is open");
+    let received = timeout(LOGIN_TIME, helper.incoming.recv())
+        .await
+        .expect("the connection is open");
     assert!(received.is_none(), "{received:?}");
 }
 
@@ -334,10 +335,10 @@ mod use_by_commands {
             sleep(LOGIN_TIME / 10).await;
             commands.extend((0..MAX_HELPER_LOGINS).map(|_| world.exec()));
 
-            let mut started = world.start_times(commands).await;
+            let mut start_times = world.start_times(commands).await;
             // The other commands start concurrently, so any of them can get the last login slot.
-            started[1..].sort();
-            times.push(started);
+            start_times[1..].sort();
+            times.push(start_times);
         }
 
         for (without, with) in times[0].iter().zip(&times[1]) {
@@ -400,8 +401,8 @@ mod use_by_commands {
         expect_closed(&mut second).await;
 
         let _next = world.daemon.exec();
-        let request = timeout(LOGIN_TIME / 2, new.incoming.recv()).await;
-        let message = request
+        let message = timeout(LOGIN_TIME / 2, new.incoming.recv())
+            .await
             .expect("nothing uses it")
             .expect("it is closed")
             .message;

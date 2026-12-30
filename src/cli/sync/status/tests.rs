@@ -42,15 +42,18 @@ fn report(differences: Option<DifferentPaths>) -> SyncReport {
 
 #[test]
 fn names_some_files_of_each_kind() {
-    let new = (10..22).map(|number| format!("new-{number}"));
+    let new_files = (10..22).map(|number| format!("new-{number}"));
     let differences = DifferentPaths {
-        create: ["directory/".to_owned()].into_iter().chain(new).collect(),
+        create: ["directory/".to_owned()]
+            .into_iter()
+            .chain(new_files)
+            .collect(),
         change: Vec::new(),
         remove: vec!["old\n".to_owned()],
         keep: vec!["ignored".to_owned()],
     };
 
-    let new: Vec<_> = (10..20)
+    let new_lines: Vec<_> = (10..20)
         .map(|number| format!("  create  new-{number}\n"))
         .collect();
     let expected = format!(
@@ -72,7 +75,7 @@ Run `yonder flush my-project` to bring the servers up to date.
 
 Skipped on this machine:
   socket: it is a socket",
-        new.concat()
+        new_lines.concat()
     );
 
     assert_eq!(status_text(&report(Some(differences))), expected);

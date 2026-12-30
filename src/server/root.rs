@@ -95,8 +95,9 @@ pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
     }
 
     // Use `rustix::fs::open` because `std` ignores `O_PATH` on musl builds.
-    let root = open(&real_path, OPEN_FLAGS | OFlags::CLOEXEC, Mode::empty());
-    let root = File::from(root.map_err(|error| io_error(error.into()))?);
+    let descriptor = open(&real_path, OPEN_FLAGS | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|error| io_error(error.into()))?;
+    let root = File::from(descriptor);
     let metadata = root.metadata().map_err(io_error)?;
 
     if metadata.uid() != our_user() {
@@ -143,8 +144,10 @@ fn resolve(path: &Path) -> Result<PathBuf, RootError> {
         }
 
         let mode = fs::metadata(&current).map_err(io_error)?.mode() & 0o7777;
+        let is_writable_by_others = mode & 0o022 != 0;
         // The sticky bit keeps users from replacing each other's entries in a shared directory.
-        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        let is_sticky = mode & 0o1000 != 0;
+        if is_writable_by_others && !is_sticky {
             return Err(RootError::OpenWay {
                 path: current,
                 mode,
@@ -181,8 +184,10 @@ fn resolve(path: &Path) -> Result<PathBuf, RootError> {
 }
 
 fn names_in_reverse(path: &Path) -> Vec<OsString> {
-    let names = path.components().rev();
-    names.map(|name| name.as_os_str().to_owned()).collect()
+    path.components()
+        .rev()
+        .map(|name| name.as_os_str().to_owned())
+        .collect()
 }
 
 /// Creates a directory with mode 0700, succeeding if another connection created it concurrently.

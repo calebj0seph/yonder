@@ -82,10 +82,12 @@ async fn flush_with_end(
     };
     test_moments::set(Path::new(name), Some(Arc::new(action)));
 
-    let (key, server) = (key(syncs, name).await.unwrap(), server("devbox"));
+    let key = key(syncs, name).await.unwrap();
+    let server = server("devbox");
     let token = CancellationToken::new();
-    let flushed = syncs.flush_copy(&key, &server, Caller::Watcher, &token);
-    let (copy, ..) = flushed.await;
+    let (copy, ..) = syncs
+        .flush_copy(&key, &server, Caller::Watcher, &token)
+        .await;
     test_moments::set(Path::new(name), None);
 
     (count.load(Ordering::Relaxed) > end).then_some(copy)
@@ -101,7 +103,7 @@ pub fn tree(root: &Path) -> BTreeMap<PathBuf, String> {
             let path = entry.unwrap().path();
             let status = fs::symlink_metadata(&path).unwrap();
 
-            let content = if status.is_dir() {
+            let description = if status.is_dir() {
                 directories.push(path.clone());
                 "a directory".to_owned()
             } else if status.is_symlink() {
@@ -116,7 +118,7 @@ pub fn tree(root: &Path) -> BTreeMap<PathBuf, String> {
                 format!("{}, {is_executable}", content.escape_ascii())
             };
 
-            tree.insert(path.strip_prefix(root).unwrap().to_owned(), content);
+            tree.insert(path.strip_prefix(root).unwrap().to_owned(), description);
         }
     }
 
@@ -131,11 +133,11 @@ fn expect_on_server(network: &Network, name: &str, expected: &Expected, end: usi
 
     for (path, content) in expected {
         ours.remove(Path::new(path));
-        let there = theirs.remove(Path::new(path));
-        let there = there
+        let description = theirs.remove(Path::new(path));
+        let found = description
             .as_deref()
-            .map(|there| there.split(',').next().unwrap());
-        assert_eq!(there, *content, "{path} after an end at moment {end}");
+            .map(|description| description.split(',').next().unwrap());
+        assert_eq!(found, *content, "{path} after an end at moment {end}");
     }
 
     assert_eq!(theirs, ours, "after an end at moment {end}");
@@ -175,8 +177,8 @@ async fn leaves_the_edits_of_someone_else_alone() {
                     return;
                 }
 
-                let is_there = |path| fs::read(theirs.join(path)).is_ok_and(|file| file == b"new");
-                let placed = NEW.into_iter().filter(|path| is_there(*path));
+                let is_placed = |path| fs::read(theirs.join(path)).is_ok_and(|file| file == b"new");
+                let placed = NEW.into_iter().filter(|path| is_placed(*path));
                 for (index, path) in placed.chain(["kept"]).enumerate() {
                     let content = ((end + index) % 2 == 0).then_some("theirs");
                     match content {

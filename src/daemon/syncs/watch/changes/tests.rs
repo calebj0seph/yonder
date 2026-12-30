@@ -50,8 +50,7 @@ impl Place {
     fn scan(&self) -> Scan {
         let cache = self.directory.path().join("cache");
         let stop = CancellationToken::new();
-        let scan = scan_directory(&self.root(), &cache, Reads::Changed, Threads::One, &stop);
-        scan.unwrap()
+        scan_directory(&self.root(), &cache, Reads::Changed, Threads::One, &stop).unwrap()
     }
 
     /// Reports a change, and returns whether it counts.

@@ -18,8 +18,8 @@ fn arguments(line: &str) -> Vec<String> {
             continue;
         }
 
-        let words = part.split_whitespace();
-        arguments.extend(words.take_while(|word| *word != "<").map(str::to_owned));
+        let words = part.split_whitespace().take_while(|word| *word != "<");
+        arguments.extend(words.map(str::to_owned));
     }
 
     arguments
@@ -30,8 +30,12 @@ mod documentation {
 
     #[test]
     fn names_only_commands_that_exist() {
-        let lines = PAGES.into_iter().flat_map(str::lines).map(str::trim);
-        let commands: Vec<_> = lines.filter(|line| line.starts_with("yonder ")).collect();
+        let commands: Vec<_> = PAGES
+            .into_iter()
+            .flat_map(str::lines)
+            .map(str::trim)
+            .filter(|line| line.starts_with("yonder "))
+            .collect();
         assert!(commands.len() > 20, "{commands:?}");
 
         for command in commands {

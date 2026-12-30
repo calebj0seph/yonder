@@ -282,7 +282,7 @@ impl Servers {
         let configured = config.server(name)?;
         let ssh = config.serve_command(configured);
 
-        let (is_first, bulk_failure) = {
+        let (is_first_command, bulk_failure) = {
             let mut state = server.state.lock().unwrap();
             if state.ssh.as_ref() != Some(&ssh) {
                 if caller.is_automatic() {
@@ -295,7 +295,7 @@ impl Servers {
                 return Err(not_used(name));
             }
 
-            let is_first = caller == Caller::Command && !state.is_used;
+            let is_first_command = caller == Caller::Command && !state.is_used;
             state.is_used |= caller == Caller::Command;
 
             match &state.outcome {
@@ -319,7 +319,7 @@ impl Servers {
             }
 
             state.disconnect();
-            (is_first, Arc::clone(&state.bulk_failure))
+            (is_first_command, Arc::clone(&state.bulk_failure))
         };
 
         let budget = server.budget.clone();
@@ -354,7 +354,7 @@ impl Servers {
             }
         }
 
-        if caller == Caller::Command && (is_first || result.is_ok()) {
+        if caller == Caller::Command && (is_first_command || result.is_ok()) {
             server.reached.send_replace(());
         }
 
@@ -370,19 +370,19 @@ impl Servers {
         budget: Budget,
         bulk: Arc<Bulk>,
     ) -> Result<Arc<Primary>, Failure> {
-        match (self.dial)(ssh, server.root.clone(), Role::Primary).await {
-            Ok(connection) => {
-                let mut primary = Primary::new(name.to_string(), connection, budget);
-                bulk.close_after(primary.ended());
-                primary.bulk = Some(bulk);
+        let connection = (self.dial)(ssh, server.root.clone(), Role::Primary)
+            .await
+            .map_err(|error| Failure::new(name, server, &error, caller))?;
 
-                match primary.open_root(self.client.clone()).await {
-                    Ok(()) => Ok(Arc::new(primary)),
-                    Err(error) => Err(Failure::other(name, error, caller)),
-                }
-            }
-            Err(error) => Err(Failure::new(name, server, &error, caller)),
-        }
+        let mut primary = Primary::new(name.to_string(), connection, budget);
+        bulk.close_after(primary.ended());
+        primary.bulk = Some(bulk);
+
+        primary
+            .open_root(self.client.clone())
+            .await
+            .map_err(|error| Failure::other(name, error, caller))?;
+        Ok(Arc::new(primary))
     }
 
     /// Opens a helper connection to `name` and returns it alongside the server's configured [`SshCommand`].
@@ -419,40 +419,36 @@ impl Servers {
             }
         }
 
-        let connected = (self.dial_helper)(config.helper_command(configured)).await;
-
-        let failed = |error| {
-            let failure = Failure::new(name, configured, &error, caller);
-            let error = failure.error().clone();
-            warn!(
-                "could not connect to the helper on {name}: {}",
-                error.message
-            );
-
-            let mut state = server.state.lock().unwrap();
-            if state.ssh.as_ref() != Some(&ssh) {
-                return error;
-            }
-
-            // Do not cache background failures other than refused logins, because a command that did not see
-            // this attempt would receive a surprise error.
-            if caller.is_automatic() && !matches!(failure, Failure::LoginRefused(_)) {
-                return error;
-            }
-
-            // Keep a concurrent `LoginRefused` error, because it blocks retries until the user clears it.
-            if let Some(Failure::LoginRefused(refused)) = &state.helper_failure {
-                return refused.clone();
-            }
-
-            state.helper_failure = Some(failure);
-            error
+        let connect_error = match (self.dial_helper)(config.helper_command(configured)).await {
+            Ok(helper) => return Ok((ssh, helper)),
+            Err(error) => error,
         };
 
-        match connected {
-            Ok(helper) => Ok((ssh, helper)),
-            Err(error) => Err(failed(error)),
+        let failure = Failure::new(name, configured, &connect_error, caller);
+        let error = failure.error().clone();
+        warn!(
+            "could not connect to the helper on {name}: {}",
+            error.message
+        );
+
+        let mut state = server.state.lock().unwrap();
+        if state.ssh.as_ref() != Some(&ssh) {
+            return Err(error);
         }
+
+        // Do not cache background failures other than refused logins, because a command that did not see
+        // this attempt would receive a surprise error.
+        if caller.is_automatic() && !matches!(failure, Failure::LoginRefused(_)) {
+            return Err(error);
+        }
+
+        // Keep a concurrent `LoginRefused` error, because it blocks retries until the user clears it.
+        if let Some(Failure::LoginRefused(refused)) = &state.helper_failure {
+            return Err(refused.clone());
+        }
+
+        state.helper_failure = Some(failure);
+        Err(error)
     }
 
     /// Closes all ready helper connections and drops the cached primary connection if it is still `old`,
@@ -512,7 +508,7 @@ impl Servers {
         sync: &SyncKey,
         deadline: Instant,
     ) -> bool {
-        let open = {
+        let open_primary = {
             let server = self.server(name);
             let state = server.state.lock().unwrap();
             match &state.outcome {
@@ -524,7 +520,7 @@ impl Servers {
         };
 
         let finished = async {
-            let primary = match open {
+            let primary = match open_primary {
                 Some(primary) => primary,
                 // Only one connection can hold the data root lock at a time, so connecting proves any earlier
                 // connection has ended.
@@ -595,8 +591,9 @@ impl Servers {
     /// Like [`config`](Self::config), but returns an error if the configuration file is missing, because
     /// Yonder cannot tell how to reach a server or which servers still owe deletions without it.
     pub async fn existing_config(&self) -> Result<Config, CliError> {
-        let config = self.find_config().await?;
-        config.ok_or_else(|| ConfigError::Missing(self.config.clone()).into())
+        self.find_config()
+            .await?
+            .ok_or_else(|| ConfigError::Missing(self.config.clone()).into())
     }
 
     async fn find_config(&self) -> Result<Option<Config>, CliError> {
@@ -636,9 +633,9 @@ impl Servers {
             return Ok(());
         }
 
-        let ended =
-            blocking(move || registry.change(|content| content.owed_deletions = kept)).await;
-        ended.map_err(|error| registry_unavailable(&error))
+        blocking(move || registry.change(|content| content.owed_deletions = kept))
+            .await
+            .map_err(|error| registry_unavailable(&error))
     }
 
     fn server(&self, name: &ServerName) -> Arc<Server> {

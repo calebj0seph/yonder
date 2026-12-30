@@ -83,9 +83,11 @@ impl Git {
         let settings = ["-c", "core.ignoreCase=false", "-c", "core.excludesFile="];
         let arguments = ["check-ignore", "--no-index", "-z", "--stdin"];
 
-        let mut command = test_git::command(self.0.path(), &[&settings[..], &arguments].concat());
-        command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        command.spawn().unwrap()
+        test_git::command(self.0.path(), &[&settings[..], &arguments].concat())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
     }
 
     /// Returns every `(content, path, in_git)` triple where our matcher disagrees with `git`. Because
@@ -119,8 +121,8 @@ impl Git {
             "{output:?}"
         );
 
-        let output = String::from_utf8(output.stdout).unwrap();
-        let left_out: HashSet<_> = output.split_terminator('\0').collect();
+        let listed = String::from_utf8(output.stdout).unwrap();
+        let left_out: HashSet<_> = listed.split_terminator('\0').collect();
 
         let mut differences = Vec::new();
         for (number, (content, paths)) in cases.iter().enumerate() {
@@ -269,10 +271,11 @@ fn leaves_out_the_same_paths() {
     let Some(git) = Git::new() else { return };
 
     let paths = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
-    let cases = CASES
+    let cases: Vec<_> = CASES
         .iter()
-        .map(|(content, names)| ((*content).to_owned(), paths(names)));
-    assert_eq!(git.differences(&cases.collect::<Vec<_>>()), []);
+        .map(|(content, names)| ((*content).to_owned(), paths(names)))
+        .collect();
+    assert_eq!(git.differences(&cases), []);
 }
 
 #[test]
@@ -283,8 +286,10 @@ fn has_the_same_groups_of_characters() {
         "alnum alpha blank cntrl digit graph lower print punct space upper xdigit".split(' ');
     let characters = ('\u{1}'..='\u{7f}').filter(|char| !['/', '\\'].contains(char));
     let paths: Vec<_> = characters.map(|char| format!("a{char}b")).collect();
-    let cases = groups.map(|group| (format!("a[[:{group}:]]b"), paths.clone()));
-    assert_eq!(git.differences(&cases.collect::<Vec<_>>()), []);
+    let cases: Vec<_> = groups
+        .map(|group| (format!("a[[:{group}:]]b"), paths.clone()))
+        .collect();
+    assert_eq!(git.differences(&cases), []);
 }
 
 #[test]

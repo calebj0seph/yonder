@@ -237,8 +237,11 @@ fn finds_a_change_that_does_not_show_only_in_a_verification() {
     let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     let write = |path: &str, content: &[u8]| {
         copy.write(path, content);
-        let file = fs::File::options().write(true).open(copy.path(path));
-        file.unwrap().set_modified(old).unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .open(copy.path(path))
+            .unwrap();
+        file.set_modified(old).unwrap();
     };
 
     write("here", b"old");
@@ -574,8 +577,8 @@ mod failure {
         copy.expect_success();
 
         // The server writes the ID of its process into the lock.
-        let process = format!("cat {}/.yonder/lock", copy.root);
-        let process = copy.client.on_server(&process);
+        let read_lock = format!("cat {}/.yonder/lock", copy.root);
+        let process = copy.client.on_server(&read_lock);
         copy.client.on_server(&format!("kill -STOP {process}"));
 
         let (exit_code, document) = copy.flush();
@@ -817,9 +820,10 @@ mod mounts {
     fn free_space(root: &str) -> u64 {
         let output = Command::new("df")
             .args(["--block-size=1", "--output=avail", root])
-            .output();
-        let output = String::from_utf8(output.unwrap().stdout).unwrap();
-        output.lines().last().unwrap().trim().parse().unwrap()
+            .output()
+            .unwrap();
+        let table = String::from_utf8(output.stdout).unwrap();
+        table.lines().last().unwrap().trim().parse().unwrap()
     }
 
     /// Free space reserved for the index when writing new files.
@@ -899,8 +903,8 @@ mod mounts {
             let document = copy.expect_failure("server-disk-full", 6, DISK_FULL_HINT);
             fs::remove_file(filler).unwrap();
 
-            let failed = &document["syncs"][0]["servers"][0]["failed"];
-            let failed = failed.as_array().unwrap().len();
+            let failures = &document["syncs"][0]["servers"][0]["failed"];
+            let failed = failures.as_array().unwrap().len();
             assert!(failed.abs_diff(18 - arrived) <= 3, "{left}: {document:#}");
             assert_eq!(theirs.join("a").exists(), left > 0);
             assert!(!theirs.join("old").exists());

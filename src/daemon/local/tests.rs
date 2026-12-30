@@ -178,9 +178,12 @@ mod an_open_directory {
     }
 
     fn names(directory: &OpenDirectory) -> Vec<String> {
-        let entries = directory.handle().entries().unwrap();
-        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
-        names.collect()
+        directory
+            .handle()
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
     }
 
     #[test]

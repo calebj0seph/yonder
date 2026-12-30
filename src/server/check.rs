@@ -63,13 +63,13 @@ pub fn check(
     learned: &mut Learned,
     mut send: impl FnMut(Reply) -> bool,
 ) -> Result<Digest, IndexError> {
-    let settled = settled_time();
+    let settled_before = settled_time();
     let mut digester = Digester::default();
 
     let mut drifted = Vec::new();
     let mut other_modes = Vec::new();
-    let mut size = 0;
-    let mut send = |drifted: &mut Vec<_>, other_modes: &mut Vec<_>| {
+    let mut batch_size = 0;
+    let mut send_mismatches = |drifted: &mut Vec<_>, other_modes: &mut Vec<_>| {
         (drifted.is_empty() || send(Reply::Drifted(std::mem::take(drifted))))
             && (other_modes.is_empty() || send(Reply::OtherModes(std::mem::take(other_modes))))
     };
@@ -81,7 +81,7 @@ pub fn check(
         let found = look(&mut position, &path, &record, reads_all)?;
         match found {
             Found::Same(seen) => {
-                let seen = seen.filter(|seen| seen.modified < settled);
+                let seen = seen.filter(|seen| seen.modified < settled_before);
                 if seen != record.seen {
                     learned
                         .confirmed
@@ -95,15 +95,15 @@ pub fn check(
                     learned.disproved.push((path.clone(), Some(unread)));
                 }
 
-                size += path.as_str().len() + size_of::<WirePath>();
+                batch_size += path.as_str().len() + size_of::<WirePath>();
                 match found {
                     Found::OtherMode => other_modes.push(path),
                     _ => drifted.push(path),
                 }
 
-                if size >= PART_SIZE {
-                    size = 0;
-                    return Ok(send(&mut drifted, &mut other_modes));
+                if batch_size >= PART_SIZE {
+                    batch_size = 0;
+                    return Ok(send_mismatches(&mut drifted, &mut other_modes));
                 }
             }
         }
@@ -111,7 +111,7 @@ pub fn check(
         Ok(true)
     })?;
 
-    send(&mut drifted, &mut other_modes);
+    send_mismatches(&mut drifted, &mut other_modes);
     Ok(digester.finish())
 }
 
@@ -146,32 +146,31 @@ fn look(
     record: &Record,
     reads_all: bool,
 ) -> io::Result<Found> {
-    let error = |error: io::Error| {
+    let explain = |error: io::Error| {
         let message = format!("could not check `{}`: {error}", path.as_str());
         io::Error::new(error.kind(), message)
     };
 
     let place = match position.find(path) {
         Ok(place) => place,
-        Err(Obstacle { kind, .. }) => match kind {
-            ObstacleKind::Error(source) if source.kind() != ErrorKind::PermissionDenied => {
-                return Err(error(source));
-            }
-            // Report as drifted so the client sends the path again and learns what is wrong.
-            _ => return Ok(Found::Other),
-        },
+        Err(Obstacle {
+            kind: ObstacleKind::Error(source),
+            ..
+        }) if source.kind() != ErrorKind::PermissionDenied => return Err(explain(source)),
+        // Report as drifted so the client sends the path again and learns what is wrong.
+        Err(_) => return Ok(Found::Other),
     };
 
-    let expected = match record.entry {
+    let expected_kind = match record.entry {
         Entry::File { .. } => Kind::File,
         Entry::Symlink(_) => Kind::Symlink,
         Entry::Directory => Kind::Directory,
     };
-    let Some(found) = place.found.filter(|found| found.kind == expected) else {
+    let Some(found) = place.found.filter(|found| found.kind == expected_kind) else {
         return Ok(Found::Other);
     };
 
-    if expected == Kind::Directory {
+    if expected_kind == Kind::Directory {
         return Ok(Found::Same(None));
     }
     if place.is_mount_point {
@@ -179,7 +178,7 @@ fn look(
     }
 
     let has_other_mode =
-        expected == Kind::File && !found.is_executable_as(record.entry.executable());
+        expected_kind == Kind::File && !found.is_executable_as(record.entry.executable());
     if !reads_all && has_other_mode {
         return Ok(Found::Other);
     }
@@ -187,19 +186,23 @@ fn look(
         return Ok(Found::Same(record.seen));
     }
 
-    match place.read(path.name(), expected) {
-        Ok(Some((entry, before))) if entry.has_content_of(&record.entry) => Ok(if has_other_mode {
-            Found::OtherMode
-        } else {
-            Found::Same(Some((&before).into()))
-        }),
-        Ok(_) => Ok(Found::Other),
+    let (entry, before) = match place.read(path.name(), expected_kind) {
+        Ok(Some(read)) => read,
+        Ok(None) => return Ok(Found::Other),
         Err(source) => match source.kind() {
             // Calling `readlink` on a path that is no longer a symlink returns `InvalidInput`.
             ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput => {
-                Ok(Found::Other)
+                return Ok(Found::Other);
             }
-            _ => Err(error(source)),
+            _ => return Err(explain(source)),
         },
+    };
+
+    if !entry.has_content_of(&record.entry) {
+        return Ok(Found::Other);
     }
+    if has_other_mode {
+        return Ok(Found::OtherMode);
+    }
+    Ok(Found::Same(Some((&before).into())))
 }

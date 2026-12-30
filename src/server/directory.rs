@@ -50,21 +50,8 @@ impl SyncDirectory {
     pub fn open(root: &Dir, name: &SyncName, steps: Arc<Steps>) -> io::Result<Self> {
         let mount = system::mount_of(root)?;
 
-        let directory = system::open_directory(root, name.as_str()).map_err(|error| {
-            let message = match error.kind() {
-                io::ErrorKind::NotFound => format!(
-                    "the directory `{name}` in the data root is missing. Run `yonder sync create` \
-                     again with the same directory, name and servers to recreate it"
-                ),
-                io::ErrorKind::NotADirectory => format!(
-                    "`{name}` in the data root is no longer a directory. Move it out of the way \
-                     on the server, then run `yonder sync create` again with the same directory, \
-                     name and servers"
-                ),
-                _ => format!("could not open the directory `{name}` in the data root: {error}"),
-            };
-            io::Error::new(error.kind(), message)
-        })?;
+        let directory = system::open_directory(root, name.as_str())
+            .map_err(|error| directory_unavailable(name, &error))?;
 
         if system::mount_of(&directory)? != mount {
             return Err(io::Error::other(format!(
@@ -89,6 +76,22 @@ impl SyncDirectory {
             open: Vec::new(),
         }
     }
+}
+
+fn directory_unavailable(name: &SyncName, error: &io::Error) -> io::Error {
+    let message = match error.kind() {
+        io::ErrorKind::NotFound => format!(
+            "the directory `{name}` in the data root is missing. Run `yonder sync create` \
+             again with the same directory, name and servers to recreate it"
+        ),
+        io::ErrorKind::NotADirectory => format!(
+            "`{name}` in the data root is no longer a directory. Move it out of the way \
+             on the server, then run `yonder sync create` again with the same directory, \
+             name and servers"
+        ),
+        _ => format!("could not open the directory `{name}` in the data root: {error}"),
+    };
+    io::Error::new(error.kind(), message)
 }
 
 pub struct Position<'a> {
@@ -144,18 +147,20 @@ impl Position<'_> {
 
     /// Opens the parent directory of `path`, reusing open handles along the shared prefix.
     fn enter_parent(&mut self, path: &WirePath) -> Result<&Dir, Obstacle> {
-        let mut directories: Vec<_> = path.with_parents().collect();
-        directories.pop();
+        let mut parents: Vec<_> = path.with_parents().collect();
+        parents.pop();
 
         let names = path.as_str().split('/');
-        let open = self.open.iter().map(|(name, _)| name.as_str());
-        let shared = open.zip(names.clone().take(directories.len()));
-        let shared = shared.take_while(|(open, name)| open == name).count();
+        let open_names = self.open.iter().map(|(name, _)| name.as_str());
+        let shared = open_names
+            .zip(names.clone().take(parents.len()))
+            .take_while(|(open_name, name)| open_name == name)
+            .count();
         self.open.truncate(shared);
 
-        for (name, path) in names.zip(directories).skip(shared) {
+        for (name, parent) in names.zip(parents).skip(shared) {
             let directory = self.open(name).map_err(|kind| Obstacle {
-                path: WirePath::try_from(path.to_owned()).expect("a part of a path is a path"),
+                path: WirePath::try_from(parent.to_owned()).expect("a part of a path is a path"),
                 kind,
             })?;
             self.open.push((name.to_owned(), directory));
@@ -165,8 +170,9 @@ impl Position<'_> {
     }
 
     fn current(&self) -> &Dir {
-        let last = self.open.last();
-        last.map_or(&self.sync.directory, |(_, directory)| directory)
+        self.open
+            .last()
+            .map_or(&self.sync.directory, |(_, directory)| directory)
     }
 
     fn open(&self, name: &str) -> Result<Dir, ObstacleKind> {

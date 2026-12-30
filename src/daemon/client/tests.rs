@@ -116,9 +116,10 @@ async fn stop_reaches_a_daemon_that_gave_up_on_its_first_connection() {
         drop((stopping, listener));
     };
 
-    let ended = async { tokio::join!(stop(&directory), daemon) };
-    let ended = timeout(Duration::from_secs(10), ended).await;
-    let (stopped, ()) = ended.expect("the daemon still runs");
+    let both = async { tokio::join!(stop(&directory), daemon) };
+    let (stopped, ()) = timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the daemon still runs");
     assert!(stopped.unwrap());
 }
 
@@ -152,8 +153,8 @@ mod silence {
         let (_parent, directory, _lock, endpoint) = pretending().await;
         let _listener = endpoint.listen().unwrap();
 
-        let daemon = time::timeout(FAR_TOO_LONG, connect(&directory)).await;
-        let error = daemon.unwrap().err();
+        let connected = time::timeout(FAR_TOO_LONG, connect(&directory)).await;
+        let error = connected.unwrap().err();
         assert!(
             matches!(error, Some(DaemonError::NotAnswering)),
             "{error:?}"

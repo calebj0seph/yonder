@@ -50,10 +50,13 @@ pub type Tasks = JoinSet<()>;
 impl Syncs {
     /// Starts watches for all syncs in [`SyncState::Started`], and resumes deletions that servers still owe.
     pub async fn watch_all(self: &Arc<Self>) {
-        let (keys, owed): (Vec<_>, _) = {
+        let (keys, owed) = {
             let registry = self.registry.lock().await;
-            let syncs = registry.syncs().iter();
-            let keys = syncs.map(|(name, sync)| sync.key(name)).collect();
+            let keys: Vec<_> = registry
+                .syncs()
+                .iter()
+                .map(|(name, sync)| sync.key(name))
+                .collect();
             (keys, registry.owed_deletions().to_vec())
         };
 
@@ -84,11 +87,13 @@ impl Syncs {
     /// [`LoneTurn`](super::turns::LoneTurn) may call this.
     pub(super) async fn update_watch(self: &Arc<Self>, key: &LocalKey) {
         let turns = self.turns.of(&key.id);
-        let sync = self.registry.lock().await.sync(key).cloned();
-        let exists = sync.is_some();
-        let sync = sync.filter(|sync| sync.state == SyncState::Started);
+        let registered = self.registry.lock().await.sync(key).cloned();
+        let is_registered = registered.is_some();
+        let started = registered.filter(|sync| sync.state == SyncState::Started);
 
-        if sync.is_some() && matches!(*turns.watching.borrow(), Watching::On | Watching::Starting) {
+        if started.is_some()
+            && matches!(*turns.watching.borrow(), Watching::On | Watching::Starting)
+        {
             return;
         }
 
@@ -96,9 +101,9 @@ impl Syncs {
         turns.changes.stop();
         turns.root.close();
 
-        let Some(sync) = sync else {
+        let Some(sync) = started else {
             turns.forget_automatic();
-            if !exists {
+            if !is_registered {
                 self.turns.forget(&key.id);
             } else if self.is_directory_deleted(&key.id).await {
                 // The local directory was deleted just before the watch ended, and no watch task will run to
@@ -131,8 +136,11 @@ impl Syncs {
     pub(super) async fn watching(&self, sync: &Id) -> Watching {
         let turns = self.turns.of(sync);
         let mut watching = turns.watching.subscribe();
-        let decided = watching.wait_for(|watching| *watching != Watching::Starting);
-        decided.await.expect("the sender outlives this").clone()
+        watching
+            .wait_for(|watching| *watching != Watching::Starting)
+            .await
+            .expect("the sender outlives this")
+            .clone()
     }
 }
 
@@ -149,8 +157,8 @@ async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName
             return;
         };
 
-        let started = start(start_watcher, &turns, &sync.directory, needs, seen.clone());
-        let error = match started.await {
+        let started = start(start_watcher, &turns, &sync.directory, needs, seen.clone()).await;
+        let error = match started {
             Ok(watcher) => {
                 if turns.watching.send_replace(Watching::On) != Watching::On {
                     info!("watching {name}");
@@ -169,35 +177,37 @@ async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName
             Err(error) => Some(error),
         };
 
-        if let Some(mut error) = error {
-            // Windows can report a deleted or moved directory as permission denied.
-            let directory = sync.directory.clone();
-            if !blocking(move || directory.is_in_place()).await {
-                error = WatchError::RootGone;
-            }
+        let Some(mut error) = error else {
+            continue;
+        };
 
-            let Some(syncs) = syncs.upgrade() else { return };
-
-            // Close the directory handle while not watching so the user can unmount the drive.
-            turns.root.close();
-            let is_deleted = syncs.is_directory_deleted(&sync.id).await;
-
-            turns.changes.stop();
-            turns.watching.send_replace(Watching::Failed {
-                error: not_watched(&name, &sync, &error),
-            });
-
-            if is_deleted {
-                return syncs.start_deletion_with_directory(sync.key(&name));
-            }
-
-            drop(syncs);
-            warn!("not watching {name}: {error:?}");
-
-            let wait = schedule::next_retry(retry);
-            retry = Some(wait);
-            sleep(wait).await;
+        // Windows can report a deleted or moved directory as permission denied.
+        let directory = sync.directory.clone();
+        if !blocking(move || directory.is_in_place()).await {
+            error = WatchError::RootGone;
         }
+
+        let Some(syncs) = syncs.upgrade() else { return };
+
+        // Close the directory handle while not watching so the user can unmount the drive.
+        turns.root.close();
+        let is_deleted = syncs.is_directory_deleted(&sync.id).await;
+
+        turns.changes.stop();
+        turns.watching.send_replace(Watching::Failed {
+            error: not_watched(&name, &sync, &error),
+        });
+
+        if is_deleted {
+            return syncs.start_deletion_with_directory(sync.key(&name));
+        }
+
+        drop(syncs);
+        warn!("not watching {name}: {error:?}");
+
+        let wait = schedule::next_retry(retry);
+        retry = Some(wait);
+        sleep(wait).await;
     }
 }
 
@@ -211,8 +221,9 @@ async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName
 async fn open_root(turns: &SyncTurns, directory: &LocalDirectory) -> Result<(), WatchError> {
     if turns.root.is_closed() {
         let directory = directory.clone();
-        let opened = blocking(move || directory.open()).await;
-        let opened = opened.map_err(|error| WatchError::Failed(error.to_string()))?;
+        let opened = blocking(move || directory.open())
+            .await
+            .map_err(|error| WatchError::Failed(error.to_string()))?;
 
         // Call `keep` after `.await` rather than inside `blocking`, because the blocking thread continues if
         // this task is aborted and must not store an open handle after the watch has ended.
@@ -246,9 +257,10 @@ async fn start(
         let watcher = start_watcher(directory.path(), on_notice)?;
 
         // `start_watcher` watches by path, so another directory could have taken the path meanwhile.
-        let root = directory.open();
-        let root = root.map_err(|error| WatchError::Failed(error.to_string()))?;
-        let root = root.ok_or(WatchError::RootGone)?;
+        let root = directory
+            .open()
+            .map_err(|error| WatchError::Failed(error.to_string()))?
+            .ok_or(WatchError::RootGone)?;
 
         // `.yonderignore` may already have existed before the watch started.
         if let Err(error) = seen.look(&root) {
@@ -272,11 +284,11 @@ async fn keep_running(
     last_repair: &mut Option<Instant>,
     seen: &Seen,
 ) -> Option<WatchError> {
-    let mut start_again = None;
-    let mut has_lost = false;
+    let mut start_again_at = None;
+    let mut has_lost_events = false;
     loop {
         let start_now = async {
-            match start_again {
+            match start_again_at {
                 Some(at) => sleep_until(at).await,
                 None => pending().await,
             }
@@ -285,7 +297,7 @@ async fn keep_running(
         let need = select! {
             need = needed.recv() => need,
             () = start_now => {
-                if has_lost {
+                if has_lost_events {
                     *last_repair = Some(Instant::now());
                 }
                 return None;
@@ -326,12 +338,12 @@ async fn keep_running(
             Some(Need::Incomplete) => now + schedule::LAST_RETRY,
             // A new directory may have been missed and left unwatched.
             Some(Need::Lost) => {
-                has_lost = true;
+                has_lost_events = true;
                 last_repair.map_or(now, |last| now.max(last + schedule::REPAIR_INTERVAL))
             }
         };
 
-        start_again = Some(start_again.map_or(wanted, |at: Instant| at.min(wanted)));
+        start_again_at = Some(start_again_at.map_or(wanted, |at: Instant| at.min(wanted)));
     }
 }
 

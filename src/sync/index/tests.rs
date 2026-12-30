@@ -1,11 +1,10 @@
 use super::*;
 
 fn index(entries: &[(&str, Entry)]) -> Index {
-    let entries = entries.iter().map(|&(path, entry)| {
-        let path = path.to_owned().try_into().unwrap();
-        (path, entry)
-    });
-    entries.collect()
+    entries
+        .iter()
+        .map(|&(path, entry)| (path.to_owned().try_into().unwrap(), entry))
+        .collect()
 }
 
 #[test]

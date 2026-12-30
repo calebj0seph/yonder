@@ -83,6 +83,6 @@ pub async fn next<S: AsyncRead, M>(
 where
     M: serde::de::DeserializeOwned,
 {
-    let frame = incoming.next().await?.ok();
-    frame.map(|Frame { message, .. }| message)
+    let Frame { message, .. } = incoming.next().await?.ok()?;
+    Some(message)
 }

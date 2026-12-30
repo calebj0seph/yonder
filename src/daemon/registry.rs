@@ -113,8 +113,8 @@ impl Unseen {
             self.paths.remove(path);
         }
 
-        let more_count = seen.count.saturating_sub(seen.paths.len());
-        self.more_count = self.more_count.saturating_sub(more_count);
+        let seen_more_count = seen.count.saturating_sub(seen.paths.len());
+        self.more_count = self.more_count.saturating_sub(seen_more_count);
     }
 }
 
@@ -193,8 +193,9 @@ impl Content {
     /// Returns a mutable reference to the sync for `key`, or `None` if it was deleted or another sync now has
     /// its name.
     pub fn sync_mut(&mut self, key: &LocalKey) -> Option<&mut Sync> {
-        let sync = self.syncs.get_mut(&key.name);
-        sync.filter(|sync| sync.id == key.id)
+        self.syncs
+            .get_mut(&key.name)
+            .filter(|sync| sync.id == key.id)
     }
 }
 
@@ -247,8 +248,7 @@ impl Registry {
 
     /// Returns the sync for `key`, or `None` if it was deleted or another sync now has its name.
     pub fn sync(&self, key: &LocalKey) -> Option<&Sync> {
-        let sync = self.syncs().get(&key.name);
-        sync.filter(|sync| sync.id == key.id)
+        self.syncs().get(&key.name).filter(|sync| sync.id == key.id)
     }
 
     pub fn owed_deletions(&self) -> &[OwedDeletion] {
@@ -256,14 +256,19 @@ impl Registry {
     }
 
     pub fn known_copies(&self) -> KnownCopies {
-        let owed = self.owed_deletions().iter();
-        let owed = owed.map(|owed| (owed.key.id.clone(), owed.server.clone()));
-        let synced = self.syncs().values().flat_map(|sync| sync.servers.values());
+        let synced = self
+            .syncs()
+            .values()
+            .flat_map(|sync| sync.servers.values())
+            .cloned()
+            .collect();
+        let owed = self
+            .owed_deletions()
+            .iter()
+            .map(|deletion| (deletion.key.id.clone(), deletion.server.clone()))
+            .collect();
 
-        KnownCopies {
-            synced: synced.cloned().collect(),
-            owed: owed.collect(),
-        }
+        KnownCopies { synced, owed }
     }
 
     pub fn sightings(&self) -> &Sightings {
@@ -305,8 +310,11 @@ impl Registry {
         server: &ServerName,
         restored: Vec<String>,
     ) -> PathList {
-        let stored = self.sync(key).and_then(|sync| sync.unseen.get(server));
-        let mut unseen = stored.cloned().unwrap_or_default();
+        let mut unseen = self
+            .sync(key)
+            .and_then(|sync| sync.unseen.get(server))
+            .cloned()
+            .unwrap_or_default();
         if restored.is_empty() {
             return unseen.list();
         }
@@ -333,9 +341,9 @@ impl Registry {
 
         // Snapshot pending sightings so any sighting added concurrently by a watcher is kept for the next
         // write.
-        let stored = self.sightings.0.lock().unwrap().clone();
+        let pending = self.sightings.0.lock().unwrap().clone();
         for sync in content.syncs.values_mut() {
-            sync.has_seen_ignore_file |= stored.contains(&sync.id);
+            sync.has_seen_ignore_file |= pending.contains(&sync.id);
         }
 
         change(&mut content);
@@ -346,7 +354,7 @@ impl Registry {
             .0
             .lock()
             .unwrap()
-            .retain(|sync| !stored.contains(sync));
+            .retain(|sync| !pending.contains(sync));
         Ok(())
     }
 }

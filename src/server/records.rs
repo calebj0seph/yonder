@@ -115,9 +115,10 @@ impl Records {
         }
 
         let index = ServerIndex::open(&self.private, id)?;
-        let unplaced = index.unplaced()?.into_iter();
-        let unplaced = unplaced.filter(|unplaced| names.contains(&unplaced.staged));
-        let corrections: Vec<_> = unplaced
+        let corrections: Vec<_> = index
+            .unplaced()?
+            .into_iter()
+            .filter(|unplaced| names.contains(&unplaced.staged))
             .map(|unplaced| (unplaced.path, unplaced.previous))
             .collect();
 
@@ -141,8 +142,9 @@ impl Records {
 
         places.iter().all(|(path, opened)| {
             fs::metadata(path).is_ok_and(|now| {
-                let opened = opened.dir_metadata();
-                opened.is_ok_and(|opened| (opened.dev(), opened.ino()) == (now.dev(), now.ino()))
+                opened
+                    .dir_metadata()
+                    .is_ok_and(|opened| (opened.dev(), opened.ino()) == (now.dev(), now.ino()))
             })
         })
     }
@@ -171,20 +173,22 @@ impl Records {
             let name = SyncName::try_from(name.to_owned()).map_err(io::Error::other)?;
 
             // Another sync's deletion can finish while we are listing.
-            if let Some(Record { id, mut state }) = self.read(&name)? {
-                // The directory was deleted or replaced, so report `Creating` to let the client
-                // recreate it.
-                if state == RecordState::Created
-                    && !self
-                        .existing(&name)?
-                        .is_some_and(|existing| existing.is_dir())
-                {
+            let Some(Record { id, mut state }) = self.read(&name)? else {
+                continue;
+            };
+
+            if state == RecordState::Created {
+                let existing = self.existing(&name)?;
+                let has_directory = existing.is_some_and(|existing| existing.is_dir());
+                if !has_directory {
+                    // The directory was deleted or replaced, so report `Creating` to let the client
+                    // recreate it.
                     state = RecordState::Creating;
                 }
-
-                let key = SyncKey { name, id };
-                syncs.push(ServerSync { key, state });
             }
+
+            let key = SyncKey { name, id };
+            syncs.push(ServerSync { key, state });
         }
 
         Ok(syncs)
@@ -209,40 +213,24 @@ impl Records {
             Some(record) if record.id != key.id => return Ok(Err(CreationRefusal::NameTaken)),
             Some(Record { state, .. }) => match state {
                 RecordState::Deleting => return Ok(Err(CreationRefusal::NameTaken)),
-                // Someone may have deleted the directory or replaced it with something else.
-                RecordState::Created => {
-                    self.claim(client)?;
-
-                    return match &existing {
-                        None => {
-                            // Reset the index so the client does not treat missing files as synced.
-                            // Do this before recreating the directory so an interruption still
-                            // leaves the directory missing.
-                            index::create(&self.private, &key.id)?;
-                            self.root.create_dir(name)?;
-                            Ok(Ok(Vec::new()))
-                        }
-                        Some(existing) if existing.is_dir() => Ok(Ok(Vec::new())),
-                        Some(_) => Ok(Err(CreationRefusal::DirectoryExists)),
-                    };
-                }
+                RecordState::Created => return self.create_again(client, key, existing.as_ref()),
                 RecordState::Creating => {}
             },
             None => {}
         }
 
         // An interrupted creation leaves at most an empty directory, so refuse any other existing entry.
-        if let Some(metadata) = &existing
-            && !(record.is_some()
-                && metadata.is_dir()
-                && self.root.read_dir(name)?.next().is_none())
-        {
-            if record.is_some() {
-                staging::remove(&self.private, &key.id)?;
-                index::remove(&self.private, &key.id)?;
-                self.remove(name)?;
+        if let Some(metadata) = &existing {
+            let is_recorded_empty_directory =
+                record.is_some() && metadata.is_dir() && self.root.read_dir(name)?.next().is_none();
+            if !is_recorded_empty_directory {
+                if record.is_some() {
+                    staging::remove(&self.private, &key.id)?;
+                    index::remove(&self.private, &key.id)?;
+                    self.remove(name)?;
+                }
+                return Ok(Err(CreationRefusal::DirectoryExists));
             }
-            return Ok(Err(CreationRefusal::DirectoryExists));
         }
 
         self.claim(client)?;
@@ -264,8 +252,8 @@ impl Records {
         };
 
         let copied = self.require(base).and_then(|()| {
-            let base = SyncDirectory::open(&self.root, &base.name, Arc::default())?;
-            let left_out = untracked::copy(&staging, &base.directory, skipped)?;
+            let base_directory = SyncDirectory::open(&self.root, &base.name, Arc::default())?;
+            let left_out = untracked::copy(&staging, &base_directory.directory, skipped)?;
 
             self.write(key, RecordState::Created)?;
             Ok(untracked::put_in_place(&staging, &self.root, name.as_str()).unwrap_or(left_out))
@@ -277,6 +265,30 @@ impl Records {
         let left_out = copied?;
         flush_directory(&self.root)?;
         Ok(Ok(left_out))
+    }
+
+    /// Finishes [`create`](Self::create) for a sync already recorded as [`RecordState::Created`], creating
+    /// its directory again if it is missing. `existing` describes whatever is at its path now.
+    fn create_again(
+        &self,
+        client: &Id,
+        key: &SyncKey,
+        existing: Option<&Metadata>,
+    ) -> io::Result<Result<Vec<LeftOut>, CreationRefusal>> {
+        self.claim(client)?;
+
+        // Someone may have deleted the directory or replaced it with something else.
+        match existing {
+            None => {
+                // Reset the index so the client does not treat missing files as synced. Do this before
+                // recreating the directory so an interruption still leaves the directory missing.
+                index::create(&self.private, &key.id)?;
+                self.root.create_dir(&key.name)?;
+                Ok(Ok(Vec::new()))
+            }
+            Some(existing) if existing.is_dir() => Ok(Ok(Vec::new())),
+            Some(_) => Ok(Err(CreationRefusal::DirectoryExists)),
+        }
     }
 
     /// Writes the list of paths Yonder recorded in `index` into `id`'s staging directory for a base copy.
@@ -302,8 +314,7 @@ impl Records {
         // Marking the record `Deleting` stops new `yonder exec` programs from starting in this directory.
         let recorded = self.write(key, RecordState::Deleting);
 
-        let lock = ProgramLock::take(&self.private, &key.id, PROGRAM_TIME_LIMIT)?;
-        let Some(_lock) = lock else {
+        let Some(_lock) = ProgramLock::take(&self.private, &key.id, PROGRAM_TIME_LIMIT)? else {
             return Ok(Deletion::ProgramRuns);
         };
 
@@ -464,13 +475,13 @@ fn read<T: for<'a> Deserialize<'a>>(
 /// Atomically writes `value` as JSON to `file` in `directory` and flushes it to disk.
 fn write(directory: &Dir, file: &str, value: &impl Serialize) -> io::Result<()> {
     let new = format!("{file}.new");
-    let write = || {
+    let write_new = || {
         let mut content = directory.create(&new)?;
         content.write_all(&serde_json::to_vec(value)?)?;
         content.sync_all()
     };
 
-    if let Err(error) = write() {
+    if let Err(error) = write_new() {
         // Remove the temporary file on error so a full disk does not leave it behind permanently.
         let _ = directory.remove_file(&new);
         return Err(error);

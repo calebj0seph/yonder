@@ -23,16 +23,19 @@ pub fn write(entries: &[RawEntry<'_>], is_compressed: bool, hash_length: usize) 
         index.extend((stage << 12 | length).to_be_bytes());
 
         if is_compressed {
-            let same = last.bytes().zip(path.bytes()).take_while(|(a, b)| a == b);
-            let same = same.count();
+            let same = last
+                .bytes()
+                .zip(path.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
             write_number(last.len() - same, &mut index);
             index.extend(&path.as_bytes()[same..]);
             index.push(0);
             last = path;
         } else {
             index.extend(path.as_bytes());
-            let length = index.len() - start;
-            index.resize(start + (length + 1).next_multiple_of(8), 0);
+            let entry_length = index.len() - start;
+            index.resize(start + (entry_length + 1).next_multiple_of(8), 0);
         }
     }
 
@@ -172,10 +175,12 @@ fn paths() -> impl Strategy<Value = Vec<(String, bool)>> {
 proptest! {
     #[test]
     fn every_index_gives_its_files(expected in paths(), is_compressed: bool, is_sha256: bool) {
-        let entries = expected.iter();
-        let entries = entries.map(|(path, is_script)| (if *is_script { SCRIPT } else { FILE }, 0, &**path));
+        let entries: Vec<_> = expected
+            .iter()
+            .map(|(path, is_script)| (if *is_script { SCRIPT } else { FILE }, 0, &**path))
+            .collect();
         let hash_length = if is_sha256 { 32 } else { 20 };
-        let index = write(&entries.collect::<Vec<_>>(), is_compressed, hash_length);
+        let index = write(&entries, is_compressed, hash_length);
 
         prop_assert_eq!(files(&parse(index).unwrap()), expected);
     }

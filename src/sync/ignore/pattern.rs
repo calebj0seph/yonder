@@ -114,17 +114,17 @@ fn translate(pattern: &str) -> Result<(Vec<Hir>, Vec<u8>), PatternError> {
 
             '*' => {
                 let before = &pattern[..pattern.len() - rest.len() - 1];
-                let after = rest.trim_start_matches('*');
+                let after_stars = rest.trim_start_matches('*');
                 // Two or more `*` cross directories only as a full path component: `a**b` means `a*b`.
                 let is_double =
-                    after.len() < rest.len() && (before.is_empty() || before.ends_with('/'));
-                rest = after;
+                    after_stars.len() < rest.len() && (before.is_empty() || before.ends_with('/'));
+                rest = after_stars;
 
                 match rest.strip_prefix('/') {
                     // `**/a` also matches `a` at the root, so the slash is optional along with the leading
                     // directories.
-                    Some(after) if is_double => {
-                        rest = after;
+                    Some(after_slash) if is_double => {
+                        rest = after_slash;
                         directories()
                     }
                     // Unlike `**/a`, git requires at least one directory for `**\/a`, so leave the escaped

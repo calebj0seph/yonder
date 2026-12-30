@@ -30,11 +30,19 @@ pub fn watched_text(watching: Option<&Watching>) -> String {
 
 /// Formats the `LAST AUTOMATIC FLUSH` column value for a server copy.
 pub fn last_flush_text(flushes: Option<&AutomaticFlushes>) -> String {
-    let last = flushes.and_then(|flushes| Some((flushes.last_seconds_ago?, &flushes.error)));
-    match last {
-        None => "-".to_owned(),
-        Some((seconds, None)) => age_text(seconds),
-        Some((seconds, Some(_))) => format!("failed {}", age_text(seconds)),
+    let Some(AutomaticFlushes {
+        last_seconds_ago: Some(seconds),
+        error,
+        ..
+    }) = flushes
+    else {
+        return "-".to_owned();
+    };
+
+    let age = age_text(*seconds);
+    match error {
+        None => age,
+        Some(_) => format!("failed {age}"),
     }
 }
 
@@ -51,19 +59,23 @@ fn age_text(seconds: u64) -> String {
 /// Returns `on`'s deletion error, skipping connectivity errors (`UNAVAILABLE`) when `reports` already
 /// warns that the server is unavailable.
 pub fn deletion_error<'a>(on: &'a ServerReport, reports: &Reports) -> Option<&'a CliError> {
-    let mut unavailable = reports.unavailable_servers.iter();
-    let is_told = unavailable.any(|unavailable| unavailable.server == on.server);
+    let is_reported_unavailable = reports
+        .unavailable_servers
+        .iter()
+        .any(|unavailable| unavailable.server == on.server);
 
-    let error = on.deletion_error.as_ref();
-    error.filter(|error| !(error.exit_code == UNAVAILABLE && is_told))
+    on.deletion_error
+        .as_ref()
+        .filter(|error| !(error.exit_code == UNAVAILABLE && is_reported_unavailable))
 }
 
 /// Returns whether `on` has a refused SSH login error in `reports` or in its `deletion_error`, so Yonder
 /// will not retry until the login works.
 pub fn waits_for_login(on: &ServerReport, reports: &Reports) -> bool {
-    let unavailable = reports.unavailable_servers.iter();
-    let of_server = unavailable.filter(|unavailable| unavailable.server == on.server);
-    let mut errors = of_server
+    let mut errors = reports
+        .unavailable_servers
+        .iter()
+        .filter(|unavailable| unavailable.server == on.server)
         .map(|unavailable| &unavailable.error)
         .chain(&on.deletion_error);
     errors.any(|error| error.code == LOGIN_REFUSED)
@@ -85,20 +97,20 @@ pub fn warnings(reports: &Reports) -> Vec<(String, CliError)> {
         }
 
         for on in &sync.servers {
-            let error = on.automatic_flushes.as_ref();
-            if let Some(error) = error.and_then(|flushes| flushes.error.as_ref())
+            if let Some(flushes) = &on.automatic_flushes
+                && let Some(error) = &flushes.error
                 && !(error.exit_code == UNAVAILABLE && unavailable.contains(&&on.server))
             {
-                let what = format!(
+                let subject = format!(
                     "the last automatic flush of {} to {} failed",
                     sync.name, on.server
                 );
-                warnings.push((what, error.clone()));
+                warnings.push((subject, error.clone()));
             }
 
             if let Some(error) = deletion_error(on, reports) {
-                let what = format!("{} has not been deleted on {} yet", sync.name, on.server);
-                warnings.push((what, error.clone()));
+                let subject = format!("{} has not been deleted on {} yet", sync.name, on.server);
+                warnings.push((subject, error.clone()));
             }
         }
     }
@@ -145,42 +157,46 @@ pub fn automatic_text(sync: &SyncReport) -> String {
 
 /// Returns the warnings about servers that have not confirmed the last changes.
 pub fn unfinished_text(servers: &[ServerName]) -> String {
-    let warnings = servers.iter().map(|server| {
-        format!(
-            "\n\nwarning: {server} has not confirmed the last changes yet, so files on that server may \
-             still change for a while"
-        )
-    });
-    warnings.collect()
+    servers
+        .iter()
+        .map(|server| {
+            format!(
+                "\n\nwarning: {server} has not confirmed the last changes yet, so files on that server may \
+                 still change for a while"
+            )
+        })
+        .collect()
 }
 
 /// Formats the guidance shown after `yonder sync create`, given whether the command requested watching
 /// (`is_watched`).
 pub fn after_creation(Creation { sync, is_new, .. }: &Creation, is_watched: bool) -> String {
     let name = &sync.name;
-    if sync.servers.iter().any(|on| on.state == State::Stopped) {
-        return if is_watched {
-            // The command had no `--no-watch`, but the sync may have been stopped while it was not watched,
-            // so we name both ways to start it.
-            format!(
-                "This sync is stopped, so nothing is being copied. {}",
-                how_to_start(name)
-            )
-        } else {
-            let start = start_command(name, false);
-            format!(
-                "This sync is stopped, so nothing is being copied. Run `{start}` to start it, then \
-                 `yonder flush {name}` to copy missing changes to its servers."
-            )
-        };
+    let is_stopped = sync.servers.iter().any(|on| on.state == State::Stopped);
+
+    if is_stopped && is_watched {
+        // The command had no `--no-watch`, but the sync may have been stopped while it was not watched,
+        // so we name both ways to start it.
+        return format!(
+            "This sync is stopped, so nothing is being copied. {}",
+            how_to_start(name)
+        );
     }
 
-    let copied = after_start(name, sync.watching.as_ref().unwrap_or(&Watching::Off));
+    if is_stopped {
+        let start = start_command(name, false);
+        return format!(
+            "This sync is stopped, so nothing is being copied. Run `{start}` to start it, then \
+             `yonder flush {name}` to copy missing changes to its servers."
+        );
+    }
+
+    let guidance = after_start(name, sync.watching.as_ref().unwrap_or(&Watching::Off));
 
     if *is_new {
-        format!("No files have been sent yet. {copied}")
+        format!("No files have been sent yet. {guidance}")
     } else {
-        copied
+        guidance
     }
 }
 

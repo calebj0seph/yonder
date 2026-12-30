@@ -228,12 +228,12 @@ impl Syncs {
         sync: &Sync,
         deadline: Instant,
     ) -> Vec<ServerName> {
-        let finished = sync.servers.keys().map(async |server| {
+        let unfinished = sync.servers.keys().map(async |server| {
             let copy = sync.copy(name, server);
             let is_finished = self.servers.finish_changes(server, &copy, deadline).await;
             (!is_finished).then(|| server.clone())
         });
-        join_all(finished).await.into_iter().flatten().collect()
+        join_all(unfinished).await.into_iter().flatten().collect()
     }
 
     async fn start(
@@ -247,8 +247,8 @@ impl Syncs {
 
         let turn = self.turn(&key.id).await;
         let sync = self.sync(&key).await?;
-        let directory = sync.directory.clone();
         let state = SyncState::started(is_watched);
+        let directory = sync.directory.clone();
         if !blocking(move || directory.is_in_place()).await {
             return Err(self.root_missing(name, &Sync { state, ..sync }));
         }
@@ -317,8 +317,7 @@ impl Syncs {
             Ok(is_created.then(|| remote_path(&primary.root, name)))
         };
 
-        let caller = Caller::Command;
-        if let Some(path) = self.ask_one(&server, caller, &find_path).await? {
+        if let Some(path) = self.ask_one(&server, Caller::Command, &find_path).await? {
             return Ok(path);
         }
 
@@ -331,9 +330,13 @@ impl Syncs {
         self.servers.forget_failure(server).await?;
 
         let registry = self.registry.lock().await;
-        let syncs = registry.syncs().iter();
-        let users = syncs.filter(|(_, sync)| sync.servers.contains_key(server));
-        Ok(users.map(|(name, _)| name.clone()).collect())
+        let users = registry
+            .syncs()
+            .iter()
+            .filter(|(_, sync)| sync.servers.contains_key(server))
+            .map(|(name, _)| name.clone())
+            .collect();
+        Ok(users)
     }
 
     /// Waits for an exclusive turn on the sync, blocking flushes and other turn-taking commands.
@@ -356,8 +359,10 @@ impl Syncs {
     /// afterwards, because another sync can take the same name later.
     async fn find(&self, name: &SyncName) -> Result<LocalKey, CliError> {
         let registry = self.registry.lock().await;
-        let sync = registry.syncs().get(name);
-        let sync = sync.ok_or_else(|| self.not_found(name, &registry))?;
+        let sync = registry
+            .syncs()
+            .get(name)
+            .ok_or_else(|| self.not_found(name, &registry))?;
         Ok(sync.key(name))
     }
 
@@ -432,8 +437,9 @@ impl Syncs {
         change: impl FnOnce(&mut registry::Content) + Send + 'static,
     ) -> Result<(), CliError> {
         let mut registry = Arc::clone(&self.registry).lock_owned().await;
-        let changed = blocking(move || registry.change(change)).await;
-        changed.map_err(|error| registry_unavailable(&error))
+        blocking(move || registry.change(change))
+            .await
+            .map_err(|error| registry_unavailable(&error))
     }
 
     /// Checks that each server responds now, before a command changes anything on any of them. Times out
@@ -441,10 +447,9 @@ impl Syncs {
     async fn check(&self, servers: impl IntoIterator<Item = &ServerName>) -> Vec<Answer<()>> {
         let check = async |primary: Arc<Primary>| self.servers.check(&primary).await;
 
-        let checked = servers.into_iter().map(async |server| {
-            let answer = self.ask_one(server, Caller::Command, &check);
-            let answer = timeout(RESPONSE_LIMIT, answer).await;
-            let answer = answer.unwrap_or_else(|_| {
+        let checks = servers.into_iter().map(async |server| {
+            let asked = self.ask_one(server, Caller::Command, &check);
+            let answer = timeout(RESPONSE_LIMIT, asked).await.unwrap_or_else(|_| {
                 Err(not_responding(format!(
                     "the server was not ready within {} seconds",
                     RESPONSE_LIMIT.as_secs()
@@ -453,7 +458,7 @@ impl Syncs {
             (server.clone(), answer)
         });
 
-        join_all(checked).await
+        join_all(checks).await
     }
 
     /// Runs `ask` against `servers` concurrently, returning an error for each server that cannot be reached.
@@ -489,18 +494,19 @@ impl Syncs {
 
     /// Returns the primary connection to a sync's server.
     async fn primary(&self, server: &ServerName, caller: Caller) -> Result<Arc<Primary>, CliError> {
-        let primary = self.servers.primary(server, caller).await;
-        primary.map_err(|error| match &*error.code {
-            SERVER_NOT_FOUND => missing_server(server),
-            _ => error,
-        })
+        self.servers
+            .primary(server, caller)
+            .await
+            .map_err(|error| match &*error.code {
+                SERVER_NOT_FOUND => missing_server(server),
+                _ => error,
+            })
     }
 }
 
 /// Runs blocking work that can wait for a disk or a network drive.
 pub(super) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    let finished = spawn_blocking(work).await;
-    finished.expect("the work does not panic")
+    spawn_blocking(work).await.expect("the work does not panic")
 }
 
 /// Returns the error when another sync has taken `name` since the command started.
@@ -575,8 +581,12 @@ fn not_created(name: &SyncName, sync: &Sync, server: &ServerName) -> CliError {
 
 /// Formats the `--server` flags for `yonder sync create` from a sync's servers.
 fn server_options(sync: &Sync) -> String {
-    let options = sync.servers.keys().map(|name| format!("--server {name}"));
-    options.collect::<Vec<_>>().join(" ")
+    let options: Vec<_> = sync
+        .servers
+        .keys()
+        .map(|name| format!("--server {name}"))
+        .collect();
+    options.join(" ")
 }
 
 /// Returns the options that make `yonder sync create` keep the sync's servers, with `--no-watch` if the sync

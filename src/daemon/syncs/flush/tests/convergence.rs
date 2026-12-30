@@ -18,8 +18,8 @@ use std::{
 use proptest::{collection::vec, option, prelude::*, sample::select};
 use tokio::time::sleep;
 
+use super::server;
 use crate::{
-    config::ServerName,
     daemon::{
         fake::{FakeWatchers, Network},
         servers::Caller,
@@ -63,16 +63,20 @@ fn covers(directory: &WirePath, path: &WirePath) -> bool {
 /// Test file contents. Some share the same length, the large ones share most of their chunks, and the last
 /// one repeats its chunks.
 static CONTENTS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
-    let lines = (0..20_000).map(|number| format!("line {number}\n"));
-    let large = lines.collect::<String>().into_bytes();
+    let large = (0..20_000)
+        .map(|number| format!("line {number}\n"))
+        .collect::<String>()
+        .into_bytes();
     let mut changed = large.clone();
     changed[100_000] = b'x';
     let insertion = [b"new\n", &*large].concat();
     let repeated = [&*large, &large].concat();
 
     let small = ["", "one", "two"].map(|content| content.as_bytes().to_vec());
-    let large = [large, changed, insertion, repeated];
-    small.into_iter().chain(large).collect()
+    small
+        .into_iter()
+        .chain([large, changed, insertion, repeated])
+        .collect()
 });
 
 /// Minimum size of a test file that both sides compare chunk by chunk.
@@ -294,11 +298,21 @@ fn phase() -> impl Strategy<Value = Phase> {
         vec(quiet_edit(), 0..12),
     )
         .prop_map(
-            |(patterns, edits, server, has_conflicts, wait, flush, cuts, restarts, base)| Phase {
+            |(
                 patterns,
-                client: edits.0,
-                pause: edits.1,
-                loses_reports: edits.2,
+                (client, pause, loses_reports),
+                server,
+                has_conflicts,
+                wait,
+                flush,
+                cuts,
+                restarts,
+                base,
+            )| Phase {
+                patterns,
+                client,
+                pause,
+                loses_reports,
                 server,
                 has_conflicts,
                 wait,
@@ -370,13 +384,13 @@ impl Edit {
 
             Self::ChangeCase(_) => {
                 let Some(name) = spelling(path) else { return };
-                let other = match name.as_str() {
+                let other_name = match name.as_str() {
                     "a" => "A",
                     "A" => "a",
                     _ => return,
                 };
 
-                let other = path.with_file_name(other);
+                let other = path.with_file_name(other_name);
                 // On a case-sensitive file system such as Linux, the other spelling may already be a
                 // separate entry.
                 if spelling(&other).as_deref() == other.file_name().and_then(|name| name.to_str()) {
@@ -386,16 +400,16 @@ impl Edit {
                 fs::rename(path.with_file_name(name), other)
             }
 
-            Self::ChangeKind(place) => match found {
+            Self::ChangeKind(relative) => match found {
                 None => return,
                 Some(found) if found.is_dir() => {
                     let _ = fs::remove_dir_all(path);
-                    return Self::Write(place.clone(), 3, true).apply(root);
+                    return Self::Write(relative.clone(), 3, true).apply(root);
                 }
                 Some(_) => {
                     let _ = fs::remove_file(path);
                     let _ = fs::create_dir(path);
-                    return Self::Write(place.join("a"), 3, true).apply(root);
+                    return Self::Write(relative.join("a"), 3, true).apply(root);
                 }
             },
 
@@ -485,16 +499,15 @@ impl Edit {
             Self::Rename(from, to) | Self::Exchange(from, to) => vec![from.clone(), to.clone()],
             Self::ChangeCase(path) => vec![path.with_file_name("a"), path.with_file_name("A")],
             Self::ChangeKind(path) => vec![path.clone(), path.join("a")],
-            Self::PatchLarge => {
-                let large = large_files(root).into_iter();
-                let paths = large.map(|place| place.strip_prefix(root).unwrap().to_owned());
-                paths.collect()
-            }
+            Self::PatchLarge => large_files(root)
+                .into_iter()
+                .map(|place| place.strip_prefix(root).unwrap().to_owned())
+                .collect(),
             // On Windows, executable bits live in git's index, which the directory watcher does not report.
-            Self::SetExecutable(number, _) if cfg!(unix) => {
-                let file = bits::find(root, *number);
-                file.map(|file| file.as_str().into()).into_iter().collect()
-            }
+            Self::SetExecutable(number, _) if cfg!(unix) => bits::find(root, *number)
+                .map(|file| file.as_str().into())
+                .into_iter()
+                .collect(),
             edit => edit.path().map(Path::to_owned).into_iter().collect(),
         }
     }
@@ -512,12 +525,12 @@ impl Reports {
     fn apply(&self, edit: &Edit) {
         let find = |path: &PathBuf| fs::symlink_metadata(self.root.join(path)).ok();
         let paths = edit.paths(&self.root);
-        let had: Vec<_> = paths.iter().map(|path| find(path).is_some()).collect();
+        let existed_before: Vec<_> = paths.iter().map(|path| find(path).is_some()).collect();
 
         edit.apply(&self.root);
 
-        for (path, had) in paths.iter().zip(had) {
-            if had && !matches!(edit, Edit::Write(..)) {
+        for (path, existed) in paths.iter().zip(existed_before) {
+            if existed && !matches!(edit, Edit::Write(..)) {
                 self.watchers.report_change(path, ChangeKind::Removed);
             }
 
@@ -554,35 +567,37 @@ static IGNORES_CASE: LazyLock<bool> = LazyLock::new(|| {
 /// case-insensitive volume.
 fn spelling(path: &Path) -> Option<String> {
     let wanted = path.file_name()?.to_str()?;
-    let names = fs::read_dir(path.parent()?).ok()?;
-    let mut names = names.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+    let mut names = fs::read_dir(path.parent()?)
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok());
     names.find(|name| name == wanted || *IGNORES_CASE && name.eq_ignore_ascii_case(wanted))
 }
 
 /// Normalises the paths of `tree` to match how the volume compares them. Because the test server shares the
 /// same volume, it can keep an older capitalisation of a directory name.
 fn folded<T>(tree: impl IntoIterator<Item = (WirePath, T)>) -> BTreeMap<WirePath, T> {
-    let paths = tree.into_iter().map(|(path, found)| {
-        let path = if *IGNORES_CASE {
-            path.as_str().to_lowercase().try_into().unwrap()
-        } else {
-            path
-        };
-        (path, found)
-    });
-    paths.collect()
+    tree.into_iter()
+        .map(|(path, found)| {
+            let path = if *IGNORES_CASE {
+                path.as_str().to_lowercase().try_into().unwrap()
+            } else {
+                path
+            };
+            (path, found)
+        })
+        .collect()
 }
 
 /// Returns `path` normalised the same way as [`folded`].
 fn on_disk(path: &WirePath) -> WirePath {
-    let paths = folded([(path.clone(), ())]);
-    paths.into_keys().next().unwrap()
+    folded([(path.clone(), ())]).into_keys().next().unwrap()
 }
 
 fn has_link_above(root: &Path, path: &Path) -> bool {
-    let above = path.ancestors().skip(1);
-    let mut above = above.take_while(|directory| *directory != root);
-    above.any(|directory| fs::symlink_metadata(directory).is_ok_and(|found| found.is_symlink()))
+    path.ancestors()
+        .skip(1)
+        .take_while(|directory| *directory != root)
+        .any(|directory| fs::symlink_metadata(directory).is_ok_and(|found| found.is_symlink()))
 }
 
 /// A file or directory made unreadable until this guard is dropped.
@@ -624,9 +639,11 @@ impl Locked {
     pub fn new(root: &Path, path: &Path) -> Option<Self> {
         use std::os::windows::fs::OpenOptionsExt;
 
-        let mut options = fs::File::options();
-        let file = options.read(true).share_mode(0).open(root.join(path));
-        let _file = file.ok()?;
+        let _file = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(root.join(path))
+            .ok()?;
 
         Some(Self {
             path: spelled(root, path),
@@ -682,8 +699,8 @@ impl From<Entry> for Node {
 type Tree = BTreeMap<WirePath, Node>;
 
 fn nodes(index: &Index) -> Tree {
-    let entries = index.iter();
-    entries
+    index
+        .iter()
         .map(|(path, entry)| (path.clone(), (*entry).into()))
         .collect()
 }
@@ -775,15 +792,17 @@ impl World {
             edit.apply(&network.path("devbox/base"));
         }
 
-        let created = syncs.create(
-            name("my-project"),
-            network.path("my-project"),
-            ["devbox".to_owned().try_into().unwrap()].into(),
-            true,
-            Some(name("base")),
-            None,
-        );
-        created.await.unwrap();
+        syncs
+            .create(
+                name("my-project"),
+                network.path("my-project"),
+                [server("devbox")].into(),
+                true,
+                Some(name("base")),
+                None,
+            )
+            .await
+            .unwrap();
         let key = key(&syncs, "my-project").await.unwrap();
 
         Self {
@@ -817,10 +836,10 @@ impl World {
 
     /// Returns paths overwritten on the server by flushes that no command has reported yet.
     async fn unseen(&self) -> Vec<String> {
-        let server: ServerName = "devbox".to_owned().try_into().unwrap();
         let sync = self.syncs.registered(&self.key).await.unwrap();
-        let unseen = sync.unseen.get(&server);
-        unseen.map_or_else(Vec::new, |unseen| unseen.list().paths)
+        sync.unseen
+            .get(&server("devbox"))
+            .map_or_else(Vec::new, |unseen| unseen.list().paths)
     }
 
     fn directory(&self) -> PathBuf {
@@ -838,24 +857,26 @@ impl World {
 
     /// Returns the modification time of each file in `copy` on the server.
     fn times(&self, copy: &Tree) -> BTreeMap<WirePath, SystemTime> {
-        let files = copy
-            .iter()
-            .filter(|(_, node)| matches!(node, Node::File(_)));
-        let times = files.map(|(path, _)| {
-            let found = fs::metadata(self.copy().join(path.as_str())).unwrap();
-            (path.clone(), found.modified().unwrap())
-        });
-        times.collect()
+        copy.iter()
+            .filter(|(_, node)| matches!(node, Node::File(_)))
+            .map(|(path, _)| {
+                let found = fs::metadata(self.copy().join(path.as_str())).unwrap();
+                (path.clone(), found.modified().unwrap())
+            })
+            .collect()
     }
 
     /// Runs a manual flush, clearing any prior server failure so it reconnects immediately.
     async fn flush(&self) -> FlushedCopy {
-        let server: ServerName = "devbox".to_owned().try_into().unwrap();
+        let server = server("devbox");
         self.syncs.servers.forget_failure(&server).await.unwrap();
 
         let names = FlushedSyncs::Named([self.key.name.clone()].into());
-        let flushed = self.syncs.flush(names, Default::default(), None).await;
-        let mut flushed = flushed.unwrap();
+        let mut flushed = self
+            .syncs
+            .flush(names, Default::default(), None)
+            .await
+            .unwrap();
 
         self.syncs.confirm(&flushed).await;
         flushed.syncs.remove(0).servers.remove(0)
@@ -865,19 +886,18 @@ impl World {
     async fn index(&self) -> Index {
         self.network.cut_after("devbox", &[]);
 
-        let server: ServerName = "devbox".to_owned().try_into().unwrap();
+        let server = server("devbox");
         for _ in 0..3 {
             self.syncs.servers.forget_failure(&server).await.unwrap();
-            let primary = self.syncs.primary(&server, Caller::Command);
-            let primary = primary.await.unwrap();
+            let primary = self.syncs.primary(&server, Caller::Command).await.unwrap();
 
             let sync = self.syncs.registered(&self.key).await.unwrap();
             let copy = sync.copy(&self.key.name, &server);
 
             // No valid index has this digest, because `no/such` has no parent directory entry `no`.
-            let nothing = Index::from([(wire_path("no/such".as_ref()), Entry::Directory)]);
+            let impossible_index = Index::from([(wire_path("no/such".as_ref()), Entry::Directory)]);
             let compared = primary
-                .compare_index(copy, Digest::of(&nothing), FileCheck::None)
+                .compare_index(copy, Digest::of(&impossible_index), FileCheck::None)
                 .await;
 
             // A connection that is about to break can still look open.
@@ -921,8 +941,10 @@ impl World {
             } => {
                 if *is_known {
                     let sync = self.syncs.sync(&self.key).await.unwrap();
-                    let scan = self.syncs.scan(&self.key.name, &sync, Reads::Changed);
-                    scan.await.unwrap();
+                    self.syncs
+                        .scan(&self.key.name, &sync, Reads::Changed)
+                        .await
+                        .unwrap();
                 }
 
                 let lock = |path: &PathBuf| Locked::new(&self.directory(), path);
@@ -944,23 +966,11 @@ impl World {
             }
 
             Flush::Disturbed(disturbances) => {
-                let (disturbances, copy) = (disturbances.clone(), self.copy());
-                let mut files = self.find_disturbed(&exact_ours_before, &states[0]);
+                let files = self.find_disturbed(&exact_ours_before, &states[0]);
+                let disturbing = self.start_disturbing(disturbances.clone(), files);
 
-                let done = tokio::task::spawn_blocking(move || {
-                    for disturbance in disturbances {
-                        for file in &mut files {
-                            if disturbance.apply(&copy, &copy.join(file.path.as_str())) {
-                                file.done.push(disturbance);
-                            }
-                        }
-                        thread::sleep(Duration::from_micros(300));
-                    }
-                    files
-                });
-
-                let (result, done) = tokio::join!(self.flush(), done);
-                disturbed = done.unwrap();
+                let (result, files) = tokio::join!(self.flush(), disturbing);
+                disturbed = files.unwrap();
                 disturbed.retain(|file| !file.done.is_empty());
                 for file in &mut disturbed {
                     file.path = on_disk(&file.path);
@@ -975,8 +985,9 @@ impl World {
             } => {
                 states.extend(self.edit(edits).await);
                 if let Some(time) = *interruption {
-                    let waited = tokio::task::spawn_blocking(move || thread::sleep(time));
-                    waited.await.unwrap();
+                    tokio::task::spawn_blocking(move || thread::sleep(time))
+                        .await
+                        .unwrap();
                 } else {
                     sleep(Duration::from_secs(20)).await;
                 }
@@ -991,11 +1002,17 @@ impl World {
         while locks.pop().is_some() {}
 
         let exact_ours = self.index().await;
-        if results.iter().any(|result| result.up_to_date) && states.len() == 1 {
+        let is_up_to_date = results.iter().any(|result| result.up_to_date);
+        if is_up_to_date && states.len() == 1 {
             assert_eq!(nodes(&exact_ours), states[0]);
             if locked.is_empty() && disturbed.is_empty() {
-                let ours = [&exact_ours_before, &exact_ours];
-                self.check_bits(ours, &bits_before, (&results, cuts.is_empty()));
+                self.check_bits(
+                    &exact_ours_before,
+                    &exact_ours,
+                    &bits_before,
+                    &results,
+                    cuts.is_empty(),
+                );
             }
         }
 
@@ -1028,27 +1045,16 @@ impl World {
         }
 
         if states.len() == 1 && disturbed.is_empty() {
-            let times = self.times(trees[1]);
-
-            // A change in capitalisation looks like a new file to the server, so copying it from the base
-            // can give it the base file's older modification time.
-            let renamed = find_old_spellings(&exact_ours_before, &states);
-            for (path, before) in times_before {
-                if !renamed.contains_key(&path)
-                    && trees[0].get(&path) != trees[1].get(&path)
-                    && let Some(now) = times.get(&path)
-                {
-                    assert!(*now >= before, "{path:?} is another file, and looks older");
-                }
-            }
+            self.check_times(times_before, trees, &exact_ours_before, &states);
         }
 
         let old_spellings = find_old_spellings(&exact_ours, &states);
         let ours = folded(exact_ours);
         let copy = folded(read_tree(&self.copy()));
         let states: Vec<_> = states.into_iter().map(folded).collect();
-        let locked = locked.into_iter().map(|path| (path, ()));
-        let locked: Vec<_> = folded(locked).into_keys().collect();
+        let locked: Vec<_> = folded(locked.into_iter().map(|path| (path, ())))
+            .into_keys()
+            .collect();
 
         let is_expected = |path: &WirePath, node: Option<&Node>| {
             states.iter().any(|state| state.get(path) == node)
@@ -1079,7 +1085,6 @@ impl World {
             !is_replaced || forgotten.get(path) != Some(node)
         });
 
-        let is_up_to_date = results.iter().any(|result| result.up_to_date);
         for file in &disturbed {
             let path = &file.path;
             others.remove(path);
@@ -1106,10 +1111,10 @@ impl World {
         // Because the server's index still holds the old capitalisation, it treats an externally modified
         // entry at that path as blocking the new capitalisation. Our own entry blocks it too while the new
         // path on the client cannot be read.
-        in_the_way.extend(old_spellings.into_iter().filter_map(|(path, ours)| {
+        in_the_way.extend(old_spellings.into_iter().filter_map(|(path, our_node)| {
             let found = *copy.get(&path)?;
             let is_locked = locked.iter().any(|lock| covers(lock, &path));
-            (found != ours || is_locked).then_some((path, found))
+            (found != our_node || is_locked).then_some((path, found))
         }));
 
         for result in &results {
@@ -1119,10 +1124,10 @@ impl World {
         if is_up_to_date {
             self.edited_there.clear();
 
-            let ours = nodes(&ours);
-            let paths = states.iter().flat_map(Tree::keys).chain(ours.keys());
+            let our_nodes = nodes(&ours);
+            let paths = states.iter().flat_map(Tree::keys).chain(our_nodes.keys());
             for path in paths {
-                let node = ours.get(path);
+                let node = our_nodes.get(path);
                 assert!(is_expected(path, node), "{path:?} is {node:?} in the index");
 
                 if let Some(node) = node
@@ -1138,10 +1143,31 @@ impl World {
             assert_eq!(locked.iter().find(is_directory), None);
         }
 
-        let disturbed = disturbed.into_iter().map(|file| file.path);
-        self.edited_there.extend(disturbed);
+        self.edited_there
+            .extend(disturbed.into_iter().map(|file| file.path));
 
         results.into_iter().next()
+    }
+
+    /// Starts another program on the server that applies `disturbances` in order to each of `files`. Returns
+    /// `files` with the disturbances that succeeded.
+    fn start_disturbing(
+        &self,
+        disturbances: Vec<Disturbance>,
+        mut files: Vec<Disturbed>,
+    ) -> tokio::task::JoinHandle<Vec<Disturbed>> {
+        let copy = self.copy();
+        tokio::task::spawn_blocking(move || {
+            for disturbance in disturbances {
+                for file in &mut files {
+                    if disturbance.apply(&copy, &copy.join(file.path.as_str())) {
+                        file.done.push(disturbance);
+                    }
+                }
+                thread::sleep(Duration::from_micros(300));
+            }
+            files
+        })
     }
 
     /// Edits files on the client while other tasks run. Returns the state after each edit.
@@ -1149,20 +1175,22 @@ impl World {
         let (edits, reports) = (edits.to_owned(), self.reports());
 
         let edited = tokio::task::spawn_blocking(move || {
-            let edited = edits.iter().map(|edit| {
-                reports.apply(edit);
-                let state = expected(&reports.root);
-                thread::sleep(Duration::from_micros(300));
-                state
-            });
-            edited.collect::<Vec<_>>()
+            edits
+                .iter()
+                .map(|edit| {
+                    reports.apply(edit);
+                    let state = expected(&reports.root);
+                    thread::sleep(Duration::from_micros(300));
+                    state
+                })
+                .collect::<Vec<_>>()
         });
         edited.await.unwrap()
     }
 
     /// Returns the error of the last automatic flush.
     fn last_error(&self) -> Option<CliError> {
-        let server = "devbox".to_owned().try_into().unwrap();
+        let server = server("devbox");
         let copy = self.syncs.turns.of(&self.key.id).copy(&server);
         let report = copy.automatic.lock().unwrap().report();
         report?.error
@@ -1185,9 +1213,9 @@ impl World {
 
         let copy = folded(read_tree(&self.copy()));
         for (path, node) in folded(ours) {
-            let mut edited = self.edited_there.iter();
+            let is_edited_there = self.edited_there.iter().any(|edited| covers(edited, &path));
             assert!(
-                copy.get(&path) == Some(&node) || edited.any(|edited| covers(edited, &path)),
+                copy.get(&path) == Some(&node) || is_edited_there,
                 "{path:?} is not {node:?}, and nobody has edited it on the server"
             );
         }
@@ -1198,30 +1226,32 @@ impl World {
         let (copy, directory) = (self.copy(), self.directory());
         let on_client = folded(expected.clone());
 
-        let files = large_files(&copy).into_iter().filter_map(|place| {
-            let found = on_disk(&wire_path(place.strip_prefix(&copy).unwrap()));
-            let (path, entry) = ours_before
-                .iter()
-                .find(|(path, _)| on_disk(path) == found)?;
-            let path = path.clone();
+        large_files(&copy)
+            .into_iter()
+            .filter_map(|place| {
+                let path_on_disk = on_disk(&wire_path(place.strip_prefix(&copy).unwrap()));
+                let (path, entry) = ours_before
+                    .iter()
+                    .find(|(path, _)| on_disk(path) == path_on_disk)?;
+                let path = path.clone();
 
-            let ours = directory.join(path.as_str());
-            // Skip paths beneath a symlink on the client, since once the flush creates that symlink on the
-            // server this path would lead to a different file.
-            if has_link_above(&directory, &ours) {
-                return None;
-            }
+                let client_place = directory.join(path.as_str());
+                // Skip paths beneath a symlink on the client, since once the flush creates that symlink on
+                // the server this path would lead to a different file.
+                if has_link_above(&directory, &client_place) {
+                    return None;
+                }
 
-            let is_file = matches!(on_client.get(&found), Some(Node::File(_)));
-            Some(Disturbed {
-                before: fs::read(place).unwrap(),
-                wanted: is_file.then(|| fs::read(ours).unwrap()),
-                is_removed: is_removed(entry, expected.get(&path)),
-                done: Vec::new(),
-                path,
+                let is_file = matches!(on_client.get(&path_on_disk), Some(Node::File(_)));
+                Some(Disturbed {
+                    before: fs::read(place).unwrap(),
+                    wanted: is_file.then(|| fs::read(client_place).unwrap()),
+                    is_removed: is_removed(entry, expected.get(&path)),
+                    done: Vec::new(),
+                    path,
+                })
             })
-        });
-        files.collect()
+            .collect()
     }
 
     /// Checks that entries not owned by Yonder are unchanged, and that every entry on the server has a
@@ -1255,8 +1285,7 @@ impl World {
 
         for (path, node) in copy {
             let holds_others = || {
-                let mut kept = copy.keys();
-                kept.any(|other| {
+                copy.keys().any(|other| {
                     covers(path, other) && (others.contains_key(other) || can_be_forgotten(other))
                 })
             };
@@ -1282,13 +1311,41 @@ impl World {
         }
     }
 
+    /// Checks that no file that the flush replaced has an older modification time than before.
+    fn check_times(
+        &self,
+        times_before: BTreeMap<WirePath, SystemTime>,
+        [before, copy]: [&Tree; 2],
+        ours_before: &Index,
+        states: &[Tree],
+    ) {
+        let times = self.times(copy);
+
+        // A change in capitalisation looks like a new file to the server, so copying it from the base can
+        // give it the base file's older modification time.
+        let renamed = find_old_spellings(ours_before, states);
+        for (path, time_before) in times_before {
+            if !renamed.contains_key(&path)
+                && before.get(&path) != copy.get(&path)
+                && let Some(now) = times.get(&path)
+            {
+                assert!(
+                    *now >= time_before,
+                    "{path:?} is another file, and looks older"
+                );
+            }
+        }
+    }
+
     /// Checks executable bits after an up-to-date flush. `is_named` is true when `results` must list every
     /// server-side bit change that the flush undid.
     fn check_bits(
         &self,
-        [ours_before, ours]: [&Index; 2],
-        before: &BTreeMap<WirePath, bool>,
-        (results, is_named): (&[FlushedCopy], bool),
+        ours_before: &Index,
+        ours: &Index,
+        bits_before: &BTreeMap<WirePath, bool>,
+        results: &[FlushedCopy],
+        is_named: bool,
     ) {
         let client = bits::on_client(&self.directory());
         for (path, entry) in ours {
@@ -1297,8 +1354,11 @@ impl World {
             }
         }
 
-        let changes = results.iter().filter_map(|result| result.changes.as_ref());
-        let restored: BTreeSet<_> = changes.flat_map(|one| &one.restored.paths).collect();
+        let restored: BTreeSet<_> = results
+            .iter()
+            .filter_map(|result| result.changes.as_ref())
+            .flat_map(|changes| &changes.restored.paths)
+            .collect();
         for (path, is_executable) in bits::on_server(&self.copy()) {
             // In these tests the server shares the host OS with the client, so whenever the server tracks
             // executable bits, the client knows every file's bit too.
@@ -1311,13 +1371,15 @@ impl World {
 
             // Ignore paths that were directories in the index before, because Yonder deletes a file put in
             // a directory's place rather than treating it as a mode change.
-            let old = ours_before.get(&path);
-            let kept = before.get(&path).filter(|_| old != Some(&Entry::Directory));
-            let was_changed_there = kept.is_some_and(|kept| {
-                old.is_some_and(|old| *kept != (old.executable() == Executable::Yes))
+            let entry_before = ours_before.get(&path);
+            let bit_before = bits_before
+                .get(&path)
+                .filter(|_| entry_before != Some(&Entry::Directory));
+            let was_changed_there = bit_before.is_some_and(|bit| {
+                entry_before.is_some_and(|entry| *bit != (entry.executable() == Executable::Yes))
             });
 
-            if is_named && was_changed_there && kept != Some(&wanted) {
+            if is_named && was_changed_there && bit_before != Some(&wanted) {
                 assert!(
                     restored.contains(&path.as_str().to_owned()),
                     "nobody said that the bit of {path:?} was restored"
@@ -1341,11 +1403,12 @@ impl World {
             // A directory that cannot be read is still known to be a directory.
             let is_known =
                 |lock: &WirePath| lock == path && self.directory().join(path.as_str()).is_dir();
-            let is_locked = |lock: &&WirePath| covers(lock, path) && !is_known(lock);
-            if locked.iter().find(is_locked).is_none()
-                || (is_left_out(&patterns, path, *entry == Entry::Directory)
-                    && !expected.contains_key(path))
-            {
+            let is_unread = locked
+                .iter()
+                .any(|lock| covers(lock, path) && !is_known(lock));
+            let is_forgotten = is_left_out(&patterns, path, *entry == Entry::Directory)
+                && !expected.contains_key(path);
+            if !is_unread || is_forgotten {
                 continue;
             }
 
@@ -1376,96 +1439,119 @@ impl World {
         }
 
         fs::write(self.directory().join(".yonderignore"), patterns).unwrap();
-        let watchers = &self.network.watchers;
-        watchers.report_change(".yonderignore", ChangeKind::Modified);
+        self.network
+            .watchers
+            .report_change(".yonderignore", ChangeKind::Modified);
     }
 
     /// Applies `edit` to the server's copy and records the affected paths.
     fn edit_there(&mut self, edit: &Edit) {
         edit.apply(&self.copy());
         let paths = edit.paths(&self.copy());
-        let paths = paths.iter().map(|path| on_disk(&wire_path(path)));
-        self.edited_there.extend(paths);
+        self.edited_there
+            .extend(paths.iter().map(|path| on_disk(&wire_path(path))));
     }
 
     async fn run(&mut self, phases: &[Phase]) {
         for phase in phases {
-            let reports = self.reports();
-            for edit in &phase.client {
-                if phase.loses_reports {
-                    edit.apply(&reports.root);
-                    reports.watchers.report(|| Notice::Lost);
-                } else {
-                    reports.apply(edit);
-                }
-
-                sleep(phase.pause).await;
-            }
-
-            if let Some(patterns) = phase.patterns {
-                self.set_patterns(patterns).await;
-            }
-
-            if phase.has_conflicts {
-                for edit in &phase.client {
-                    let Some(path) = edit.path() else { continue };
-                    self.edit_there(&Edit::Write(path.to_owned(), 1, false));
-                }
-            }
-
-            for edit in &phase.server {
-                self.edit_there(edit);
-            }
-
-            if let Flush::Edited(_) | Flush::Disturbed(_) = &phase.flush {
-                // Patch large files so the flush compares chunks between both sides while they change.
-                self.reports().apply(&Edit::PatchLarge);
-            }
-
-            if phase.restarts {
-                self.restart().await;
-            }
-
-            // Replay the client's edits on the base so the base shares many files with the client.
-            for edit in phase.client.iter().chain(&phase.base) {
-                edit.apply(&self.base());
-            }
-
-            let base = read_tree(&self.base());
-            for (path, node) in &base {
-                // Give every file in the base an old modification time, older than any file a flush sends.
-                if let Node::File(_) = node {
-                    let file = open(&self.base().join(path.as_str())).unwrap();
-                    file.set_modified(next_old_time()).unwrap();
-                }
-            }
-
-            sleep(phase.wait).await;
-
-            let mut flush = phase.flush.clone();
-            if let Flush::Locked {
-                paths,
-                locks_edited: true,
-                ..
-            } = &mut flush
-            {
-                let edited = phase.client.iter().filter_map(Edit::path);
-                paths.extend(edited.map(Path::to_owned));
-            }
-
-            self.flush_and_check(&flush, &phase.cuts).await;
-            assert_eq!(read_tree(&self.base()), base, "the base has changed");
-
-            if !phase.cuts.is_empty() {
-                // Close any existing connection that still has a scheduled cut, so it cannot later drop a
-                // reply reporting which paths the next flush overwrote.
-                self.index().await;
-                self.network.cut("devbox").await;
-            }
+            self.run_phase(phase).await;
         }
 
         self.check_automatic().await;
+        self.flush_until_up_to_date().await;
 
+        // Restart to ensure a fresh connection rather than one that might still be set to break.
+        self.restart().await;
+        let verified = self
+            .syncs
+            .verify(&self.key.name, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(verified.servers[0].result, VerificationResult::Equal);
+
+        let change_count = self.network.change_count("devbox");
+        let again = self.flush().await;
+        assert!(again.up_to_date, "{again:?}");
+        assert_eq!(again.changes, Some(Default::default()));
+        assert_eq!(self.network.change_count("devbox"), change_count);
+    }
+
+    async fn run_phase(&mut self, phase: &Phase) {
+        let reports = self.reports();
+        for edit in &phase.client {
+            if phase.loses_reports {
+                edit.apply(&reports.root);
+                reports.watchers.report(|| Notice::Lost);
+            } else {
+                reports.apply(edit);
+            }
+
+            sleep(phase.pause).await;
+        }
+
+        if let Some(patterns) = phase.patterns {
+            self.set_patterns(patterns).await;
+        }
+
+        if phase.has_conflicts {
+            for edit in &phase.client {
+                let Some(path) = edit.path() else { continue };
+                self.edit_there(&Edit::Write(path.to_owned(), 1, false));
+            }
+        }
+
+        for edit in &phase.server {
+            self.edit_there(edit);
+        }
+
+        if let Flush::Edited(_) | Flush::Disturbed(_) = &phase.flush {
+            // Patch large files so the flush compares chunks between both sides while they change.
+            self.reports().apply(&Edit::PatchLarge);
+        }
+
+        if phase.restarts {
+            self.restart().await;
+        }
+
+        // Replay the client's edits on the base so the base shares many files with the client.
+        for edit in phase.client.iter().chain(&phase.base) {
+            edit.apply(&self.base());
+        }
+
+        let base = read_tree(&self.base());
+        for (path, node) in &base {
+            // Give every file in the base an old modification time, older than any file a flush sends.
+            if let Node::File(_) = node {
+                let file = open(&self.base().join(path.as_str())).unwrap();
+                file.set_modified(next_old_time()).unwrap();
+            }
+        }
+
+        sleep(phase.wait).await;
+
+        let mut flush = phase.flush.clone();
+        if let Flush::Locked {
+            paths,
+            locks_edited: true,
+            ..
+        } = &mut flush
+        {
+            let edited = phase.client.iter().filter_map(Edit::path);
+            paths.extend(edited.map(Path::to_owned));
+        }
+
+        self.flush_and_check(&flush, &phase.cuts).await;
+        assert_eq!(read_tree(&self.base()), base, "the base has changed");
+
+        if !phase.cuts.is_empty() {
+            // Close any existing connection that still has a scheduled cut, so it cannot later drop a
+            // reply reporting which paths the next flush overwrote.
+            self.index().await;
+            self.network.cut("devbox").await;
+        }
+    }
+
+    async fn flush_until_up_to_date(&mut self) {
         // Simulate the user moving away each blocking path the server reports until the flush succeeds.
         let mut moved = 0;
         loop {
@@ -1489,18 +1575,6 @@ impl World {
 
             assert!(moved < 50, "the flush never succeeds");
         }
-
-        // Restart to ensure a fresh connection rather than one that might still be set to break.
-        self.restart().await;
-        let verified = self.syncs.verify(&self.key.name, Default::default()).await;
-        let verified = verified.unwrap();
-        assert_eq!(verified.servers[0].result, VerificationResult::Equal);
-
-        let change_count = self.network.change_count("devbox");
-        let again = self.flush().await;
-        assert!(again.up_to_date, "{again:?}");
-        assert_eq!(again.changes, Some(Default::default()));
-        assert_eq!(self.network.change_count("devbox"), change_count);
     }
 }
 
@@ -1509,20 +1583,23 @@ impl World {
 fn find_old_spellings(ours: &Index, states: &[Tree]) -> Tree {
     let has_other_spelling = |path: &WirePath| {
         states.iter().any(|state| {
-            let mut paths = state.keys();
-            !state.contains_key(path) && paths.any(|other| on_disk(other) == on_disk(path))
+            !state.contains_key(path) && state.keys().any(|other| on_disk(other) == on_disk(path))
         })
     };
 
-    let ours = ours.iter().filter(|(path, _)| has_other_spelling(path));
-    folded(ours.map(|(path, entry)| (path.clone(), (*entry).into())))
+    let old_spellings = ours
+        .iter()
+        .filter(|(path, _)| has_other_spelling(path))
+        .map(|(path, entry)| (path.clone(), (*entry).into()));
+    folded(old_spellings)
 }
 
 /// Returns whether the disturbing program could have recreated a file at or below `path` after the flush
 /// deleted it.
 fn has_come_back(disturbed: &[Disturbed], path: &WirePath) -> bool {
-    let mut returned = disturbed.iter().filter(|file| file.can_come_back());
-    returned.any(|file| covers(path, &file.path))
+    disturbed
+        .iter()
+        .any(|file| file.can_come_back() && covers(path, &file.path))
 }
 
 /// Checks that `results` and `unseen` together report every server-side edit that the flushes undid.
@@ -1535,8 +1612,9 @@ fn check_restored<'a>(
     expected: &Tree,
     patterns: &str,
 ) {
-    let changes = results.iter().filter_map(|result| result.changes.as_ref());
-    let restored: BTreeSet<_> = changes
+    let restored: BTreeSet<_> = results
+        .iter()
+        .filter_map(|result| result.changes.as_ref())
         .flat_map(|changes| &changes.restored.paths)
         .chain(unseen)
         .map(|path| path.trim_end_matches('/'))
@@ -1619,12 +1697,11 @@ fn check_result(
                 );
 
                 let is_repeated = |first: &FailedPath| {
-                    first.code == "path-blocked" && {
-                        let first = first.path.clone().try_into().unwrap();
-                        folded([(first, ())])
-                            .keys()
-                            .any(|first| covers(first, &path))
+                    if first.code != "path-blocked" {
+                        return false;
                     }
+                    let first_path = first.path.clone().try_into().unwrap();
+                    covers(&on_disk(&first_path), &path)
                 };
                 assert!(
                     !result.failed[..index].iter().any(is_repeated),
@@ -1639,9 +1716,11 @@ fn check_result(
                 };
 
                 let has_changed = states.windows(2).any(|pair| {
-                    let paths = pair[0].keys().chain(pair[1].keys());
-                    let mut near = paths.filter(|other| is_near(other));
-                    near.any(|other| pair[0].get(other) != pair[1].get(other))
+                    pair[0]
+                        .keys()
+                        .chain(pair[1].keys())
+                        .filter(|other| is_near(other))
+                        .any(|other| pair[0].get(other) != pair[1].get(other))
                 });
                 assert!(has_changed, "{failed:?} did not change");
             }
@@ -1675,21 +1754,12 @@ fn config() -> ProptestConfig {
 #[tokio::test(start_paused = true)]
 async fn a_new_capitalisation_can_be_blocked_on_a_server_that_ignores_it() {
     let phase = |client, server, locked| Phase {
-        patterns: None,
-        client,
-        server,
-        has_conflicts: false,
-        pause: Duration::ZERO,
-        loses_reports: false,
-        wait: Duration::ZERO,
         flush: Flush::Locked {
             paths: locked,
             locks_edited: false,
             is_known: false,
         },
-        cuts: Vec::new(),
-        restarts: false,
-        base: Vec::new(),
+        ..phase_with(client, server)
     };
 
     let change_kind = |path: &str| Edit::ChangeKind(path.into());

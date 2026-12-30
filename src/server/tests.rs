@@ -54,8 +54,8 @@ impl Client {
     }
 
     async fn connect_as(root: &TestDirectory, client: Id) -> Self {
-        let (stream, server) = duplex(1024);
-        let (reader, writer) = split(server);
+        let (client_stream, server_stream) = duplex(1024);
+        let (reader, writer) = split(server_stream);
         let stop = Arc::new(Notify::new());
         let served = tokio::spawn({
             let details = server_details(root.path(), Some("boot"));
@@ -63,7 +63,7 @@ impl Client {
             async move { serve(reader, writer, Ok(details), stopped(&stop)).await }
         });
 
-        let (reader, mut writer) = split(stream);
+        let (reader, mut writer) = split(client_stream);
         let details = ClientDetails {
             role: Role::Primary,
             session: SessionId([0; 16]),
@@ -101,8 +101,10 @@ impl Client {
 
     /// Waits for the server task to exit and returns its result.
     async fn end(&mut self) -> Result<(), ServeError> {
-        let ended = timeout(Duration::from_secs(10), &mut self.served).await;
-        ended.expect("the server goes on").unwrap()
+        timeout(Duration::from_secs(10), &mut self.served)
+            .await
+            .expect("the server goes on")
+            .unwrap()
     }
 
     async fn ask_for_root(&self) {
@@ -245,7 +247,7 @@ mod end {
             server
         }
 
-        async fn at(place: impl Fn(&SyncKey) -> PathBuf) -> Self {
+        async fn at(place_of: impl Fn(&SyncKey) -> PathBuf) -> Self {
             let root = data_root();
             let mut client = Client::connect(&root).await;
             client.open_root().await;
@@ -267,7 +269,7 @@ mod end {
                 drop(gate.blocking_lock());
             };
 
-            let place = place(&key);
+            let place = place_of(&key);
             test_moments::set(&place, Some(Arc::new(wait)));
 
             Self {
@@ -281,8 +283,10 @@ mod end {
         }
 
         async fn wait(&mut self) {
-            let reached = timeout(Duration::from_secs(10), self.reached.recv()).await;
-            reached.expect("the moment does not come").unwrap();
+            timeout(Duration::from_secs(10), self.reached.recv())
+                .await
+                .expect("the moment does not come")
+                .unwrap();
         }
 
         /// Releases the halt gate and waits for the server to finish.
@@ -293,9 +297,11 @@ mod end {
 
         fn file_count(&self, prefix: &str) -> usize {
             let directory = self.root.path().join(self.key.name.as_str());
-            let files = std::fs::read_dir(directory).unwrap();
-            let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
-            names.filter(|name| name.starts_with(prefix)).count()
+            std::fs::read_dir(directory)
+                .unwrap()
+                .map(|file| file.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with(prefix))
+                .count()
         }
 
         #[track_caller]
@@ -494,19 +500,20 @@ mod end {
         let mut client = Client::connect(&root).await;
         client.ask_for_root().await;
 
-        let lock = private.join("lock");
+        let lock_path = private.join("lock");
         let is_locked = || {
-            let lock = std::fs::File::open(&lock);
+            let lock = std::fs::File::open(&lock_path);
             lock.is_ok_and(|lock| lock.try_lock().is_err())
         };
 
-        let wait = async {
+        let until_locked = async {
             while !is_locked() {
                 sleep(Duration::from_millis(1)).await;
             }
         };
-        let locked = timeout(Duration::from_secs(10), wait).await;
-        locked.expect("the server blocks its event loop, or takes no lock");
+        timeout(Duration::from_secs(10), until_locked)
+            .await
+            .expect("the server blocks its event loop, or takes no lock");
 
         sleep(Duration::from_millis(50)).await;
         expect_end_at_limit(&mut client).await;

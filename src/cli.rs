@@ -372,8 +372,10 @@ fn print_error(error: &CliError) {
 fn report_usage(error: &clap::Error) -> ExitCode {
     // Argument parsing failed, so scan the raw arguments for `--json` directly. Anything after `--`
     // belongs to a remote command.
-    let arguments = std::env::args_os().skip(1);
-    let ours: Vec<_> = arguments.take_while(|argument| argument != "--").collect();
+    let ours: Vec<_> = std::env::args_os()
+        .skip(1)
+        .take_while(|argument| argument != "--")
+        .collect();
     let is_json = error.use_stderr() && ours.iter().any(|argument| argument == "--json");
 
     // `--json` is the only global option that can appear before the subcommand.
@@ -391,11 +393,11 @@ fn report_usage(error: &clap::Error) -> ExitCode {
             .unwrap_or(&text)
             .trim_end()
             .to_owned();
-        let error = CliError::usage(message);
+        let usage_error = CliError::usage(message);
         if is_exec {
-            exec::print_json_line(&error);
+            exec::print_json_line(&usage_error);
         } else {
-            let _ = print_json(json!({ "error": error.json() }));
+            let _ = print_json(json!({ "error": usage_error.json() }));
         }
     }
 

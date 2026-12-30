@@ -147,8 +147,9 @@ impl Turns {
 
         let mut all = self.known.lock().unwrap();
         all.retain(|other| {
-            let other = other.upgrade();
-            other.is_some_and(|other| !Arc::ptr_eq(&other, copy))
+            other
+                .upgrade()
+                .is_some_and(|other| !Arc::ptr_eq(&other, copy))
         });
 
         if is_watched {
@@ -164,7 +165,9 @@ impl Turns {
                     known.map(|mut known| *known = None).is_ok()
                 })
             });
-            oldest.map(|oldest| all.remove(oldest));
+            if let Some(oldest) = oldest {
+                all.remove(oldest);
+            }
         }
     }
 }
@@ -176,8 +179,7 @@ impl SyncTurns {
         &self,
         directory: &LocalDirectory,
     ) -> Result<Option<OpenDirectory>, ScanError> {
-        let root = directory.open();
-        let root = root.map_err(ScanError::Root)?;
+        let root = directory.open().map_err(ScanError::Root)?;
         if root.is_none() {
             self.changes.report_missing_root();
         }
@@ -197,9 +199,10 @@ impl SyncTurns {
 
     /// Immediately takes the first exclusive turn on a newly registered sync that no other task can see yet.
     pub fn first(&self) -> LoneTurn {
-        let turn = Arc::clone(&self.sync).try_write_owned();
         LoneTurn {
-            _turn: turn.expect("nobody else knows the sync"),
+            _turn: Arc::clone(&self.sync)
+                .try_write_owned()
+                .expect("nobody else knows the sync"),
             _claim: self.lone_commands.claim(),
         }
     }
@@ -228,8 +231,7 @@ impl SyncTurns {
     /// holder of a [`LoneTurn`] may call this.
     pub fn forget_automatic(&self) {
         for copy in self.copies.lock().unwrap().values() {
-            let known = copy.known.try_lock();
-            *known.expect("no flush runs") = None;
+            *copy.known.try_lock().expect("no flush runs") = None;
             *copy.automatic.lock().unwrap() = History::default();
             *copy.postponed.lock().unwrap() = Postponed::default();
         }

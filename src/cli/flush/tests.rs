@@ -47,13 +47,13 @@ fn the_text_names_some_paths_of_each_kind() {
         reason: Reason::SpecialFile,
         message: "it is a socket".to_owned(),
     };
-    let copied = FlushedCopy {
+    let devbox = FlushedCopy {
         changes: Some(changes),
         left_out: vec![socket],
         ..copy("devbox")
     };
 
-    let new: Vec<_> = (10..20)
+    let copied_lines: Vec<_> = (10..20)
         .map(|number| format!("  copied    new-{number}\n"))
         .collect();
     let expected = format!(
@@ -68,10 +68,10 @@ On devbox:
 
 Skipped on this machine:
   socket: it is a socket",
-        new.concat()
+        copied_lines.concat()
     );
 
-    assert_eq!(flush_text(&report(vec![copied])), expected);
+    assert_eq!(flush_text(&report(vec![devbox])), expected);
 }
 
 /// The daemon forgets restored paths after reporting them, so they cannot be retrieved later with
@@ -84,12 +84,12 @@ fn the_text_names_every_restored_path() {
         restored,
         ..CopyChanges::default()
     };
-    let copied = FlushedCopy {
+    let devbox = FlushedCopy {
         changes: Some(changes),
         ..copy("devbox")
     };
 
-    let text = flush_text(&report(vec![copied]));
+    let text = flush_text(&report(vec![devbox]));
     assert_eq!(text.matches("\n  restored  file-").count(), 30);
     assert!(text.ends_with("restored  (5 more omitted)"), "{text}");
 }
@@ -98,20 +98,20 @@ fn the_text_names_every_restored_path() {
 fn the_text_says_why_large_files_are_slow() {
     let mut error = CliError::usage("refused".to_owned());
     error.hint = Some("Try the login.".to_owned());
-    let copied = FlushedCopy {
+    let devbox = FlushedCopy {
         connections_error: Some(error),
         ..copy("devbox")
     };
 
     let expected =
         "for large files: refused\n  Try the login. Then run `yonder server check devbox` so";
-    let text = flush_text(&report(vec![copied]));
+    let text = flush_text(&report(vec![devbox]));
     assert!(text.contains(expected), "{text}");
 }
 
 #[test]
 fn the_text_says_why_a_server_failed() {
-    let blocked = FailedPath {
+    let blocked_path = FailedPath {
         path: "a\u{1b}".to_owned(),
         code: "path-blocked".into(),
         message: "something is in the way".to_owned(),
@@ -120,7 +120,7 @@ fn the_text_says_why_a_server_failed() {
     };
     let blocked = FlushedCopy {
         up_to_date: false,
-        failed: vec![blocked],
+        failed: vec![blocked_path],
         error: Some(CliError::usage("not shown twice".to_owned())),
         ..copy("buildbox")
     };
@@ -215,8 +215,10 @@ mod verification {
     fn suggests_to_start_a_stopped_sync_first() {
         let verification = verification(VerificationResult::Different, true);
 
-        let hint = verify_error(&verification, &BTreeSet::new()).unwrap().hint;
-        let hint = hint.unwrap();
+        let hint = verify_error(&verification, &BTreeSet::new())
+            .unwrap()
+            .hint
+            .unwrap();
         assert!(hint.contains("`yonder sync start my-project --no-watch`"));
 
         let start = hint.find("`yonder sync start my-project`").unwrap();

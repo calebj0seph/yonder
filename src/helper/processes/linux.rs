@@ -44,14 +44,19 @@ pub fn in_session(leader: Pid) -> Vec<Process> {
     let ids = entries.filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?));
     let members = ids.filter(|id| *id != leader && session_of(*id) == Some(leader));
 
-    let open = members.filter_map(|id| {
-        let handle = pidfd_open(id, PidfdFlags::empty()).ok()?;
-        // Another process could have reused `id` since we checked. Once opened, `handle` refers either to the
-        // process currently holding `id` or to one that has already exited.
-        (session_of(id) == Some(leader) && !has_ended(&handle))
-            .then(|| Process::new(handle).ok())?
-    });
-    open.collect()
+    members
+        .filter_map(|id| {
+            let handle = pidfd_open(id, PidfdFlags::empty()).ok()?;
+            // Another process could have reused `id` since we checked. Once opened, `handle` refers either to
+            // the process currently holding `id` or to one that has already exited.
+            let is_still_member = session_of(id) == Some(leader);
+            if !is_still_member || has_ended(&handle) {
+                return None;
+            }
+
+            Process::new(handle).ok()
+        })
+        .collect()
 }
 
 /// Returns whether a process and all of its threads have exited, even while its PID is still held until its

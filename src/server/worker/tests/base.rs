@@ -49,21 +49,24 @@ impl Place {
 
     /// Requests `files` from `base` using [`ContentSource::Base`] and returns the worker's reply.
     fn take(&mut self, files: &[(&str, &str)], executable: Executable) -> Reply {
-        let puts = files.iter().map(|(path, content)| Put {
-            path: (*path).to_owned().try_into().unwrap(),
-            entry: Entry::File {
-                content: ContentId::of(content.as_bytes()),
-                executable,
-            },
-            source: ContentSource::Base(content.len() as u64),
-        });
+        let puts: Vec<_> = files
+            .iter()
+            .map(|(path, content)| Put {
+                path: (*path).to_owned().try_into().unwrap(),
+                entry: Entry::File {
+                    content: ContentId::of(content.as_bytes()),
+                    executable,
+                },
+                source: ContentSource::Base(content.len() as u64),
+            })
+            .collect();
 
         let apply = Request::Apply {
             key: self.new.clone(),
             base: Some(self.base.clone()),
             changes: Changes {
                 removals: Vec::new(),
-                puts: puts.collect(),
+                puts,
                 contents: Compressed::new(b""),
             },
         };
@@ -101,18 +104,20 @@ async fn a_file_is_copied_with_its_time() {
     let mut place = Place::with_file("content").await;
 
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-    let file = fs::File::options()
+    fs::File::options()
         .write(true)
-        .open(place.path("base/file"));
-    file.unwrap().set_modified(old).unwrap();
+        .open(place.path("base/file"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
 
     place.expect("content", true);
 
     let modified = |path| fs::metadata(place.path(path)).unwrap().modified().unwrap();
     assert_eq!(modified("new/file"), old);
     assert_eq!(modified("base/file"), old);
-    let base = fs::read_to_string(place.path("base/file"));
-    assert_eq!(base.unwrap(), "content");
+    let base_content = fs::read_to_string(place.path("base/file")).unwrap();
+    assert_eq!(base_content, "content");
 }
 
 /// A build system must see a newer mtime when the file's content actually changed.
@@ -198,8 +203,8 @@ async fn a_file_without_space_fails_alone() {
         "{failed:?}"
     );
 
-    let other = fs::read_to_string(place.path("new/other"));
-    assert_eq!(other.unwrap(), "fit");
+    let other_content = fs::read_to_string(place.path("new/other")).unwrap();
+    assert_eq!(other_content, "fit");
 
     let index = &place.worker.open.as_ref().unwrap().index;
     let has_record = |path: &str| {
@@ -281,13 +286,13 @@ mod on_a_server {
     async fn a_copy_within_a_sync_has_the_mode_of_a_file_that_is_sent() {
         for mode in [0o755, 0o444] {
             let mut place = Place::with_file("content").await;
-            let source = fs::Permissions::from_mode(mode);
-            fs::set_permissions(place.path("base/file"), source).unwrap();
+            let permissions = fs::Permissions::from_mode(mode);
+            fs::set_permissions(place.path("base/file"), permissions).unwrap();
 
             let from = "file".to_owned().try_into().unwrap();
             let copy = ContentSource::Copy { from, size: 7 };
-            let puts = [("copy", copy), ("sent", ContentSource::Sent(7))];
-            let puts = puts.map(|(path, source)| Put {
+            let sources = [("copy", copy), ("sent", ContentSource::Sent(7))];
+            let puts = sources.map(|(path, source)| Put {
                 path: path.to_owned().try_into().unwrap(),
                 entry: Entry::file(ContentId::of(b"content")),
                 source,

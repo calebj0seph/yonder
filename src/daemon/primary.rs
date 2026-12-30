@@ -375,7 +375,7 @@ impl Comparison {
         let budget = self.requests.budget.clone();
         // Building sorted collections from a large index can take a long time and must not stall the async
         // runtime's pings.
-        let compared = tokio::task::spawn_blocking(move || {
+        let sorting = tokio::task::spawn_blocking(move || {
             let index = match index {
                 Some(parts) => Some(budget.sort::<_, Index>(parts)?.map(Arc::new)),
                 None => None,
@@ -392,7 +392,7 @@ impl Comparison {
             })
         });
 
-        let compared = compared.await.expect("sorting does not panic");
+        let compared = sorting.await.expect("sorting does not panic");
         compared.ok_or_else(|| self.requests.no_room())
     }
 }

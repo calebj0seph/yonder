@@ -73,15 +73,17 @@ impl Syncs {
         }
 
         // An existing sync keeps whatever base it already has (or none), so only look up `base` for a new
-        // sync.
+        // sync. Otherwise the empty map only tells `register` that a base was given.
         let base = match base {
+            None => None,
             Some(base) if existing.is_none() => Some(self.find_base(&name, base, &servers).await?),
-            base => base.map(|_| BTreeMap::new()),
+            Some(_) => Some(BTreeMap::new()),
         };
 
         let state = SyncState::started(is_watched);
-        let registered = self.register(name, directory, servers.clone(), state, base);
-        let (key, registered) = registered.await?;
+        let (key, registered) = self
+            .register(name, directory, servers.clone(), state, base)
+            .await?;
 
         let is_new = matches!(registered, Registered::New(_));
         let is_renamed = matches!(registered, Registered::Renamed);
@@ -91,15 +93,15 @@ impl Syncs {
         };
 
         let sync = self.sync(&key).await?;
-        let before = sync.servers.clone();
+        let servers_before = sync.servers.clone();
 
         let created = if is_renamed {
             // A renamed directory is local to this machine, so only restart the watch.
             self.end_watch(&key.id).await;
             Ok(Vec::new())
         } else {
-            let created = self.create_on_servers(&key, sync, servers, is_new, skipped);
-            created.await
+            self.create_on_servers(&key, sync, servers, is_new, skipped)
+                .await
         };
 
         self.update_watch(&key).await;
@@ -114,8 +116,11 @@ impl Syncs {
         // The user may have deleted the local directory meanwhile.
         self.sync(&key).await?;
 
-        let added = sync.servers.into_keys();
-        let added = added.filter(|on| !before.contains_key(on)).collect();
+        let added = sync
+            .servers
+            .into_keys()
+            .filter(|server| !servers_before.contains_key(server))
+            .collect();
 
         Ok(Creation {
             sync: report,
@@ -149,11 +154,11 @@ impl Syncs {
             ..error
         })?;
 
-        let on_base = servers
+        let copies: BTreeMap<_, _> = servers
             .iter()
-            .filter(|server| sync.servers.contains_key(server));
-        let copies = on_base.map(|server| (server.clone(), sync.copy(&base, server)));
-        let copies: BTreeMap<_, _> = copies.collect();
+            .filter(|server| sync.servers.contains_key(server))
+            .map(|server| (server.clone(), sync.copy(&base, server)))
+            .collect();
 
         let answers = self
             .ask(servers, Caller::Command, async |server, primary| {
@@ -164,7 +169,7 @@ impl Syncs {
             })
             .await;
 
-        let without: Vec<_> = answers
+        let without_base: Vec<_> = answers
             .iter()
             .filter(|(_, has_base)| matches!(has_base, Ok(false)))
             .map(|(server, _)| server.clone())
@@ -174,13 +179,13 @@ impl Syncs {
             return Err(error);
         }
 
-        if !without.is_empty() {
+        if !without_base.is_empty() {
             return Err(CliError::new(
                 "base-not-on-server",
                 2,
                 format!(
                     "`{base}` is not on {}, so `{name}` cannot use it as a base",
-                    join(&without)
+                    join(&without_base)
                 ),
                 "Choose a base that is on every server of the new sync, or leave out `--base`."
                     .to_owned(),
@@ -205,9 +210,11 @@ impl Syncs {
         let is_addition = servers
             .iter()
             .any(|server| !sync.servers.contains_key(server));
-        // When adding servers, skip existing servers so a permanently unreachable one cannot block the
-        // addition.
-        servers.retain(|server| !is_addition || !sync.servers.contains_key(server));
+        if is_addition {
+            // When adding servers, skip existing servers so a permanently unreachable one cannot block the
+            // addition.
+            servers.retain(|server| !sync.servers.contains_key(server));
+        }
 
         if let Some(error) = failure(self.check(&servers).await) {
             if is_new {
@@ -237,8 +244,8 @@ impl Syncs {
             let (changed, added) = (key.clone(), servers.clone());
             self.change(move |content| {
                 let sync = content.sync_mut(&changed).expect("this has the turn");
-                let added = added.into_iter().map(|server| (server, Id::random()));
-                sync.servers.extend(added);
+                let with_ids = added.into_iter().map(|server| (server, Id::random()));
+                sync.servers.extend(with_ids);
             })
             .await?;
 
@@ -246,35 +253,26 @@ impl Syncs {
             sync = self.registered(key).await?;
         }
 
-        let created = self
+        let answers = self
             .ask(&servers, Caller::Command, async |server, primary| {
                 let copy = sync.base.get(&server).cloned().zip(skipped.clone());
                 primary.create_sync(sync.copy(name, &server), copy).await
             })
             .await;
 
-        let refused_by = created
+        let refused_by: BTreeSet<_> = answers
             .iter()
-            .filter(|(_, answer)| matches!(answer, Ok(Err(_))));
-        let refused_by: BTreeSet<_> = refused_by.map(|(server, _)| server.clone()).collect();
+            .filter(|(_, answer)| matches!(answer, Ok(Err(_))))
+            .map(|(server, _)| server.clone())
+            .collect();
         let is_kept = !(is_new && refused_by == servers);
 
-        let next_step = if !is_kept {
-            "Then run the same command again, or choose another name with `--name`.".to_owned()
-        } else if is_new {
-            format!(
-                "Then run the same command again, or delete this sync with `yonder sync \
-                 delete {name}` to use another name."
-            )
-        } else {
-            "Then run the same command again.".to_owned()
-        };
-
-        let created = created
+        let next_step = step_after_refusal(name, is_new, is_kept);
+        let created = answers
             .into_iter()
             .map(|(server, answer)| {
-                let answer = answer.and_then(|created| {
-                    created.map_err(|refusal| refused(refusal, name, &server, &next_step))
+                let answer = answer.and_then(|reply| {
+                    reply.map_err(|refusal| refused(refusal, name, &server, &next_step))
                 });
                 // The server may have recreated the directory even if its reply was lost, or this server
                 // name may now point elsewhere.
@@ -283,28 +281,27 @@ impl Syncs {
             })
             .collect::<Vec<_>>();
 
-        let is_somewhere: Vec<_> = created
+        let created_on: Vec<_> = created
             .iter()
             .filter(|(_, answer)| answer.is_ok())
             .map(|(server, _)| server.clone())
             .collect();
-
         let left_out = created
             .iter()
-            .filter_map(|(server, answer)| Some((server.clone(), answer.as_ref().ok()?.clone())));
-        let left_out = left_out.collect();
+            .filter_map(|(server, answer)| Some((server.clone(), answer.as_ref().ok()?.clone())))
+            .collect();
 
         if let Some(mut error) = failure(created) {
             if !is_kept || is_addition {
                 self.forget(key, &refused_by, Vec::new()).await?;
             }
 
-            if !is_somewhere.is_empty() {
+            if !created_on.is_empty() {
                 error.message = format!(
                     "{}\nThe sync exists on {}. Run the same command again to finish creating \
                      the sync",
                     error.message,
-                    join(&is_somewhere),
+                    join(&created_on),
                 );
 
                 // Only suggest deleting a new sync, because deleting an existing one would remove files
@@ -353,27 +350,16 @@ impl Syncs {
                 return Err(reserved(&directory, own));
             }
 
-            let mut others = registry.syncs().iter();
-            if let Some((other, sync)) =
-                others.find(|(other, sync)| **other != name && sync.directory.overlaps(&directory))
-            {
-                return Err(CliError::new(
-                    "directory-taken",
-                    2,
-                    format!(
-                        "the sync `{other}` already uses `{}`, and a directory cannot be in two \
-                         syncs",
-                        sync.directory
-                    ),
-                    format!(
-                        "Use `{other}` instead. If you no longer need `{other}`, run `yonder sync \
-                         delete {other}` to see what would be deleted on its servers."
-                    ),
-                ));
+            let overlapping = registry
+                .syncs()
+                .iter()
+                .find(|(other, sync)| **other != name && sync.directory.overlaps(&directory));
+            if let Some((other, sync)) = overlapping {
+                return Err(directory_taken(other, sync));
             }
 
             if let Some(existing) = registry.syncs().get(&name) {
-                let is_same = existing.directory.is_same(&directory);
+                let is_same_directory = existing.directory.is_same(&directory);
                 let is_renamed = existing.directory.was_renamed_to(&directory)
                     && existing.servers.keys().eq(&servers);
                 let wants_no_watch = state == SyncState::StartedWithoutWatching
@@ -393,12 +379,11 @@ impl Syncs {
                     return Ok((key, Registered::Renamed));
                 }
 
-                if is_same
-                    && existing
-                        .servers
-                        .keys()
-                        .all(|server| servers.contains(server))
-                {
+                let has_all_existing_servers = existing
+                    .servers
+                    .keys()
+                    .all(|server| servers.contains(server));
+                if is_same_directory && has_all_existing_servers {
                     if wants_no_watch {
                         return Err(already_watched(&name));
                     }
@@ -414,52 +399,10 @@ impl Syncs {
                 }
 
                 if !existing.directory.is_in_place() {
-                    let mut wanted = existing.clone();
-                    if state == SyncState::StartedWithoutWatching {
-                        wanted.state = state;
-                    }
-
-                    let mut error = local_root_missing(&name, &wanted);
-
-                    let old = &existing.directory;
-                    if old.resembles(&directory) && !old.was_renamed_to(&directory) {
-                        let reason = if old.path().symlink_metadata().is_ok() {
-                            "something else is at the old path. Move whatever is at the old path \
-                             out of the way, then run the same command again."
-                        } else {
-                            "its volume ID has changed since the sync was created, which can \
-                             happen after a restart. Rename the directory back to its original \
-                             path."
-                        };
-                        error.hint = Some(format!(
-                            "Yonder cannot be sure that the directory was renamed because {reason}"
-                        ));
-                    }
-
-                    return Err(error);
+                    return Err(directory_missing(&name, existing, &directory, state));
                 }
 
-                let hint = if is_same {
-                    format!(
-                        "To add a server, run the command again with {} and the new server. To \
-                         remove a server, run `yonder sync delete {name} --server <SERVER>`, \
-                         which first shows what would be deleted on that server.",
-                        server_options(existing)
-                    )
-                } else {
-                    "Choose another name with `--name`.".to_owned()
-                };
-
-                return Err(CliError::new(
-                    "sync-exists",
-                    2,
-                    format!(
-                        "there is already a sync called `{name}`, from `{}` to {}",
-                        existing.directory,
-                        join(existing.servers.keys())
-                    ),
-                    hint,
-                ));
+                return Err(sync_exists(&name, existing, is_same_directory));
             }
 
             let ignore_file = directory.path().join(IGNORE_FILE);
@@ -539,6 +482,21 @@ impl Syncs {
     }
 }
 
+fn directory_taken(other: &SyncName, sync: &Sync) -> CliError {
+    CliError::new(
+        "directory-taken",
+        2,
+        format!(
+            "the sync `{other}` already uses `{}`, and a directory cannot be in two syncs",
+            sync.directory
+        ),
+        format!(
+            "Use `{other}` instead. If you no longer need `{other}`, run `yonder sync delete \
+             {other}` to see what would be deleted on its servers."
+        ),
+    )
+}
+
 /// Error when `--no-watch` is used on an already-watched sync. Without it, the user would assume nothing is
 /// copied automatically.
 fn already_watched(name: &SyncName) -> CliError {
@@ -553,6 +511,61 @@ fn already_watched(name: &SyncName) -> CliError {
     )
 }
 
+/// Returns the [`local_root_missing`] error. If `directory` may be the sync's directory under a new path but
+/// the rename cannot be confirmed, the hint says why.
+fn directory_missing(
+    name: &SyncName,
+    existing: &Sync,
+    directory: &LocalDirectory,
+    state: SyncState,
+) -> CliError {
+    let mut wanted = existing.clone();
+    if state == SyncState::StartedWithoutWatching {
+        wanted.state = state;
+    }
+    let mut error = local_root_missing(name, &wanted);
+
+    let old = &existing.directory;
+    if old.resembles(directory) && !old.was_renamed_to(directory) {
+        let reason = if old.path().symlink_metadata().is_ok() {
+            "something else is at the old path. Move whatever is at the old path out of the \
+             way, then run the same command again."
+        } else {
+            "its volume ID has changed since the sync was created, which can happen after a \
+             restart. Rename the directory back to its original path."
+        };
+        error.hint = Some(format!(
+            "Yonder cannot be sure that the directory was renamed because {reason}"
+        ));
+    }
+
+    error
+}
+
+fn sync_exists(name: &SyncName, existing: &Sync, is_same_directory: bool) -> CliError {
+    let hint = if is_same_directory {
+        format!(
+            "To add a server, run the command again with {} and the new server. To remove a \
+             server, run `yonder sync delete {name} --server <SERVER>`, which first shows what \
+             would be deleted on that server.",
+            server_options(existing)
+        )
+    } else {
+        "Choose another name with `--name`.".to_owned()
+    };
+
+    CliError::new(
+        "sync-exists",
+        2,
+        format!(
+            "there is already a sync called `{name}`, from `{}` to {}",
+            existing.directory,
+            join(existing.servers.keys())
+        ),
+        hint,
+    )
+}
+
 /// Combines any failed server answers into a single error.
 pub(super) fn failure<T>(answers: Vec<Answer<T>>) -> Option<CliError> {
     let errors: Vec<_> = answers
@@ -560,6 +573,19 @@ pub(super) fn failure<T>(answers: Vec<Answer<T>>) -> Option<CliError> {
         .filter_map(|(server, answer)| Some((server, answer.err()?)))
         .collect();
     (!errors.is_empty()).then(|| combine(errors))
+}
+
+fn step_after_refusal(name: &SyncName, is_new: bool, is_kept: bool) -> String {
+    if !is_kept {
+        "Then run the same command again, or choose another name with `--name`.".to_owned()
+    } else if is_new {
+        format!(
+            "Then run the same command again, or delete this sync with `yonder sync \
+             delete {name}` to use another name."
+        )
+    } else {
+        "Then run the same command again.".to_owned()
+    }
 }
 
 fn refused(

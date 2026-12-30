@@ -26,8 +26,10 @@ async fn open(servers: &Servers) -> Arc<Primary> {
 }
 
 async fn connect(servers: &Servers) -> Result<Arc<Primary>, String> {
-    let primary = servers.primary(&name(), Caller::Command).await;
-    primary.map_err(|error| error.code.into_owned())
+    servers
+        .primary(&name(), Caller::Command)
+        .await
+        .map_err(|error| error.code.into_owned())
 }
 
 mod connection {

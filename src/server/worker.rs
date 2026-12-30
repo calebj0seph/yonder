@@ -166,31 +166,7 @@ struct Run {
 impl Run {
     async fn work(mut self, mut worker: Worker) -> Result<(), ServeError> {
         while let Some(first) = self.requests.recv().await {
-            {
-                let shared = Arc::clone(&self.shared);
-                let permit = shared.wait_for_permit();
-
-                // Wait time depends on the currently open syncs, so track overall progress across
-                // all syncs while waiting for a permit.
-                let mut last_count = shared.progress_count.load(Ordering::Relaxed);
-                let has_got_further = || {
-                    let count = shared.progress_count.load(Ordering::Relaxed);
-                    std::mem::replace(&mut last_count, count) != count
-                };
-                let _permit = self.report(first.request_id, permit, has_got_further).await;
-
-                let mut next = Some(first);
-                while let Some(request) = next {
-                    worker = self.answer(worker, request).await?;
-                    next = self.next(&worker).await;
-                }
-
-                worker = blocking(move || {
-                    worker.close();
-                    worker
-                })
-                .await;
-            }
+            worker = self.answer_while_open(worker, first).await?;
 
             if worker.can_end() {
                 let mut queues = self.shared.queues.lock().unwrap();
@@ -202,6 +178,40 @@ impl Run {
         }
 
         Ok(())
+    }
+
+    /// Answers `first` and the requests after it for as long as the sync can stay open, while holding an
+    /// open-sync permit. Closes the sync before releasing the permit, unless the task is aborted.
+    async fn answer_while_open(
+        &mut self,
+        mut worker: Worker,
+        first: Frame<Request>,
+    ) -> Result<Worker, ServeError> {
+        let shared = Arc::clone(&self.shared);
+
+        // Wait time depends on the currently open syncs, so track overall progress across
+        // all syncs while waiting for a permit.
+        let mut last_count = shared.progress_count.load(Ordering::Relaxed);
+        let has_got_further = || {
+            let count = shared.progress_count.load(Ordering::Relaxed);
+            std::mem::replace(&mut last_count, count) != count
+        };
+        let _permit = self
+            .report(first.request_id, shared.wait_for_permit(), has_got_further)
+            .await;
+
+        let mut next = Some(first);
+        while let Some(request) = next {
+            worker = self.answer(worker, request).await?;
+            next = self.next(&worker).await;
+        }
+
+        worker = blocking(move || {
+            worker.close();
+            worker
+        })
+        .await;
+        Ok(worker)
     }
 
     /// Waits for the next request while the sync can stay open, or returns `None` when the worker should
@@ -242,11 +252,11 @@ impl Run {
         };
 
         let has_got_further = self.follow(Arc::clone(&worker.steps));
-        let answered = blocking(move || {
-            let reply = worker.answer(request, &send);
-            (worker, reply)
+        let answering = blocking(move || {
+            let message = worker.answer(request, &send);
+            (worker, message)
         });
-        let (worker, message) = self.report(request_id, answered, has_got_further).await;
+        let (worker, message) = self.report(request_id, answering, has_got_further).await;
         let is_replaced = message == Reply::RootReplaced;
 
         // Release the weight budget before sending the reply, because the client can send more immediately.
@@ -325,8 +335,9 @@ impl Shared {
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    let done = spawn_blocking(work).await;
-    done.expect("a request does not panic")
+    spawn_blocking(work)
+        .await
+        .expect("a request does not panic")
 }
 
 struct Worker {
@@ -404,13 +415,13 @@ impl Worker {
 
             Request::Apply { base, changes, .. } => {
                 // If the base directory is unavailable, omit it and let the client send the files.
-                let base = base.and_then(|base| {
+                let base_directory = base.and_then(|base| {
                     let records = &self.root.records;
                     records.existing_directory(&base, &self.steps).ok()
                 });
 
                 let change = |sync: &mut OpenSync, directory: &_, overwritten: &mut _| {
-                    sync.apply(directory, base.as_ref(), &changes, overwritten)
+                    sync.apply(directory, base_directory.as_ref(), &changes, overwritten)
                 };
                 ("update the files in", self.change(&key, change))
             }
@@ -469,19 +480,22 @@ impl Worker {
 
         answered.unwrap_or_else(|error| {
             self.close();
-            match error {
-                IndexError::Lost(reason) => Reply::IndexLost(Failure(reason)),
-                IndexError::Io(error) => {
-                    let name = &key.name;
-                    let failure = Failure(format!("could not {action} `{name}`: {error}"));
-                    if is_disk_full(&error) {
-                        Reply::DiskFull(failure)
-                    } else {
-                        Reply::Failed(failure)
-                    }
+            Self::failure_reply(action, &key.name, error)
+        })
+    }
+
+    fn failure_reply(action: &str, name: &SyncName, error: IndexError) -> Reply {
+        match error {
+            IndexError::Lost(reason) => Reply::IndexLost(Failure(reason)),
+            IndexError::Io(error) => {
+                let failure = Failure(format!("could not {action} `{name}`: {error}"));
+                if is_disk_full(&error) {
+                    Reply::DiskFull(failure)
+                } else {
+                    Reply::Failed(failure)
                 }
             }
-        })
+        }
     }
 
     fn create(
@@ -623,9 +637,9 @@ impl Worker {
             super::apply::reach(&directory, Moment::Between);
 
             if let Some(open) = &self.open {
-                unused
-                    .iter()
-                    .for_each(|staged| open.staging.discard(staged));
+                for staged in &unused {
+                    open.staging.discard(staged);
+                }
             }
 
             Ok(failed)
@@ -650,9 +664,11 @@ impl Worker {
     }
 
     fn open(&mut self, key: &SyncKey) -> Result<&mut OpenSync, IndexError> {
-        let records = &self.root.records;
-        let open = self.open.as_ref();
-        if !open.is_some_and(|open| records.is_current(open, key)) {
+        let is_current = self
+            .open
+            .as_ref()
+            .is_some_and(|open| self.root.records.is_current(open, key));
+        if !is_current {
             self.close();
             self.open = Some(self.root.records.open_sync(key)?);
             self.correct()?;

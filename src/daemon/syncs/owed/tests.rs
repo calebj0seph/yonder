@@ -8,8 +8,9 @@ use crate::daemon::syncs::tests;
 async fn everyone_who_waited_learns_that_somebody_else_has_deleted_the_sync() {
     let network = tests::network(&["devbox"]);
     let syncs = network.syncs();
-    let created = tests::create(&network, &syncs, "my-project", &["devbox"]).await;
-    created.unwrap();
+    tests::create(&network, &syncs, "my-project", &["devbox"])
+        .await
+        .unwrap();
 
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
     let local = tests::key(&syncs, "my-project").await.unwrap();

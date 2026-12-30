@@ -38,14 +38,12 @@ impl Line {
     }
 
     async fn send(&self, request: Request) -> Result<Pending, CliError> {
-        let sent = self.requests.send(&self.outgoing, request);
-        sent.await
+        self.requests.send(&self.outgoing, request).await
     }
 
     fn reply(&self, request: &Pending, message: Reply) {
-        let request_id = request.id;
         self.receive(Frame {
-            request_id,
+            request_id: request.id,
             message,
         });
     }
@@ -369,8 +367,9 @@ mod room {
     }
 
     fn weight(sent: &mut mpsc::Receiver<Frame<Request>>) -> usize {
-        let sent = std::iter::from_fn(|| sent.try_recv().ok());
-        sent.map(|frame| frame.message.weight()).sum()
+        std::iter::from_fn(|| sent.try_recv().ok())
+            .map(|frame| frame.message.weight())
+            .sum()
     }
 
     #[tokio::test(start_paused = true)]
@@ -420,8 +419,8 @@ mod room {
             waiting.extend(fill(&line, &sync).await);
 
             // Fill any remaining capacity with smaller requests.
-            let compare = compare(&sync);
-            while let Ok(sent) = timeout_at(Instant::now(), line.send(compare.clone())).await {
+            let smaller = compare(&sync);
+            while let Ok(sent) = timeout_at(Instant::now(), line.send(smaller.clone())).await {
                 waiting.push(sent.unwrap());
             }
         }
@@ -444,8 +443,8 @@ mod room {
         let id = requests[0].id;
         drop(requests);
 
-        let send = timeout_at(Instant::now(), line.send(part("a"))).await;
-        assert!(send.is_err(), "the server would end the connection");
+        let sent = timeout_at(Instant::now(), line.send(part("a"))).await;
+        assert!(sent.is_err(), "the server would end the connection");
 
         let message = Reply::Changed {
             failed: Vec::new(),
@@ -615,10 +614,7 @@ mod time_limit {
         let sending = tokio::spawn({
             let (requests, outgoing) = (Arc::clone(&line.requests), line.outgoing.clone());
             let give_up = give_up.clone();
-            async move {
-                let sent = requests.send(&outgoing, give_up);
-                sent.await.map(drop)
-            }
+            async move { requests.send(&outgoing, give_up).await.map(drop) }
         });
 
         sleep(3 * RESPONSE_LIMIT).await;
@@ -652,7 +648,6 @@ mod time_limit {
 async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
     let line = Line::new();
     let sync = key("my-project");
-    let entry = Entry::file(crate::sync::index::ContentId::of(b""));
 
     let start = Request::StartFile {
         key: sync.clone(),
@@ -679,7 +674,7 @@ async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
 
     let end = Request::EndFile {
         key: sync.clone(),
-        entry,
+        entry: Entry::file(crate::sync::index::ContentId::of(b"")),
     };
     line.send(end).await.unwrap();
     line.requests.end("reason");

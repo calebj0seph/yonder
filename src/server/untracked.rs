@@ -79,7 +79,9 @@ pub fn write_list(index: &ServerIndex, staging: &Staging) -> Result<(), IndexErr
 /// seconds in modification times.
 pub fn copy(staging: &Staging, base: &Dir, skipped: &[WirePath]) -> io::Result<Vec<LeftOut>> {
     let list = staging.directory.read(LIST)?;
-    let start = system::status(&staging.directory, LIST)?.ok_or(io::ErrorKind::NotFound)?;
+    let start = system::status(&staging.directory, LIST)?
+        .ok_or(io::ErrorKind::NotFound)?
+        .modified;
     staging.directory.remove_file(LIST)?;
 
     // Remove any leftover copy that a full disk prevented an earlier connection from deleting.
@@ -89,7 +91,7 @@ pub fn copy(staging: &Staging, base: &Dir, skipped: &[WirePath]) -> io::Result<V
     let mut copy = Copy {
         staging,
         placed: postcard::from_bytes(&list).map_err(io::Error::other)?,
-        start: start.modified,
+        start,
         mount: system::mount_of(base)?,
         skipped: skipped.iter().cloned().map(WirePath::into_string).collect(),
         target: open_directory(&staging.directory, COPY)?,
@@ -101,22 +103,26 @@ pub fn copy(staging: &Staging, base: &Dir, skipped: &[WirePath]) -> io::Result<V
         Obstacle::LeftOut(cause) => io::Error::other(format!("the base {}", cause.message)),
     })?;
 
-    wait_for_next_second(start.modified);
+    wait_for_next_second(start);
 
-    let (count, mut length) = (copy.left_out.len(), 0);
-    copy.left_out.truncate(MAX_LEFT_OUT);
-    copy.left_out.retain(|one| {
-        length += one.path.len() + one.message.len();
+    Ok(shorten_for_reply(copy.left_out))
+}
+
+fn shorten_for_reply(mut units: Vec<LeftOut>) -> Vec<LeftOut> {
+    let full_count = units.len();
+    units.truncate(MAX_LEFT_OUT);
+    let mut length = 0;
+    units.retain(|unit| {
+        length += unit.path.len() + unit.message.len();
         length < MAX_PATHS_LENGTH
     });
 
-    if copy.left_out.len() < count {
+    if units.len() < full_count {
         let message = "more paths were left out than this list can hold";
-        let cut = left_out(".", Reason::TooMany, message);
-        copy.left_out.insert(0, cut);
+        units.insert(0, left_out(".", Reason::TooMany, message));
     }
 
-    Ok(copy.left_out)
+    units
 }
 
 /// Moves [`COPY`] into place as the new sync's directory, replacing the empty placeholder. If something
@@ -135,12 +141,13 @@ pub fn put_in_place(staging: &Staging, root: &Dir, name: &str) -> Option<Vec<Lef
 fn wait_for_next_second(start: i128) {
     const SECOND: i128 = 1_000_000_000;
 
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    let now = now.map_or(0, |now| now.as_nanos().cast_signed());
-    let rest = (start / SECOND + 1) * SECOND - now;
+    let since_epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = since_epoch.map_or(0, |duration| duration.as_nanos().cast_signed());
+    let next_second = (start / SECOND + 1) * SECOND;
+    let remaining = next_second - now;
 
     // Clamp in case the system clock was set backwards.
-    sleep(Duration::from_nanos(rest.clamp(0, SECOND) as u64));
+    sleep(Duration::from_nanos(remaining.clamp(0, SECOND) as u64));
 }
 
 struct Copy<'a> {
@@ -158,13 +165,16 @@ impl Copy<'_> {
     /// Walks a directory containing Yonder-owned entries and copies each untracked unit inside it.
     fn enter(&mut self, from: &Dir, path: &str) -> Result<(), Obstacle> {
         for name in self.names(from, path)? {
-            let path = match &name {
-                Ok(name) => join(path, name),
-                Err(cause) => cause.path.clone(),
+            let (path, visited) = match name {
+                Ok(name) => {
+                    let path = join(path, &name);
+                    let visited = self.visit(from, &name, &path);
+                    (path, visited)
+                }
+                Err(cause) => (cause.path.clone(), Err(cause.into())),
             };
 
-            let name = name.map_err(Obstacle::from);
-            match name.and_then(|name| self.visit(from, &name, &path)) {
+            match visited {
                 Err(Obstacle::LeftOut(cause)) => self.left_out.push(LeftOut {
                     message: format!("`{}` {}", cause.path, cause.message),
                     path,
@@ -182,40 +192,47 @@ impl Copy<'_> {
     fn names(&mut self, from: &Dir, path: &str) -> Result<Names, LeftOut> {
         let names = names(from, path)?;
 
-        let id = |name: &str| {
+        let read_id = |name: &str| {
             let found = system::status(from, name).map_err(|error| unread(path, &error))?;
             Ok(found.map(|found| (found.mount, found.inode)))
         };
 
-        let start = join(path, "");
+        let prefix = join(path, "");
         for paths in [&mut self.placed, &mut self.skipped] {
-            let below = paths.range(start.clone()..);
-            let below = below.map_while(|other| other.strip_prefix(&*start)?.split('/').next());
-            let (mut unlisted, mut previous) = (Vec::new(), "");
-            for name in below {
-                if replace(&mut previous, name) != name
-                    && !names.contains(&Ok(name.to_owned()))
-                    && let id @ Some(_) = id(name)?
-                {
+            let known_names = paths
+                .range(prefix.clone()..)
+                .map_while(|known| known.strip_prefix(&*prefix)?.split('/').next());
+            let mut unlisted = Vec::new();
+            let mut previous = "";
+            for name in known_names {
+                let is_repeated = replace(&mut previous, name) == name;
+                if is_repeated || names.contains(&Ok(name.to_owned())) {
+                    continue;
+                }
+                if let id @ Some(_) = read_id(name)? {
                     unlisted.push((join(path, name), id));
                 }
             }
+            if unlisted.is_empty() {
+                continue;
+            }
 
-            let mut new = Vec::new();
-            for name in names.iter().flatten().filter(|_| !unlisted.is_empty()) {
-                let id = id(name)?;
+            let mut on_disk_paths = Vec::new();
+            for name in names.iter().flatten() {
+                let id = read_id(name)?;
 
                 // Match every hard link sharing the same inode, because we cannot tell which link
                 // is the recorded or skipped entry.
-                for (old, _) in unlisted.iter().filter(|(_, other)| *other == id) {
-                    let below = paths.range(old.clone()..);
-                    let rests = below.map_while(|other| other.strip_prefix(&**old));
-                    let rests = rests.filter(|rest| rest.is_empty() || rest.starts_with('/'));
-                    new.extend(rests.map(|rest| join(path, name) + rest));
+                for (known_path, _) in unlisted.iter().filter(|(_, other)| *other == id) {
+                    let rests = paths
+                        .range(known_path.clone()..)
+                        .map_while(|known| known.strip_prefix(&**known_path))
+                        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+                    on_disk_paths.extend(rests.map(|rest| join(path, name) + rest));
                 }
             }
 
-            paths.extend(new);
+            paths.extend(on_disk_paths);
         }
 
         Ok(names)
@@ -227,9 +244,12 @@ impl Copy<'_> {
         }
 
         let below = format!("{path}/");
-        let mut others = self.placed.range(below.clone()..);
-        let has_ours = others.next().is_some_and(|other| other.starts_with(&below));
-        if !has_ours && !self.placed.contains(path) {
+        let has_placed_below = self
+            .placed
+            .range(below.clone()..)
+            .next()
+            .is_some_and(|placed| placed.starts_with(&below));
+        if !has_placed_below && !self.placed.contains(path) {
             return self.copy_unit(from, name, path);
         }
 
@@ -242,20 +262,20 @@ impl Copy<'_> {
     }
 
     fn copy_unit(&mut self, from: &Dir, name: &str, path: &str) -> Result<(), Obstacle> {
-        let way = path.rsplit_once('/').map_or(".", |(way, _)| way);
-        self.target.create_dir_all(way)?;
-        let to = self.target.open_dir(way)?;
+        let parent = path.rsplit_once('/').map_or(".", |(parent, _)| parent);
+        self.target.create_dir_all(parent)?;
+        let to = self.target.open_dir(parent)?;
 
         let copied = self.copy(from, name, &to, path);
         #[cfg(test)]
         test_moments::reach(self.staging.id.as_ref(), Moment::Between);
 
-        let copied = copied.and_then(|()| Ok(self.check(from, name, path)?));
-        if copied.is_err() {
+        let checked = copied.and_then(|()| Ok(self.check(from, name, path)?));
+        if checked.is_err() {
             tree::remove(&to, name.as_ref())?;
         }
 
-        copied
+        checked
     }
 
     fn copy(&mut self, from: &Dir, name: &str, to: &Dir, path: &str) -> Result<(), Obstacle> {
@@ -265,34 +285,40 @@ impl Copy<'_> {
                 let text = system::read_link(from, name).map_err(|error| unread(path, &error))?;
                 Ok(system::create_symlink(&text, to, name)?)
             }
-
-            Kind::Directory => {
-                let from = self.open(from, name, path)?;
-                let mut is_complete = true;
-                to.create_dir(name)?;
-                let to = open_directory(to, name)?;
-
-                for name in self.names(&from, path)? {
-                    let name = name?;
-                    let path = join(path, &name);
-                    if self.skipped.contains(&path) {
-                        is_complete = false;
-                    } else {
-                        self.copy(&from, &name, &to, &path)?;
-                    }
-                }
-
-                // When entries were skipped, do not preserve the directory's old modification time,
-                // or a program caching whole-directory results would mistake them for current.
-                let (from, to) = (from.into_std_file(), to.into_std_file());
-                Ok(system::copy_attributes(&from, &to, is_complete)?)
-            }
-
+            Kind::Directory => self.copy_directory(from, name, to, path),
             Kind::Special => {
                 let message = "is a socket, a named pipe or a device";
                 Err(left_out(path, Reason::SpecialFile, message).into())
             }
         }
+    }
+
+    fn copy_directory(
+        &mut self,
+        from: &Dir,
+        name: &str,
+        to: &Dir,
+        path: &str,
+    ) -> Result<(), Obstacle> {
+        let original = self.open(from, name, path)?;
+        to.create_dir(name)?;
+        let new = open_directory(to, name)?;
+
+        let mut is_complete = true;
+        for name in self.names(&original, path)? {
+            let name = name?;
+            let path = join(path, &name);
+            if self.skipped.contains(&path) {
+                is_complete = false;
+                continue;
+            }
+            self.copy(&original, &name, &new, &path)?;
+        }
+
+        // When entries were skipped, do not preserve the directory's old modification time, or a program
+        // caching whole-directory results would mistake them for current.
+        let (original, new) = (original.into_std_file(), new.into_std_file());
+        Ok(system::copy_attributes(&original, &new, is_complete)?)
     }
 
     fn copy_file(&self, from: &Dir, name: &str, to: &Dir, path: &str) -> Result<(), Obstacle> {
@@ -304,9 +330,12 @@ impl Copy<'_> {
         let mut new = system::create_file(to, name)?;
         // Cap the copy at the initial size because another program could keep appending indefinitely.
         let copied = io::copy(&mut (&original).take(found.size), &mut new);
-        copied.map_err(|error| match is_disk_full(&error) {
-            true => Obstacle::Failed(error),
-            false => unread(path, &error).into(),
+        copied.map_err(|error| {
+            if is_disk_full(&error) {
+                Obstacle::Failed(error)
+            } else {
+                unread(path, &error).into()
+            }
         })?;
 
         Ok(system::copy_attributes(&original, &new, true)?)
@@ -383,8 +412,9 @@ fn names(directory: &Dir, path: &str) -> Result<Names, LeftOut> {
     };
 
     let names = directory.entries().and_then(|entries| {
-        let names = entries.map(|entry| Ok(entry?.file_name().into_string().map_err(invalid)));
-        names.collect::<io::Result<_>>()
+        entries
+            .map(|entry| Ok(entry?.file_name().into_string().map_err(invalid)))
+            .collect::<io::Result<_>>()
     });
     names.map_err(|error| unread(path, &error))
 }

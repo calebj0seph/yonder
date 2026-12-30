@@ -139,8 +139,10 @@ mod errors {
             [std::os::windows::ffi::OsStringExt::from_wide(&[0xd800])];
 
         let exec = ["exec", "my-project", "--server", "devbox", "--", "echo"];
-        let output = command(&configured(DEVBOX), &exec).args(arguments).output();
-        let output = output.unwrap();
+        let output = command(&configured(DEVBOX), &exec)
+            .args(arguments)
+            .output()
+            .unwrap();
 
         assert_eq!(output.stdout, b"");
         assert_eq!(output.status.code(), Some(2), "{output:?}");

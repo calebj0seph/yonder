@@ -41,8 +41,11 @@ async fn a_copy_that_is_in_use_does_not_raise_the_limit() {
     let network = Network::new(&["devbox"]);
     let servers = network.servers();
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
-    let primary = servers.primary(&server, Caller::Command).await;
-    let primary = primary.ok().unwrap();
+    let primary = servers
+        .primary(&server, Caller::Command)
+        .await
+        .ok()
+        .unwrap();
 
     let turns = Turns::default();
     let copies: Vec<_> = (0..MAX_KNOWN + 5)
@@ -74,8 +77,11 @@ async fn every_copy_of_a_watched_sync_keeps_its_index() {
     let network = Network::new(&["devbox"]);
     let servers = network.servers();
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
-    let primary = servers.primary(&server, Caller::Command).await;
-    let primary = primary.ok().unwrap();
+    let primary = servers
+        .primary(&server, Caller::Command)
+        .await
+        .ok()
+        .unwrap();
 
     let turns = Turns::default();
     let syncs: Vec<_> = (0..=MAX_KNOWN).map(|_| turns.of(&Id::random())).collect();
@@ -98,8 +104,12 @@ async fn every_copy_of_a_watched_sync_keeps_its_index() {
 async fn nothing_is_left_of_a_copy_after_the_deletion_of_its_sync() {
     let network = Network::new(&["devbox"]);
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
-    let primary = network.servers().primary(&server, Caller::Command).await;
-    let primary = primary.ok().unwrap();
+    let primary = network
+        .servers()
+        .primary(&server, Caller::Command)
+        .await
+        .ok()
+        .unwrap();
 
     let turns = Turns::default();
     let sync = Id::random();

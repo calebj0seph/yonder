@@ -153,11 +153,11 @@ fn wait_for_guard(id: &Id) -> io::Result<()> {
 /// `tokio::io::stdin` reads on another thread, so checking what has arrived could miss the last bytes.
 pub fn input() -> io::Result<Box<dyn AsyncRead + Unpin>> {
     let input = io::stdin().as_fd().try_clone_to_owned()?;
-    if !File::from(input.try_clone()?)
+    let is_socket = File::from(input.try_clone()?)
         .metadata()?
         .file_type()
-        .is_socket()
-    {
+        .is_socket();
+    if !is_socket {
         return Ok(Box::new(pipe::Receiver::from_owned_fd(input)?));
     }
 
@@ -200,12 +200,14 @@ pub async fn serve(
     };
 
     let start = Arc::new(start);
-    let opened = spawn_blocking({
+    let opening_task = spawn_blocking({
         let (root, start) = (root.clone(), Arc::clone(&start));
         move || open_directory(&root, &start)
     });
-    let opened = async {
-        let opened = opened.await.expect("opening a directory does not panic");
+    let opening = async {
+        let opened = opening_task
+            .await
+            .expect("opening a directory does not panic");
         // Let the runtime notice anything that arrived in the meantime, even if the server was stalled.
         yield_now().await;
         opened
@@ -217,7 +219,7 @@ pub async fn serve(
         _ = &mut carry => return Ok(()),
         // Before the program has started, the client only sends a request to end.
         _ = link.incoming.recv() => return Ok(()),
-        opened = opened => opened,
+        opened = opening => opened,
     };
 
     let started = opened.and_then(|directory| start_program(directory, &start));
@@ -301,8 +303,8 @@ fn start_program(
     let shell_name = shell.file_name().unwrap_or_default();
 
     // A leading `-` tells every shell to run as a login shell, whereas not every shell has a flag for this.
-    let mut name = OsString::from("-");
-    name.push(shell_name);
+    let mut login_shell_name = OsString::from("-");
+    login_shell_name.push(shell_name);
 
     // Some builds of `bash`, such as on macOS and Alpine, ignore a leading `-` when `-c` is given.
     let login_option = (shell_name == "bash").then_some("-l");
@@ -316,18 +318,18 @@ fn start_program(
         }
     };
 
-    let text = OsString::from_vec([IN_DIRECTORY.as_bytes(), text].concat());
+    let script = OsString::from_vec([IN_DIRECTORY.as_bytes(), text].concat());
     let mut command = std::process::Command::new(&shell);
     command
-        .arg0(&name)
+        .arg0(&login_shell_name)
         .args(login_option)
         .arg("-c")
         .arg(format!("{REPLACE_LOGIN_SHELL}{arguments}"))
-        .arg(&name)
+        .arg(&login_shell_name)
         .args(words.iter().map(|word| OsStr::from_bytes(word)))
         .current_dir(&path)
         .env("YONDER_DIRECTORY", path)
-        .env("YONDER_COMMAND", text)
+        .env("YONDER_COMMAND", script)
         .env("YONDER_SHELL", &shell)
         .process_group(0)
         .stdin(if start.has_input {
@@ -338,8 +340,9 @@ fn start_program(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let program = Command::from(command).spawn();
-    let program = program.map_err(|error| NotStarted::Shell(Failure(error.to_string())))?;
+    let program = Command::from(command)
+        .spawn()
+        .map_err(|error| NotStarted::Shell(Failure(error.to_string())))?;
     Ok((program, directory))
 }
 
@@ -400,12 +403,12 @@ async fn run(mut program: Child, chunks: mpsc::Receiver<Vec<u8>>, outgoing: ToCl
 
 async fn copy(
     mut from: impl AsyncRead + Unpin,
-    message: fn(Vec<u8>) -> FromProgram,
+    to_message: fn(Vec<u8>) -> FromProgram,
     outgoing: &ToClient,
 ) {
     let mut buffer = vec![0; CHUNK_LENGTH];
     while let Ok(length @ 1..) = from.read(&mut buffer).await {
-        let message = message(buffer[..length].to_vec());
+        let message = to_message(buffer[..length].to_vec());
         // Once the connection closes, sending fails and this discards the remaining output.
         let _ = outgoing.send(frame(FromHelper::FromProgram(message))).await;
     }
@@ -436,9 +439,9 @@ async fn pass_input(
 
 /// Returns the program's exit code, or `128 + signal` if a signal ended it, matching shell convention.
 fn status_code(status: ExitStatus) -> u8 {
-    let code = status
+    status
         .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal));
-    let code = code.and_then(|code| code.try_into().ok());
-    code.expect("exit codes and signals are small numbers")
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .and_then(|code| code.try_into().ok())
+        .expect("exit codes and signals are small numbers")
 }

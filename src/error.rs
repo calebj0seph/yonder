@@ -74,7 +74,12 @@ impl CliError {
     }
 
     pub fn connect(error: &ConnectError, destination: &Destination) -> Self {
-        Self::new(error.code(), 4, error.to_string(), error.hint(destination))
+        Self::new(
+            error.code(),
+            UNAVAILABLE,
+            error.to_string(),
+            error.hint(destination),
+        )
     }
 }
 

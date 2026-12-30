@@ -2,6 +2,7 @@
 
 use std::{
     io::{self, IsTerminal},
+    path::Path,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -164,46 +165,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
     let config = Config::load(&path)?;
 
     match command {
-        ServerCommand::Add(AddArguments {
-            name,
-            destination,
-            root,
-            remote_command,
-            ssh,
-            connections,
-        }) => {
-            if config.servers.contains_key(&name) {
-                return Err(config::ConfigError::ServerExists(name).into());
-            }
-
-            let server = Server {
-                destination,
-                root,
-                remote_command,
-                ssh,
-                exec_ready: Default::default(),
-                connections,
-            };
-
-            let can_ask = !is_json && io::stdin().is_terminal();
-            let check = match check(&config, &server).await {
-                Err(ConnectError::UnknownHostKey(_)) if can_ask => {
-                    approve_host_key(&config, &server).await;
-                    self::check(&config, &server).await
-                }
-                result => result,
-            }
-            .map_err(|error| CliError::connect(&error, &server.destination))?;
-
-            config::add_server(&path, &name, &server)?;
-            // The server is already added to the configuration, even if notifying the daemon fails.
-            let _ = server_changed(&name).await;
-
-            Ok(Output {
-                text: format!("Added {name}\n{}", check.text(&server)),
-                json: check.json(&name, &server),
-            })
-        }
+        ServerCommand::Add(arguments) => add(arguments, &config, &path, is_json).await,
 
         ServerCommand::Check(NameArgument { name }) => {
             let server = config.server(&name)?;
@@ -219,40 +181,86 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
         }
 
         ServerCommand::List => Ok(list(&config)),
+        ServerCommand::Remove(NameArgument { name }) => remove(name, &path).await,
+    }
+}
 
-        ServerCommand::Remove(NameArgument { name }) => {
-            config::remove_server(&path, &name)?;
+async fn add(
+    arguments: AddArguments,
+    config: &Config,
+    path: &Path,
+    is_json: bool,
+) -> Result<Output, CliError> {
+    let AddArguments {
+        name,
+        destination,
+        root,
+        remote_command,
+        ssh,
+        connections,
+    } = arguments;
+    if config.servers.contains_key(&name) {
+        return Err(config::ConfigError::ServerExists(name).into());
+    }
 
-            // Notify the daemon (starting it if needed) so it cancels any pending deletions for this server.
-            let server = name.clone();
-            let syncs: Result<Vec<SyncName>, _> = ask(SyncRequest::ServerChanged { server }).await;
+    let server = Server {
+        destination,
+        root,
+        remote_command,
+        ssh,
+        exec_ready: Default::default(),
+        connections,
+    };
 
-            let mut text = format!("Removed {name}. Nothing on the server was changed.");
-            match &syncs {
-                Ok(syncs) if syncs.is_empty() => {}
-                Ok(syncs) => {
-                    let names: Vec<_> = syncs.iter().map(SyncName::as_str).collect();
-                    text += &format!(
-                        "\n\nwarning: these syncs still use {name}: {}\n{MISSING_SERVER_ADVICE}",
-                        names.join(", ")
-                    );
-                }
-                Err(error) => {
-                    text = format!(
-                        "Removed {name}.\n\nwarning: could not notify the daemon: {}\nDo not add {name} again \
-                         until `yonder sync list` succeeds, or Yonder could still delete copies on that server.",
-                        error.message
-                    );
-                }
-            }
+    let can_ask = !is_json && io::stdin().is_terminal();
+    let mut result = check(config, &server).await;
+    if can_ask && matches!(result, Err(ConnectError::UnknownHostKey(_))) {
+        approve_host_key(config, &server).await;
+        result = check(config, &server).await;
+    }
+    let check = result.map_err(|error| CliError::connect(&error, &server.destination))?;
 
-            let warning = syncs.as_ref().err().map(CliError::json);
-            Ok(Output {
-                text,
-                json: json!({ "removed": name, "syncs": syncs.ok(), "warning": warning }),
-            })
+    config::add_server(path, &name, &server)?;
+    // The server is already added to the configuration, even if notifying the daemon fails.
+    let _ = server_changed(&name).await;
+
+    Ok(Output {
+        text: format!("Added {name}\n{}", check.text(&server)),
+        json: check.json(&name, &server),
+    })
+}
+
+async fn remove(name: ServerName, path: &Path) -> Result<Output, CliError> {
+    config::remove_server(path, &name)?;
+
+    // Notify the daemon (starting it if needed) so it cancels any pending deletions for this server.
+    let server = name.clone();
+    let syncs: Result<Vec<SyncName>, _> = ask(SyncRequest::ServerChanged { server }).await;
+
+    let mut text = format!("Removed {name}. Nothing on the server was changed.");
+    match &syncs {
+        Ok(syncs) if syncs.is_empty() => {}
+        Ok(syncs) => {
+            let names: Vec<_> = syncs.iter().map(SyncName::as_str).collect();
+            text += &format!(
+                "\n\nwarning: these syncs still use {name}: {}\n{MISSING_SERVER_ADVICE}",
+                names.join(", ")
+            );
+        }
+        Err(error) => {
+            text = format!(
+                "Removed {name}.\n\nwarning: could not notify the daemon: {}\nDo not add {name} again \
+                 until `yonder sync list` succeeds, or Yonder could still delete copies on that server.",
+                error.message
+            );
         }
     }
+
+    let warning = syncs.as_ref().err().map(CliError::json);
+    Ok(Output {
+        text,
+        json: json!({ "removed": name, "syncs": syncs.ok(), "warning": warning }),
+    })
 }
 
 /// Details collected from a successful connection to a server.

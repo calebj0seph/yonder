@@ -10,20 +10,19 @@ use clap::{Args, Subcommand};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::paths::left_out_text;
 use status::status_text;
 use watching::{
     after_creation, after_start, last_flush_text, unfinished_text, warnings, watched_text,
 };
 
-use super::{HELP_TEMPLATE, Output, daemon::start, parse, table::table};
+use super::{HELP_TEMPLATE, Output, daemon::start, parse, paths::left_out_text, table::table};
 use crate::{
     config::ServerName,
     daemon::{Daemon, directory::StateDirectory},
     error::CliError,
     ipc::sync::{
-        Creation, Deletion, Reports, ServerReport, Started, State, Stopped, SyncReport,
-        SyncRequest, UnavailableServer, Watching,
+        Creation, Deletion, Reports, Started, State, Stopped, SyncReport, SyncRequest,
+        UnavailableServer, Watching,
     },
     sync::{name::SyncName, path::WirePath},
     transport::escape_controls,
@@ -461,9 +460,9 @@ pub async fn execute(command: SyncCommand) -> Result<Output, CliError> {
 
         SyncCommand::Status(NameArgument { name }) => {
             let reports: Reports = ask(SyncRequest::Status { name }).await?;
-            let syncs = reports.syncs.iter().map(status_text).collect::<Vec<_>>();
+            let texts: Vec<_> = reports.syncs.iter().map(status_text).collect();
             Ok(Output {
-                text: with_warnings(syncs.join("\n"), &reports),
+                text: with_warnings(texts.join("\n"), &reports),
                 json: reports_json(&reports),
             })
         }
@@ -541,25 +540,25 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
     let mut text = creation_text(&created, is_watched, arguments.with_untracked);
 
     // An existing sync keeps whatever base it already had (or none).
-    let base = arguments.base.filter(|_| created.is_new);
-    if let Some(base) = &base {
+    let used_base = arguments.base.filter(|_| created.is_new);
+    if let Some(base) = &used_base {
         text += &format!(
             "\n\nEach server will copy matching files from its existing copy of `{base}`."
         );
     }
 
-    let mut not_copied = Vec::new();
+    let mut left_out_by_server = Vec::new();
     for (server, left_out) in &created.left_out {
         text += &left_out_text(server.as_str(), left_out);
-        not_copied.push(json!({ "server": server, "left_out": left_out }));
+        left_out_by_server.push(json!({ "server": server, "left_out": left_out }));
     }
 
     let json = json!({
         "sync": sync_json(&created.sync),
         "created": created.is_new,
         "added": created.added,
-        "base": base,
-        "servers": not_copied,
+        "base": used_base,
+        "servers": left_out_by_server,
     });
     Ok(Output { text, json })
 }
@@ -589,28 +588,30 @@ fn creation_text(created: &Creation, is_watched: bool, with_untracked: bool) -> 
     let next = after_creation(created, is_watched);
 
     if created.is_new {
-        format!("Created {text}\n\n{next}")
-    } else {
-        let copied = if with_untracked {
-            "\n\nNothing was copied on servers that already had this sync. To copy again, delete the sync first."
-        } else {
-            ""
-        };
-
-        let what = match &*created.added {
-            [] => "This sync already exists".to_owned(),
-            added => format!("Added {} to this sync", join(added)),
-        };
-
-        format!("{what}:\n\n{text}\n\n{next}{copied}")
+        return format!("Created {text}\n\n{next}");
     }
+
+    let untracked_note = if with_untracked {
+        "\n\nNothing was copied on servers that already had this sync. To copy again, delete the sync first."
+    } else {
+        ""
+    };
+
+    let heading = match &*created.added {
+        [] => "This sync already exists".to_owned(),
+        added => format!("Added {} to this sync", join(added)),
+    };
+
+    format!("{heading}:\n\n{text}\n\n{next}{untracked_note}")
 }
 
 fn name_of(directory: &Path) -> Result<SyncName, CliError> {
-    let name = directory.file_name().and_then(|name| name.to_str());
-    let name = name.unwrap_or_default().to_owned();
-    SyncName::try_from(name.clone()).map_err(|error| {
-        let name = escape_controls(&name);
+    let name = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    SyncName::try_from(name.to_owned()).map_err(|error| {
+        let name = escape_controls(name);
         CliError::usage(format!(
             "cannot use directory name `{name}` as the sync name (pass `--name` to choose one): \
              {error}"
@@ -741,8 +742,12 @@ fn list_text(reports: &Reports) -> String {
         table(header, &rows)
     };
 
-    let owed = reports.syncs.iter().map(|sync| owed_text(sync, reports));
-    with_warnings(text + &owed.collect::<String>(), reports)
+    let owed: String = reports
+        .syncs
+        .iter()
+        .map(|sync| owed_text(sync, reports))
+        .collect();
+    with_warnings(text + &owed, reports)
 }
 
 fn sync_text(sync: &SyncReport) -> String {
@@ -770,34 +775,31 @@ fn sync_text(sync: &SyncReport) -> String {
 /// Formats the note appended to `yonder sync list` for a sync with pending server deletions. Warnings
 /// give the details for servers that need user attention.
 fn owed_text(sync: &SyncReport, reports: &Reports) -> String {
-    let owing = sync.servers.iter().filter(|on| on.state == State::Deleting);
-    let (waiting, others): (Vec<_>, Vec<_>) =
-        owing.partition(|on| watching::waits_for_login(on, reports));
+    let (waiting_for_login, others): (Vec<_>, Vec<_>) = sync
+        .servers
+        .iter()
+        .filter(|on| on.state == State::Deleting)
+        .partition(|on| watching::waits_for_login(on, reports));
 
-    let others: Vec<_> = others
+    let needing_no_action: Vec<_> = others
         .into_iter()
         .filter(|on| watching::deletion_error(on, reports).is_none())
         .collect();
 
-    let join = |servers: &[&ServerReport]| {
-        let names: Vec<_> = servers.iter().map(|on| on.server.as_str()).collect();
-        names.join(", ")
-    };
-
     let mut text = String::new();
-    if !others.is_empty() {
+    if !needing_no_action.is_empty() {
         text += &format!(
             "\n\nYonder will delete {} on {} automatically as soon as it can, so no action is needed.",
             sync.name,
-            join(&others)
+            join(needing_no_action.iter().map(|on| &on.server))
         );
     }
 
-    if !waiting.is_empty() {
+    if !waiting_for_login.is_empty() {
         text += &format!(
             "\n\nYonder cannot delete {} on {} until the SSH login works.",
             sync.name,
-            join(&waiting)
+            join(waiting_for_login.iter().map(|on| &on.server))
         );
     }
 
@@ -821,12 +823,12 @@ fn with_server_warnings(mut text: String, unavailable: &[UnavailableServer]) -> 
 }
 
 fn warning_text(what: &str, error: &CliError) -> String {
-    let hint = error.hint.iter().map(|hint| format!("\nhint: {hint}"));
-    format!(
-        "\n\nwarning: {what}: {}{}",
-        error.message,
-        hint.collect::<String>()
-    )
+    let hint: String = error
+        .hint
+        .iter()
+        .map(|hint| format!("\nhint: {hint}"))
+        .collect();
+    format!("\n\nwarning: {what}: {}{hint}", error.message)
 }
 
 /// Returns the JSON string representation of `state` for use in text output as well.
@@ -842,12 +844,14 @@ fn reports_json(reports: &Reports) -> Value {
 }
 
 fn unavailable_json(unavailable: &[UnavailableServer]) -> Vec<Value> {
-    let unavailable = unavailable.iter().map(|unavailable| {
-        let mut fields = unavailable.error.json();
-        fields["server"] = json!(unavailable.server);
-        fields
-    });
-    unavailable.collect()
+    unavailable
+        .iter()
+        .map(|UnavailableServer { server, error }| {
+            let mut fields = error.json();
+            fields["server"] = json!(server);
+            fields
+        })
+        .collect()
 }
 
 /// Serialises `sync` for `--json`, formatting nested `CliError` fields with [`CliError::json`].
@@ -858,8 +862,9 @@ fn sync_json(sync: &SyncReport) -> Value {
     }
 
     for (index, on) in sync.servers.iter().enumerate() {
-        let flushes = on.automatic_flushes.as_ref();
-        if let Some(error) = flushes.and_then(|flushes| flushes.error.as_ref()) {
+        if let Some(flushes) = &on.automatic_flushes
+            && let Some(error) = &flushes.error
+        {
             document["servers"][index]["automatic_flushes"]["error"] = error.json();
         }
 

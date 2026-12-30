@@ -120,50 +120,59 @@ fn notices(root: &Path, event: notify::Result<Event>, are_combined: bool) -> Vec
         return vec![Notice::Lost];
     }
 
-    let kind = event.kind;
-    let paths = event.paths.iter().enumerate();
-    let notices = paths.filter_map(|(index, place)| {
+    let notice = |(index, place): (usize, &PathBuf)| {
         let Ok(path) = place.strip_prefix(root) else {
             return Some(Notice::Lost);
         };
 
         if path.as_os_str().is_empty() {
             let is_gone = matches!(
-                kind,
+                event.kind,
                 EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
             );
             return is_gone.then_some(Notice::Ended(WatchError::RootGone));
         }
 
-        let kind = match kind {
-            _ if are_combined && is_missing(place) => ChangeKind::Removed,
-            EventKind::Create(CreateKind::Folder) => ChangeKind::NewDirectory,
-            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-                ChangeKind::Removed
-            }
-            // The old name comes first.
-            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if index == 0 => {
-                ChangeKind::Removed
-            }
-            // Only on Linux is a new directory not watched immediately.
-            EventKind::Modify(ModifyKind::Name(_)) if cfg!(unix) && is_directory(place) => {
-                ChangeKind::NewDirectory
-            }
-            EventKind::Modify(ModifyKind::Name(_)) => ChangeKind::Appeared,
-            EventKind::Modify(_) | EventKind::Access(_) => ChangeKind::Modified,
-            _ => ChangeKind::Appeared,
-        };
-
+        let kind = change_kind(event.kind, place, index == 0, are_combined);
         let path = path.to_owned();
         Some(Notice::Change(Change { path, kind }))
-    });
+    };
 
-    notices.collect()
+    event.paths.iter().enumerate().filter_map(notice).collect()
+}
+
+/// Returns the kind of change that an event reports for `place`, one of the event's paths. `are_combined` has
+/// the same meaning as in [`notices`].
+fn change_kind(
+    event_kind: EventKind,
+    place: &Path,
+    is_first_path: bool,
+    are_combined: bool,
+) -> ChangeKind {
+    match event_kind {
+        _ if are_combined && is_missing(place) => ChangeKind::Removed,
+        EventKind::Create(CreateKind::Folder) => ChangeKind::NewDirectory,
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+            ChangeKind::Removed
+        }
+        // The old name comes first.
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if is_first_path => {
+            ChangeKind::Removed
+        }
+        // Only on Linux is a new directory not watched immediately.
+        EventKind::Modify(ModifyKind::Name(_)) if cfg!(unix) && is_directory(place) => {
+            ChangeKind::NewDirectory
+        }
+        EventKind::Modify(ModifyKind::Name(_)) => ChangeKind::Appeared,
+        EventKind::Modify(_) | EventKind::Access(_) => ChangeKind::Modified,
+        _ => ChangeKind::Appeared,
+    }
 }
 
 fn is_missing(place: &Path) -> bool {
-    let found = place.symlink_metadata();
-    found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    place
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 fn is_directory(place: &Path) -> bool {

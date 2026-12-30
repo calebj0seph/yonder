@@ -82,6 +82,12 @@ fn read_status(directory: impl AsFd, name: impl Arg + Copy) -> io::Result<Status
     };
 
     let is_own = raw.user == *USER || *USER == 0;
+    let is_executable = if kind == Kind::File && !is_own {
+        native::can_run(&directory, name, &raw)
+    } else {
+        mode & 0o100 != 0
+    };
+
     Ok(Status {
         kind,
         size: raw.size,
@@ -90,11 +96,7 @@ fn read_status(directory: impl AsFd, name: impl Arg + Copy) -> io::Result<Status
         inode: raw.inode,
         has_own_mode: raw.link_count == 1 && is_own && (mode & 0o400 != 0 || *USER == 0),
         mode: Some(mode & 0o777),
-        is_executable: Some(if kind == Kind::File && !is_own {
-            native::can_run(&directory, name, &raw)
-        } else {
-            mode & 0o100 != 0
-        }),
+        is_executable: Some(is_executable),
         mount: raw.mount,
     })
 }
@@ -144,13 +146,13 @@ pub fn set_mode(directory: &Dir, name: &str, mode: u32) -> io::Result<()> {
 /// the modification time if `has_same_time` is true. Directories also get `0o700` added so the user can
 /// always delete a copied directory.
 pub fn copy_attributes(from: &File, to: &File, has_same_time: bool) -> io::Result<()> {
-    let from = from.metadata()?;
-    let access = if from.is_dir() { 0o700 } else { 0 };
-    let mode = from.mode() & 0o777 | access;
+    let metadata = from.metadata()?;
+    let owner_access = if metadata.is_dir() { 0o700 } else { 0 };
+    let mode = metadata.mode() & 0o777 | owner_access;
     fchmod(to, Mode::from_raw_mode(mode as RawMode))?;
 
     if has_same_time {
-        to.set_modified(from.modified()?)?;
+        to.set_modified(metadata.modified()?)?;
     }
 
     Ok(())

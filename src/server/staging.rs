@@ -116,8 +116,8 @@ impl Staging {
     }
 
     pub fn names(&self) -> io::Result<HashSet<String>> {
-        let files = self.directory.entries()?;
-        files
+        self.directory
+            .entries()?
             .map(|file| Ok(file?.file_name().to_string_lossy().into_owned()))
             .collect()
     }
@@ -172,29 +172,9 @@ impl Staging {
         let (mut file, staged) = self.create(status.size)?;
 
         let copied = (|| {
-            let mut hasher = blake3::Hasher::new();
-            let mut buffer = vec![0; status.size.clamp(1, COPY_BUFFER) as usize];
-
-            // Cap reads at the initial size because another program can append faster than we read.
-            let mut rest = from.by_ref().take(status.size);
-            loop {
-                let Ok(length) = rest.read(&mut buffer) else {
-                    return Ok(false);
-                };
-                if length == 0 {
-                    break;
-                }
-
-                hasher.update(&buffer[..length]);
-                self.write(&mut file, &buffer[..length])?;
-
-                #[cfg(test)]
-                if let Some(action) = DURING_COPY.take() {
-                    action();
-                }
-            }
-
-            let content = ContentId(hasher.finalize().into());
+            let Some(content) = self.copy_and_hash(&mut from, &mut file, status.size)? else {
+                return Ok(false);
+            };
             if !entry.has_content_of(&Entry::file(content)) {
                 return Ok(false);
             }
@@ -217,6 +197,39 @@ impl Staging {
         }
 
         copied.map(|is_copied| is_copied.then_some(staged))
+    }
+
+    /// Copies at most `size` bytes of `from` into the staged `file` and returns the hash of the copied bytes,
+    /// or `None` if reading `from` fails.
+    fn copy_and_hash(
+        &self,
+        from: &mut Counted<'_>,
+        file: &mut File,
+        size: u64,
+    ) -> io::Result<Option<ContentId>> {
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0; size.clamp(1, COPY_BUFFER) as usize];
+
+        // Cap reads at the initial size because another program can append faster than we read.
+        let mut rest = from.take(size);
+        loop {
+            let Ok(length) = rest.read(&mut buffer) else {
+                return Ok(None);
+            };
+            if length == 0 {
+                break;
+            }
+
+            hasher.update(&buffer[..length]);
+            self.write(file, &buffer[..length])?;
+
+            #[cfg(test)]
+            if let Some(action) = DURING_COPY.take() {
+                action();
+            }
+        }
+
+        Ok(Some(ContentId(hasher.finalize().into())))
     }
 
     /// Removes a staged file that will not be placed. A failure only leaves it taking space until the next
@@ -318,14 +331,16 @@ impl Incoming {
 
     /// Verifies that all announced bytes arrived and that the content hash matches `entry`.
     pub fn check(&self, entry: &Entry) -> Result<(), &'static str> {
-        let content = ContentId(self.hasher.finalize().into());
         if self.missing > 0 {
-            Err("the client did not send the complete file")
-        } else if !entry.has_content_of(&Entry::file(content)) {
-            Err(OTHER_CONTENT)
-        } else {
-            Ok(())
+            return Err("the client did not send the complete file");
         }
+
+        let content = ContentId(self.hasher.finalize().into());
+        if !entry.has_content_of(&Entry::file(content)) {
+            return Err(OTHER_CONTENT);
+        }
+
+        Ok(())
     }
 
     /// Closes the open file handle and returns the path and [`Staged`] entry.

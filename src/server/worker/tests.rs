@@ -72,21 +72,21 @@ async fn a_client_cannot_send_without_end_to_many_syncs() {
     let mut workers = Workers::new(root, replies);
 
     let content = content();
-    let request = |id: u64| {
+    let numbered_request = |id: u64| {
         let key = named(&format!("sync-{}", id % 100));
         let content = content.clone();
         (key.name.clone(), Request::FileData { key, content })
     };
 
-    let count = (MAX_ALL_UNANSWERED / request(0).1.weight()) as u64;
+    let count = (MAX_ALL_UNANSWERED / numbered_request(0).1.weight()) as u64;
     for id in 0..count {
-        let (name, request) = request(id);
+        let (name, request) = numbered_request(id);
         workers.send(&name, frame(id, request)).unwrap();
     }
 
-    let (name, request) = request(count);
-    let error = workers.send(&name, frame(count, request));
-    assert!(matches!(error, Err(ServeError::TooMuchUnanswered)));
+    let (name, request) = numbered_request(count);
+    let refused = workers.send(&name, frame(count, request));
+    assert!(matches!(refused, Err(ServeError::TooMuchUnanswered)));
 }
 
 /// Without a limit, a client could fill the memory while a slow disk holds up the worker.
@@ -105,12 +105,13 @@ async fn a_client_cannot_send_without_end() {
 
     // The spawned worker does not run until this task yields, so all requests remain unanswered.
     for id in 0..count {
-        let request = frame(id as u64, request.clone());
-        workers.send(&key.name, request).unwrap();
+        workers
+            .send(&key.name, frame(id as u64, request.clone()))
+            .unwrap();
     }
 
-    let error = workers.send(&key.name, frame(0, request));
-    assert!(matches!(error, Err(ServeError::TooMuchUnanswered)));
+    let refused = workers.send(&key.name, frame(0, request));
+    assert!(matches!(refused, Err(ServeError::TooMuchUnanswered)));
 }
 
 #[tokio::test]
@@ -171,8 +172,10 @@ async fn a_deletion_of_an_older_sync_leaves_a_file_on_its_way_alone() {
     };
     assert_eq!(answer(Request::DeleteSync(older)), deleted);
 
-    let content = Compressed::new(content);
-    let data = Request::FileData { key, content };
+    let data = Request::FileData {
+        key,
+        content: Compressed::new(content),
+    };
     assert_eq!(answer(data), changed);
 }
 
@@ -212,10 +215,10 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
     let mut left = MAX_ALL_UNANSWERED;
     for key in waiting {
         let mut left_for_sync = MAX_UNANSWERED;
-        for request in [content(), Compressed::new(b"")] {
+        for content in [content(), Compressed::new(b"")] {
             let request = Request::FileData {
                 key: key.clone(),
-                content: request,
+                content,
             };
 
             while request.weight() <= left.min(left_for_sync) {
@@ -269,9 +272,11 @@ mod life {
     #[tokio::test(start_paused = true)]
     async fn ends_at_once_without_an_open_sync() {
         let (mut workers, keys, mut received, _directory) = with_syncs(1).await;
-        let delete = Request::DeleteSync(keys[0].clone());
-        for (key, request) in [(key(), None), (keys[0].clone(), Some(delete))] {
-            let request = request.unwrap_or_else(|| compare(&key));
+        let unknown = key();
+        for (key, request) in [
+            (&unknown, compare(&unknown)),
+            (&keys[0], Request::DeleteSync(keys[0].clone())),
+        ] {
             workers.send(&key.name, frame(0, request)).unwrap();
             received.recv().await.unwrap();
 
@@ -426,8 +431,10 @@ mod life {
             }
 
             for id in ids {
-                let answer = timeout(Duration::from_secs(10), received.recv()).await;
-                let answer = answer.expect("the request got lost").unwrap();
+                let answer = timeout(Duration::from_secs(10), received.recv())
+                    .await
+                    .expect("the request got lost")
+                    .unwrap();
                 assert_eq!(answer.request_id, id);
             }
 
@@ -508,8 +515,9 @@ async fn a_client_whose_sync_waits_for_a_place_hears_of_the_progress_of_the_othe
 
     busy.report(1, work, busy.follow(Arc::clone(&steps))).await;
 
-    let replies = std::iter::from_fn(|| received.try_recv().ok());
-    let heard = replies.filter(|reply| reply.request_id == 7).count();
+    let heard = std::iter::from_fn(|| received.try_recv().ok())
+        .filter(|reply| reply.request_id == 7)
+        .count();
     assert!(heard >= 4, "{heard}");
 
     // Sending `Reply::Working` for the waiting sync must not itself count as progress.
@@ -545,8 +553,7 @@ async fn requests_about_one_sync_run_in_their_order() {
         Request::CreateSync(key.clone()),
     ];
     for request in requests {
-        let request = frame(0, request);
-        workers.send(&key.name, request).unwrap();
+        workers.send(&key.name, frame(0, request)).unwrap();
     }
 
     let mut answers = Vec::new();
@@ -580,13 +587,12 @@ async fn a_correction_that_failed_comes_before_the_next_request() {
         .unwrap()
         .unwrap();
 
-    let path = "file".to_owned().try_into().unwrap();
+    let path: WirePath = "file".to_owned().try_into().unwrap();
     let record = Some(Record::unread(Entry::Directory));
     let sync = root.records.open_sync(&key).unwrap();
-    sync.index.set_all(&[(path, record)]).unwrap();
+    sync.index.set_all(&[(path.clone(), record)]).unwrap();
     drop(sync);
 
-    let path = "file".to_owned().try_into().unwrap();
     let mut worker = Worker::new(root);
     worker.corrections = vec![(path, None)];
 
@@ -642,11 +648,12 @@ async fn after_an_error_a_file_without_its_place_has_no_record() {
         previous: None,
     };
 
-    let changed = open.index.change(|entries| {
-        entries.set(&path, Some(&Record::unread(entry)))?;
-        entries.set_unplaced(&[unplaced])
-    });
-    changed.unwrap();
+    open.index
+        .change(|entries| {
+            entries.set(&path, Some(&Record::unread(entry)))?;
+            entries.set_unplaced(&[unplaced])
+        })
+        .unwrap();
 
     worker.close();
     let staging = directory
@@ -736,9 +743,10 @@ async fn what_failed_requests_overwrote_has_a_limit() {
         .unwrap()
         .unwrap();
 
-    let paths = (0..100_000).map(|number| format!("file-{number}").try_into().unwrap());
     let mut worker = Worker::new(root);
-    worker.overwritten = paths.collect();
+    worker.overwritten = (0..100_000)
+        .map(|number| format!("file-{number}").try_into().unwrap())
+        .collect();
 
     let fails = Request::FileData {
         key: key.clone(),
@@ -746,8 +754,11 @@ async fn what_failed_requests_overwrote_has_a_limit() {
     };
     worker.answer(fails, &|_| true);
 
-    let kept = worker.overwritten.iter().map(|path| path.as_str().len());
-    let length = kept.sum::<usize>();
+    let length: usize = worker
+        .overwritten
+        .iter()
+        .map(|path| path.as_str().len())
+        .sum();
     assert!((1..=MAX_OVERWRITTEN_LENGTH).contains(&length), "{length}");
 }
 
@@ -764,8 +775,10 @@ async fn an_index_that_someone_moves_or_replaces_is_lost_at_once() {
 
     let mut worker = Worker::new(root);
     let compare = compare(&key);
-    let index = format!(".yonder/indexes/{}.redb", key.id.as_str());
-    let [index, moved] = [&index, "moved"].map(|path| directory.path().join(path));
+    let index = directory
+        .path()
+        .join(format!(".yonder/indexes/{}.redb", key.id.as_str()));
+    let moved = directory.path().join("moved");
 
     assert_eq!(worker.answer(compare.clone(), &|_| true), Reply::IndexEqual);
 
@@ -807,23 +820,26 @@ async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them
 
     let content = ContentId::of(b"content");
     let index = |modes: [Executable; 4]| -> Vec<(WirePath, Entry)> {
-        let names = ["a", "b", "c", "gone"].into_iter();
-        let entry = |(name, executable): (&str, _)| {
-            let entry = Entry::File {
-                content,
-                executable,
-            };
-            (name.to_owned().try_into().unwrap(), entry)
-        };
-        names.zip(modes).map(entry).collect()
+        ["a", "b", "c", "gone"]
+            .into_iter()
+            .zip(modes)
+            .map(|(name, executable)| {
+                let entry = Entry::File {
+                    content,
+                    executable,
+                };
+                (name.to_owned().try_into().unwrap(), entry)
+            })
+            .collect()
     };
 
     let known = index([NotSpecified, NotSpecified, Yes, NotSpecified]);
-    let records = known
+    let records: Vec<_> = known
         .iter()
-        .map(|(path, entry)| (path.clone(), Some(Record::unread(*entry))));
+        .map(|(path, entry)| (path.clone(), Some(Record::unread(*entry))))
+        .collect();
     let sync = root.records.open_sync(&key).unwrap();
-    sync.index.set_all(&records.collect::<Vec<_>>()).unwrap();
+    sync.index.set_all(&records).unwrap();
     drop(sync);
 
     for (name, mode) in [("a", 0o755), ("b", 0o644), ("c", 0o644)] {
@@ -963,13 +979,14 @@ async fn a_slow_sync_does_not_hold_up_another() {
         queue.unanswered.load(Ordering::Relaxed)
     };
 
-    let answered = async {
+    let quick_answered = async {
         while unanswered(&quick) > 0 {
             sleep(Duration::from_millis(1)).await;
         }
     };
-    let answered = timeout(Duration::from_secs(60), answered).await;
-    answered.expect("the other sync waits for the slow one");
+    timeout(Duration::from_secs(60), quick_answered)
+        .await
+        .expect("the other sync waits for the slow one");
     assert!(unanswered(&slow) > 0);
 
     let mut reply = received.recv().await.unwrap();
@@ -1003,11 +1020,12 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
     let path = "file".to_owned().try_into().unwrap();
     let index = Index::from([(path, entry)]);
 
-    let records = index
+    let records: Vec<_> = index
         .iter()
-        .map(|(path, entry)| (path.clone(), Some(Record::unread(*entry))));
+        .map(|(path, entry)| (path.clone(), Some(Record::unread(*entry))))
+        .collect();
     let sync = root.records.open_sync(&key).unwrap();
-    sync.index.set_all(&records.collect::<Vec<_>>()).unwrap();
+    sync.index.set_all(&records).unwrap();
     drop(sync);
 
     // Each round has a worker of its own, as a new connection does.
@@ -1058,11 +1076,10 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
     let staged = || std::fs::read_dir(&staging).unwrap().count();
 
     let start = |worker: &mut Worker| {
-        let path = "large".to_owned().try_into().unwrap();
         let start = Request::StartFile {
             key: key.clone(),
             number: 1,
-            path,
+            path: "large".to_owned().try_into().unwrap(),
             size: 1_000_000,
             transfer: Transfer::Whole,
         };
@@ -1082,21 +1099,19 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
     assert_eq!(worker.answer(status, &|_| true), Reply::IndexEqual);
     assert_eq!(staged(), 1);
 
-    let check = FileCheck::Changed;
-    let changes = Changes {
-        removals: Vec::new(),
-        puts: Vec::new(),
-        contents: Compressed::new(b""),
-    };
     let apply = Request::Apply {
         key: key.clone(),
         base: None,
-        changes,
+        changes: Changes {
+            removals: Vec::new(),
+            puts: Vec::new(),
+            contents: Compressed::new(b""),
+        },
     };
     let flush = Request::CompareIndex {
         key: key.clone(),
         digest,
-        check,
+        check: FileCheck::Changed,
     };
 
     for next in [apply, flush] {
@@ -1209,13 +1224,11 @@ mod recipes_of_all_syncs {
                 syncs.ask(0, |key| Request::EndFile { key, entry });
             }),
             ("given up before its recipe", |syncs| {
-                let (_, key) = &syncs.workers[0];
-                let flush = Request::CompareIndex {
-                    key: key.clone(),
+                syncs.ask(0, |key| Request::CompareIndex {
+                    key,
                     digest: Digest::of(&Index::new()),
                     check: FileCheck::Changed,
-                };
-                syncs.ask(0, |_| flush);
+                });
             }),
             ("given up after its recipe", |syncs| {
                 syncs.send_recipe(0);

@@ -95,15 +95,21 @@ async fn attempt(
     } = start(ssh, pipes).await?;
 
     let deadline = Instant::now() + CONNECT_TIME_LIMIT;
-    let greeting = greet_server(limited(stdout), &mut writer, details);
-    let (greeting, mut child, stderr) = greeted(child, stderr, deadline, greeting).await?;
+    let (greeting, mut child, stderr) = greeted(
+        child,
+        stderr,
+        deadline,
+        greet_server(limited(stdout), &mut writer, details),
+    )
+    .await?;
 
     let (mut link, carry) = link(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
     let carried = tokio::spawn(carry);
 
     // The server sends its hello without waiting for ours, so only a ping reply proves our write path works.
-    let answer = timeout_at(deadline, link.round_trip.wait_for(Option::is_some)).await;
-    let round_trip = answer.map(|answer| answer.ok().and_then(|round_trip| *round_trip));
+    let round_trip = timeout_at(deadline, link.round_trip.wait_for(Option::is_some))
+        .await
+        .map(|answer| answer.ok().and_then(|round_trip| *round_trip));
     match round_trip {
         Ok(Some(round_trip)) => Ok(Connection {
             software_version: greeting.software_version,

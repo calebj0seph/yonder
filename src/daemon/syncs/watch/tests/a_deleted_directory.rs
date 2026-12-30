@@ -54,8 +54,11 @@ fn refuse_deletion(request: &Request) -> Vec<Reply> {
 }
 
 fn states(report: &SyncReport) -> Vec<(&str, State)> {
-    let servers = report.servers.iter();
-    servers.map(|on| (on.server.as_str(), on.state)).collect()
+    report
+        .servers
+        .iter()
+        .map(|on| (on.server.as_str(), on.state))
+        .collect()
 }
 
 /// Returns the states of all syncs in a list.
@@ -110,26 +113,26 @@ mod deletes_the_sync {
         let world = World::watched(&["devbox"]).await;
 
         let stored = world.network.path("client/syncs.json");
-        let is_meant = |request: &Request| matches!(request, Request::DeleteSync(_));
-        let (send, found) = std::sync::mpsc::channel();
-        world.network.before("devbox", is_meant, move || {
+        let is_deletion = |request: &Request| matches!(request, Request::DeleteSync(_));
+        let (send, receive) = std::sync::mpsc::channel();
+        world.network.before("devbox", is_deletion, move || {
             let registry = Registry::open(stored).unwrap();
-            send.send(registry.owed_deletions()[0].server.clone())
-                .unwrap();
+            let owing = registry.owed_deletions()[0].server.clone();
+            send.send(owing).unwrap();
         });
 
         delete_and_report(&world);
         sleep(SOON).await;
-        let found = found.try_recv().expect("nobody asked for a deletion");
-        assert_eq!(found, server("devbox"));
+        let owing = receive.try_recv().expect("nobody asked for a deletion");
+        assert_eq!(owing, server("devbox"));
     }
 
     #[tokio::test(start_paused = true)]
     async fn only_when_that_could_be_stored() {
         let world = World::watched(&["devbox"]).await;
 
-        let [stored, moved] =
-            ["client/syncs.json", "client/moved"].map(|path| world.network.path(path));
+        let stored = world.network.path("client/syncs.json");
+        let moved = world.network.path("client/moved");
         fs::rename(&stored, &moved).unwrap();
         fs::create_dir_all(stored.join("in the way")).unwrap();
 
@@ -137,8 +140,8 @@ mod deletes_the_sync {
         sleep(SOON).await;
         assert!(has_copy(&world, "devbox"));
 
-        let error = format!("{:?}", world.report().await);
-        assert!(error.contains("state-unavailable"), "{error}");
+        let report = format!("{:?}", world.report().await);
+        assert!(report.contains("state-unavailable"), "{report}");
 
         let error = expect_error(world.syncs.status(name(SYNC)).await, "sync-not-found");
         let hint = error.hint.unwrap();
@@ -163,8 +166,8 @@ mod deletes_the_sync {
         sleep(SOON).await;
         assert!(has_copy(&world, "devbox"));
 
-        let error = format!("{:?}", world.report().await);
-        assert!(error.contains("config-missing"), "{error}");
+        let report = format!("{:?}", world.report().await);
+        assert!(report.contains("config-missing"), "{report}");
 
         let error = expect_error(world.syncs.store_deletions().await, "config-missing");
         assert!(error.message.contains("config.toml"), "{error:?}");
@@ -242,8 +245,11 @@ mod deletes_the_sync {
             let turn = world.syncs.turn(&key.id).await;
 
             delete_directory(&world);
-            let stopped = world.syncs.set_state(&key, SyncState::Stopped).await;
-            stopped.unwrap();
+            world
+                .syncs
+                .set_state(&key, SyncState::Stopped)
+                .await
+                .unwrap();
 
             let config = world.network.config_path();
             let away = world.network.path("client/away");
@@ -362,15 +368,15 @@ mod keeps_the_sync {
 
     #[track_caller]
     fn expect_kept(world: &World) {
-        let copied = world.on("devbox", "file");
-        assert_eq!(copied.as_deref(), Some("content"));
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
     }
 
     #[tokio::test(start_paused = true)]
     async fn when_the_directory_is_renamed() {
         let world = World::watched(&["devbox"]).await;
 
-        let (root, moved) = (world.network.path(SYNC), world.network.path("moved"));
+        let root = world.network.path(SYNC);
+        let moved = world.network.path("moved");
         fs::rename(&root, &moved).unwrap();
         let watchers = &world.network.watchers;
         watchers.report(|| Notice::Ended(WatchError::RootGone));
@@ -416,8 +422,7 @@ mod keeps_the_sync {
             if is_stopped {
                 world.stop().await;
             } else {
-                let started = world.syncs.start(&name(SYNC), false).await;
-                started.unwrap();
+                world.syncs.start(&name(SYNC), false).await.unwrap();
             }
 
             delete_directory(&world);
@@ -437,9 +442,9 @@ mod keeps_the_sync {
         let world = World::watched(&["devbox"]).await;
 
         let failure = WatchError::Failed("reason".to_owned());
-        world.network.watchers.set_error(Some(failure.clone()));
-        let end = || Notice::Ended(failure.clone());
-        world.network.watchers.report(end);
+        let watchers = &world.network.watchers;
+        watchers.set_error(Some(failure.clone()));
+        watchers.report(|| Notice::Ended(failure.clone()));
         sleep(SOON).await;
 
         delete_directory(&world);
@@ -530,13 +535,13 @@ mod is_done_later {
         static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
         let world = World::watched(&["devbox"]).await;
-        let refuses = Condition::Answers(|request| {
+        let refusing = Condition::Answers(|request| {
             if let Request::DeleteSync(_) = request {
                 ATTEMPTS.fetch_add(1, Ordering::Relaxed);
             }
             refuse_deletion(request)
         });
-        world.network.set("devbox", refuses);
+        world.network.set("devbox", refusing);
         world.network.cut("devbox").await;
 
         delete_and_report(&world);
@@ -586,8 +591,8 @@ async fn is_reported_until_its_end_is_stored() {
     let world = World::watched(&["devbox"]).await;
 
     let stored = world.network.path("client/syncs.json");
-    let is_meant = |request: &Request| matches!(request, Request::DeleteSync(_));
-    world.network.before("devbox", is_meant, move || {
+    let is_deletion = |request: &Request| matches!(request, Request::DeleteSync(_));
+    world.network.before("devbox", is_deletion, move || {
         fs::remove_file(&stored).unwrap();
         fs::create_dir_all(stored.join("in the way")).unwrap();
     });
@@ -596,8 +601,8 @@ async fn is_reported_until_its_end_is_stored() {
     sleep(SOON).await;
     assert!(!has_copy(&world, "devbox"));
 
-    let error = format!("{:?}", world.report().await);
-    assert!(error.contains("state-unavailable"), "{error}");
+    let report = format!("{:?}", world.report().await);
+    assert!(report.contains("state-unavailable"), "{report}");
 }
 
 /// Editors and Yonder can briefly leave `config.toml` absent while replacing it.
@@ -722,8 +727,9 @@ mod is_not_owed_any_more {
         let world = with_owed_deletion().await;
 
         let path = world.network.config_path();
-        let config = fs::read_to_string(&path).unwrap();
-        let config = config.replace("/srv/yonder\"", "/srv/yonder\"\nexec_ready = 1");
+        let config = fs::read_to_string(&path)
+            .unwrap()
+            .replace("/srv/yonder\"", "/srv/yonder\"\nexec_ready = 1");
         fs::write(path, config).unwrap();
 
         world.network.set("devbox", Condition::Up);
@@ -804,10 +810,11 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
 
         let servers = BTreeSet::from([server("devbox")]);
         let directory = world.network.path(SYNC);
-        let created = world
+        world
             .syncs
-            .create(name("other"), directory, servers, true, None, None);
-        created.await.unwrap();
+            .create(name("other"), directory, servers, true, None, None)
+            .await
+            .unwrap();
 
         sleep(SOON).await;
         assert!(!has_copy(&world, "devbox"));
@@ -825,8 +832,9 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
         let created = world
             .syncs
             .create(name(SYNC), other, servers, true, None, None)
-            .await;
-        assert!(created.unwrap().is_new);
+            .await
+            .unwrap();
+        assert!(created.is_new);
         assert_eq!(world.on("devbox", "file"), None);
     }
 
@@ -866,8 +874,8 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
 
         // Ensure no stale `DeleteSync` is sent after the new sync is created.
         let is_sent = Arc::new(AtomicBool::new(false));
-        let is_meant = |request: &Request| matches!(request, Request::DeleteSync(_));
-        world.network.before("devbox", is_meant, {
+        let is_deletion = |request: &Request| matches!(request, Request::DeleteSync(_));
+        world.network.before("devbox", is_deletion, {
             let is_sent = Arc::clone(&is_sent);
             move || is_sent.store(true, Ordering::Relaxed)
         });
@@ -885,14 +893,14 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
         static ASKED: AtomicUsize = AtomicUsize::new(0);
 
         let world = World::watched(&["devbox"]).await;
-        let is_busy = Condition::Answers(|request| match request {
+        let busy = Condition::Answers(|request| match request {
             Request::DeleteSync(_) => {
                 ASKED.fetch_add(1, Ordering::Relaxed);
                 Vec::new()
             }
             request => refuse_deletion(request),
         });
-        world.network.set("devbox", is_busy);
+        world.network.set("devbox", busy);
         world.network.cut("devbox").await;
 
         delete_and_report(&world);
@@ -924,7 +932,7 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
             .set("stuck", Condition::Answers(|_| Vec::new()));
         world.network.cut("stuck").await;
 
-        let verified = tokio::spawn({
+        let verification = tokio::spawn({
             let syncs = Arc::clone(&world.syncs);
             async move { syncs.verify(&name(SYNC), BTreeSet::new()).await }
         });
@@ -933,14 +941,15 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
         delete_directory(&world);
         let servers = BTreeSet::from([server("devbox")]);
         let started = Instant::now();
-        let created = world
+        world
             .syncs
-            .create(name("other"), other, servers, true, None, None);
-        created.await.unwrap();
+            .create(name("other"), other, servers, true, None, None)
+            .await
+            .unwrap();
 
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(!verified.is_finished());
-        verified.abort();
+        assert!(!verification.is_finished());
+        verification.abort();
     }
 }
 
@@ -959,13 +968,14 @@ mod seen_by_a_real_watcher {
         let world = World { network, syncs };
         create(&world).await;
 
-        let copied = async {
+        let first_flush = async {
             while world.automatic().await.is_none() {
                 sleep(Duration::from_millis(10)).await;
             }
         };
-        let copied = timeout(Duration::from_secs(20), copied).await;
-        copied.expect("nothing copied the files");
+        timeout(Duration::from_secs(20), first_flush)
+            .await
+            .expect("nothing copied the files");
 
         world
     }
@@ -976,18 +986,20 @@ mod seen_by_a_real_watcher {
         let created = world
             .syncs
             .create(name(SYNC), root, servers, true, None, None)
-            .await;
-        assert!(created.unwrap().is_new);
+            .await
+            .unwrap();
+        assert!(created.is_new);
     }
 
     async fn expect_deleted(world: &World) {
-        let deleted = async {
+        let deletion = async {
             while has_copy(world, "devbox") {
                 sleep(Duration::from_millis(10)).await;
             }
         };
-        let deleted = timeout(Duration::from_secs(20), deleted).await;
-        deleted.expect("the server still has the sync");
+        timeout(Duration::from_secs(20), deletion)
+            .await
+            .expect("the server still has the sync");
     }
 
     #[tokio::test]

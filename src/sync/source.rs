@@ -229,11 +229,15 @@ impl Opener {
         let mut names: Vec<_> = path.as_str().split('/').collect();
         names.pop();
 
-        let shared = self.names.iter().zip(&names);
-        let shared = shared.take_while(|(open, name)| open == *name).count();
-        let left = self.names.len() - shared;
+        let shared = self
+            .names
+            .iter()
+            .zip(&names)
+            .take_while(|(open, name)| open == *name)
+            .count();
+        let unshared = self.names.len() - shared;
         self.names.truncate(shared);
-        self.open.truncate(self.open.len().saturating_sub(left));
+        self.open.truncate(self.open.len().saturating_sub(unshared));
 
         if self.open.is_empty() {
             // No cached handles remain, so reopen from the root.
@@ -283,8 +287,9 @@ pub fn leads_to(root: &Arc<Dir>, path: &WirePath, file: &File) -> io::Result<boo
     match found {
         Err(error) if is_gone(&error) => Ok(false),
         found => {
-            let (found, file) = (found?, file.metadata()?);
-            Ok((found.dev(), found.ino()) == (file.dev(), file.ino()))
+            let at_path = found?;
+            let open_file = file.metadata()?;
+            Ok((at_path.dev(), at_path.ino()) == (open_file.dev(), open_file.ino()))
         }
     }
 }

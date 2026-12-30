@@ -90,8 +90,8 @@ async fn large_indexes_of_several_syncs_arrive_at_the_same_time() {
     };
 
     let (compared, ()) = tokio::join!(join_all((0..COUNT).map(compare)), serve);
-    for compared in compared {
-        let received = compared.unwrap().index.unwrap();
+    for result in compared {
+        let received = result.unwrap().index.unwrap();
         assert!(**received == index, "an index is wrong");
     }
 }
@@ -111,9 +111,10 @@ async fn an_unexpected_part_closes_the_connection() {
         server.replies.closed().await;
     };
 
-    let ended = async { tokio::join!(list, answer) };
-    let ended = timeout(Duration::from_secs(10), ended).await;
-    let (listed, ()) = ended.expect("the connection stays open");
+    let exchange = async { tokio::join!(list, answer) };
+    let (listed, ()) = timeout(Duration::from_secs(10), exchange)
+        .await
+        .expect("the connection stays open");
 
     let error = listed.unwrap_err();
     assert_eq!(error.code, SERVER_FAILED);

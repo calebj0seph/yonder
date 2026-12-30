@@ -28,10 +28,13 @@ impl Client {
 
     /// Sends a script to the standard input of `yonder exec`.
     fn exec_script(&self, script: &str) -> Output {
-        let mut command = self.command(&EXEC);
-        command.stdin(Stdio::piped());
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
+        let mut child = self
+            .command(&EXEC)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
 
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(script.as_bytes()).unwrap();
@@ -52,9 +55,12 @@ impl Client {
     #[track_caller]
     fn start(&self, id_count: usize, script: &str) -> Running {
         let arguments = [&EXEC[..], &["--json", script]].concat();
-        let mut command = self.command(&arguments);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
+        let mut child = self
+            .command(&arguments)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
 
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut ids = String::new();
@@ -247,11 +253,12 @@ mod run {
 
         let script =
             r#"while read x; do "$0" exec my-project --server devbox "cat; echo $x"; done"#;
-        let mut command = Command::new("sh");
-        command.args(["-c", script, env!("CARGO_BIN_EXE_yonder")]);
-        command.stdin(fs::File::open(directory.join("list")).unwrap());
-
-        let output = command.envs(client.environment()).output().unwrap();
+        let output = Command::new("sh")
+            .args(["-c", script, env!("CARGO_BIN_EXE_yonder")])
+            .stdin(fs::File::open(directory.join("list")).unwrap())
+            .envs(client.environment())
+            .output()
+            .unwrap();
         assert_eq!(output.stdout, b"a\nb\nc\n", "{output:?}");
     }
 
@@ -313,8 +320,11 @@ mod failure {
         let client = with_sync(client);
 
         let program = ["--json", "--", "touch", "started"];
-        let mut command = client.command(&[&EXEC[..], &program].concat());
-        let child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let child = client
+            .command(&[&EXEC[..], &program].concat())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
 
         client.on_server(&format!(
             "timeout 10 sh -c 'while [ ! -e ~/exec-login-{OS}/login ]; do sleep 0.05; done'"
@@ -340,9 +350,12 @@ mod failure {
             fs::write(file, "content").unwrap();
 
             let program = ["--json", "--", "ls", "-a"];
-            let mut command = client.command(&[&EXEC[..], &program].concat());
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let child = command.spawn().unwrap();
+            let child = client
+                .command(&[&EXEC[..], &program].concat())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
 
             // The flush ends a moment after the file is there.
             client.on_server(&format!(
@@ -368,10 +381,13 @@ mod failure {
         let client = with_sync(client);
         let root = format!("~/exec-killed-{OS}");
 
-        let programs = ["1", "2", "3", "4"].map(|number| {
+        let commands = ["1", "2", "3", "4"].map(|number| {
             let program = ["--", "touch", number];
-            let mut command = client.command(&[&EXEC[..], &program].concat());
-            command.stderr(Stdio::null()).spawn().unwrap()
+            client
+                .command(&[&EXEC[..], &program].concat())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
         });
         client.on_server(&format!(
             "timeout 10 sh -c 'while [ $(ls {root}/login-* | wc -l) != 4 ]; do sleep 0.05; done'"
@@ -385,9 +401,9 @@ mod failure {
 
         signal("STOP");
         client.on_server(&format!("touch {root}/go; sleep 1"));
-        for mut program in programs {
-            program.kill().unwrap();
-            program.wait().unwrap();
+        for mut command in commands {
+            command.kill().unwrap();
+            command.wait().unwrap();
         }
 
         signal("CONT");
@@ -497,8 +513,11 @@ mod unknown_outcome {
         let client = with_sync(client);
 
         let program = ["--json", "--", "sh", "-c", "echo >started; exec sleep 1000"];
-        let mut command = client.command(&[&EXEC[..], &program].concat());
-        let child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let child = client
+            .command(&[&EXEC[..], &program].concat())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
 
         let file = format!("~/{name}-{OS}/my-project/started");
         client.on_server(&format!(
@@ -769,8 +788,8 @@ mod ready_connections {
 
         let output = client.exec(&["sh", "-c", "echo $PPID; cat file; exit 3"]);
         assert_eq!(output.status.code(), Some(3));
-        let output = String::from_utf8(output.stdout).unwrap();
-        let helper = output.lines().next().unwrap().to_owned();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let helper = printed.lines().next().unwrap().to_owned();
         assert!(ready.contains(&helper), "{helper} in {ready:?}");
 
         let left = waiting(&client, "exec-ready", 2);
@@ -793,10 +812,13 @@ mod ready_connections {
             String::from_utf8_lossy(&command).contains(config.to_str().unwrap())
         };
 
-        let processes = fs::read_dir("/proc").unwrap().flatten();
-        let processes = processes.map(|process| process.file_name().into_string().unwrap());
         // One for the sync, and the two that wait.
-        let ours: Vec<_> = processes.filter(is_ours).collect();
+        let ours: Vec<_> = fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .map(|process| process.file_name().into_string().unwrap())
+            .filter(is_ours)
+            .collect();
         assert_eq!(ours.len(), 3);
 
         client.on_server(&format!("kill -9 {}", ready.join(" ")));

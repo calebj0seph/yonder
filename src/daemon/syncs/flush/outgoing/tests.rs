@@ -297,8 +297,8 @@ fn a_directory_that_is_gone_is_not_sent() {
     let (sent, messages) = place.send_as(Entry::Directory, &["a"], || {});
     assert_eq!(sent.unwrap().gone, [path("a")]);
 
-    let sent = changes(messages);
-    assert!(sent.iter().all(|changes| changes.puts.is_empty()));
+    let changes = changes(messages);
+    assert!(changes.iter().all(|one| one.puts.is_empty()));
 }
 
 /// An unmounted drive looks like a missing sync directory.
@@ -393,11 +393,8 @@ fn a_file_in_a_directory_that_was_moved_is_not_sent() {
 
     assert_eq!(sent.unwrap().gone, [path("d/2")]);
 
-    let contents = changes(messages)
-        .into_iter()
-        .map(|changes| changes.contents);
-    for content in contents {
-        let content = content.decompress().unwrap();
+    for changes in changes(messages) {
+        let content = changes.contents.decompress().unwrap();
         assert!(!content.ends_with(b"secret"));
     }
 }

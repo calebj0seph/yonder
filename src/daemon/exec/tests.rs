@@ -124,16 +124,18 @@ impl Daemon {
         let (mut command, run) = self.exec();
 
         // The daemon can wait 15 seconds after an automatic login that failed.
-        let helper = timeout(3 * TIME_LIMIT, self.helpers.recv()).await;
-        let mut helper = helper.expect("no login to the helper").unwrap();
+        let mut helper = timeout(3 * TIME_LIMIT, self.helpers.recv())
+            .await
+            .expect("no login to the helper")
+            .unwrap();
 
         let message = helper.incoming.recv().await.unwrap().message;
         let ToHelper::Start(start) = message else {
             panic!("{message:?}");
         };
 
-        let record = self.network.path("devbox/.yonder/syncs/my-project.json");
-        let record = fs::read_to_string(record).unwrap();
+        let record_path = self.network.path("devbox/.yonder/syncs/my-project.json");
+        let record = fs::read_to_string(record_path).unwrap();
         assert!(record.contains(start.sync.id.as_str()), "{start:?}");
 
         send(&helper, FromProgram::Started).await;
@@ -241,9 +243,11 @@ async fn error(command: &mut Command) -> CliError {
 
 /// Asserts that the next message sent to the helper is `ToHelper::End`.
 async fn expect_end(helper: &mut Helper) {
-    let received = timeout(TIME_LIMIT, helper.incoming.recv()).await;
-    let message = received.expect("nothing ends the program").unwrap().message;
-    assert_eq!(message, ToHelper::End);
+    let received = timeout(TIME_LIMIT, helper.incoming.recv())
+        .await
+        .expect("nothing ends the program")
+        .unwrap();
+    assert_eq!(received.message, ToHelper::End);
 }
 
 mod before_the_start {
@@ -279,20 +283,20 @@ mod before_the_start {
         fs::write(&file, &content).unwrap();
 
         *content.last_mut().unwrap() ^= 1;
-        let is_meant = |request: &Request| matches!(request, Request::StartFile { .. });
+        let is_file_start = |request: &Request| matches!(request, Request::StartFile { .. });
         let saved = content.clone();
-        daemon.network.before("devbox", is_meant, move || {
+        daemon.network.before("devbox", is_file_start, move || {
             fs::write(file, saved).unwrap();
         });
 
-        let before = daemon.network.change_count("devbox");
+        let changes_before = daemon.network.change_count("devbox");
         daemon.exec_started().await;
 
         let copy = daemon.network.path("devbox/my-project/large");
         assert!(fs::read(copy).unwrap() == content);
 
         // The small file comes in a message of its own.
-        assert_eq!(daemon.network.change_count("devbox"), before + 3);
+        assert_eq!(daemon.network.change_count("devbox"), changes_before + 3);
     }
 
     #[tokio::test]
@@ -415,20 +419,21 @@ mod before_the_start {
     async fn gives_way_to_a_stop_when_the_command_has_gone() {
         let daemon = Daemon::new().await;
 
-        let is_working = |request: &Request| match request {
+        let replies = |request: &Request| match request {
             Request::CompareIndex { .. } => vec![Reply::Working],
             _ => Vec::new(),
         };
-        daemon.network.set("devbox", Condition::Answers(is_working));
+        daemon.network.set("devbox", Condition::Answers(replies));
         daemon.network.cut("devbox").await;
 
         let (command, _run) = daemon.exec();
         tokio::time::sleep(Duration::from_secs(20)).await;
         drop(command);
 
-        let stopped = daemon.ask(SyncRequest::Stop { name: name() });
-        let stopped = timeout(Duration::from_secs(180), stopped).await;
-        stopped.expect("the flush did not give way");
+        let stop = daemon.ask(SyncRequest::Stop { name: name() });
+        timeout(Duration::from_secs(180), stop)
+            .await
+            .expect("the flush did not give way");
     }
 
     /// Otherwise, in-flight logins for a stopped sync would hold login slots needed by other syncs.
@@ -454,8 +459,10 @@ mod before_the_start {
 
         daemon.start().await;
         let (_command, _run) = daemon.exec();
-        let login = timeout(TIME_LIMIT, dials.recv()).await;
-        login.expect("the places are still taken").unwrap();
+        timeout(TIME_LIMIT, dials.recv())
+            .await
+            .expect("the places are still taken")
+            .unwrap();
     }
 
     /// The user can edit files between stopping and starting the sync, and the earlier command must not copy
@@ -586,8 +593,7 @@ mod before_the_start {
     /// The outgoing queue to the helper rejects the request once the connection is already closed.
     #[tokio::test(start_paused = true)]
     async fn says_that_nothing_has_run_when_the_connection_is_already_lost() {
-        let (daemon, mut dials, login) = with_slow_login().await;
-        let mut daemon = daemon;
+        let (mut daemon, mut dials, login) = with_slow_login().await;
 
         let (mut command, _run) = daemon.exec();
         dials.recv().await.unwrap();
@@ -662,8 +668,10 @@ mod before_the_start {
 
         // Dropping one command cancels its pending login and frees a slot.
         commands.pop();
-        let login = timeout(TIME_LIMIT, dials.recv()).await;
-        login.expect("the last command does not log in").unwrap();
+        timeout(TIME_LIMIT, dials.recv())
+            .await
+            .expect("the last command does not log in")
+            .unwrap();
     }
 }
 
@@ -723,8 +731,8 @@ mod failed_login {
         let (mut first, _run) = daemon.exec();
         let (mut second, _run) = daemon.exec();
 
-        let logins = [dials.recv().await.unwrap(), dials.recv().await.unwrap()];
-        let [refused, lost] = logins;
+        let refused = dials.recv().await.unwrap();
+        let lost = dials.recv().await.unwrap();
         let refusal = ConnectError::LoginFailed(Default::default());
         refused.send(refusal).ok().unwrap();
 
@@ -1068,8 +1076,8 @@ mod watched_sync {
         let (mut command, _run, mut helper) = daemon.exec_started().await;
 
         fs::remove_dir_all(daemon.network.path("my-project")).unwrap();
-        let (mut late, _late_run) = daemon.exec();
-        let late = error(&mut late).await;
+        let (mut late_command, _late_run) = daemon.exec();
+        let late = error(&mut late_command).await;
         assert_eq!(late.code, "sync-not-found");
         assert!(late.message.contains("was deleted"), "{late:?}");
 

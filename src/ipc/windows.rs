@@ -80,16 +80,13 @@ impl Listener {
         // Grant full access to the current user and none to anyone else, because the default descriptor
         // would let every user read from the pipe.
         let rules = format!("D:P(A;;GA;;;{})", current_user()?);
-        let rules = convert_string_security_descriptor_to_security_descriptor(&rules)?;
+        let descriptor = convert_string_security_descriptor_to_security_descriptor(&rules)?;
 
         let mut options = ServerOptions::new();
         options.max_instances(INSTANCES);
         // The first instance sets the security descriptor and instance limit for the whole pipe.
-        let mut instances = vec![create_first_pipe_instance(
-            options.clone(),
-            address,
-            &rules,
-        )?];
+        let first = create_first_pipe_instance(options.clone(), address, &descriptor)?;
+        let mut instances = vec![first];
 
         // Creating all remaining slots ensures that if another program raced us and created an instance, the
         // final iteration fails.

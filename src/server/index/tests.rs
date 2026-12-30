@@ -19,19 +19,21 @@ pub fn write(private: &std::path::Path, id: &Id, files: &Index) {
 }
 
 fn records(files: &Index) -> Vec<(WirePath, Option<Record>)> {
-    let files = files.iter();
-    let records = files.map(|(path, entry)| (path.clone(), Some(Record::unread(*entry))));
-    records.collect()
+    files
+        .iter()
+        .map(|(path, entry)| (path.clone(), Some(Record::unread(*entry))))
+        .collect()
 }
 
 /// Returns an [`Index`] with `count` entries, each having a 1,000-byte path.
 pub fn many_files(count: usize) -> Index {
     let long = "directory/".repeat(99);
-    let files = (0..count).map(|number| {
-        let path = format!("{long}{number:010}").try_into().unwrap();
-        (path, Entry::file(ContentId([7; 32])))
-    });
-    files.collect()
+    (0..count)
+        .map(|number| {
+            let path = format!("{long}{number:010}").try_into().unwrap();
+            (path, Entry::file(ContentId([7; 32])))
+        })
+        .collect()
 }
 
 /// A `.yonder` with the empty index of one sync.
@@ -303,8 +305,8 @@ mod change {
     #[test]
     fn that_fails_leaves_the_index_as_it_was() {
         let files = many_files(3);
-        let index = Private::with(&files);
-        let index = index.open().unwrap();
+        let private = Private::with(&files);
+        let index = private.open().unwrap();
 
         let failed = index.change(|entries| {
             for path in files.keys() {

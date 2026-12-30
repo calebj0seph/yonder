@@ -249,8 +249,10 @@ fn can_be_short(name: Component) -> bool {
 fn matters(root: &Path, patterns: Option<&Patterns>, change: &Change) -> bool {
     let path = &*change.path;
     let is_directory_now = || {
-        let found = root.join(path).symlink_metadata();
-        found.ok().map(|found| found.is_dir())
+        root.join(path)
+            .symlink_metadata()
+            .ok()
+            .map(|found| found.is_dir())
     };
 
     if let Some(patterns) = patterns {

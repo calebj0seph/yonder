@@ -75,9 +75,12 @@ fn is_one(count: &u8) -> bool {
 /// Validates `connections` (1 to 16). Sixteen connections can saturate even a 1 Gbps, 200 ms link.
 fn connection_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     let count = u8::deserialize(deserializer)?;
-    let is_valid = (1..=16).contains(&count);
-    let invalid = || D::Error::custom("`connections` must be a number from 1 to 16");
-    is_valid.then_some(count).ok_or_else(invalid)
+    if !(1..=16).contains(&count) {
+        return Err(D::Error::custom(
+            "`connections` must be a number from 1 to 16",
+        ));
+    }
+    Ok(count)
 }
 
 /// Settings that determine which server data root a server name reaches and how it connects. Two routes
@@ -108,8 +111,11 @@ impl TryFrom<i64> for ReadyCount {
     type Error = InvalidReadyCount;
 
     fn try_from(count: i64) -> Result<Self, InvalidReadyCount> {
-        let count = u8::try_from(count).ok().filter(|count| *count <= MAX_READY);
-        count.map(Self).ok_or(InvalidReadyCount)
+        u8::try_from(count)
+            .ok()
+            .filter(|count| *count <= MAX_READY)
+            .map(Self)
+            .ok_or(InvalidReadyCount)
     }
 }
 
@@ -152,13 +158,10 @@ impl TryFrom<String> for ServerName {
     type Error = InvalidServerName;
 
     fn try_from(name: String) -> Result<Self, InvalidServerName> {
-        let is_alphanumeric = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+        let is_lowercase_or_digit = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+        let is_allowed = |c: char| is_lowercase_or_digit(c) || "._-".contains(c);
 
-        if name.starts_with(is_alphanumeric)
-            && name
-                .chars()
-                .all(|c| is_alphanumeric(c) || "._-".contains(c))
-        {
+        if name.starts_with(is_lowercase_or_digit) && name.chars().all(is_allowed) {
             Ok(Self(name))
         } else {
             Err(InvalidServerName)
@@ -201,8 +204,7 @@ impl Config {
 
     /// Reads the configuration file, or returns `None` when it does not exist.
     pub fn find(path: &Path) -> Result<Option<Self>, ConfigError> {
-        let text = read(path)?;
-        text.map(|text| parse(path, &text)).transpose()
+        read(path)?.map(|text| parse(path, &text)).transpose()
     }
 
     pub fn server(&self, name: &ServerName) -> Result<&Server, ConfigError> {
@@ -291,17 +293,21 @@ pub fn remove_server(path: &Path, name: &ServerName) -> Result<(), ConfigError> 
 
         // The parser attaches comments at the top of the file to the first entry, so removing that entry can
         // remove them too.
-        let is_comment = |line: &&str| line.trim().is_empty() || line.trim_start().starts_with('#');
+        let is_comment_or_blank =
+            |line: &&str| line.trim().is_empty() || line.trim_start().starts_with('#');
         let text = document.to_string();
-        let top: String = text.split_inclusive('\n').take_while(is_comment).collect();
+        let top_comments: String = text
+            .split_inclusive('\n')
+            .take_while(is_comment_or_blank)
+            .collect();
 
         document["servers"]
             .as_table_like_mut()
             .expect("the file has been parsed as a configuration")
             .remove(name.as_str());
 
-        if !document.to_string().starts_with(&top) {
-            document.decor_mut().set_prefix(top);
+        if !document.to_string().starts_with(&top_comments) {
+            document.decor_mut().set_prefix(top_comments);
         }
 
         Ok(())
@@ -316,15 +322,7 @@ fn edit(
     path: &Path,
     change: impl FnOnce(&Config, &mut DocumentMut) -> Result<(), ConfigError>,
 ) -> Result<(), ConfigError> {
-    let lock = || {
-        if let Some(directory) = path.parent() {
-            fs::create_dir_all(directory)?;
-        }
-        let file = File::create(path.with_extension("lock"))?;
-        file.lock()?;
-        Ok(file)
-    };
-    let _lock = lock().map_err(|source| io_error(path, source))?;
+    let _lock = lock(path).map_err(|source| io_error(path, source))?;
 
     let text = read(path)?.unwrap_or_default();
     let config = parse(path, &text)?;
@@ -338,6 +336,16 @@ fn edit(
     change(&config, &mut document)?;
     replace_and_keep_access(path, document.to_string().as_bytes())
         .map_err(|source| io_error(path, source))
+}
+
+fn lock(path: &Path) -> io::Result<File> {
+    if let Some(directory) = path.parent() {
+        fs::create_dir_all(directory)?;
+    }
+
+    let file = File::create(path.with_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 fn read(path: &Path) -> Result<Option<String>, ConfigError> {

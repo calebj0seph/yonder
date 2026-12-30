@@ -1,5 +1,12 @@
 use super::*;
 
+/// Points the configured server `devbox` to `machine` and tells the daemon about the change.
+async fn lead_to(world: &World, machine: &str) {
+    let config = format!("[servers.devbox]\ndestination = \"{machine}\"\nroot = \"/srv/yonder\"\n");
+    fs::write(world.network.config_path(), config).unwrap();
+    world.syncs.server_changed(&server("devbox")).await.unwrap();
+}
+
 /// Logging in can require touching a security key, so automatic flushes wait until a command tries the
 /// server.
 #[tokio::test(start_paused = true)]
@@ -34,8 +41,8 @@ async fn opens_after_a_check_of_the_server() {
 async fn opens_after_a_check_with_another_remote_command() {
     let world = World::watched(&["devbox"]).await;
 
-    let config = fs::read_to_string(world.network.config_path()).unwrap();
-    let config = format!("{config}remote_command = \"other-yonder\"\n");
+    let mut config = fs::read_to_string(world.network.config_path()).unwrap();
+    config.push_str("remote_command = \"other-yonder\"\n");
     fs::write(world.network.config_path(), config).unwrap();
 
     world.edit("file", "new");
@@ -72,9 +79,9 @@ async fn opens_after_a_command_that_started_before_the_configuration_changed() {
     });
     sleep(Duration::from_secs(1)).await;
 
-    let config = fs::read_to_string(world.network.config_path()).unwrap();
+    let mut config = fs::read_to_string(world.network.config_path()).unwrap();
     // The last server in the file is `devbox`.
-    let config = format!("{config}remote_command = \"other-yonder\"\n");
+    config.push_str("remote_command = \"other-yonder\"\n");
     fs::write(world.network.config_path(), config).unwrap();
     world.syncs.server_changed(&server("devbox")).await.unwrap();
     status.await.unwrap().unwrap();
@@ -97,8 +104,7 @@ async fn is_not_used_after_a_command_that_only_looks_at_files() {
 
         if verifies {
             let name = name("my-project");
-            let verified = world.syncs.verify(&name, BTreeSet::new()).await;
-            verified.unwrap();
+            world.syncs.verify(&name, BTreeSet::new()).await.unwrap();
         } else {
             world.syncs.status(name("my-project")).await.unwrap();
         }
@@ -116,26 +122,20 @@ async fn is_not_used_after_a_command_that_only_looks_at_files() {
 #[tokio::test(start_paused = true)]
 async fn to_another_machine_starts_with_everything() {
     let world = World::new(&["devbox", "other"]);
-    let lead_to = async |machine: &str| {
-        let config =
-            format!("[servers.devbox]\ndestination = \"{machine}\"\nroot = \"/srv/yonder\"\n");
-        fs::write(world.network.config_path(), config).unwrap();
-        world.syncs.server_changed(&server("devbox")).await.unwrap();
-    };
 
-    lead_to("devbox").await;
+    lead_to(&world, "devbox").await;
     world.create(&["devbox"], true).await.unwrap();
     sleep(SOON).await;
     assert!(world.on("devbox", "file").is_some());
 
-    lead_to("other").await;
+    lead_to(&world, "other").await;
     world.create(&["devbox"], true).await.unwrap();
     sleep(SOON).await;
     assert_eq!(world.on("other", "file").as_deref(), Some("content"));
 
     world.edit("file", "new");
     sleep(SOON).await;
-    lead_to("devbox").await;
+    lead_to(&world, "devbox").await;
     sleep(SOON).await;
     assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
 }
@@ -332,15 +332,9 @@ async fn to_a_stuck_server_does_not_hold_up_another() {
 #[tokio::test(start_paused = true)]
 async fn to_another_machine_counts_while_a_command_uses_the_old_one() {
     let world = World::new(&["devbox", "other"]);
-    let lead_to = async |machine: &str| {
-        let config =
-            format!("[servers.devbox]\ndestination = \"{machine}\"\nroot = \"/srv/yonder\"\n");
-        fs::write(world.network.config_path(), config).unwrap();
-        world.syncs.server_changed(&server("devbox")).await.unwrap();
-    };
 
     for machine in ["devbox", "other"] {
-        lead_to(machine).await;
+        lead_to(&world, machine).await;
         world.create(&["devbox"], true).await.unwrap();
         sleep(SOON).await;
         assert!(world.on(machine, "file").is_some());
@@ -356,7 +350,7 @@ async fn to_another_machine_counts_while_a_command_uses_the_old_one() {
     });
     sleep(Duration::from_secs(1)).await;
 
-    lead_to("devbox").await;
+    lead_to(&world, "devbox").await;
     let _ = list.await.unwrap();
     sleep(HOUR).await;
     assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
@@ -480,8 +474,11 @@ mod lost_by_an_idle_sync {
 
         // Run on a dedicated thread so a busy loop cannot block the test timeout.
         std::thread::spawn(move || {
-            let mut runtime = tokio::runtime::Builder::new_current_thread();
-            let runtime = runtime.enable_all().start_paused(true).build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
             runtime.block_on(async {
                 let mut world = World::watched(&["devbox"]).await;
                 world.stop_watching().await;
@@ -498,8 +495,9 @@ mod lost_by_an_idle_sync {
             done.send(()).unwrap();
         });
 
-        let done = is_done.recv_timeout(Duration::from_secs(30));
-        done.expect("the daemon hangs");
+        is_done
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the daemon hangs");
     }
 
     /// Removing a server from the configuration closes its connection so the data root lock is released.
@@ -598,10 +596,11 @@ mod lost_by_an_idle_sync {
             let directory = world.network.path(&sync);
             fs::create_dir(&directory).unwrap();
             let servers = [server("devbox")].into();
-            let created = world
+            world
                 .syncs
-                .create(name(&sync), directory, servers, true, None, None);
-            created.await.unwrap();
+                .create(name(&sync), directory, servers, true, None, None)
+                .await
+                .unwrap();
         }
 
         sleep(SOON).await;

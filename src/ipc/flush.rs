@@ -106,7 +106,9 @@ impl FailedPath {
     pub fn text(&self) -> String {
         let message = escape_controls(&self.message);
         match &self.server_message {
-            Some(server) => format!("{message}. {}", Failure(server.clone()).quoted()),
+            Some(server_message) => {
+                format!("{message}. {}", Failure(server_message.clone()).quoted())
+            }
             None => message,
         }
     }

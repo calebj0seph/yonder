@@ -1,6 +1,6 @@
 //! How a command finds, starts and stops the daemon.
 
-use std::{io, time::Duration};
+use std::{io, process::Child, time::Duration};
 
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
@@ -73,7 +73,8 @@ async fn try_connect(
 /// terminate the daemon at any time.
 pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), DaemonError> {
     let deadline = Instant::now() + TIME_LIMIT;
-    let (mut launched, mut is_in_job) = (None, false);
+    let mut launched = None;
+    let mut is_in_job = false;
 
     loop {
         if let Some(daemon) = connect(directory).await? {
@@ -84,24 +85,31 @@ pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), Daem
             return Err(DaemonError::NotAnswering);
         }
 
-        let needs_process = match &mut launched {
-            None => true,
-            Some(process) => match launch::exit_code(process).map_err(DaemonError::Start)? {
-                None => false,
-                Some(0) => true,
-                Some(code) => {
-                    let message = format!("the process exited with code {code}");
-                    return Err(DaemonError::Start(io::Error::other(message)));
-                }
-            },
-        };
-        if needs_process {
-            let process;
-            (process, is_in_job) = launch::launch(directory.path()).map_err(DaemonError::Start)?;
+        if needs_launch(&mut launched)? {
+            let (process, stays_in_job) =
+                launch::launch(directory.path()).map_err(DaemonError::Start)?;
             launched = Some(process);
+            is_in_job = stays_in_job;
         }
 
         sleep(RETRY_INTERVAL).await;
+    }
+}
+
+/// Returns whether to launch a daemon process, because we have not launched one yet or the last one exited
+/// with status 0.
+fn needs_launch(launched: &mut Option<Child>) -> Result<bool, DaemonError> {
+    let Some(process) = launched else {
+        return Ok(true);
+    };
+
+    match launch::exit_code(process).map_err(DaemonError::Start)? {
+        None => Ok(false),
+        Some(0) => Ok(true),
+        Some(code) => {
+            let message = format!("the process exited with code {code}");
+            Err(DaemonError::Start(io::Error::other(message)))
+        }
     }
 }
 
@@ -138,12 +146,13 @@ impl AnyDaemon {
 
 impl Daemon {
     pub async fn status(&mut self) -> Result<Status, DaemonError> {
-        let reply = async {
+        let exchange = async {
             self.0.send(&Request::Status).await?;
             self.0.receive().await
         };
-        let reply = timeout(TIME_LIMIT, reply).await;
-        let reply = reply.map_err(|_| DaemonError::NotAnswering)?;
+        let reply = timeout(TIME_LIMIT, exchange)
+            .await
+            .map_err(|_| DaemonError::NotAnswering)?;
         reply.ok().flatten().ok_or(DaemonError::Stopped)
     }
 
@@ -163,8 +172,10 @@ impl Daemon {
         mut self,
         request: ExecRequest,
     ) -> Result<Frames<ClientStream, Answer, ToProgram>, DaemonError> {
-        let sent = self.0.send(&Request::Exec(request)).await;
-        sent.map_err(|_| DaemonError::Stopped)?;
+        self.0
+            .send(&Request::Exec(request))
+            .await
+            .map_err(|_| DaemonError::Stopped)?;
         Ok(self.0.into_frames())
     }
 

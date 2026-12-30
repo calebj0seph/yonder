@@ -79,9 +79,9 @@ async fn closes_the_connection_of_a_program_that_proves_nothing() {
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
     let mut program = endpoint.open().await.unwrap();
 
-    let closed =
-        tokio::time::timeout(Duration::from_secs(10), program.receive::<IgnoredAny>()).await;
-    let closed = closed.expect("the connection stays open");
+    let closed = tokio::time::timeout(Duration::from_secs(10), program.receive::<IgnoredAny>())
+        .await
+        .expect("the connection stays open");
     assert!(!matches!(closed, Ok(Some(_))), "{closed:?}");
 }
 
@@ -93,11 +93,12 @@ async fn answers_a_command_while_many_programs_prove_nothing() {
     // A Windows named pipe allows fewer than 300 instances, so 300 stalled peers would exhaust it without
     // timeouts. On macOS, a socket refuses connections once 128 wait in the backlog, and real commands retry.
     let count = if cfg!(target_os = "macos") { 100 } else { 300 };
-    let programs = join_all((0..count).map(|_| endpoint.open()));
+    let opening = join_all((0..count).map(|_| endpoint.open()));
 
-    let connected = async { tokio::join!(programs, connect(&directory)) };
-    let connected = tokio::time::timeout(Duration::from_secs(10), connected).await;
-    let (programs, daemon) = connected.expect("the programs hold every connection");
+    let connecting = async { tokio::join!(opening, connect(&directory)) };
+    let (programs, daemon) = tokio::time::timeout(Duration::from_secs(10), connecting)
+        .await
+        .expect("the programs hold every connection");
     assert!(programs.iter().all(Result::is_ok));
 
     let mut daemon = daemon.unwrap().unwrap().require_our_build().unwrap();
@@ -129,8 +130,9 @@ async fn finishes_a_request_of_a_command_that_has_gone() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
-    let waited = tokio::time::timeout(Duration::from_secs(10), wait).await;
-    waited.expect("the daemon gave up");
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .expect("the daemon gave up");
 
     let daemon = connect(&directory).await.unwrap().unwrap();
     let mut daemon = daemon.require_our_build().unwrap();
@@ -191,8 +193,10 @@ async fn ends_a_verification_when_its_command_has_gone() {
     let daemon = connect(&directory).await.unwrap().unwrap();
     let mut daemon = daemon.require_our_build().unwrap();
     let stop = daemon.ask::<Stopped>(SyncRequest::Stop { name: my_project() });
-    let stopped = tokio::time::timeout(Duration::from_secs(10), stop).await;
-    stopped.expect("the sync is still in use").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("the sync is still in use")
+        .unwrap();
 }
 
 /// The server can stall while working, or send `Reply::Working` indefinitely on purpose.
@@ -251,7 +255,7 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
             let mut daemon = daemon.require_our_build().unwrap();
 
             let case = format!("{next:?} after {request:?}");
-            let answer = tokio::spawn(async move { daemon.ask::<IgnoredAny>(next).await });
+            let asking = tokio::spawn(async move { daemon.ask::<IgnoredAny>(next).await });
 
             // `stop` waits up to a minute for the server's last answer.
             tokio::time::pause();
@@ -266,7 +270,7 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
 
             tokio::time::resume();
             // Resume real time because disk I/O runs outside the paused clock.
-            let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
+            let answer = tokio::time::timeout(Duration::from_secs(10), asking).await;
             answer.expect(&case).unwrap().unwrap();
         }
     }
@@ -280,7 +284,7 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
     std::fs::write(network.path("my-project/file"), "ours").unwrap();
     let (_parent, directory) = serving(network.syncs()).await;
 
-    let daemon = async || {
+    let connected = async || {
         let daemon = connect(&directory).await.unwrap().unwrap();
         daemon.require_our_build().unwrap()
     };
@@ -293,7 +297,7 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
         directory: network.path("my-project"),
         servers: network.config().servers.into_keys().collect(),
     };
-    let _: IgnoredAny = daemon().await.ask(create).await.unwrap();
+    let _: IgnoredAny = connected().await.ask(create).await.unwrap();
 
     let flush = async |is_confirmed: bool| {
         let request = SyncRequest::Flush {
@@ -302,7 +306,7 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
             time_limit: None,
         };
 
-        let mut daemon = daemon().await;
+        let mut daemon = connected().await;
         let mut report: FlushReport = daemon.ask(request).await.unwrap();
         if is_confirmed {
             daemon.confirm().await;
@@ -325,9 +329,9 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
     std::fs::write(&theirs, "theirs").unwrap();
 
     let (has_started, started) = oneshot::channel();
-    let is_meant =
+    let is_comparison =
         |request: &protocol::Request| matches!(request, protocol::Request::CompareIndex { .. });
-    network.before("devbox", is_meant, || has_started.send(()).unwrap());
+    network.before("devbox", is_comparison, || has_started.send(()).unwrap());
 
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
     let (mut command, _) = endpoint.connect().await.unwrap();

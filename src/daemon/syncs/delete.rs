@@ -49,27 +49,21 @@ impl Syncs {
         }
 
         let is_removal = !servers.is_empty();
-        let all: BTreeSet<_> = sync.servers.keys().cloned().collect();
-        let chosen = if is_removal { &servers } else { &all };
+        let all_servers: BTreeSet<_> = sync.servers.keys().cloned().collect();
+        let chosen = if is_removal { &servers } else { &all_servers };
         let config = self.servers.existing_config().await?;
-        let remaining: Vec<_> = all.difference(chosen).cloned().collect();
+        let remaining: Vec<_> = all_servers.difference(chosen).cloned().collect();
 
         if !is_confirmed {
-            let mut error = unconfirmed(&config, &name, chosen);
-            if is_removal {
-                let hint = error.hint.get_or_insert_default();
-                *hint += &format!(" The sync continues on {}.", join(&remaining));
-                if skips_unreachable {
-                    *hint += " Any configured server that cannot be reached now deletes its copy \
-                              as soon as it is reachable again.";
-                }
-            }
-
-            return Err(error);
+            return Err(if is_removal {
+                unconfirmed_removal(&config, &name, chosen, &remaining, skips_unreachable)
+            } else {
+                unconfirmed(&config, &name, chosen)
+            });
         }
 
-        let mut reached = self.check(chosen).await;
-        for (server, answer) in &mut reached {
+        let mut answers = self.check(chosen).await;
+        for (server, answer) in &mut answers {
             // The server may have been re-added to the configuration after we read `config` above.
             if !config.servers.contains_key(server) {
                 *answer = Err(missing_server(server));
@@ -79,25 +73,17 @@ impl Syncs {
         // Another sync may have taken `name` while `check` ran, and the error hint below would delete it.
         self.sync(&key).await?;
 
-        let unreachable = reached.into_iter().filter(|(_, answer)| answer.is_err());
-        let unreachable: Vec<_> = unreachable.collect();
+        let unreachable: Vec<_> = answers
+            .into_iter()
+            .filter(|(_, answer)| answer.is_err())
+            .collect();
         let skipped: Vec<_> = unreachable
             .iter()
             .map(|(server, _)| server.clone())
             .collect();
 
-        if !skips_unreachable && let Some(mut error) = failure(unreachable) {
-            error.message = format!("{}\nNothing has been deleted", error.message);
-
-            // The hint for an unconfigured server already covers this.
-            if error.code != SERVER_NOT_FOUND {
-                error.hint = Some(format!(
-                    "{} If the server is gone for good, add `--skip-unreachable`.",
-                    error.hint.unwrap_or_default()
-                ));
-            }
-
-            return Err(error);
+        if !skips_unreachable && let Some(error) = failure(unreachable) {
+            return Err(nothing_deleted(error));
         }
 
         let turn = self.turn(&key.id).await;
@@ -110,12 +96,16 @@ impl Syncs {
 
         // When removing servers, configured skipped servers still owe a deletion once reachable again. When
         // deleting the whole sync, skipped servers keep their copies as orphans.
-        let owing = chosen
+        let may_owe = chosen
             .iter()
             .filter(|server| is_removal || !skipped.contains(server));
-        let owed = owed_by(&config, &name, &sync, owing);
-        let owing = owed.iter().map(|owed| &owed.server);
-        let owing: Vec<_> = owing.filter(|on| skipped.contains(on)).cloned().collect();
+        let owed = owed_by(&config, &name, &sync, may_owe);
+        let owing: Vec<_> = owed
+            .iter()
+            .map(|owed| &owed.server)
+            .filter(|server| skipped.contains(server))
+            .cloned()
+            .collect();
 
         // Another command can finish a deletion as soon as it is stored, and this command still needs the
         // result.
@@ -187,12 +177,14 @@ impl Syncs {
         let (syncs, primary) = self.ask_one(&server, Caller::Command, &list).await?;
 
         let known = self.registry.lock().await.known_copies();
-        let mut keys = syncs.into_iter().map(|sync| sync.key);
-        let copy = keys.find(|key| key.name == name);
-        if copy
+        let copy = syncs
+            .into_iter()
+            .map(|sync| sync.key)
+            .find(|key| key.name == name);
+        let is_synced = copy
             .as_ref()
-            .is_some_and(|key| known.synced.contains(&key.id))
-        {
+            .is_some_and(|key| known.synced.contains(&key.id));
+        if is_synced {
             return Err(in_use(&name, &server));
         }
 
@@ -210,8 +202,8 @@ impl Syncs {
             return Err(unconfirmed(&config, &name, [&server]));
         }
 
-        let path = delete_through(&primary, &server, &key).await;
-        let path = path.map_err(|mut error| {
+        let deleted = delete_through(&primary, &server, &key).await;
+        let path = deleted.map_err(|mut error| {
             error.message = format!(
                 "{}\nThe deletion is not complete until the same command succeeds",
                 error.message
@@ -294,18 +286,20 @@ impl Syncs {
         // Record the deleted directory before removing the sync from the registry, because a command can
         // look up the sync as soon as it leaves the registry.
         let (name, directory) = (key.name.clone(), sync.directory.clone());
-        let deleted_directories = &self.deleted_directories;
-        deleted_directories.lock().unwrap().insert(name, directory);
+        self.deleted_directories
+            .lock()
+            .unwrap()
+            .insert(name, directory);
 
         let servers = sync.servers.keys().cloned().collect();
-        let stored = async {
+        let store = async {
             let config = self.servers.existing_config().await?;
             let owed = owed_by(&config, &key.name, &sync, &servers);
             // Record the owed deletions in the registry before asking any server to delete its copy.
             self.forget(key, &servers, owed.clone()).await?;
             Ok(owed)
         };
-        let stored: Result<_, CliError> = stored.await;
+        let stored: Result<_, CliError> = store.await;
 
         for copy in sync.servers.values() {
             self.attempts.note(copy, stored.as_ref().err());
@@ -373,6 +367,21 @@ impl Syncs {
     }
 }
 
+/// Adds to the error for unreachable servers that nothing has been deleted, and how to skip them.
+fn nothing_deleted(mut error: CliError) -> CliError {
+    error.message = format!("{}\nNothing has been deleted", error.message);
+
+    // The hint for an unconfigured server already covers this.
+    if error.code != SERVER_NOT_FOUND {
+        error.hint = Some(format!(
+            "{} If the server is gone for good, add `--skip-unreachable`.",
+            error.hint.unwrap_or_default()
+        ));
+    }
+
+    error
+}
+
 /// Asks a server to delete a sync copy. Returns the deleted remote path if the server had a directory.
 pub(super) async fn delete_through(
     primary: &Primary,
@@ -431,16 +440,17 @@ fn owed_by<'a>(
     sync: &Sync,
     servers: impl IntoIterator<Item = &'a ServerName>,
 ) -> Vec<OwedDeletion> {
-    let servers = servers.into_iter();
-    let owed = servers.filter_map(|server| {
-        Some(OwedDeletion {
-            key: sync.copy(name, server),
-            directory: sync.directory.clone(),
-            server: server.clone(),
-            route: config.route(server)?,
+    servers
+        .into_iter()
+        .filter_map(|server| {
+            Some(OwedDeletion {
+                key: sync.copy(name, server),
+                directory: sync.directory.clone(),
+                server: server.clone(),
+                route: config.route(server)?,
+            })
         })
-    });
-    owed.collect()
+        .collect()
 }
 
 /// Returns the confirmation-required error listing the remote directories that would be deleted.
@@ -469,4 +479,24 @@ fn unconfirmed<'a>(
         "Run the same command with `--yes` to delete them. The local directory is not deleted."
             .to_owned(),
     )
+}
+
+/// Returns the [`unconfirmed`] error for a command that keeps the sync on the `remaining` servers.
+fn unconfirmed_removal(
+    config: &Config,
+    name: &SyncName,
+    chosen: &BTreeSet<ServerName>,
+    remaining: &[ServerName],
+    skips_unreachable: bool,
+) -> CliError {
+    let mut error = unconfirmed(config, name, chosen);
+
+    let hint = error.hint.get_or_insert_default();
+    *hint += &format!(" The sync continues on {}.", join(remaining));
+    if skips_unreachable {
+        *hint += " Any configured server that cannot be reached now deletes its copy as soon as it \
+                  is reachable again.";
+    }
+
+    error
 }

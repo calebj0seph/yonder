@@ -81,8 +81,11 @@ impl Place {
         }
 
         let findings = read(&self.path(directory), &mut index);
-        let bits = files.iter().map(|file| index[&path(file)].executable());
-        (findings, bits.collect())
+        let bits = files
+            .iter()
+            .map(|file| index[&path(file)].executable())
+            .collect();
+        (findings, bits)
     }
 }
 
@@ -213,8 +216,9 @@ mod finds {
         place.git("my-project", &["add", "--chmod=+x", "script"]);
         place.git("my-project", &["commit", "--quiet", "--message=ours"]);
 
-        let mut merge = test_git::command(&place.path("my-project"), &["merge", "theirs"]);
-        let merged = merge.output().unwrap();
+        let merged = test_git::command(&place.path("my-project"), &["merge", "theirs"])
+            .output()
+            .unwrap();
         assert!(!merged.status.success(), "{merged:?}");
 
         let files = ["script", "added", "file"];
@@ -244,10 +248,9 @@ mod capitalisation {
     #[test]
     fn decides_between_two_files_in_the_index() {
         let place = Place::new();
-        let add = "0000000000000000000000000000000000000000";
+        // The object does not have to exist.
+        let object = "1111111111111111111111111111111111111111";
         for (mode, name) in [("100755", "both"), ("100644", "Both")] {
-            // The object does not have to exist.
-            let object = add.replace('0', "1");
             let entry = format!("{mode},{object},{name}");
             let arguments = [
                 "-c",
@@ -401,8 +404,8 @@ mod as_git {
         #[track_caller]
         fn expect_as_git(&self, directory: &str) -> usize {
             let arguments = ["ls-files", "--stage", "-z", "--recurse-submodules"];
-            let listed = test_git::run(&self.path(directory), &arguments);
-            let listed = String::from_utf8(listed.stdout).unwrap();
+            let output = test_git::run(&self.path(directory), &arguments);
+            let listed = String::from_utf8(output.stdout).unwrap();
 
             let mut expected = BTreeMap::new();
             for line in listed.split_terminator('\0') {
@@ -443,13 +446,8 @@ mod as_git {
     #[test]
     fn in_every_version() {
         let place = Place::new();
-        place.create(
-            "large",
-            &FILES
-                .into_iter()
-                .filter(|file| *file != "a")
-                .collect::<Vec<_>>(),
-        );
+        let files: Vec<_> = FILES.into_iter().filter(|file| *file != "a").collect();
+        place.create("large", &files);
 
         for version in ["2", "3", "4"] {
             place.git(
@@ -571,17 +569,19 @@ mod as_git {
     #[test]
     fn with_many_files_and_extensions() {
         let place = Place::new();
-        let entries = (0..12_000).map(|number| {
-            let mode = if number % 3 == 0 { 755 } else { 644 };
-            let object = "1111111111111111111111111111111111111111";
-            format!(
-                "100{mode} {object} 0\tdirectory-{}/file-{number}\n",
-                number % 50
-            )
-        });
+        let entries: String = (0..12_000)
+            .map(|number| {
+                let mode = if number % 3 == 0 { 755 } else { 644 };
+                let object = "1111111111111111111111111111111111111111";
+                format!(
+                    "100{mode} {object} 0\tdirectory-{}/file-{number}\n",
+                    number % 50
+                )
+            })
+            .collect();
 
         let threads = ["-c", "index.threads=4"];
-        place.add_entries("my-project", &threads, &entries.collect::<String>());
+        place.add_entries("my-project", &threads, &entries);
 
         for version in ["2", "4"] {
             let write = [

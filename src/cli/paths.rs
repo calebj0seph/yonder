@@ -12,16 +12,16 @@ pub fn is_directory(path: &str) -> bool {
 /// Formats up to [`MAX_PATHS`] paths for each labelled group, with aligned labels. Files are listed
 /// before directories, because files are more informative and many directories exist only to hold them.
 pub fn path_lines<const N: usize>(kinds: [(&str, &[String]); N]) -> Vec<String> {
-    let widths = kinds.iter().map(|(kind, _)| kind.len());
-    let width = widths.max().unwrap_or(0);
+    let width = kinds.iter().map(|(kind, _)| kind.len()).max().unwrap_or(0);
 
-    let lines = kinds.into_iter().flat_map(|(kind, paths)| {
-        let lines = shorten(&files_first(paths), |path| escape_controls(path));
-        lines
-            .into_iter()
-            .map(move |line| format!("  {kind:width$}  {line}"))
-    });
-    lines.collect()
+    kinds
+        .into_iter()
+        .flat_map(|(kind, paths)| {
+            shorten(&files_first(paths), |path| escape_controls(path))
+                .into_iter()
+                .map(move |line| format!("  {kind:width$}  {line}"))
+        })
+        .collect()
 }
 
 pub fn files_first(paths: &[String]) -> Vec<&String> {
@@ -51,12 +51,15 @@ pub fn executable_problem_text(files: &LocalFiles) -> String {
         return String::new();
     };
 
-    let hint = problem.hint.iter().map(|hint| format!("\n  {hint}"));
+    let hint_line = problem
+        .hint
+        .as_ref()
+        .map(|hint| format!("\n  {hint}"))
+        .unwrap_or_default();
     format!(
         "\n\nYonder cannot determine which files are executable, so it keeps the executable bits \
-         from the last copy:\n  {}{}",
-        problem.message,
-        hint.collect::<String>()
+         from the last copy:\n  {}{hint_line}",
+        problem.message
     )
 }
 

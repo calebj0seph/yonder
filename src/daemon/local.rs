@@ -110,7 +110,7 @@ impl LocalDirectory {
     pub fn is_same(&self, other: &Self) -> bool {
         (self.file_id, self.created) == (other.file_id, other.created)
             && place(self.path())
-                .is_ok_and(|ours| place(other.path()).is_ok_and(|other| ours == other))
+                .is_ok_and(|ours| place(other.path()).is_ok_and(|theirs| ours == theirs))
     }
 
     /// Returns whether this directory has moved to `new`'s path and its old path no longer exists. Compares
@@ -144,8 +144,10 @@ impl LocalDirectory {
     /// Returns the first path in `paths` that refers to this directory, a subdirectory of it, or an ancestor
     /// of it.
     pub fn find_overlap<'a>(&self, paths: &'a [PathBuf]) -> Option<&'a Path> {
-        let mut paths = paths.iter().map(PathBuf::as_path);
-        paths.find(|path| Self::find(path).is_ok_and(|other| self.overlaps(&other)))
+        paths
+            .iter()
+            .map(PathBuf::as_path)
+            .find(|path| Self::find(path).is_ok_and(|other| self.overlaps(&other)))
     }
 
     /// Returns whether `path` is this directory or inside it.
@@ -195,8 +197,10 @@ impl OpenDirectory {
     /// Returns whether the directory has been deleted. Returns `false` if it was only moved (including into
     /// the recycle bin) or if the operating system cannot determine its state.
     pub fn is_deleted(&self) -> bool {
-        let handle = self.handle.try_clone().map(Dir::into_std_file);
-        handle.is_ok_and(|handle| has_no_name(&handle).unwrap_or(false))
+        self.handle
+            .try_clone()
+            .map(Dir::into_std_file)
+            .is_ok_and(|handle| has_no_name(&handle).unwrap_or(false))
     }
 }
 
@@ -212,10 +216,13 @@ impl fmt::Display for LocalDirectory {
 /// Two canonical paths can still refer to the same directory (for example through a bind mount), so we
 /// compare volume and file identifiers rather than path strings.
 fn contains(outer: &Path, inner: &Path) -> bool {
-    place(outer).is_ok_and(|outer| {
-        let mut places = inner.ancestors().map(place);
-        places.any(|place| place.is_ok_and(|place| place == outer))
-    })
+    let Ok(outer_place) = place(outer) else {
+        return false;
+    };
+
+    inner
+        .ancestors()
+        .any(|ancestor| place(ancestor).is_ok_and(|ancestor_place| ancestor_place == outer_place))
 }
 
 /// Returns the directory's volume identifier and file identifier within that volume.

@@ -412,17 +412,14 @@ async fn is_missed_after_it_was_unusable() {
     let world = World::new(&["devbox"]);
     world.create(&["devbox"], false).await.unwrap();
 
-    fs::write(
-        world.network.path("my-project/.yonderignore"),
-        b"secret\n\xff",
-    )
-    .unwrap();
+    let ignore_file = world.network.path("my-project/.yonderignore");
+    fs::write(&ignore_file, b"secret\n\xff").unwrap();
     fs::write(world.network.path("my-project/secret"), "secret").unwrap();
 
     let error = world.flush().await.error.unwrap();
     assert_eq!(error.code, "ignore-file-unusable");
 
-    fs::remove_file(world.network.path("my-project/.yonderignore")).unwrap();
+    fs::remove_file(&ignore_file).unwrap();
     world.syncs.start(&name("my-project"), true).await.unwrap();
     sleep(HOUR).await;
     assert_eq!(world.on("devbox", "secret"), None);
@@ -593,10 +590,9 @@ async fn is_missed_when_it_goes_away_while_a_flush_waits_for_its_turn() {
     world.edit("secret", "secret");
     sleep(SOON).await;
 
-    let sync = name("my-project");
     let turn = world.syncs.turn(&world.id().await).await;
 
-    let names = FlushedSyncs::Named(BTreeSet::from([sync.clone()]));
+    let names = FlushedSyncs::Named(BTreeSet::from([name("my-project")]));
     let flush = tokio::spawn({
         let syncs = Arc::clone(&world.syncs);
         async move { syncs.flush(names, BTreeSet::new(), None).await }
@@ -606,7 +602,8 @@ async fn is_missed_when_it_goes_away_while_a_flush_waits_for_its_turn() {
     fs::remove_file(world.network.path("my-project/.yonderignore")).unwrap();
     drop(turn);
 
-    for copy in &flush.await.unwrap().unwrap().syncs[0].servers {
+    let flushed = flush.await.unwrap().unwrap();
+    for copy in &flushed.syncs[0].servers {
         expect_gone(copy);
         let on = copy.server.to_string();
         assert_eq!(world.on(&on, "secret"), None, "on {on}");
@@ -624,14 +621,14 @@ async fn is_missed_after_a_stop_during_the_first_scan() {
     fs::write(root.join("secret"), "secret").unwrap();
     let known = LocalDirectory::find(&root).unwrap();
 
-    let (has_started, started) = std::sync::mpsc::channel();
-    let (goes_on, go_on) = std::sync::mpsc::channel::<()>();
-    let go_on = std::sync::Mutex::new(go_on);
+    let (report_start, started) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    let resumed = std::sync::Mutex::new(resumed);
     let wait = move |moment| {
         if moment == test_moments::Moment::Between {
-            let _ = has_started.send(());
-            // Unblocks when the test drops `goes_on`.
-            let _ = go_on.lock().unwrap().recv();
+            let _ = report_start.send(());
+            // Unblocks when the test drops `resume`.
+            let _ = resumed.lock().unwrap().recv();
         }
     };
 
@@ -645,7 +642,7 @@ async fn is_missed_after_a_stop_during_the_first_scan() {
 
     world.stop().await;
     test_moments::set(known.path(), None);
-    drop(goes_on);
+    drop(resume);
 
     world.restart().await;
     fs::remove_file(root.join(".yonderignore")).unwrap();

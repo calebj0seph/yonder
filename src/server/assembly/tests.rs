@@ -25,8 +25,8 @@ use crate::{
 /// Splits `content` into chunks and builds their recipe the same way the client does.
 fn split(content: &[u8]) -> (Vec<Chunk>, Vec<Vec<u8>>) {
     let contents: Vec<_> = chunks::split(content).map(Result::unwrap).collect();
-    let recipe = contents.iter().map(|content| Chunk::of(content));
-    (recipe.collect(), contents)
+    let recipe = contents.iter().map(|content| Chunk::of(content)).collect();
+    (recipe, contents)
 }
 
 fn chunk(length: u32) -> Chunk {
@@ -271,8 +271,7 @@ fn each_place_of_a_chunk_counts_as_a_step() {
     recipe.add(&[Chunk::of(b"chunk"); 100]).unwrap();
 
     let old = Some(io::empty());
-    let started = Assembly::start(recipe, old, &mut place.sync.staging, &steps);
-    let (mut assembly, _) = started.unwrap();
+    let (mut assembly, _) = Assembly::start(recipe, old, &mut place.sync.staging, &steps).unwrap();
 
     assembly.add(b"chunk", &place.sync.staging, &steps).unwrap();
     assert_eq!(steps.count(), 100);
@@ -301,8 +300,7 @@ fn an_old_version_that_cannot_be_read_to_its_end_gives_what_came_before() {
     let mut place = with_old(b"");
     let old = Some(content[..2 * MAX_LENGTH].chain(Broken));
     let steps = Steps::default();
-    let started = Assembly::start(recipe, old, &mut place.sync.staging, &steps);
-    let (_, missing) = started.unwrap();
+    let (_, missing) = Assembly::start(recipe, old, &mut place.sync.staging, &steps).unwrap();
 
     assert!(!missing.contains(0));
     assert!(missing.contains(chunks.len() - 1));

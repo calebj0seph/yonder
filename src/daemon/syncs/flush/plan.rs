@@ -94,18 +94,7 @@ impl Plan {
 
         // An entry can appear after the scan, or the scan can have missed it, so leave it for another scan
         // instead of removing it.
-        for path in &differences.remove {
-            let is_in_directory = path
-                .parent()
-                .is_none_or(|parent| is_directory(&scan.index, &parent));
-            let is_missed = || {
-                let found = client.find(path);
-                found.is_some_and(|is_directory| !scan.leaves_out(path, is_directory))
-            };
-            if is_in_directory && is_missed() {
-                unread.push((path.clone(), Unread::Changing));
-            }
-        }
+        unread.extend(find_missed(scan, &differences, client));
 
         let mut other_kind = Vec::new();
         for path in &differences.change {
@@ -138,12 +127,10 @@ impl Plan {
         }
 
         // A directory cannot be removed while anything inside it stays.
-        let parents = unread.iter().filter_map(|(path, _)| path.parent());
-        let holds_unread: HashSet<_> = parents
-            .flat_map(|parent| {
-                let parts = parent.with_parents().map(str::to_owned);
-                parts.collect::<Vec<_>>()
-            })
+        let holds_unread: HashSet<_> = unread
+            .iter()
+            .filter_map(|(path, _)| path.parent())
+            .flat_map(|parent| parent.with_parents().map(str::to_owned).collect::<Vec<_>>())
             .collect();
 
         let stays = |path: &WirePath| {
@@ -154,25 +141,27 @@ impl Plan {
         kept.extend(server.keys().filter(|path| stays(path)).cloned());
         removals.retain(|path, _| !is_unread(path) && !holds_unread.contains(path.as_str()));
 
-        let mut puts: BTreeSet<_> = differences.create.iter().collect();
-        puts.extend(&differences.change);
-        puts.extend(drifted.iter().filter(|path| scan.index.contains_key(path)));
-        let puts = puts.into_iter().filter(|path| !is_unread(path));
-        let puts = puts.map(|path| PlannedPut {
-            path: path.clone(),
-            entry: scan.index[path],
-            replaces_file: server
-                .get(path)
-                .is_some_and(|entry| *entry != Entry::Directory),
-            has_content: !drifted.contains(path)
-                && server
-                    .get(path)
-                    .is_some_and(|entry| entry.has_content_of(&scan.index[path])),
-            seen: scan.large.get(path).copied(),
-            copied_from: None,
-        });
+        let mut put_paths: BTreeSet<_> = differences.create.iter().collect();
+        put_paths.extend(&differences.change);
+        put_paths.extend(drifted.iter().filter(|path| scan.index.contains_key(path)));
 
-        let mut puts: Vec<_> = puts.collect();
+        let mut puts: Vec<_> = put_paths
+            .into_iter()
+            .filter(|path| !is_unread(path))
+            .map(|path| {
+                let entry = scan.index[path];
+                let server_entry = server.get(path);
+                PlannedPut {
+                    path: path.clone(),
+                    entry,
+                    replaces_file: server_entry.is_some_and(|known| *known != Entry::Directory),
+                    has_content: !drifted.contains(path)
+                        && server_entry.is_some_and(|known| known.has_content_of(&entry)),
+                    seen: scan.large.get(path).copied(),
+                    copied_from: None,
+                }
+            })
+            .collect();
         find_copies(&mut puts, &removals, server, drifted);
 
         Self {
@@ -222,10 +211,12 @@ fn find_copies(
     let mut used = HashSet::new();
     // Iterate in reverse so the first time we see a source is its last use in forward order.
     for put in wanted.into_iter().rev() {
-        let mut parts = put.path.with_parents();
         if let Entry::File { content, .. } = put.entry
             && let Some(&path) = sources.get(&content)
-            && !parts.any(|part| removed.contains(&folded(part)))
+            && !put
+                .path
+                .with_parents()
+                .any(|part| removed.contains(&folded(part)))
         {
             let has_to_go = matches!(removals.get(path), Some(Removal::Remove(_)));
             put.copied_from = Some(CopySource {
@@ -253,17 +244,23 @@ fn find_unread_renames(
         .map(|path| (path.as_str().to_lowercase(), path))
         .collect();
 
-    let in_scan = scan.left_out.iter().filter(|one| one.reason.is_unread());
-    let in_scan = in_scan.map(|one| (one.path.as_str(), Some(one.message.clone())));
-    let created = differences.create.iter();
-    let after_scan = created
+    let in_scan = scan
+        .left_out
+        .iter()
+        .filter(|one| one.reason.is_unread())
+        .map(|one| (one.path.as_str(), Some(one.message.clone())));
+    let after_scan = differences
+        .create
+        .iter()
         .filter(|path| matches!(scan.index[*path], Entry::File { .. }))
         .map(|path| (path.as_str(), None));
 
     let mut unread = Vec::new();
     for (new, error) in in_scan.chain(after_scan) {
-        let old = removed.get(&new.to_lowercase());
-        let Some(old) = old.filter(|old| client.has_other_name(old)) else {
+        let Some(old) = removed
+            .get(&new.to_lowercase())
+            .filter(|old| client.has_other_name(old))
+        else {
             continue;
         };
 
@@ -274,4 +271,29 @@ fn find_unread_renames(
     }
 
     unread
+}
+
+/// Returns the entries that a plan would remove although they exist in the local directory and the scan does
+/// not leave them out. Skips an entry whose parent is not a directory in the scan.
+fn find_missed(
+    scan: &Scan,
+    differences: &Differences,
+    client: &impl Client,
+) -> Vec<(WirePath, Unread)> {
+    let is_in_directory = |path: &WirePath| {
+        path.parent()
+            .is_none_or(|parent| scan.index.get(&parent) == Some(&Entry::Directory))
+    };
+    let is_missed = |path: &WirePath| {
+        client
+            .find(path)
+            .is_some_and(|is_directory| !scan.leaves_out(path, is_directory))
+    };
+
+    differences
+        .remove
+        .iter()
+        .filter(|path| is_in_directory(path) && is_missed(path))
+        .map(|path| (path.clone(), Unread::Changing))
+        .collect()
 }

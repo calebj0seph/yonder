@@ -95,8 +95,11 @@ impl Servers {
                     biased;
                     () = server.became_ready.notified(), if !patience.is_zero() => {}
                     () = place.as_mut() => {
-                        let place = place.as_mut().take_output();
-                        let _place = place.expect("it is done").expect("nothing closes it");
+                        let _place = place
+                            .as_mut()
+                            .take_output()
+                            .expect("it is done")
+                            .expect("nothing closes it");
                         break self.log_in_to_helper(name, Caller::Command).await?.1;
                     }
                 }
@@ -152,19 +155,21 @@ impl Servers {
     /// Orders enough refill logins to top up the ready pool after a command has obtained a connection.
     async fn order(self: &Arc<Self>, name: &ServerName) {
         let config = self.existing_config().await;
-        let configured = config.as_ref().ok();
-        let configured = configured.and_then(|config| config.servers.get(name));
-        let count = configured.map_or(0, |server| server.exec_ready.get());
+        let count = config
+            .as_ref()
+            .ok()
+            .and_then(|config| config.servers.get(name))
+            .map_or(0, |server| server.exec_ready.get());
         if count == 0 {
             return;
         }
 
         let server = self.server(name);
         let ready = &mut server.state.lock().unwrap().ready;
-        let is_running = ready.ordered > 0;
+        let is_refilling = ready.ordered > 0;
         ready.ordered = count.saturating_sub(ready.connections.len());
 
-        if !is_running && ready.ordered > 0 {
+        if !is_refilling && ready.ordered > 0 {
             ready.refill = JoinSet::new();
             ready.refill.spawn(Arc::clone(self).refill(name.clone()));
         }
@@ -177,8 +182,7 @@ impl Servers {
         while server.state.lock().unwrap().ready.ordered > 0 {
             // Do not take a `helper_logins` permit so commands keep the full login concurrency they have
             // without ready connections.
-            let login = self.log_in_to_helper(&name, Caller::Watcher);
-            let Ok((ssh, helper)) = login.await else {
+            let Ok((ssh, helper)) = self.log_in_to_helper(&name, Caller::Watcher).await else {
                 break;
             };
 

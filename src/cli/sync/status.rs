@@ -63,20 +63,7 @@ pub fn status_text(sync: &SyncReport) -> String {
         }
     }
 
-    let mut compared = sync.servers.iter().filter_map(|on| on.differences.as_ref());
-    if compared.any(|differences| difference_count(differences) != (0, 0)) {
-        let mut servers = sync.servers.iter();
-        let name = &sync.name;
-        text += &if servers.any(|on| on.state == State::Stopped) {
-            format!(
-                "\n\nThe sync is stopped. {} After that, run `yonder flush {name}` to bring the servers up to date.",
-                how_to_start(name)
-            )
-        } else {
-            format!("\n\nRun `yonder flush {name}` to bring the servers up to date.")
-        };
-    }
-
+    text += &flush_advice(sync);
     text += &automatic_text(sync);
 
     if let Some(files) = &sync.local_files {
@@ -85,6 +72,30 @@ pub fn status_text(sync: &SyncReport) -> String {
     }
 
     text
+}
+
+/// Formats advice on bringing the servers up to date, or returns an empty string when the comparison found no
+/// differences.
+fn flush_advice(sync: &SyncReport) -> String {
+    let has_differences = sync
+        .servers
+        .iter()
+        .filter_map(|on| on.differences.as_ref())
+        .any(|differences| difference_count(differences) != (0, 0));
+    if !has_differences {
+        return String::new();
+    }
+
+    let name = &sync.name;
+    let is_stopped = sync.servers.iter().any(|on| on.state == State::Stopped);
+    if is_stopped {
+        format!(
+            "\n\nThe sync is stopped. {} After that, run `yonder flush {name}` to bring the servers up to date.",
+            how_to_start(name)
+        )
+    } else {
+        format!("\n\nRun `yonder flush {name}` to bring the servers up to date.")
+    }
 }
 
 /// Counts the files and directories that a flush would create, change or remove.
@@ -102,9 +113,12 @@ fn difference_count(differences: &DifferentPaths) -> (usize, usize) {
 }
 
 fn difference_text(differences: &DifferentPaths) -> String {
-    let (files, directories) = difference_count(differences);
-    let files = format!("{files} file{}", if files == 1 { "" } else { "s" });
-    match directories {
+    let (file_count, directory_count) = difference_count(differences);
+    let files = format!(
+        "{file_count} file{}",
+        if file_count == 1 { "" } else { "s" }
+    );
+    match directory_count {
         0 => files,
         1 => format!("{files}, 1 directory"),
         count => format!("{files}, {count} directories"),

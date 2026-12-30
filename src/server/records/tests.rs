@@ -143,8 +143,8 @@ mod create {
         fs::write(root.path("my-project"), "content").unwrap();
 
         assert_eq!(root.create(&key), Err(CreationRefusal::DirectoryExists));
-        let content = fs::read_to_string(root.path("my-project"));
-        assert_eq!(content.unwrap(), "content");
+        let content = fs::read_to_string(root.path("my-project")).unwrap();
+        assert_eq!(content, "content");
     }
 
     #[cfg(unix)]
@@ -404,8 +404,11 @@ mod unplaced {
     /// Returns the paths of the staged files.
     fn staged(root: &Root, key: &SyncKey) -> Vec<PathBuf> {
         let staging = root.path(".yonder/staging").join(key.id.as_str());
-        let files = fs::read_dir(staging).into_iter().flatten();
-        files.map(|file| file.unwrap().path()).collect()
+        fs::read_dir(staging)
+            .into_iter()
+            .flatten()
+            .map(|file| file.unwrap().path())
+            .collect()
     }
 
     #[test]

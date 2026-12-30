@@ -23,8 +23,8 @@ async fn flush_after(change: impl FnOnce(&Network, &Path)) -> (Network, u64) {
     let theirs = interrupted_server::tree(&network.path("devbox/my-project"));
     assert!(theirs == interrupted_server::tree(&ours));
 
-    let sent = network.transferred("devbox") - before;
-    (network, sent / SIZE as u64)
+    let sent_bytes = network.transferred("devbox") - before;
+    (network, sent_bytes / SIZE as u64)
 }
 
 fn rename(root: &Path, from: &str, to: &str) {
@@ -44,8 +44,12 @@ async fn sends_no_file_that_was_moved_or_copied() {
     assert_eq!(sent, 0);
 
     // A build has to notice that `other` is a different file now.
-    let files = ["before", "devbox/my-project/other"].map(|file| network.path(file));
-    let [before, copied] = files.map(|file| fs::metadata(file).unwrap().modified().unwrap());
+    let [before, copied] = ["before", "devbox/my-project/other"].map(|file| {
+        fs::metadata(network.path(file))
+            .unwrap()
+            .modified()
+            .unwrap()
+    });
     assert!(copied >= before);
 }
 
