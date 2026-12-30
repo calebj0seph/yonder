@@ -21,6 +21,50 @@ mod reading {
     }
 }
 
+mod escaping {
+    use super::*;
+
+    /// `yonder path` prints a path for scripts, so it must stay the one on the server.
+    #[test]
+    fn leaves_text_of_every_language_alone() {
+        for text in [
+            "cafe\u{301}",
+            "नमस्ते",
+            "می\u{200c}خواهم",
+            "資料\u{3000}集",
+            "👩\u{200d}💻",
+            "❤\u{fe0f}",
+        ] {
+            assert_eq!(escape_controls(text), text);
+        }
+    }
+
+    #[test]
+    fn shows_what_controls_the_terminal_or_hides_text() {
+        for character in [
+            '\n',
+            '\u{1b}',
+            '\u{7f}',
+            '\u{9b}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{feff}',
+            '\u{e0041}',
+        ] {
+            let escaped = escape_controls(&format!("a{character}b"));
+            assert_eq!(escaped, format!("a{}b", character.escape_default()));
+        }
+    }
+}
+
 mod display {
     use super::*;
 

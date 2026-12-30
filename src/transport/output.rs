@@ -89,14 +89,27 @@ impl fmt::Display for SshOutput {
     }
 }
 
-/// Escapes the characters with which text from a server could control the user's terminal or
-/// change the order of what it shows.
+/// Escapes the characters with which text from a server could control the user's terminal, change the order of what it
+/// shows or hide something. Other text stays as it is, because scripts use the paths that we print.
 pub fn escape_controls(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
-            '"' | '\'' | '\\' => escaped.push(character),
-            _ => escaped.extend(character.escape_debug()),
+            // Marks for the direction of text, and characters without a width. The two that join or separate letters
+            // (U+200C and U+200D) are part of ordinary words.
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}' => escaped.extend(character.escape_unicode()),
+            _ if character.is_control() => escaped.extend(character.escape_default()),
+            _ => escaped.push(character),
         }
     }
     escaped
