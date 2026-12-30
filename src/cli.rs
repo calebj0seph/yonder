@@ -86,6 +86,9 @@ is off by default:
   exec_ready = 2
 WARNING: Every program that can use Yonder can then run commands on the server
 without a new login.
+Leave it out if your key asks for a touch at each login. After a change of your
+SSH configuration, run `yonder server check`. Otherwise, a login from before can
+be used for up to 10 minutes.
 
 On a fast line with a long round trip, such as 1 Gbps and 200 ms, one connection
 is too slow for the line. Up to 16 others can carry each file of 32 MiB or more,
@@ -116,8 +119,8 @@ Restricted logins:
     restrict,command=\"/usr/local/bin/yonder serve --stdio --root ~/yonder\" ssh-ed25519 AAAA...
 
   Run `sshd -t` to check sshd_config, and then reload the SSH server, for example with
-  `systemctl reload ssh` on Ubuntu or `systemctl reload sshd` on Fedora. A login is not limited
-  before that. Test one before you close your own session.
+  `systemctl reload ssh`, or `systemctl reload sshd` if the service has that name. A login is not
+  limited before that. Test one before you close your own session.
 
   AcceptEnv in sshd_config must not accept variables of the program loader, such as LD_PRELOAD. They
   could run a client's code before the sandbox starts. OpenSSH accepts none by default.";
