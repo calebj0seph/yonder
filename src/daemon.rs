@@ -136,9 +136,12 @@ async fn end(
     let _ = fs::remove_file(directory.endpoint());
     info!("stopped");
 
+    // A process that is being started can briefly hold a copy of the lock file's handle. Closing only ours
+    // would then leave the file locked.
+    let _ = lock.unlock();
+
     // Dropping the stop connections tells waiting commands that the lock is free. On Windows, the pipe
     // handles stay open until the listener is dropped too.
-    drop(lock);
     drop((stopping, listener));
 }
 
