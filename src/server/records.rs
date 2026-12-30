@@ -18,7 +18,11 @@ use cap_std::{
     fs::{Dir, Metadata},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(has_server)]
+use tokio::sync::OwnedSemaphorePermit;
 
+#[cfg(has_server)]
+use super::relay;
 use super::{
     directory::{Steps, SyncDirectory},
     index::{self, IndexError, ServerIndex},
@@ -402,6 +406,16 @@ impl Records {
         // Recheck after taking the lock in case deletion started or finished before we acquired it.
         let directory = self.existing_directory(key, &Arc::default())?;
         Ok((directory, lock))
+    }
+
+    /// Opens the pipes to a relay with [`relay::open_first_ends`].
+    #[cfg(has_server)]
+    pub fn open_relay(
+        &self,
+        name: &Id,
+        place: OwnedSemaphorePermit,
+    ) -> io::Result<(relay::Ends, OwnedSemaphorePermit)> {
+        relay::open_first_ends(&self.private, name, place, relay::OPEN_TIME_LIMIT)
     }
 
     #[cfg(has_server)]

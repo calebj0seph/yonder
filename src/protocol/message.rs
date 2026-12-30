@@ -53,6 +53,12 @@ pub enum Request {
     /// so it never waits on another client.
     OpenRoot { client: Id },
 
+    /// Adds an extra connection, which the client has opened with [`Role::Extra`](super::hello::Role::Extra),
+    /// to this one. `name` is the name of the pipes in that connection's hello. The server replies with
+    /// [`Reply::RelayAdded`], and refuses more than
+    /// [`MAX_CONNECTIONS`](crate::transport::stream::MAX_CONNECTIONS) connections.
+    AddRelay { name: Id },
+
     /// Requests the [`ServerSync`] record of every sync in the data root.
     ListSyncs,
 
@@ -179,6 +185,7 @@ impl Request {
             | Self::EndFile { .. }
             | Self::GiveUpFile { .. }
             | Self::OpenRoot { .. }
+            | Self::AddRelay { .. }
             | Self::ListSyncs
             | Self::CreateSync(_)
             | Self::ListPaths { .. }
@@ -190,7 +197,7 @@ impl Request {
     /// Returns the sync this request targets, if any.
     pub fn key(&self) -> Option<&SyncKey> {
         match self {
-            Self::OpenRoot { .. } | Self::ListSyncs => None,
+            Self::OpenRoot { .. } | Self::AddRelay { .. } | Self::ListSyncs => None,
             Self::CreateSync(key)
             | Self::ListPaths { key, .. }
             | Self::CreateWithCopy { key, .. }
@@ -326,6 +333,8 @@ pub enum Reply {
     /// the request and closes the connection after this reply. A new connection uses whichever directory is
     /// at that path now.
     RootReplaced,
+
+    RelayAdded,
 
     /// Progress heartbeat showing the server is still making progress (on this request, or on another sync
     /// while this request waits for an open-sync slot). Further replies to the same request follow.

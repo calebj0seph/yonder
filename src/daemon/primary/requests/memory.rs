@@ -189,6 +189,7 @@ pub fn size_of_reply(reply: &Reply) -> usize {
         | Reply::RootLocked { .. }
         | Reply::RootOfOtherClient
         | Reply::RootReplaced
+        | Reply::RelayAdded
         | Reply::Working
         | Reply::PathsListed
         | Reply::CreationRefused(_)

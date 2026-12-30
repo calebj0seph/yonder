@@ -29,7 +29,7 @@ SCRIPT
 # Sends a protocol version 1 hello that accepts the client, then a message with ID 7 and an unknown kind.
 cat > /usr/local/bin/yonder-other-build <<'SCRIPT'
 #!/bin/sh
-printf '\000yonder\n\000\016\001\0050.1.0\000\001/\000\001\000\000'
+printf '\000yonder\n\000\017\001\0050.1.0\000\001/\000\001\000\000\000'
 printf '\000\000\000\002\007\011'
 cat > /dev/null
 SCRIPT

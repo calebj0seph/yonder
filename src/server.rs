@@ -1,11 +1,13 @@
 //! Server side of a connection, run by `yonder serve`.
 
-#[cfg(has_server)]
-use std::fs::File;
 use std::{convert::Infallible, io, path::Path, sync::Arc, time::Duration};
+#[cfg(has_server)]
+use std::{fs::File, sync::Mutex};
 
 #[cfg(has_server)]
 use cap_std::fs::Dir;
+#[cfg(has_server)]
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{Semaphore, mpsc},
@@ -16,9 +18,9 @@ use tokio_io_timeout::TimeoutReader;
 
 #[cfg(has_server)]
 use crate::{
-    protocol::{exec::FlushedDirectory, message::SyncKey},
+    protocol::{exec::FlushedDirectory, hello::Role, message::SyncKey},
     sandbox,
-    transport::remote::DataRoot,
+    transport::{remote::DataRoot, stream::MAX_CONNECTIONS},
 };
 use crate::{
     protocol::{
@@ -49,6 +51,8 @@ mod lock;
 mod open_sync;
 mod program_lock;
 mod records;
+#[cfg(has_server)]
+mod relay;
 #[cfg(has_server)]
 mod root;
 pub(crate) mod staging;
@@ -96,6 +100,8 @@ pub enum ServeError {
     TooMuchUnanswered,
     #[error("could not use `.yonder` in the data root: {0}")]
     Records(#[from] io::Error),
+    #[error("could not relay the connection to the server process of this client: {0}")]
+    Relay(#[source] io::Error),
     #[error("Yonder on the server was stopped by a signal")]
     Signal,
     #[error("could not set up signal handling: {0}")]
@@ -113,6 +119,12 @@ struct OpenRoot {
     client: Id,
     /// Shared permit budget for recipe chunks across all syncs, limiting the memory they use.
     recipe_room: Arc<Semaphore>,
+    /// Places for the relays of the client's extra connections.
+    #[cfg(has_server)]
+    relay_places: Arc<Semaphore>,
+    /// Pipes to the relays, each with its place.
+    #[cfg(has_server)]
+    relays: Mutex<Vec<(relay::Ends, OwnedSemaphorePermit)>>,
     _lock: RootLock,
     /// Must stay last so Rust drops `_lock` and the other fields before `_working` signals completion.
     _working: Working,
@@ -124,6 +136,7 @@ struct OpenRoot {
 #[cfg(has_server)]
 pub fn prepare(root: &DataRoot, is_sandboxed: bool) -> Result<ServerDetails, Refusal> {
     let (details, handle) = prepare_root(root)?;
+    let pipes = relay::create_pipes(&details.root).ok();
     if is_sandboxed {
         sandbox::confine(&handle)
             .map_err(|error| Refusal::SandboxUnavailable(error.to_string()))?;
@@ -131,6 +144,7 @@ pub fn prepare(root: &DataRoot, is_sandboxed: bool) -> Result<ServerDetails, Ref
 
     Ok(ServerDetails {
         is_sandboxed,
+        pipes,
         ..details
     })
 }
@@ -166,6 +180,7 @@ fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
         // Read the boot ID before sandboxing, because the sandbox hides it.
         boot_id: system::boot_id(),
         ignores_case,
+        pipes: None,
     };
 
     Ok((details, handle))
@@ -318,6 +333,18 @@ where
     .await
     .map_err(|_| ServeError::NoHello)??;
 
+    #[cfg(has_server)]
+    if greeting.details.role == Role::Extra {
+        let Some(name) = details.pipes else {
+            return Err(ServeError::Relay(io::ErrorKind::NotFound.into()));
+        };
+        let read_ahead = greeting.frames.read_buffer().to_vec();
+        let connection = greeting.frames.into_inner();
+        return relay::relay(connection, writer, &read_ahead, details.root, name)
+            .await
+            .map_err(ServeError::Relay);
+    }
+
     let (link, carry) = link(greeting.frames, writer, QUEUE_LENGTH);
     tokio::pin!(carry);
 
@@ -459,6 +486,11 @@ async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoo
             records: Records::open(&root)?,
             client,
             recipe_room: Arc::new(Semaphore::new(MAX_CHUNKS)),
+            // The connection that serves the client counts too.
+            #[cfg(has_server)]
+            relay_places: Arc::new(Semaphore::new(MAX_CONNECTIONS - 1)),
+            #[cfg(has_server)]
+            relays: Mutex::default(),
             _lock: lock,
             _working: working,
         };
@@ -488,6 +520,16 @@ impl OpenRoot {
                 Err(error) => Reply::Failed(Failure(format!("could not list the syncs: {error}"))),
             },
 
+            #[cfg(has_server)]
+            Request::AddRelay { name } => match self.add_relay(name) {
+                Ok(()) => Reply::RelayAdded,
+                Err(error) => Reply::Failed(Failure(format!("could not add a relay: {error}"))),
+            },
+            #[cfg(not(has_server))]
+            Request::AddRelay { .. } => {
+                Reply::Failed(Failure("this system has no relays".to_owned()))
+            }
+
             // `OpenRoot` is idempotent once opened, and the other variants target a sync so `answer`
             // routes them to workers.
             Request::OpenRoot { .. }
@@ -503,5 +545,14 @@ impl OpenRoot {
             | Request::EndFile { .. }
             | Request::GiveUpFile { .. } => Reply::RootOpened,
         }
+    }
+
+    #[cfg(has_server)]
+    fn add_relay(&self, name: &Id) -> io::Result<()> {
+        let place = Arc::clone(&self.relay_places).try_acquire_owned();
+        let place = place.map_err(|_| io::Error::other("the client has too many connections"))?;
+        let relay = self.records.open_relay(name, place)?;
+        self.relays.lock().unwrap().push(relay);
+        Ok(())
     }
 }

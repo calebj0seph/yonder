@@ -29,6 +29,7 @@ pub fn server_details(root: &Path, boot_id: Option<&str>) -> ServerDetails {
         is_sandboxed: true,
         boot_id: boot_id.map(str::to_owned),
         ignores_case: cfg!(any(windows, target_os = "macos")),
+        pipes: None,
     }
 }
 
@@ -161,6 +162,30 @@ mod connection {
 
         // The server still sent its hello before waiting for the client's.
         assert_eq!(client.read_u8().await.unwrap(), 0);
+    }
+
+    #[cfg(has_server)]
+    #[tokio::test]
+    async fn refuses_an_extra_connection_when_it_has_no_pipes() {
+        use crate::protocol::{hello::Greeting, message::Message};
+
+        let root = data_root();
+        let (client, server) = duplex(1024);
+        let (reader, writer) = split(server);
+        let served = tokio::spawn({
+            let details = server_details(root.path(), Some("boot"));
+            async move { serve(reader, writer, Ok(details), pending()).await }
+        });
+
+        let (reader, mut writer) = split(client);
+        let details = ClientDetails { role: Role::Extra };
+        let greeting: Greeting<_, _, Message<Reply>> =
+            greet_server(reader, &mut writer, &details).await.unwrap();
+        assert_eq!(greeting.details.pipes, None);
+
+        let ended = timeout(Duration::from_secs(10), served).await;
+        let error = ended.expect("the server goes on").unwrap().unwrap_err();
+        assert!(matches!(error, ServeError::Relay(_)));
     }
 
     #[tokio::test(start_paused = true)]

@@ -381,7 +381,7 @@ impl Worker {
         }
 
         let (action, answered) = match request {
-            Request::OpenRoot { .. } | Request::ListSyncs => {
+            Request::OpenRoot { .. } | Request::AddRelay { .. } | Request::ListSyncs => {
                 unreachable!("the request is about a sync")
             }
             Request::CreateSync(_) => ("create", self.create(&key, None)),

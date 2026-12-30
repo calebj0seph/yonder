@@ -26,6 +26,7 @@ use tokio_util::{
 };
 
 use super::{decode_exact, frame::FrameCodec};
+use crate::sync::id::Id;
 
 #[cfg(test)]
 mod tests;
@@ -71,6 +72,8 @@ pub struct ClientDetails {
 pub enum Role {
     /// Carries [`Request`](super::message::Request)s and their replies.
     Primary,
+    /// Carries bytes to and from the server process that answers the primary connection.
+    Extra,
 }
 
 /// Server metadata sent in the server's hello.
@@ -92,6 +95,11 @@ pub struct ServerDetails {
     /// Whether the data root's file system treats names that differ only in capitals as the same, as is
     /// usual on macOS.
     pub ignores_case: bool,
+
+    /// Name of the pipes over which the client can add this connection to its primary one with
+    /// [`Request::AddRelay`](super::message::Request::AddRelay). `None` when the server could not create
+    /// them, for example on a full disk.
+    pub pipes: Option<Id>,
 }
 
 /// Reason a server refuses to serve a client, sent instead of [`ServerDetails`].

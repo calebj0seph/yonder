@@ -102,6 +102,7 @@ mod comparison {
             is_sandboxed: true,
             boot_id: None,
             ignores_case: false,
+            pipes: None,
         })
     }
 

@@ -22,6 +22,7 @@ fn server_details() -> ServerDetails {
         is_sandboxed: true,
         boot_id: None,
         ignores_case: false,
+        pipes: None,
     }
 }
 
