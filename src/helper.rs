@@ -1,6 +1,7 @@
 //! `yonder exec-helper`, which runs one command for a client in the directory of a sync.
 //!
-//! The user's login shell reads the command. "The program" below is that shell, or what it started.
+//! The user's login shell reads its startup files, and then replaces itself with an ordinary shell, which reads the
+//! command. "The program" below is that shell, or what it started.
 //!
 //! `ssh` starts it through a login with a shell. It has no sandbox, because the client chooses the program,
 //! and can run any program through that shell anyway. The [server](crate::server), which has a sandbox,
@@ -79,8 +80,16 @@ mod session;
 /// What the guard answers when it has the lock.
 const LOCKED: [u8; 1] = [1];
 
-/// Comes before every command, because a startup file can have changed the directory. The variable has the path of
-/// [`processes::path_of`] until here, because the directory can have another name by now. Then it has the real path.
+/// The only command of the login shell. If it ran the user's command itself, `exit` in `bash` would run the logout file
+/// too, whose failure can replace the exit code. Variables have the command and the path of the shell, because a
+/// startup file can replace the arguments and `$SHELL`.
+///
+/// `SHLVL` keeps `bash` from reading `~/.bashrc`, as it does in the first shell after a login through `ssh`.
+const REPLACE_LOGIN_SHELL: &str = r#"exec /usr/bin/env -u YONDER_COMMAND -u YONDER_SHELL SHLVL=1 "$YONDER_SHELL" -c "$YONDER_COMMAND""#;
+
+/// Comes before every command, because a startup file can have changed the directory. It can also have exported a
+/// function called `pwd`, which `command` passes over. The variable has the path of [`processes::path_of`] until here,
+/// because the directory can have another name by now. Then it has the real path.
 const IN_DIRECTORY: &str = r#"cd "$YONDER_DIRECTORY" && cd "$(command pwd -P)" && export YONDER_DIRECTORY="$PWD" || exit; "#;
 
 type ToClient = mpsc::Sender<Frame<FromHelper>>;
@@ -272,20 +281,26 @@ fn start_program(
     // The minus sign tells every shell that it is a login shell, and not every shell has an option for that.
     let mut name = OsString::from("-");
     name.push(shell.file_name().unwrap_or_default());
-    let (text, words) = match &start.command {
-        ShellCommand::Text(text) => (&text[..], &[][..]),
+    let (arguments, text, words) = match &start.command {
+        // `fish` does not know `$@`.
+        ShellCommand::Text(text) => ("", &text[..], &[][..]),
         // Without `exec`, some shells stay, and hide what the program makes of a signal.
-        ShellCommand::Words(words) => (&br#"exec "$@""#[..], &words[..]),
+        ShellCommand::Words(words) => {
+            (r#" "$YONDER_SHELL" "$@""#, &br#"exec "$@""#[..], &words[..])
+        }
     };
     let text = OsString::from_vec([IN_DIRECTORY.as_bytes(), text].concat());
     let mut command = std::process::Command::new(&shell);
     command
         .arg0(&name)
         .arg("-c")
-        .args([&text, &name])
+        .arg(format!("{REPLACE_LOGIN_SHELL}{arguments}"))
+        .arg(&name)
         .args(words.iter().map(|word| OsStr::from_bytes(word)))
         .current_dir(&path)
         .env("YONDER_DIRECTORY", path)
+        .env("YONDER_COMMAND", text)
+        .env("YONDER_SHELL", &shell)
         .process_group(0)
         .stdin(if start.has_input {
             Stdio::piped()

@@ -60,7 +60,8 @@ const EXEC_HELP: &str = "\
 The command:
   It runs in the sync's directory, in your login shell, without a terminal. The
   shell reads its startup files for a login, which set the PATH, and not those
-  for a terminal.
+  for a terminal. Of the variables and functions in `~/.profile` and the like,
+  only exported ones reach the command.
   Options of Yonder go before it. Several arguments are a program and its
   arguments, as after `--`. The shell starts the program and changes nothing in
   its arguments, so put text that you did not write after `--`.

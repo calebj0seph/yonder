@@ -46,7 +46,7 @@ pub struct Start {
     pub has_input: bool,
 }
 
-/// What the user's login shell runs, in bytes, because it need not be valid Unicode on Linux.
+/// What a shell of the user runs, in bytes, because it need not be valid Unicode on Linux.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShellCommand {
     Text(Vec<u8>),

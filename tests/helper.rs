@@ -368,12 +368,31 @@ mod start {
         assert_eq!(helper.finish().await, (Vec::new(), Vec::new(), 0));
     }
 
+    /// Asks for a command in a login shell, and returns what [`Helper::finish`] does.
+    async fn run_text(root: &Root, text: &str, yonder: Command) -> (String, String, u8) {
+        let mut start = root.start(&[]);
+        start.command = ShellCommand::Text(text.into());
+        let mut helper = root.connect(yonder).await;
+        helper.request(ToHelper::Start(start)).await;
+        helper.expect_start().await;
+        let (output, errors, status) = helper.finish().await;
+        let [output, errors] = [output, errors].map(|text| String::from_utf8(text).unwrap());
+        (output, errors, status)
+    }
+
+    /// Returns the command that starts Yonder with these variables, which [`Root::connect`] does not replace.
+    fn yonder_with(variables: &str) -> Command {
+        let mut yonder = Command::new("sh");
+        let script = format!(r#"{variables} exec "$0" "$@""#);
+        yonder.args(["-c", &script, env!("CARGO_BIN_EXE_yonder")]);
+        yonder
+    }
+
     /// A startup file sets the PATH for many tools.
     #[tokio::test]
     async fn reads_the_startup_files_of_a_login() {
         let root = Root::new();
-        let mut profile =
-            "greeting='it is read'; place=$(pwd -P); cd /; pwd() { echo /; }\n".to_owned();
+        let mut profile = "export greeting='it is read'; place=$(pwd -P); cd /\n".to_owned();
         // On macOS, only the path leads to the directory.
         if cfg!(target_os = "linux") {
             profile += r#"mv "$place" "$place-moved"; mkdir "$place""#;
@@ -381,21 +400,75 @@ mod start {
         fs::write(root.home.path().join(PROFILE), profile).unwrap();
         fs::write(root.path("my-project/file"), "here").unwrap();
         let text = "# A comment\necho \"$greeting\"; cat file; exit 3";
-        let mut start = root.start(&[]);
-        start.command = ShellCommand::Text(text.into());
-        let mut helper = root.ask(start).await;
-        helper.expect_start().await;
-        let expected = b"it is read\nhere".to_vec();
-        assert_eq!(helper.finish().await, (expected, Vec::new(), 3));
+        let yonder = Command::new(env!("CARGO_BIN_EXE_yonder"));
+        let expected = ("it is read\nhere".to_owned(), String::new(), 3);
+        assert_eq!(run_text(&root, text, yonder).await, expected);
+    }
+
+    #[tokio::test]
+    async fn keeps_the_settings_of_a_startup_file_from_the_command() {
+        let root = Root::new();
+        let profile = "set -e; set -- one two; pwd() { echo function; }\n";
+        fs::write(root.home.path().join(PROFILE), profile).unwrap();
+        let text = r#"false; [ "$(pwd)" = "$PWD" ] && echo "$# ${YONDER_COMMAND-none} ${YONDER_SHELL-none}""#;
+        let yonder = Command::new(env!("CARGO_BIN_EXE_yonder"));
+        let expected = ("0 none none\n".to_owned(), String::new(), 0);
+        assert_eq!(run_text(&root, text, yonder).await, expected);
+    }
+
+    /// `bash` gives an exported function to every other `bash`.
+    #[tokio::test]
+    async fn runs_in_the_directory_although_a_startup_file_replaces_pwd() {
+        let root = Root::new();
+        let profile = "pwd() { echo /; }; export -f pwd";
+        fs::write(root.home.path().join(".bash_profile"), profile).unwrap();
+        let directory = root.path("my-project").canonicalize().unwrap();
+        let ran = run_text(&root, "echo \"$PWD\"", yonder_with("SHELL=/bin/bash")).await;
+        assert_eq!(
+            ran,
+            (format!("{}\n", directory.display()), String::new(), 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn runs_the_shell_of_the_account_although_a_startup_file_changes_the_variable() {
+        let root = Root::new();
+        for (profile, shell, status) in [
+            ("SHELL=/no-shell", "/no-shell\n", 0),
+            ("unset SHELL", "", 1),
+        ] {
+            fs::write(root.home.path().join(".bash_profile"), profile).unwrap();
+            let ran = run_text(&root, "printenv SHELL", yonder_with("SHELL=/bin/bash")).await;
+            assert_eq!(ran, (shell.to_owned(), String::new(), status));
+        }
+    }
+
+    /// The one of Ubuntu fails without a terminal, and with `set -e` its exit code would count.
+    #[tokio::test]
+    async fn runs_no_logout_file() {
+        let root = Root::new();
+        fs::write(root.home.path().join(".bash_logout"), "echo logout; false").unwrap();
+        for status in [0, 7] {
+            let text = format!("set -e; exit {status}");
+            let ran = run_text(&root, &text, yonder_with("SHELL=/bin/bash")).await;
+            assert_eq!(ran, (String::new(), String::new(), status));
+        }
+    }
+
+    /// After a login through `ssh`, `bash` reads it in its first shell, also without a terminal.
+    #[tokio::test]
+    async fn reads_no_startup_file_for_a_terminal() {
+        let root = Root::new();
+        fs::write(root.home.path().join(".bashrc"), "echo bashrc").unwrap();
+        let yonder = yonder_with("SHLVL=0 SSH_CLIENT=client SHELL=/bin/bash");
+        let ran = run_text(&root, "echo done", yonder).await;
+        assert_eq!(ran, ("done\n".to_owned(), String::new(), 0));
     }
 
     #[tokio::test]
     async fn says_that_there_is_no_login_shell() {
         let root = Root::new();
-        let mut yonder = Command::new("sh");
-        let script = r#"SHELL=/no-shell exec "$0" "$@""#;
-        yonder.args(["-c", script, env!("CARGO_BIN_EXE_yonder")]);
-        let mut helper = root.connect(yonder).await;
+        let mut helper = root.connect(yonder_with("SHELL=/no-shell")).await;
         helper.request(ToHelper::Start(root.start(&["true"]))).await;
         let Some(FromHelper::NotStarted(NotStarted::Shell(reason))) = helper.receive().await else {
             panic!("it started");

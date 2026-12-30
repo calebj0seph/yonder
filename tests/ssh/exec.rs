@@ -133,12 +133,12 @@ mod run {
             for name in 'a b' "$HOME" '*' '\'; do
                 printf '%s\n' "$name" | sed 's/$/ $/'
             done
-            cat; ps -o args= -p $$ | head -1 | cut -d ' ' -f 1 >&2; (exit 7)"#;
-        // The minus sign makes it a login shell.
+            cat; ps -o args= -p $$ | head -1 | sed 's/ .*//; s/.*\///' >&2; (exit 7)"#;
+        // A login shell would have a minus sign before its name.
         for (name, shell) in [
-            ("yonder", "-bash\n"),
-            ("yonder-with-zsh", "-zsh\n"),
-            ("yonder-with-dash", "-dash\n"),
+            ("yonder", "bash\n"),
+            ("yonder-with-zsh", "zsh\n"),
+            ("yonder-with-dash", "dash\n"),
         ] {
             let client = with_sync(Client::with_remote_command(
                 &format!("exec-in-{name}"),
@@ -179,6 +179,7 @@ mod run {
         let client = client("exec-codes");
         for (command, expected) in [
             ("exit 3", 3),
+            ("set -e; exit 0", 0),
             ("kill -TERM $$", 128 + 15),
             ("sh -c 'kill -9 $$'", 128 + 9),
             ("no-such-program", 127),
