@@ -136,6 +136,8 @@ mod server_removal {
         assert_eq!(exit_code, 0, "{document}");
         assert_eq!(document["syncs"], Value::Null);
         assert!(document["warning"]["code"].is_string(), "{document}");
+        let hint = document["warning"]["hint"].as_str().unwrap();
+        assert!(hint.contains("Do not add devbox again until"), "{hint}");
 
         let (_, list) = run(&user, &["server", "list"]);
         assert_eq!(list["servers"], serde_json::json!([]));

@@ -237,7 +237,9 @@ async fn remove(name: ServerName, path: &Path) -> Result<Output, CliError> {
 
     // Notify the daemon (starting it if needed) so it cancels any pending deletions for this server.
     let server = name.clone();
-    let syncs: Result<Vec<SyncName>, _> = ask(SyncRequest::ServerChanged { server }).await;
+    let syncs: Result<Vec<SyncName>, _> = ask(SyncRequest::ServerChanged { server })
+        .await
+        .map_err(|error| not_notified(&name, error));
 
     let mut text = format!("Removed {name}. Nothing on the server was changed.");
     match &syncs {
@@ -249,12 +251,9 @@ async fn remove(name: ServerName, path: &Path) -> Result<Output, CliError> {
                 names.join(", ")
             );
         }
-        Err(error) => {
-            text = format!(
-                "Removed {name}.\n\nwarning: could not notify the daemon: {}\nDo not add {name} again \
-                 until `yonder sync list` succeeds, or Yonder could still delete copies on that server.",
-                error.message
-            );
+        Err(warning) => {
+            let hint = warning.hint.as_deref().unwrap_or_default();
+            text = format!("Removed {name}.\n\nwarning: {}\n{hint}", warning.message);
         }
     }
 
@@ -263,6 +262,27 @@ async fn remove(name: ServerName, path: &Path) -> Result<Output, CliError> {
         text,
         json: json!({ "removed": name, "syncs": syncs.ok(), "warning": warning }),
     })
+}
+
+/// Returns the warning after the daemon could not learn that server `name` was removed, so it can still have
+/// deletions for that name.
+fn not_notified(name: &ServerName, error: CliError) -> CliError {
+    let advice = format!(
+        "Do not add {name} again until `yonder sync list` succeeds. Until then, Yonder could carry \
+         out deletions there that it had not finished."
+    );
+
+    CliError {
+        message: format!(
+            "could not tell Yonder's background process (the daemon) that {name} was removed: {}",
+            error.message
+        ),
+        hint: Some(match error.hint {
+            Some(hint) => format!("{advice} {hint}"),
+            None => advice,
+        }),
+        ..error
+    }
 }
 
 /// Details collected from a successful connection to a server.
