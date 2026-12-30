@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # A run started by hand builds the archives but doesn't create a release.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: 1.101.0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Binaries for Linux
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - &checkout
+        name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the binaries for x86-64 and ARM64
+        run: bash scripts/build-linux.sh binaries
+      - name: Upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-linux
+          path: binaries/yonder-*
+          if-no-files-found: error
+
+  others:
+    name: Binary for ${{ matrix.platform }}
+    strategy:
+      matrix:
+        include:
+          - { platform: macos-aarch64, os: macos-26 }
+          - { platform: macos-x86_64, os: macos-26-intel }
+          - { platform: windows-x86_64, os: windows-2025, suffix: .exe }
+          - { platform: windows-aarch64, os: windows-11-arm, suffix: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      BINARY: yonder-${{ matrix.platform }}${{ matrix.suffix }}
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      # Links the Visual C++ runtime into the Windows binaries, because Windows may not have `vcruntime140.dll`.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - *checkout
+      - &rust
+        name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Build the binary
+        run: cargo build --release --locked
+      - name: Rename the binary and check that it starts
+        run: |
+          cp "target/release/yonder${{ matrix.suffix }}" "$BINARY"
+          "./$BINARY" --version
+      - name: Upload the binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.platform }}
+          path: ${{ env.BINARY }}
+          if-no-files-found: error
+
+  package:
+    name: Archives
+    needs: [linux, others]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *rust
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binaries-*
+          path: binaries
+          merge-multiple: true
+      - name: Create the archives
+        run: |
+          version=$(cargo pkgid | sed 's/.*[#@]//')
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+          mkdir archives
+          python3 scripts/notices.py > THIRD-PARTY-NOTICES.txt
+
+          for binary in binaries/yonder-*; do
+            platform=${binary#binaries/yonder-}
+            platform=${platform%.exe}
+            directory=yonder-$version-$platform
+            mkdir "$directory"
+
+            cp LICENSE THIRD-PARTY-NOTICES.txt "$directory"
+            # Has the licences of Rust's standard library and of musl, the C library in the Linux binaries.
+            cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$directory/RUST-NOTICES.html"
+
+            if [[ $binary == *.exe ]]; then
+              cp "$binary" "$directory/yonder.exe"
+              zip -qr "archives/$directory.zip" "$directory"
+            else
+              # The upload and download between the jobs lose the executable permission.
+              install -m 755 "$binary" "$directory/yonder"
+              tar -czf "archives/$directory.tar.gz" "$directory"
+            fi
+          done
+
+          cd archives
+          sha256sum yonder-* | tee SHA256SUMS
+      - name: Upload the archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archives
+          path: archives
+          if-no-files-found: error
+
+  # This is the only job with write access, so it runs no code from the repository or from a crate.
+  release:
+    name: Draft release
+    needs: package
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archives
+          path: archives
+      - name: Attest that this workflow built the archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: archives/*
+      - name: Create the draft release
+        run: |
+          # The archives belong to the commit that the tag pointed to when the build started.
+          tag_commit=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME moved from $GITHUB_SHA to $tag_commit since the build started"
+            exit 1
+          fi
+
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "" archives/*
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
