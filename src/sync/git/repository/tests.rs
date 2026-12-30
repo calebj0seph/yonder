@@ -138,6 +138,8 @@ fn a_link_to_a_share_that_appears_at_any_moment_is_not_opened() {
                     Some(code) if code == ERROR::FILE_NOT_FOUND.raw() => {}
                     // The file was back before we had read where the link leads.
                     Some(code) if code == ERROR::NOT_A_REPARSE_POINT.raw() => {}
+                    // Windows also says this about a deleted file that something still has open.
+                    Some(code) if code == ERROR::ACCESS_DENIED.raw() => {}
                     // Following the link gives `BAD_NETPATH`, because nobody finds the server.
                     _ => unexpected = Some(error),
                 },
