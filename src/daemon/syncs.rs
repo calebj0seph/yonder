@@ -262,7 +262,7 @@ impl Syncs {
         let sync = self.sync(&key).await?;
         let server = match (server, sync.servers.keys().next()) {
             (Some(server), _) => {
-                refuse_other_server(name, &sync, &server)?;
+                self.refuse_other_servers(name, &sync, [&server]).await?;
                 server
             }
             (None, Some(only)) if sync.servers.len() == 1 => only.clone(),
@@ -357,6 +357,23 @@ impl Syncs {
             return deleted_with_directory(name, &sync.directory);
         }
         local_root_missing(name, sync)
+    }
+
+    /// Refuses servers from the user that the sync does not have. The error says so when the configuration does not
+    /// have the server either.
+    async fn refuse_other_servers(
+        &self,
+        name: &SyncName,
+        sync: &Sync,
+        servers: impl IntoIterator<Item = &ServerName>,
+    ) -> Result<(), CliError> {
+        for server in servers {
+            if let Err(error) = refuse_other_server(name, sync, server) {
+                self.config().await?.server(server)?;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     async fn set_state(&self, key: &LocalKey, state: SyncState) -> Result<(), CliError> {

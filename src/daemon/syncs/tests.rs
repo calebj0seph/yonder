@@ -1202,6 +1202,24 @@ mod path {
     }
 }
 
+/// Scripts match the code, so a typing error must give the same one in every command.
+#[tokio::test]
+async fn an_unknown_server_has_the_same_error_in_every_command() {
+    let network = network(&["buildbox", "devbox"]);
+    let syncs = network.syncs();
+    create(&network, &syncs, "my-project", &["devbox"])
+        .await
+        .unwrap();
+    let sync = name("my-project");
+    for (on, code) in [("unknown", "server-not-found"), ("buildbox", "usage")] {
+        let servers = BTreeSet::from([server(on)]);
+        expect_error(syncs.path(&sync, Some(server(on))).await, code);
+        expect_error(syncs.verify(&sync, servers.clone()).await, code);
+        let deleted = syncs.delete_on(sync.clone(), servers, false, true).await;
+        expect_error(deleted, code);
+    }
+}
+
 mod server_change {
     use super::*;
 

@@ -6,8 +6,8 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use super::{
-    Syncs, blocking, combine, create::failure, join, missing_server, owed::Settled,
-    refuse_other_server, remote_path, watch::next_retry,
+    Syncs, blocking, combine, create::failure, join, missing_server, owed::Settled, remote_path,
+    watch::next_retry,
 };
 use crate::{
     config::{Config, Server, ServerName},
@@ -40,9 +40,7 @@ impl Syncs {
     ) -> Result<Deletion, CliError> {
         let key = self.find(&name).await?;
         let sync = self.sync(&key).await?;
-        for server in &servers {
-            refuse_other_server(&name, &sync, server)?;
-        }
+        self.refuse_other_servers(&name, &sync, &servers).await?;
         if servers.len() == sync.servers.len() {
             return Err(CliError::usage(format!(
                 "`{name}` is on no other server. To delete the sync itself, run `yonder sync delete {name}`"

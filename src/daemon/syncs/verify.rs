@@ -7,7 +7,7 @@ use std::{
 
 use futures_util::future::join_all;
 
-use super::{Syncs, blocking, flush::texts, refuse_other_server, status::different_paths};
+use super::{Syncs, blocking, flush::texts, status::different_paths};
 use crate::{
     config::ServerName,
     daemon::{
@@ -48,9 +48,7 @@ impl Syncs {
         let _turn = turns.shared().await;
         self.config().await?;
         let sync = self.sync(&key).await?;
-        for server in &servers {
-            refuse_other_server(name, &sync, server)?;
-        }
+        self.refuse_other_servers(name, &sync, &servers).await?;
         let servers = if servers.is_empty() {
             sync.servers.keys().cloned().collect()
         } else {
