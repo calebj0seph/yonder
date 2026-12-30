@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, FileType};
 use rustix::fs::{Mode, OFlags, openat};
 
 use crate::server::system::mount_id;
@@ -98,7 +98,14 @@ impl Walk {
 fn entries(directory: &Dir) -> io::Result<Vec<(OsString, bool)>> {
     let entries = directory.entries()?.map(|entry| {
         let entry = entry?;
-        Ok((entry.file_name(), entry.file_type()?.is_dir()))
+        let kind = entry.file_type()?;
+        // Some file systems do not say in the list what an entry is, such as those that `sshfs` mounts.
+        let is_directory = if kind == FileType::unknown() {
+            entry.metadata()?.is_dir()
+        } else {
+            kind.is_dir()
+        };
+        Ok((entry.file_name(), is_directory))
     });
     entries.collect()
 }
