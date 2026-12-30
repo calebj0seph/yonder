@@ -92,6 +92,8 @@ pub enum ServerCommand {
     ///
     /// This works even while another client is using the server. It creates the data
     /// root if it is missing and waits at most 15 seconds, or 30 seconds on Windows.
+    /// If another command is connecting to the server at the same time, this command
+    /// then waits for that connection too.
     ///
     /// After a connection failure, a successful check lets the daemon (Yonder's
     /// background process) reconnect immediately.

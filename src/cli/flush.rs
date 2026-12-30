@@ -138,8 +138,9 @@ pub struct FlushArguments {
     all: bool,
 
     /// Continue without a missing `.yonderignore` and
-    /// copy what it excluded to every server of the
-    /// sync, even with `--server` (requires one name)
+    /// copy what it excluded (requires one name). With
+    /// `--server`, the sync's other servers get those
+    /// files on their next flush
     #[arg(long, verbatim_doc_comment)]
     without_ignore_file: bool,
 

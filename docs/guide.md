@@ -41,7 +41,7 @@ Also list everything there that is built or installed on the server. Otherwise, 
 
 Patterns in `.yonderignore` are case-sensitive, unlike git's default on Windows and macOS, so the pattern `.env` doesn't exclude a file named `.ENV`.
 
-If `.yonderignore` disappears from a sync that had one, Yonder stops copying until you put it back. To drop `.yonderignore` permanently and continue syncing without it, run `yonder flush my-project --without-ignore-file`. That flushes the sync and copies everything `.yonderignore` used to exclude to every server of the sync, even if you name only one with `--server`.
+If `.yonderignore` disappears from a sync that had one, Yonder stops copying until you put it back. To drop `.yonderignore` permanently and continue syncing without it, run `yonder flush my-project --without-ignore-file`. That flushes the sync and also copies everything `.yonderignore` used to exclude. If you name only one server with `--server`, the sync's other servers get those files on their next flush.
 
 Keep secrets that must never leave your machine out of the synced directory. Listing them in `.yonderignore` doesn't protect them, because any program that can write to the directory can edit `.yonderignore`.
 

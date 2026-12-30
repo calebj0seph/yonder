@@ -38,6 +38,11 @@ cargo test
 
 `yonder serve` is only built on Linux (x86-64 and ARM64) and on macOS. Its tests are skipped on other platforms, so run the test suite on Linux too when you change `src/server`, `src/helper` or `src/sandbox`.
 
+Some tests return early where they can't run, and `cargo test` still reports them as passed:
+
+- Tests of files and directories that can't be read do nothing as `root`, which is the default user in many containers. Run them as another user.
+- The random comparison of `.yonderignore` patterns with git's own matching needs git 2.52 or later.
+
 On Linux kernels older than 6.12, `cannot_signal_another_process` in `tests/sandbox.rs` fails, and on kernels older than 6.2 most tests in `tests/sandbox.rs` fail. To run the sandbox tests in a musl build, you also need `musl-gcc`.
 
 ## Try your build without touching your own syncs
