@@ -95,18 +95,24 @@ pub fn escape_controls(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
-            // Marks for the direction of text, and characters without a width. The two that join or separate letters
+            // Marks for the direction of text, and invisible characters. The two that join or separate letters
             // (U+200C and U+200D) are part of ordinary words.
             '\u{ad}'
+            | '\u{34f}'
             | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
             | '\u{180e}'
             | '\u{200b}'
             | '\u{200e}'
             | '\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
             | '\u{feff}'
+            | '\u{ffa0}'
             | '\u{fff9}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e007f}' => escaped.extend(character.escape_unicode()),
             _ if character.is_control() => escaped.extend(character.escape_default()),
             _ => escaped.push(character),
