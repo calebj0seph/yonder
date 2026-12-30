@@ -25,6 +25,8 @@ Yonder copies a directory from your machine to remote servers over SSH, keeps th
 
 \* Kernels from 5.8 work too, but some of them need [an extra step](docs/guide.md#protect-the-server) and then run without the sandbox.
 
+Yonder is tested on macOS 26. It is built for macOS 11 and later, but older versions than 26 aren't tested.
+
 ## Install
 
 There are no prebuilt binaries, so build Yonder from source. On your machine, run:

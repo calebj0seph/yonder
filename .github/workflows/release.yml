@@ -51,6 +51,8 @@ jobs:
     env:
       BINARY: yonder-${{ matrix.platform }}${{ matrix.suffix }}
       CARGO_PROFILE_RELEASE_STRIP: symbols
+      # The oldest macOS for the binaries. Without this, Rust and the C code in the crates use different versions.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
       # Links the Visual C++ runtime into the Windows binaries, because Windows may not have `vcruntime140.dll`.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
