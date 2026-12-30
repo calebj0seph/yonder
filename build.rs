@@ -10,11 +10,10 @@ use std::{
 fn main() {
     let [os, architecture] =
         ["OS", "ARCH"].map(|part| env::var(format!("CARGO_CFG_TARGET_{part}")).unwrap());
-    // On Linux, the sandbox names the system calls for these architectures. The server is not tested on
-    // Intel Macs.
+    // The sandbox on Linux names the system calls for these architectures.
     let has_server = matches!(
         (os.as_str(), architecture.as_str()),
-        ("linux", "x86_64" | "aarch64") | ("macos", "aarch64")
+        ("linux" | "macos", "x86_64" | "aarch64")
     );
     println!("cargo::rustc-check-cfg=cfg(has_server)");
     if has_server {

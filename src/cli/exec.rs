@@ -565,7 +565,6 @@ pub fn exec_helper(arguments: &HelperArguments) -> Result<(), CliError> {
 pub fn exec_helper(_: &HelperArguments) -> Result<(), CliError> {
     Err(CliError::unexpected(
         "helper-unsupported",
-        "`yonder exec-helper` only runs on Linux (x86-64 and ARM64) and macOS (Apple silicon)"
-            .to_owned(),
+        "`yonder exec-helper` only runs on Linux (x86-64 and ARM64) and macOS".to_owned(),
     ))
 }

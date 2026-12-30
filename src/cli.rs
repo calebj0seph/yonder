@@ -336,7 +336,7 @@ fn serve(arguments: &ServeArguments) -> Result<(), CliError> {
 fn serve(_: &ServeArguments) -> Result<(), CliError> {
     Err(CliError::unexpected(
         "serve-unsupported",
-        "`yonder serve` only runs on Linux (x86-64 and ARM64) and macOS (Apple silicon)".to_owned(),
+        "`yonder serve` only runs on Linux (x86-64 and ARM64) and macOS".to_owned(),
     ))
 }
 

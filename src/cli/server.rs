@@ -75,10 +75,10 @@ Examples:
 pub enum ServerCommand {
     /// Check a server and add it to the configuration
     ///
-    /// The server needs Linux 6.2 or later on x86-64 or ARM64, or macOS on Apple
-    /// silicon. Older Linux kernels can be refused if they lack sandbox support, and
-    /// `yonder serve --help` on the server explains `--no-sandbox`. Install the same
-    /// build of `yonder` on the server, in PATH or at `--remote-command`.
+    /// The server needs macOS, or Linux 6.2 or later on x86-64 or ARM64. Older Linux
+    /// kernels can be refused if they lack sandbox support, and `yonder serve --help`
+    /// on the server explains `--no-sandbox`. Install the same build of `yonder` on
+    /// the server, in PATH or at `--remote-command`.
     ///
     /// Two machines cannot share a data root, so pass a different `--root` on each
     /// machine.

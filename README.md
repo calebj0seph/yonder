@@ -19,7 +19,7 @@ Yonder copies a directory from your machine to remote servers over SSH, keeps th
 
 | | Your machine | The server |
 | --- | --- | --- |
-| **System** | Linux, macOS or Windows | Linux on x86-64 or ARM64 with kernel 6.2 or later (`uname -r`) \*, or macOS on Apple silicon |
+| **System** | Linux, macOS or Windows | Linux on x86-64 or ARM64 with kernel 6.2 or later (`uname -r`) \*, or macOS |
 | **SSH** | `ssh` configured to connect without a password prompt | An SSH server |
 | **To build Yonder** | Rust 1.101 or later (for example from [rustup](https://rustup.rs)) and a C compiler (`sudo apt install build-essential` on Ubuntu and Debian) | The same, or nothing if you [copy a finished build](docs/guide.md#set-up-a-server) |
 

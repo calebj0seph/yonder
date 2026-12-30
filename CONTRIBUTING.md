@@ -36,7 +36,7 @@ cargo test
 
 `cargo test` uses no network and no real SSH server. If you set `TMPDIR`, other users must not be able to modify that directory or any parent directory, otherwise tests fail.
 
-`yonder serve` is only built on Linux (x86-64 and ARM64) and on macOS (Apple silicon). Its tests are skipped on other platforms, so run the test suite on Linux too when you change `src/server`, `src/helper` or `src/sandbox`.
+`yonder serve` is only built on Linux (x86-64 and ARM64) and on macOS. Its tests are skipped on other platforms, so run the test suite on Linux too when you change `src/server`, `src/helper` or `src/sandbox`.
 
 On Linux kernels older than 6.12, `cannot_signal_another_process` in `tests/sandbox.rs` fails, and on kernels older than 6.2 most tests in `tests/sandbox.rs` fail. To run the sandbox tests in a musl build, you also need `musl-gcc`.
 
