@@ -46,8 +46,9 @@ use std::path::Path;
 #[cfg(test)]
 pub mod tests;
 
-const FILE_IN_THE_WAY: &str = "something that Yonder did not put there is in the way. Move it away \
-                               on the server, or delete it there if nobody needs it";
+/// Yonder can have put it there itself, because macOS takes `file` and `File` for one name.
+const FILE_IN_THE_WAY: &str = "something else is in the way. Move it away on the server, or delete it \
+                               there if nobody needs it";
 const CHANGED_IN_THE_WAY: &str = "a file that a pattern in `.yonderignore` left out for a while has come \
                                   back, and something has changed it on the server meanwhile. Move it away \
                                   there, or delete it if nobody needs it";

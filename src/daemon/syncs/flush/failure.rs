@@ -39,8 +39,7 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
     let (code, message, reason, hint) = match &failed.reason {
         FailureReason::Blocked(reason) => (
             "path-blocked",
-            "something that Yonder did not put there is in the way on the server, or something is \
-             mounted there",
+            "something else is in the way on the server, or something is mounted there",
             Some(reason),
             format!(
                 "{find} Move what is in the way somewhere else, or unmount it, and try again."
