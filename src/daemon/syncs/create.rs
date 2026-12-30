@@ -362,7 +362,11 @@ impl Syncs {
                     return Ok((key, Registered::Before));
                 }
                 if !existing.directory.is_in_place() {
-                    let mut error = local_root_missing(&name, existing);
+                    let mut wanted = existing.clone();
+                    if state == SyncState::StartedWithoutWatching {
+                        wanted.state = state;
+                    }
+                    let mut error = local_root_missing(&name, &wanted);
                     let old = &existing.directory;
                     if old.resembles(&directory) && !old.was_renamed_to(&directory) {
                         let reason = if old.path().symlink_metadata().is_ok() {

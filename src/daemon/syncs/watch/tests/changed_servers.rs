@@ -408,6 +408,25 @@ mod addition {
         }
     }
 
+    /// The user asks for no watch with the command that fails, so the advice has to keep that.
+    #[tokio::test(start_paused = true)]
+    async fn keeps_no_watch_in_the_advice_after_a_rename() {
+        let world = watched_on(&["buildbox"]).await;
+        let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
+        fs::rename(old, &renamed).unwrap();
+        let created = world.syncs.create(
+            name("my-project"),
+            renamed,
+            BOTH.map(server).into(),
+            false,
+            None,
+            None,
+        );
+        let hint = expect_error(created.await, "local-root-missing").hint;
+        let hint = hint.unwrap();
+        assert!(hint.contains("--server buildbox --no-watch`"), "{hint}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn takes_no_base() {
         let world = watched_on(&["buildbox"]).await;

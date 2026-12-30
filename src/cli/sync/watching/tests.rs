@@ -3,7 +3,7 @@ use crate::cli::sync::tests::report;
 
 #[test]
 fn an_age_has_the_unit_that_fits() {
-    let ages = [0, 59, 60, 3599, 3600, 86399, 86400].map(age_text);
+    let ages = [0, 59, 60, 3599, 3600, 86399, 86400, 172_800].map(age_text);
     let expected = [
         "0 s ago",
         "59 s ago",
@@ -11,7 +11,8 @@ fn an_age_has_the_unit_that_fits() {
         "59 min ago",
         "1 h ago",
         "23 h ago",
-        "1 days ago",
+        "1 day ago",
+        "2 days ago",
     ];
     assert_eq!(ages, expected);
 }

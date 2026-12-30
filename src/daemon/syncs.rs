@@ -224,10 +224,11 @@ impl Syncs {
         let turn = self.turn(&key.id).await;
         let sync = self.sync(&key).await?;
         let directory = sync.directory.clone();
+        let state = SyncState::started(is_watched);
         if !blocking(move || directory.is_in_place()).await {
-            return Err(self.root_missing(name, &sync));
+            return Err(self.root_missing(name, &Sync { state, ..sync }));
         }
-        self.set_state(&key, SyncState::started(is_watched)).await?;
+        self.set_state(&key, state).await?;
         self.update_watch(&key).await;
         let watching = self.watching(&key.id).await;
         if !is_watched {
@@ -505,7 +506,7 @@ fn not_created(name: &SyncName, sync: &Sync, server: &ServerName) -> CliError {
             "Run `yonder sync create \"{directory}\" --name {name} {}` with the other \
              options that you used before. It creates the sync where it is missing, and \
              the next flush copies the files again.",
-            server_options(sync)
+            creation_options(sync)
         ),
     )
 }
@@ -514,6 +515,15 @@ fn not_created(name: &SyncName, sync: &Sync, server: &ServerName) -> CliError {
 fn server_options(sync: &Sync) -> String {
     let options = sync.servers.keys().map(|name| format!("--server {name}"));
     options.collect::<Vec<_>>().join(" ")
+}
+
+/// Returns the options with which `yonder sync create` keeps the servers of a sync and does not start to watch it.
+fn creation_options(sync: &Sync) -> String {
+    let option = match sync.state {
+        SyncState::StartedWithoutWatching => " --no-watch",
+        SyncState::Started | SyncState::Stopped => "",
+    };
+    server_options(sync) + option
 }
 
 fn deleted_with_directory(name: &SyncName, directory: &LocalDirectory) -> CliError {
@@ -542,7 +552,7 @@ fn local_root_missing(name: &SyncName, sync: &Sync) -> CliError {
              --name {name} {}` with its new path, and add other servers only after that. If it is gone \
              for good, save the files that you need from the server, and then run `yonder sync delete \
              {name}`, which deletes them there.",
-            server_options(sync)
+            creation_options(sync)
         ),
     )
 }

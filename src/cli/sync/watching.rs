@@ -1,7 +1,7 @@
 //! The text about watched syncs and automatic flushes.
 
 use crate::{
-    advice::start_command,
+    advice::{how_to_start, start_command},
     cli::paths::shorten,
     config::ServerName,
     daemon::LOGIN_REFUSED,
@@ -43,6 +43,7 @@ fn age_text(seconds: u64) -> String {
         0..60 => format!("{seconds} s ago"),
         60..3600 => format!("{} min ago", seconds / 60),
         3600..86400 => format!("{} h ago", seconds / 3600),
+        86400..172_800 => "1 day ago".to_owned(),
         _ => format!("{} days ago", seconds / 86400),
     }
 }
@@ -148,13 +149,14 @@ pub fn unfinished_text(servers: &[ServerName]) -> String {
 pub fn after_creation(Creation { sync, is_new, .. }: &Creation, is_watched: bool) -> String {
     let name = &sync.name;
     if sync.servers.iter().any(|on| on.state == State::Stopped) {
-        let start = start_command(name, is_watched);
         return if is_watched {
+            // Without `--no-watch`, the command does not say whether the user wants a watch.
             format!(
-                "It is stopped, so nothing is copied. `{start}` starts it and copies what its servers do not \
-                 have."
+                "It is stopped, so nothing is copied. {}",
+                how_to_start(name)
             )
         } else {
+            let start = start_command(name, false);
             format!(
                 "It is stopped, so nothing is copied. `{start}` starts it, and `yonder flush {name}` then \
                  copies what its servers do not have."

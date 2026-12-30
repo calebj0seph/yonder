@@ -680,6 +680,26 @@ mod start {
         expect_error(started, "local-root-missing");
     }
 
+    /// Watching deletes the copies together with the directory, so the advice must not turn it on.
+    #[tokio::test]
+    async fn keeps_no_watch_in_the_advice_after_a_rename() {
+        let network = network(&["devbox"]);
+        let syncs = network.syncs();
+        create(&network, &syncs, "my-project", &["devbox"])
+            .await
+            .unwrap();
+        fs::rename(network.path("my-project"), network.path("renamed")).unwrap();
+        let sync = name("my-project");
+        let verified = syncs.verify(&sync, BTreeSet::new()).await;
+        let by_state = expect_error(verified, "local-root-missing");
+        syncs.stop(&sync).await.unwrap();
+        let by_request = expect_error(syncs.start(&sync, false).await, "local-root-missing");
+        for error in [by_state, by_request] {
+            let hint = error.hint.unwrap();
+            assert!(hint.contains("--server devbox --no-watch`"), "{hint}");
+        }
+    }
+
     /// The directory can be gone, and an automatic flush would then delete its copy.
     #[cfg(unix)]
     #[tokio::test]

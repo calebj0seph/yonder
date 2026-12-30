@@ -271,6 +271,9 @@ mod creation {
     fn says_how_to_start_a_sync_that_is_stopped() {
         let text = text(State::Stopped, Watching::Off, false);
         assert!(text.contains("`yonder sync start my-project`"), "{text}");
+        // The user can have stopped a sync that was never watched.
+        let without_watch = "`yonder sync start my-project --no-watch`";
+        assert!(text.contains(without_watch), "{text}");
         assert!(!text.contains("yonder flush"), "{text}");
     }
 
