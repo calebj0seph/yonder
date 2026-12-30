@@ -13,7 +13,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    error::CliError,
+    error::{CliError, UNAVAILABLE},
     protocol::{
         frame::Frame,
         message::{DirectoryId, FileCheck, Reply, Request, SyncKey},
@@ -572,7 +572,7 @@ impl Pending {
 
             return Err(CliError::new(
                 ROOT_REPLACED,
-                4,
+                UNAVAILABLE,
                 message,
                 "Run the command again to use the current data root on the server, or create a \
                  new one."
@@ -606,7 +606,7 @@ impl Drop for Pending {
 fn lost(reason: &str) -> CliError {
     CliError::new(
         CONNECTION_LOST,
-        4,
+        UNAVAILABLE,
         format!("the connection ended before the server answered: {reason}"),
         "Run the same command again. Yonder reconnects and continues from where it stopped."
             .to_owned(),
@@ -623,7 +623,7 @@ fn stuck() -> CliError {
 pub fn not_responding(message: String) -> CliError {
     CliError::new(
         "server-not-responding",
-        4,
+        UNAVAILABLE,
         message,
         "Check whether the server's disk is still responding, then try again. If that does not \
          help, run `yonder daemon restart`, which also stops any other commands in progress."

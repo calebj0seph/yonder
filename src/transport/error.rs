@@ -16,6 +16,9 @@ use crate::protocol::{
 #[cfg(test)]
 mod tests;
 
+/// Error code for a refused SSH login, which is not retried until the user clears it with a command.
+pub const LOGIN_REFUSED: &str = "server-auth-failed";
+
 /// Reason connecting to a server failed.
 ///
 /// [`LoginFailed`](Self::LoginFailed) is permanent: an SSH server can block every client at an address after
@@ -68,7 +71,7 @@ impl ConnectError {
     /// Returns a stable error code for scripts.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::LoginFailed(_) => "server-auth-failed",
+            Self::LoginFailed(_) => LOGIN_REFUSED,
             Self::BinaryMissing(_) => "server-binary-missing",
             Self::NoHelper => "exec-unavailable",
             Self::OutputCorrupt(_) => "server-output-corrupt",

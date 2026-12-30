@@ -17,7 +17,7 @@ use crate::{
         registry::{LocalKey, Sync, SyncState},
         servers::Caller,
     },
-    error::CliError,
+    error::{CliError, UNAVAILABLE},
     ipc::exec::ExecRequest,
     protocol::exec::{FlushedDirectory, Start, ToHelper, frame},
     sync::name::SyncName,
@@ -171,7 +171,7 @@ fn stopped_before(name: &SyncName) -> CliError {
 fn lost_before(server: &ServerName) -> CliError {
     CliError::new(
         CONNECTION_LOST,
-        4,
+        UNAVAILABLE,
         format!(
             "lost the connection to {server} before the server received the request to start the \
              program"
@@ -183,7 +183,7 @@ fn lost_before(server: &ServerName) -> CliError {
 fn machine_unknown(server: &ServerName) -> CliError {
     CliError::new(
         "exec-unavailable",
-        4,
+        UNAVAILABLE,
         format!(
             "{server} hides its boot ID, so Yonder cannot verify that the program would run in \
              the same directory it flushed to"

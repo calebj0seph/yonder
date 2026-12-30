@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     config::ServerName,
-    error::CliError,
+    error::{CliError, UNAVAILABLE},
     ipc::exec::{Answer, ExecRequest, Frames, next, outcome_unknown},
     protocol::exec::{FromHelper, FromProgram, NotStarted, ToHelper, ToProgram, frame},
     sync::{id::Id, name::SyncName},
@@ -270,7 +270,7 @@ fn not_started(reason: NotStarted, request: &ExecRequest) -> CliError {
     match reason {
         NotStarted::OtherDirectory => CliError::new(
             "server-changed",
-            4,
+            UNAVAILABLE,
             format!(
                 "the directory for `{}` on {server} does not match the directory Yonder just \
                  flushed to",

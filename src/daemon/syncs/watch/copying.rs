@@ -21,7 +21,7 @@ use crate::{
     config::ServerName,
     daemon::{
         registry::LocalKey,
-        servers::{Caller, LOGIN_REFUSED, NOT_USED},
+        servers::{Caller, NOT_USED},
         syncs::{
             Syncs,
             flush::{INTERRUPTED, failure::EXECUTABLE_BIT_NOT_SET},
@@ -31,6 +31,7 @@ use crate::{
     error::{CONFIG_MISSING, CliError, SERVER_NOT_FOUND, UNAVAILABLE},
     ipc::{flush::CopyChanges, sync::Watching},
     sync::name::SyncName,
+    transport::error::LOGIN_REFUSED,
 };
 
 /// Automatically flushes `key` to `server` until this task is aborted or the daemon shuts down.

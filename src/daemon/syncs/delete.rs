@@ -17,7 +17,7 @@ use crate::{
         registry::{LocalKey, OwedDeletion, Sync, SyncState},
         servers::Caller,
     },
-    error::{CliError, SERVER_NOT_FOUND},
+    error::{CliError, SERVER_NOT_FOUND, UNAVAILABLE},
     ipc::sync::{Deletion, RemoteDirectory},
     protocol::message::SyncKey,
     sync::{id::Id, name::SyncName},
@@ -403,7 +403,7 @@ pub(super) async fn delete_through(
 fn configuration_changed(name: &SyncName, server: &ServerName) -> CliError {
     CliError::new(
         "server-changed",
-        4,
+        UNAVAILABLE,
         format!(
             "the configuration for {server} changed during the deletion, so `{name}` was left on \
              the server"

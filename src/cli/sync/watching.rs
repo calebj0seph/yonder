@@ -4,11 +4,10 @@ use crate::{
     advice::{how_to_start, start_command},
     cli::paths::shorten,
     config::ServerName,
-    daemon::LOGIN_REFUSED,
     error::{CliError, UNAVAILABLE},
     ipc::sync::{AutomaticFlushes, Creation, Reports, ServerReport, State, SyncReport, Watching},
     sync::name::SyncName,
-    transport::escape_controls,
+    transport::{error::LOGIN_REFUSED, escape_controls},
 };
 
 use super::status::size_text;

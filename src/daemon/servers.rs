@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     config::{self, Config, ConfigError, ServerName},
-    error::CliError,
+    error::{CliError, UNAVAILABLE},
     protocol::{
         hello::{ClientDetails, Role, SessionId},
         message::SyncKey,
@@ -668,13 +668,10 @@ impl State {
 /// action.
 pub const NOT_USED: &str = "server-not-used";
 
-/// Error code for a refused SSH login, which is not retried until the user clears it with a command.
-pub const LOGIN_REFUSED: &str = "server-auth-failed";
-
 fn not_used(name: &ServerName) -> CliError {
     let message = format!("no command has tried to reach {name} since the daemon started");
     CliError {
-        exit_code: 4,
+        exit_code: UNAVAILABLE,
         ..CliError::unexpected(NOT_USED, message)
     }
 }

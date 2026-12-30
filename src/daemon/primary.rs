@@ -14,7 +14,7 @@ use tracing::info;
 
 use super::bulk::Bulk;
 use crate::{
-    error::{CliError, DISK_FULL_HINT},
+    error::{CliError, DISK_FULL_HINT, UNAVAILABLE},
     protocol::{
         frame::Frame,
         message::{
@@ -208,7 +208,7 @@ impl Primary {
                 let process = process_id.map(|id| format!(" (process {id} on the server)"));
                 Err(CliError::new(
                     "server-root-locked",
-                    4,
+                    UNAVAILABLE,
                     format!(
                         "the data root is locked by another connection{}",
                         process.unwrap_or_default()
@@ -222,7 +222,7 @@ impl Primary {
 
             Reply::RootOfOtherClient => Err(CliError::new(
                 "server-root-of-other-client",
-                4,
+                UNAVAILABLE,
                 format!(
                     "the data root `{}` belongs to Yonder on another machine or for another user",
                     self.root

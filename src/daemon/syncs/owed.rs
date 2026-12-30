@@ -26,11 +26,12 @@ use crate::{
     daemon::{
         primary::Primary,
         registry::{OwedDeletion, Registry},
-        servers::{Caller, LOGIN_REFUSED, NOT_USED},
+        servers::{Caller, NOT_USED},
     },
     error::{CliError, UNAVAILABLE},
     protocol::message::SyncKey,
     sync::{id::Id, name::SyncName},
+    transport::error::LOGIN_REFUSED,
 };
 
 #[cfg(test)]

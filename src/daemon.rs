@@ -31,7 +31,6 @@ mod log;
 mod primary;
 pub(crate) mod registry;
 mod servers;
-pub use servers::LOGIN_REFUSED;
 mod syncs;
 #[cfg(test)]
 mod tests;
