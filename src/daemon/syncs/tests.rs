@@ -1423,7 +1423,7 @@ mod server_change {
         network.configure(&["buildbox"]);
         let server = server("devbox");
         let answer = syncs.answer(SyncRequest::ServerChanged { server }).await;
-        assert_eq!(answer.text, r#"{"Ok":["my-project"]}"#);
+        assert_eq!(answer, r#"{"Ok":["my-project"]}"#);
     }
 }
 

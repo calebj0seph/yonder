@@ -191,7 +191,6 @@ async fn answer(
 ) -> io::Result<()> {
     endpoint.greet(&mut connection).await?;
 
-    let mut flushed = None;
     while let Some(request) = connection.receive().await? {
         match request {
             Request::Status => {
@@ -209,25 +208,18 @@ async fn answer(
                     // disconnected.
                     _ = connection.receive::<Request>() => break,
                 };
-                flushed = answer.flushed;
-                connection.send_line(answer.text).await?;
+                connection.send_line(answer).await?;
             }
 
             // Let state-changing requests finish even if the command disconnects, so a sync is never left
             // half created or half deleted.
             Request::Sync(request) => {
                 let answer = syncs.answer(request).await;
-                connection.send_line(answer.text).await?;
+                connection.send_line(answer).await?;
             }
             Request::Exec(request) => {
                 exec::run(request, connection.into_frames(), syncs).await;
                 break;
-            }
-            Request::Received => {
-                if let Some(flushed) = flushed.take() {
-                    syncs.confirm(&flushed).await;
-                }
-                connection.send(&()).await?;
             }
             Request::Stop => {
                 // Sending fails only once the daemon has already stopped.

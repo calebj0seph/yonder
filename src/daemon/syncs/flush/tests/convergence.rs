@@ -878,7 +878,6 @@ impl World {
             .await
             .unwrap();
 
-        self.syncs.confirm(&flushed).await;
         flushed.syncs.remove(0).servers.remove(0)
     }
 

@@ -166,7 +166,7 @@ async fn with_strange_server(answer: fn(&protocol::Request) -> Vec<Reply>) -> Ne
         servers: network.config().servers.into_keys().collect(),
     };
     let created = network.syncs().answer(create).await;
-    assert!(created.text.starts_with(r#"{"Ok""#));
+    assert!(created.starts_with(r#"{"Ok""#));
 
     network.set("devbox", Condition::Answers(answer));
     network
@@ -276,9 +276,9 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
     }
 }
 
-/// A command can disconnect after the daemon has already sent the flush report.
+/// The flush then finishes on its own, and the next command names what the flush restored.
 #[tokio::test]
-async fn what_a_flush_restored_is_known_until_a_command_has_it() {
+async fn what_a_flush_restored_is_known_after_its_command_has_gone() {
     let network = Network::new(&["devbox"]);
     std::fs::create_dir(network.path("my-project")).unwrap();
     std::fs::write(network.path("my-project/file"), "ours").unwrap();
@@ -299,32 +299,20 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
     };
     let _: IgnoredAny = connected().await.ask(create).await.unwrap();
 
-    let flush = async |is_confirmed: bool| {
+    let flush = async || {
         let request = SyncRequest::Flush {
             syncs: FlushedSyncs::Named([my_project()].into()),
             servers: Default::default(),
             time_limit: None,
         };
 
-        let mut daemon = connected().await;
-        let mut report: FlushReport = daemon.ask(request).await.unwrap();
-        if is_confirmed {
-            daemon.confirm().await;
-        }
-
+        let mut report: FlushReport = connected().await.ask(request).await.unwrap();
         let copy = report.syncs.remove(0).servers.remove(0);
         copy.changes.unwrap().restored.paths
     };
 
-    assert_eq!(flush(true).await, [""; 0]);
+    assert_eq!(flush().await, [""; 0]);
 
-    std::fs::write(network.path("devbox/my-project/file"), "theirs").unwrap();
-    assert_eq!(flush(false).await, ["file"]);
-    assert_eq!(flush(true).await, ["file"]);
-    assert_eq!(flush(true).await, [""; 0]);
-
-    // Disconnect while the flush is in progress, so it finishes on its own and keeps the restored path until
-    // confirmed.
     let theirs = network.path("devbox/my-project/file");
     std::fs::write(&theirs, "theirs").unwrap();
 
@@ -343,6 +331,6 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
-    assert_eq!(flush(true).await, ["file"]);
-    assert_eq!(flush(true).await, [""; 0]);
+    assert_eq!(flush().await, ["file"]);
+    assert_eq!(flush().await, [""; 0]);
 }

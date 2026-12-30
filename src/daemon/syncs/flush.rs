@@ -123,10 +123,12 @@ impl Syncs {
             });
         }
 
-        Ok(FlushReport {
+        let report = FlushReport {
             syncs: flushed,
             skipped,
-        })
+        };
+        self.clear_unseen(&report).await;
+        Ok(report)
     }
 
     /// Starts a command flush in a background task. If the returned future is dropped, the flush continues
@@ -154,9 +156,9 @@ impl Syncs {
         }
     }
 
-    /// Clears the restored paths in `report` from the registry's unseen list once the command has received
-    /// them. Otherwise the next flush reports them again.
-    pub async fn confirm(&self, report: &FlushReport) {
+    /// Clears the restored paths in `report` from the registry's unseen list, because the command is about to
+    /// show them. Otherwise the next flush reports them again.
+    async fn clear_unseen(&self, report: &FlushReport) {
         for sync in &report.syncs {
             for shown in &sync.servers {
                 let Some(CopyChanges { restored, .. }) = &shown.changes else {

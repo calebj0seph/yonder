@@ -87,7 +87,7 @@ impl Daemon {
     }
 
     async fn ask(&self, request: SyncRequest) {
-        let answer = self.syncs.answer(request).await.text;
+        let answer = self.syncs.answer(request).await;
         assert!(answer.starts_with(r#"{"Ok""#), "{answer}");
     }
 

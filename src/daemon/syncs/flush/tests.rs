@@ -79,7 +79,6 @@ async fn flush_all(syncs: &Arc<Syncs>) -> Vec<FlushedCopy> {
         .flush(named(&["my-project"]), BTreeSet::new(), None)
         .await
         .unwrap();
-    syncs.confirm(&flushed).await;
     flushed.syncs.remove(0).servers
 }
 
@@ -2592,50 +2591,74 @@ mod restored_paths {
         drop(syncs);
 
         for expected in [&["file"][..], &[]] {
-            // The confirmation has to outlast the daemon too.
+            // The cleared list has to outlast the daemon too.
             let syncs = network.syncs();
             let copy = flush(&syncs).await;
             assert_eq!(expect_success(&copy).restored.paths, expected);
         }
     }
 
+    /// Flushes `my-project` and a slower sync with one command, and runs `meanwhile` once only the slower one
+    /// is left. Returns what the command names as restored in `my-project`.
+    async fn flush_beside_a_slower_sync(
+        network: &Network,
+        syncs: &Arc<Syncs>,
+        meanwhile: impl AsyncFnOnce(),
+    ) -> Vec<String> {
+        fs::create_dir(network.path("slower")).unwrap();
+        create(network, syncs, "slower", &["devbox"]).await.unwrap();
+        let slower = key(syncs, "slower").await.unwrap();
+        let copy = syncs.turns.of(&slower.id).copy(&server("devbox"));
+        let held = copy.known.lock().await;
+
+        let turns = syncs.turns.of(&key(syncs, "my-project").await.unwrap().id);
+        fs::write(network.path("my-project/new"), "").unwrap();
+        let after_the_first = async {
+            while !network.path("devbox/my-project/new").exists() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            // Wait for the rest of the first flush.
+            drop(turns.copy(&server("devbox")).known.lock().await);
+            meanwhile().await;
+            drop(held);
+        };
+
+        let names = named(&["my-project", "slower"]);
+        let (report, ()) = tokio::join!(syncs.flush(names, BTreeSet::new(), None), after_the_first);
+        let copy = report.unwrap().syncs.remove(0).servers.remove(0);
+        expect_success(&copy).restored.paths.clone()
+    }
+
     #[tokio::test]
-    async fn stay_when_a_command_confirms_what_it_got_before() {
+    async fn stay_when_a_running_command_does_not_name_them() {
         let (network, syncs) = synced().await;
         restore(&network, &syncs, "file").await;
 
-        let shown = syncs
-            .flush(named(&["my-project"]), BTreeSet::new(), None)
-            .await
-            .unwrap();
+        let restore_other = async || restore(&network, &syncs, "other").await;
+        let shown = flush_beside_a_slower_sync(&network, &syncs, restore_other).await;
+        assert_eq!(shown, ["file"]);
 
-        restore(&network, &syncs, "other").await;
-        syncs.confirm(&shown).await;
         let copy = flush(&syncs).await;
         assert_eq!(expect_success(&copy).restored.paths, ["other"]);
     }
 
     #[tokio::test]
-    async fn stay_when_a_command_confirms_those_of_an_older_sync_with_the_name() {
+    async fn stay_when_a_running_command_names_the_same_path_of_a_deleted_sync() {
         let (network, syncs) = synced().await;
         restore(&network, &syncs, "file").await;
 
-        let shown = syncs
-            .flush(named(&["my-project"]), BTreeSet::new(), None)
-            .await
-            .unwrap();
-        let shown_copy = &shown.syncs[0].servers[0];
-        assert_eq!(expect_success(shown_copy).restored.paths, ["file"]);
+        let create_again = async || {
+            syncs.delete(name("my-project"), false, true).await.unwrap();
+            create(&network, &syncs, "my-project", &["devbox"])
+                .await
+                .unwrap();
+            fs::write(network.path("my-project/file"), "content").unwrap();
+            expect_success(&flush(&syncs).await);
+            restore(&network, &syncs, "file").await;
+        };
+        let shown = flush_beside_a_slower_sync(&network, &syncs, create_again).await;
+        assert_eq!(shown, ["file"]);
 
-        syncs.delete(name("my-project"), false, true).await.unwrap();
-        create(&network, &syncs, "my-project", &["devbox"])
-            .await
-            .unwrap();
-        fs::write(network.path("my-project/file"), "content").unwrap();
-        expect_success(&flush(&syncs).await);
-        restore(&network, &syncs, "file").await;
-
-        syncs.confirm(&shown).await;
         let copy = flush(&syncs).await;
         assert_eq!(expect_success(&copy).restored.paths, ["file"]);
     }

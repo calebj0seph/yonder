@@ -156,17 +156,6 @@ impl Daemon {
         reply.ok().flatten().ok_or(DaemonError::Stopped)
     }
 
-    /// Confirms to the daemon that this command received the reply to its last request.
-    pub async fn confirm(&mut self) {
-        let confirmed = async {
-            self.0.send(&Request::Received).await?;
-            self.0.receive::<()>().await
-        };
-
-        // If the daemon misses this confirmation, the next flush can report the same restored paths again.
-        let _ = timeout(TIME_LIMIT, confirmed).await;
-    }
-
     /// Sends an `exec` request and returns the framed connection dedicated to that remote program.
     pub async fn exec(
         mut self,

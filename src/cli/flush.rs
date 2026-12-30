@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::{
     HELP_TEMPLATE, Output, parse,
     paths::{executable_problem_text, files_first, left_out_text, path_lines, shorten},
-    sync::{ask, connect},
+    sync::ask,
     table::table,
 };
 use crate::{
@@ -185,9 +185,7 @@ pub async fn flush(arguments: FlushArguments) -> Result {
         time_limit: arguments.timeout,
     };
 
-    let mut daemon = connect().await?;
-    let report: FlushReport = daemon.ask(request).await?;
-    daemon.confirm().await;
+    let report: FlushReport = ask(request).await?;
 
     let first_error = report
         .syncs

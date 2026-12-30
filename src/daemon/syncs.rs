@@ -26,10 +26,7 @@ use super::{
 use crate::{
     config::{Config, ConfigError, ServerName},
     error::{CliError, MISSING_SERVER_ADVICE, SERVER_NOT_FOUND},
-    ipc::{
-        flush::FlushReport,
-        sync::{Started, Stopped, SyncRequest, UnavailableServer},
-    },
+    ipc::sync::{Started, Stopped, SyncRequest, UnavailableServer},
     protocol::message::{RecordState, ServerSync},
     sync::{id::Id, name::SyncName},
 };
@@ -85,23 +82,6 @@ pub struct Syncs {
     commands: Commands,
 }
 
-/// Daemon response to a CLI command.
-pub struct Response {
-    /// A `Result` as JSON.
-    pub text: String,
-    /// Flush report held until the command confirms receipt via [`Syncs::confirm`].
-    pub flushed: Option<FlushReport>,
-}
-
-impl From<String> for Response {
-    fn from(text: String) -> Self {
-        Self {
-            text,
-            flushed: None,
-        }
-    }
-}
-
 /// The result of asking one server.
 type Answer<T> = (ServerName, Result<T, CliError>);
 
@@ -139,7 +119,8 @@ impl Syncs {
         }
     }
 
-    pub async fn answer(self: &Arc<Self>, request: SyncRequest) -> Response {
+    /// Runs a command's request and returns the `Result` as JSON.
+    pub async fn answer(self: &Arc<Self>, request: SyncRequest) -> String {
         let answer = match request {
             SyncRequest::Create {
                 name,
@@ -159,7 +140,7 @@ impl Syncs {
                 // The status report can name every file, so serialising it on the async runtime would
                 // stall connection pings.
                 let status = self.status(name).await;
-                return blocking(move || json!(status).to_string().into()).await;
+                return blocking(move || json!(status).to_string()).await;
             }
 
             SyncRequest::Flush {
@@ -168,16 +149,12 @@ impl Syncs {
                 time_limit,
             } => {
                 let report = self.flush(syncs, servers, time_limit).await;
-                return blocking(move || Response {
-                    text: json!(report).to_string(),
-                    flushed: report.ok(),
-                })
-                .await;
+                return blocking(move || json!(report).to_string()).await;
             }
 
             SyncRequest::Verify { name, servers } => {
                 let verification = self.verify(&name, servers).await;
-                return blocking(move || json!(verification).to_string().into()).await;
+                return blocking(move || json!(verification).to_string()).await;
             }
 
             SyncRequest::Stop { name } => json!(self.stop(&name).await),
@@ -203,7 +180,7 @@ impl Syncs {
             SyncRequest::ServerChanged { server } => json!(self.server_changed(&server).await),
         };
 
-        answer.to_string().into()
+        answer.to_string()
     }
 
     async fn stop(self: &Arc<Self>, name: &SyncName) -> Result<Stopped, CliError> {

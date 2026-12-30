@@ -64,7 +64,7 @@ pub struct CopyChanges {
     pub removed: PathList,
 
     /// Paths where an external change or deletion on the server was undone, even if the flush failed on
-    /// other paths. Includes paths restored by earlier flushes whose report no command received. The
+    /// other paths. Includes paths restored by earlier flushes that no command has reported yet. The
     /// `paths` list can be shorter than `count`.
     pub restored: PathList,
 

@@ -111,10 +111,6 @@ pub enum Request {
     /// Runs a program on a server. After this request, the connection switches from JSON lines to
     /// [frames](exec::Frames).
     Exec(exec::ExecRequest),
-
-    /// Confirms that the command received the reply to its last request. The daemon replies with `null` so
-    /// the command knows the confirmation arrived.
-    Received,
 }
 
 /// Runtime status reported by the daemon.
