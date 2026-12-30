@@ -10,6 +10,10 @@ license = "AGPL-3.0-or-later"
 [lints.rust]
 unsafe_code = "deny"
 
+[lints.rustdoc]
+# Yonder is a program, so only its contributors read the code documentation, and they build it with private items.
+private_intra_doc_links = "allow"
+
 [dependencies]
 blake3 = "1.8.9"
 cap-std = "4.0.3"

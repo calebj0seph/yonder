@@ -384,7 +384,7 @@ impl Records {
     /// Opens a sync's directory for a `yonder exec` program if the data root belongs to `client` and the
     /// sync exists. The server cannot delete the directory while the returned [`ProgramLock`] is held.
     ///
-    /// Safe to call without the data root lock because [`write`] replaces record files atomically.
+    /// Safe to call without the data root lock because [`write()`] replaces record files atomically.
     #[cfg(has_server)]
     pub fn open_for_program(
         &self,

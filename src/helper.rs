@@ -4,8 +4,8 @@
 //! command. "The program" below is that shell or whatever it starts.
 //!
 //! `ssh` starts it through a login that has a shell. It runs without a sandbox, because the client chooses
-//! the command and can run any program through that shell anyway. The [server](crate::server), which runs
-//! in a sandbox by default, never starts it and shares no connection with it.
+//! the command and can run any program through that shell anyway. The [server], which runs in a sandbox by
+//! default, never starts it and shares no connection with it.
 //!
 //! Two processes take part. The *guard* is the process `ssh` starts. It spawns the *helper*, which leads a
 //! new session (the processes descending from its leader unless they start their own session), and the helper

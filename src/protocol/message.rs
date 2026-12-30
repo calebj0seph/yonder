@@ -104,9 +104,8 @@ pub enum Request {
     Apply {
         key: SyncKey,
 
-        /// Base sync from whose directory the server copies
-        /// [`ContentSource::Base`](super::change::ContentSource::Base) entries. This sync does not need to
-        /// still exist.
+        /// Base sync from whose directory the server copies [`ContentSource::Base`] entries. This sync does
+        /// not need to still exist.
         base: Option<SyncKey>,
 
         changes: Changes,

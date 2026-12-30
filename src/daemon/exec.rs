@@ -74,8 +74,7 @@ impl Commands {
     }
 
     /// Cancels queued flushes for `sync` and any `yonder exec` commands whose program has not started yet.
-    /// Callers must hold the sync's [`LoneTurn`](super::syncs::turns::LoneTurn), because a start request
-    /// could otherwise be in flight.
+    /// Callers must hold the sync's `LoneTurn`, because a start request could otherwise be in flight.
     pub fn stop(&self, sync: &Id) {
         for ((other, _), sender) in self.ends.lock().unwrap().iter() {
             if other == sync {

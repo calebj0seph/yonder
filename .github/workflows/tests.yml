@@ -50,12 +50,14 @@ jobs:
         run: cargo test --locked --test sandbox -- --ignored
 
   static:
-    name: Static Linux build
+    name: Static Linux build and code documentation
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - *checkout
       - *rust
+      - name: Check the code documentation
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
       - name: Install the Rust target for static binaries
         run: rustup target add x86_64-unknown-linux-musl
       - name: Install the C compiler for static binaries
