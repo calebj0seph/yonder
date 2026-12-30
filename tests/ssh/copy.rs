@@ -983,6 +983,23 @@ mod mounts {
         copy.expect_equal(&[]);
     }
 
+    /// The deletion would make room, so the server has to answer without a free block.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn of_a_full_disk_do_not_stop_a_new_connection() {
+        let (_mount, root) = small_disk("full-connected", "size=32m");
+        let copy = Copy::new("full-connected");
+        copy.write("file", b"content");
+        copy.expect_success();
+        copy.client.succeed(&["daemon", "stop"]);
+        // Some file systems free the block of the old ID only later.
+        fs::write(Path::new(&root).join(".yonder/lock"), "").unwrap();
+        fill(&root, 0);
+        copy.client
+            .succeed(&["sync", "delete", "my-project", "--yes"]);
+        assert!(!Path::new(&root).join("my-project").exists());
+    }
+
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn of_a_full_disk_do_not_stop_a_deletion() {

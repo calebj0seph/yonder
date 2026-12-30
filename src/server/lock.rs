@@ -94,8 +94,10 @@ impl RootLock {
             }
             Err(TryLockError::Error(error)) => return Err(io_error(error)),
         }
-        file.set_len(0).map_err(io_error)?;
-        write!(file, "{}", std::process::id()).map_err(io_error)?;
+        // On a full disk, this fails. A client must still get in, because it could delete something there.
+        let _ = file
+            .set_len(0)
+            .and_then(|()| write!(file, "{}", std::process::id()));
         Ok(Self { file })
     }
 }
