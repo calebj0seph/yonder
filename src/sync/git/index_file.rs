@@ -88,6 +88,8 @@ impl IndexFile {
         let hash_length = check(SHA1_LENGTH).or_else(|error| {
             check(SHA256_LENGTH).map_err(|other| match other {
                 Unusable::Damaged => error,
+                // With the wrong hash length, any bytes can look like an unknown extension.
+                Unusable::Unknown(_) if error == Unusable::Split => error,
                 other => other,
             })
         })?;

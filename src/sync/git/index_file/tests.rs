@@ -69,14 +69,14 @@ fn files(index: &IndexFile) -> Vec<(String, bool)> {
 const FILE: u32 = 0o100_644;
 const SCRIPT: u32 = 0o100_755;
 
-/// Adds an extension before the hash at the end.
-fn with_extension(name: &[u8; 4], length: u32) -> Vec<u8> {
+/// Adds an extension before the hash at the end, which claims that `data` has this length.
+fn with_extension(name: &[u8; 4], length: u32, data: &[u8]) -> Vec<u8> {
     let mut index = write(&[(FILE, 0, "a")], false, 20);
     let hash = index.split_off(index.len() - 20);
 
     index.extend(name);
     index.extend(length.to_be_bytes());
-    index.extend([7; 5]);
+    index.extend(data);
     index.extend(hash);
 
     index
@@ -85,13 +85,16 @@ fn with_extension(name: &[u8; 4], length: u32) -> Vec<u8> {
 #[test]
 fn an_optional_extension_does_not_matter() {
     for name in [b"TREE", b"XXXX", b"sdir"] {
-        assert_eq!(files(&parse(with_extension(name, 5)).unwrap()).len(), 1);
+        assert_eq!(
+            files(&parse(with_extension(name, 5, &[7; 5])).unwrap()).len(),
+            1
+        );
     }
 }
 
 #[test]
 fn an_extension_that_changes_the_meaning_is_named() {
-    let error = |name, length| parse(with_extension(name, length)).err();
+    let error = |name, length| parse(with_extension(name, length, &[7; 5])).err();
 
     assert_eq!(error(b"link", 5), Some(Unusable::Split));
 
@@ -100,6 +103,18 @@ fn an_extension_that_changes_the_meaning_is_named() {
 
     assert_eq!(error(b"TREE", 6), Some(Unusable::Damaged));
     assert_eq!(error(b"TREE", u32::MAX), Some(Unusable::Damaged));
+}
+
+/// Read with the length of a SHA-256 hash, the entry reaches into the data of the `link` extension, where the
+/// rest looks like an extension called `zzzz`.
+#[test]
+fn a_split_index_is_named_when_its_bytes_look_like_an_unknown_extension() {
+    let end_of_entry = b"\0\x01b\0\0\0\0\0";
+    let extension = b"zzzz\0\0\0\0";
+    let data = [&end_of_entry[..], extension, &[0; 12]].concat();
+
+    let index = with_extension(b"link", data.len() as u32, &data);
+    assert_eq!(parse(index).err(), Some(Unusable::Split));
 }
 
 #[test]
