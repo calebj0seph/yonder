@@ -1,6 +1,9 @@
 //! Building a flush plan from a local scan and the server's index.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    io,
+};
 
 use super::outgoing::Unread;
 use crate::{
@@ -67,11 +70,12 @@ pub struct CopySource {
 /// Live queries against the client's synced directory needed while building a plan.
 pub trait Client {
     /// Returns `Some(true)` if `path` is a directory, `Some(false)` if something else has this exact name,
-    /// or `None` if nothing does. The parent directory of `path` exists.
-    fn find(&self, path: &WirePath) -> Option<bool>;
+    /// or `None` if nothing does. The parent directory of `path` exists. Fails if the lookup cannot tell,
+    /// which never means that the entry is gone.
+    fn find(&self, path: &WirePath) -> io::Result<Option<bool>>;
 
     /// Returns whether `path` resolves to an existing entry under a differently spelled path, such as on a
-    /// case-insensitive file system.
+    /// case-insensitive file system. Also returns `true` if the lookup fails and cannot tell.
     fn has_other_name(&self, path: &WirePath) -> bool;
 
     /// Returns why a file cannot be read, or `None` when it can.
@@ -274,7 +278,8 @@ fn find_unread_renames(
 }
 
 /// Returns the entries that a plan would remove although they exist in the local directory and the scan does
-/// not leave them out. Skips an entry whose parent is not a directory in the scan.
+/// not leave them out, or although we cannot tell whether they exist. Skips an entry whose parent is not a
+/// directory in the scan.
 fn find_missed(
     scan: &Scan,
     differences: &Differences,
@@ -284,16 +289,18 @@ fn find_missed(
         path.parent()
             .is_none_or(|parent| scan.index.get(&parent) == Some(&Entry::Directory))
     };
-    let is_missed = |path: &WirePath| {
-        client
-            .find(path)
-            .is_some_and(|is_directory| !scan.leaves_out(path, is_directory))
+    let reason_to_keep = |path: &WirePath| match client.find(path) {
+        Ok(None) => None,
+        Ok(Some(is_directory)) => {
+            (!scan.leaves_out(path, is_directory)).then_some(Unread::Changing)
+        }
+        Err(error) => Some(Unread::Unreadable(error.to_string())),
     };
 
     differences
         .remove
         .iter()
-        .filter(|path| is_in_directory(path) && is_missed(path))
-        .map(|path| (path.clone(), Unread::Changing))
+        .filter(|path| is_in_directory(path))
+        .filter_map(|path| Some((path.clone(), reason_to_keep(path)?)))
         .collect()
 }

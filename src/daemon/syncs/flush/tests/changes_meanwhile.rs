@@ -567,3 +567,33 @@ mod with_only_a_new_executable_bit {
         }
     }
 }
+
+/// The scan misses the file, and an error keeps the plan from finding out whether it exists.
+#[tokio::test]
+async fn that_cannot_look_for_a_missed_file_keep_it_on_the_server() {
+    const FILE: &str = "missed-by-the-scan";
+
+    for caller in CALLERS {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        let ours = network.path("my-project").join(FILE);
+        fs::write(&ours, "content").unwrap();
+        expect_success(&flush(&syncs).await);
+        drop(syncs);
+
+        // A new client compares the indexes between the scan and the plan.
+        let syncs = network.syncs();
+        command_connection(&syncs).await;
+        fs::remove_file(&ours).unwrap();
+        let is_compare = |request: &Request| matches!(request, Request::CompareIndex { .. });
+        network.before("devbox", is_compare, move || {
+            fs::write(ours, "content").unwrap();
+            test_moments::fail_looks(FILE, Some(test_moments::TOO_MANY_OPEN_FILES));
+        });
+
+        let copy = flush_as(&syncs, caller).await;
+        test_moments::fail_looks(FILE, None);
+        assert_eq!(on_server(&network, FILE).as_deref(), Some("content"));
+        expect_failure(&copy, "file-unreadable", 6, "");
+        expect_success(&flush_as(&syncs, caller).await);
+    }
+}

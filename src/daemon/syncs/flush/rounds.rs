@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
     future::pending,
+    io,
     ops::ControlFlow,
     sync::{
         Arc,
@@ -60,7 +61,7 @@ use crate::{
         name::SyncName,
         path::WirePath,
         scan::{LeftOut, Reads, Scan},
-        source::Opener,
+        source::{Opener, is_gone},
     },
 };
 
@@ -995,12 +996,11 @@ impl Now {
             listed: RefCell::default(),
         }
     }
-}
 
-impl Client for Now {
-    fn find(&self, path: &WirePath) -> Option<bool> {
+    /// Like [`find`](Client::find), but returns the error if `path` leads nowhere.
+    fn look(&self, path: &WirePath) -> io::Result<Option<bool>> {
         let mut opener = self.opener.borrow_mut();
-        let is_directory = opener.is_directory(path).ok()?;
+        let is_directory = opener.is_directory(path)?;
 
         // Some file systems, such as on Windows, resolve a path under a different capitalisation or a
         // short name, so check the parent directory's listing for the exact name.
@@ -1009,21 +1009,32 @@ impl Client for Now {
 
         let mut listed = self.listed.borrow_mut();
         if !listed.contains_key(parent) {
-            let names = opener.names_beside(path).ok()?;
+            let names = opener.names_beside(path)?;
             listed.insert(parent.to_owned(), names.into_iter().collect());
         }
 
         let has_name = listed[parent].contains(OsStr::new(path.name()));
-        has_name.then_some(is_directory)
+        Ok(has_name.then_some(is_directory))
+    }
+}
+
+impl Client for Now {
+    fn find(&self, path: &WirePath) -> io::Result<Option<bool>> {
+        match self.look(path) {
+            Err(error) if is_gone(&error) => Ok(None),
+            found => found,
+        }
     }
 
     fn has_other_name(&self, path: &WirePath) -> bool {
-        let is_there = self.opener.borrow_mut().is_directory(path).is_ok();
-        is_there
-            && path.with_parents().any(|part| {
+        let looked_up = self.opener.borrow_mut().is_directory(path);
+        match looked_up {
+            Err(error) => !is_gone(&error),
+            Ok(_) => path.with_parents().any(|part| {
                 let part = part.to_owned().try_into();
-                part.is_ok_and(|part| self.find(&part).is_none())
-            })
+                part.is_ok_and(|part| !matches!(self.find(&part), Ok(Some(_))))
+            }),
+        }
     }
 
     fn read_error(&self, path: &WirePath) -> Option<String> {

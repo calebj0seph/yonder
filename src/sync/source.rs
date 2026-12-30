@@ -226,6 +226,9 @@ impl Opener {
 
     /// Opens and returns `path`'s parent directory.
     fn open_parent(&mut self, path: &WirePath) -> io::Result<&Dir> {
+        #[cfg(test)]
+        crate::test_moments::fail_if_requested(path.as_str())?;
+
         let mut names: Vec<_> = path.as_str().split('/').collect();
         names.pop();
 

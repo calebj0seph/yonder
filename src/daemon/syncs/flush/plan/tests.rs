@@ -32,8 +32,8 @@ struct Now {
 }
 
 impl Client for Now {
-    fn find(&self, path: &WirePath) -> Option<bool> {
-        self.existing.contains(&path.as_str()).then_some(true)
+    fn find(&self, path: &WirePath) -> io::Result<Option<bool>> {
+        Ok(self.existing.contains(&path.as_str()).then_some(true))
     }
 
     fn has_other_name(&self, _path: &WirePath) -> bool {
