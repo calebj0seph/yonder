@@ -161,8 +161,9 @@ pub enum Request {
 pub const MAX_OPEN_SYNCS: usize = 32;
 
 /// Maximum total [`Request::weight`] in bytes of unanswered requests for a single sync. The server closes
-/// the connection if a client exceeds this limit.
-pub const MAX_UNANSWERED: usize = 8 * 1024 * 1024;
+/// the connection if a client exceeds this limit. An answer takes at least a round trip, so at 200 ms this
+/// lets one sync use more than 1 Gbit/s.
+pub const MAX_UNANSWERED: usize = 32 * 1024 * 1024;
 
 /// Maximum total [`Request::weight`] in bytes of unanswered requests across all syncs combined.
 pub const MAX_ALL_UNANSWERED: usize = 64 * 1024 * 1024;

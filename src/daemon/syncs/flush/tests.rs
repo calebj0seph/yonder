@@ -25,7 +25,7 @@ use crate::{
     ipc::{flush::PathList, sync::State},
     protocol::{
         change::{self, FailureReason},
-        message::{Failure, FileCheck, MAX_OPEN_SYNCS, Reply, Request, SyncKey},
+        message::{Failure, FileCheck, MAX_OPEN_SYNCS, MAX_UNANSWERED, Reply, Request, SyncKey},
     },
     sync::source::tests::plain_file,
     sync::{
@@ -475,12 +475,12 @@ mod changes {
         assert!(!network.path("devbox/my-project/file").exists());
     }
 
-    /// Both the 10 MiB file and the 1500 long-named files span many messages, and only a bounded number can
-    /// be in flight without a reply.
+    /// Both the large file and the 1500 long-named files span many messages, and only a bounded number can be
+    /// in flight without a reply.
     #[tokio::test]
     async fn can_be_larger_than_every_limit() {
         let (network, syncs) = with_sync(&["devbox"]).await;
-        let mut noise = vec![0; 10 * 1024 * 1024];
+        let mut noise = vec![0; MAX_UNANSWERED + 1024 * 1024];
         getrandom::fill(&mut noise).unwrap();
         fs::write(network.path("my-project/large"), &noise).unwrap();
 
@@ -1301,13 +1301,13 @@ async fn an_interrupted_flush_ends_after_the_answers() {
     expect_success(&flush(&syncs).await);
 
     // More files than can be in flight without a reply at once.
-    for number in 0..200 {
+    for number in 0..250 {
         let file = network.path(&format!("my-project/{number}"));
-        fs::write(file, crate::sync::chunks::tests::noise(number, 60_000)).unwrap();
+        let content = crate::sync::chunks::tests::noise(number, MAX_UNANSWERED / 200);
+        fs::write(file, content).unwrap();
     }
 
     network.set_delay("devbox", Duration::from_secs(1));
-    let sent_before = network.change_count("devbox");
     let interrupted = tokio::spawn({
         let syncs = Arc::clone(&syncs);
         async move {
@@ -1320,7 +1320,8 @@ async fn an_interrupted_flush_ends_after_the_answers() {
         }
     });
 
-    while network.change_count("devbox") == sent_before {
+    let primary = syncs.servers.current(&server("devbox")).unwrap();
+    while primary.unfinished_changes().is_empty() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
@@ -1328,6 +1329,7 @@ async fn an_interrupted_flush_ends_after_the_answers() {
     let _turn = syncs.turn(&key.id).await;
     let copy = interrupted.await.expect("the flush panicked");
     assert_eq!(copy.error.unwrap().code, INTERRUPTED);
+    assert_eq!(primary.unfinished_changes(), BTreeSet::new());
 }
 
 /// A server can hang while working, or send `Reply::Working` indefinitely on purpose.

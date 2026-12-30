@@ -14,7 +14,10 @@ use crate::{
         flush::FlushedCopy,
         sync::{AutomaticFlushes, Creation, FlushedSyncs, State, SyncReport},
     },
-    protocol::{content::Compressed, message::Request},
+    protocol::{
+        content::Compressed,
+        message::{MAX_UNANSWERED, Request},
+    },
     sync::scan::Reads,
 };
 
@@ -549,10 +552,11 @@ mod commands {
             .network
             .set_delay("devbox", Duration::from_millis(500));
 
-        // Write enough files to fill the in-flight request window so sending is still in progress.
-        for number in 0..200 {
+        // Write more files than can be in flight without a reply, so sending is still in progress.
+        for number in 0..250 {
             let file = world.network.path(&format!("my-project/{number}"));
-            fs::write(file, crate::sync::chunks::tests::noise(number, 60_000)).unwrap();
+            let content = crate::sync::chunks::tests::noise(number, MAX_UNANSWERED / 200);
+            fs::write(file, content).unwrap();
         }
 
         let count = || world.network.change_count("devbox");

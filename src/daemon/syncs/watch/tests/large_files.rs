@@ -12,7 +12,7 @@ use crate::{
     daemon::local::LocalDirectory,
     protocol::{
         change::{FailedPath, FailureReason},
-        message::{Failure, Reply},
+        message::{Failure, MAX_UNANSWERED, Reply},
     },
     sync::chunks::tests::noise,
     test_moments::{self, Moment},
@@ -20,6 +20,9 @@ use crate::{
 
 /// Large enough to trigger chunked delta transfers.
 const LARGE: usize = 1_000_000;
+
+/// Large enough that the client waits for replies before it has sent the whole file.
+const LARGER_THAN_THE_LIMIT: usize = MAX_UNANSWERED + LARGE;
 
 #[tokio::test(start_paused = true)]
 async fn count_with_the_chunks_that_were_sent() {
@@ -77,8 +80,7 @@ async fn do_not_hold_up_the_end_of_a_sync() {
     world.network.set("devbox", Condition::Answers(answer));
     world.network.cut("devbox").await;
 
-    // Large enough that the client blocks waiting for replies before finishing the transfer.
-    let large = noise(1, 10 * LARGE);
+    let large = noise(1, LARGER_THAN_THE_LIMIT);
     fs::write(world.network.path("my-project/file"), large).unwrap();
     world.edit("other", "content");
     while !HAS_CONTENT.with_borrow(|has_content| *has_content) {
@@ -258,7 +260,11 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
 async fn that_failed_do_not_hold_up_smaller_ones() {
     let world = World::watched(&["devbox"]).await;
     world.network.set_room("devbox", Some(LARGE as u64 / 2));
-    fs::write(world.network.path("my-project/large"), noise(1, 12 * LARGE)).unwrap();
+    fs::write(
+        world.network.path("my-project/large"),
+        noise(1, LARGER_THAN_THE_LIMIT),
+    )
+    .unwrap();
 
     world.edit("small", "content");
     sleep(SOON).await;
@@ -279,7 +285,7 @@ async fn that_failed_do_not_hold_up_smaller_ones() {
     sleep(schedule::LAST_RETRY + SOON).await;
 
     let copy = world.network.path("devbox/my-project/large");
-    assert!(fs::read(copy).unwrap() == noise(1, 12 * LARGE));
+    assert!(fs::read(copy).unwrap() == noise(1, LARGER_THAN_THE_LIMIT));
 }
 
 /// Registers a test hook that mutates `file` whenever the client hits a test moment while reading it.
