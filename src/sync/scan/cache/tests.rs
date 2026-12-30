@@ -62,3 +62,34 @@ fn does_without_a_file_that_cannot_be_written() {
     Cache::open(&path).save([(file(), KNOWN)].iter());
     assert_eq!(get(&path), None);
 }
+
+/// A verification found an edit that kept the size and the modification time, and the disk is full.
+#[test]
+fn is_deleted_when_a_scan_cannot_be_saved() {
+    const OTHER: TableDefinition<&str, u64> = TableDefinition::new("known_files");
+
+    let (directory, path) = cache();
+    // Every write to this database fails, because the table in it has another type.
+    let database = Database::create(directory.path().join("other")).unwrap();
+    let transaction = database.begin_write().unwrap();
+    transaction.open_table(OTHER).unwrap();
+    transaction.commit().unwrap();
+
+    let unwritable = Cache {
+        path: path.clone(),
+        database: Some(database),
+        files: HashMap::new(),
+    };
+    unwritable.save([(file(), KNOWN)].iter());
+    assert_eq!(get(&path), None);
+}
+
+#[test]
+fn is_deleted_when_a_file_cannot_be_forgotten() {
+    // Only one process or handle can write at a time.
+    let (_directory, path) = cache();
+    let open = Cache::open(&path);
+    forget_in_cache(&path, &[file()]);
+    drop(open);
+    assert_eq!(get(&path), None);
+}

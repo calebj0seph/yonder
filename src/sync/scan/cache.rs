@@ -1,7 +1,8 @@
 //! Persistent scan cache recording previously hashed files of a synced directory.
 //!
 //! The files on disk are the source of truth. If the cache is missing, damaged or unwritable, the next scan
-//! only takes longer, so we log the problem and continue.
+//! only takes longer, so we log the problem and continue. We delete an unwritable cache, because its entries
+//! can be out of date.
 
 use std::{
     collections::HashMap,
@@ -91,7 +92,7 @@ impl Cache {
             .collect();
 
         // Entries still remaining in `self.files` were absent from `files` and must be removed.
-        let Some(database) = &self.database else {
+        let Some(database) = self.database.take() else {
             return;
         };
 
@@ -99,11 +100,10 @@ impl Cache {
             return;
         }
 
-        if let Err(error) = write(database, self.files.keys(), &changed) {
-            warn!(
-                "could not write scan cache `{}`: {error}",
-                self.path.display()
-            );
+        let written = write(&database, self.files.keys(), &changed);
+        drop(database);
+        if let Err(error) = written {
+            delete(&self.path, &error);
         }
     }
 }
@@ -113,7 +113,19 @@ impl Cache {
 pub fn forget_in_cache(path: &Path, files: &[WirePath]) {
     let forgotten = open_database(path).and_then(|database| write(&database, files.iter(), &[]));
     if let Err(error) = forgotten {
-        warn!("could not write scan cache `{}`: {error}", path.display());
+        delete(path, &error);
+    }
+}
+
+/// Deletes a cache that could not be updated, because a later scan would trust the old hash of a file that
+/// was edited without changing its size or modification time.
+fn delete(path: &Path, error: &redb::Error) {
+    warn!(
+        "deleting scan cache `{}` because writing it failed: {error}",
+        path.display()
+    );
+    if let Err(error) = fs::remove_file(path) {
+        warn!("could not delete scan cache `{}`: {error}", path.display());
     }
 }
 
