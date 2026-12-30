@@ -14,7 +14,6 @@ use tokio::{
     task::{JoinSet, spawn_blocking},
     time::timeout,
 };
-use tokio_io_timeout::TimeoutReader;
 
 #[cfg(has_server)]
 use crate::{
@@ -32,7 +31,8 @@ use crate::{
     sync::id::Id,
     transport::{
         CONNECT_TIME_LIMIT,
-        link::{Link, LinkError, QUEUE_LENGTH, SILENCE_LIMIT, link},
+        link::{Link, LinkError, QUEUE_LENGTH, SILENCE_LIMIT, link_over_stream},
+        process::{Reader, Writer},
     },
 };
 use lock::{LOCK_TIME_LIMIT, LockError, RootLock};
@@ -264,12 +264,12 @@ pub async fn serve<R, W>(
     stop: impl Future<Output = ServeError>,
 ) -> Result<(), ServeError>
 where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
 {
     let (working, mut finished) = mpsc::channel(1);
     let served = tokio::select! {
-        served = serve_client(reader, writer, prepared, working) => served,
+        served = serve_client(Box::new(reader), Box::new(writer), prepared, working) => served,
         error = stop => Err(error),
     };
 
@@ -308,16 +308,12 @@ pub async fn signalled() -> ServeError {
 
 /// Greets and serves one client connection. After a refusal, reads nothing from the client because the
 /// process may not be sandboxed.
-async fn serve_client<R, W>(
-    reader: R,
-    mut writer: W,
+async fn serve_client(
+    reader: Reader,
+    mut writer: Writer,
     prepared: Result<ServerDetails, Refusal>,
     working: Working,
-) -> Result<(), ServeError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+) -> Result<(), ServeError> {
     let details = match prepared {
         Ok(details) => details,
         Err(refusal) => {
@@ -328,7 +324,7 @@ where
 
     let greeting = tokio::time::timeout(
         CONNECT_TIME_LIMIT,
-        greet_client(Box::pin(TimeoutReader::new(reader)), &mut writer, &details),
+        greet_client(reader, &mut writer, &details),
     )
     .await
     .map_err(|_| ServeError::NoHello)??;
@@ -345,7 +341,7 @@ where
             .map_err(ServeError::Relay);
     }
 
-    let (link, carry) = link(greeting.frames, writer, QUEUE_LENGTH);
+    let (link, carry) = link_over_stream(greeting.frames, writer, QUEUE_LENGTH);
     tokio::pin!(carry);
 
     let answered = tokio::select! {

@@ -176,7 +176,7 @@ async fn log_in(
     let frames = FramedRead::new(reader, FrameCodec::new());
 
     let (sender, mut sent) = duplex(1024);
-    let (helper, carry) = link(frames, sender, QUEUE_LENGTH);
+    let (helper, carry) = link(frames, sender, Some(SILENCE_LIMIT), QUEUE_LENGTH);
 
     // Ignore send errors if the test has already ended.
     let _ = connected.send(helper);

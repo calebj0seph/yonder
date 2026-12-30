@@ -26,11 +26,12 @@ cat > /usr/local/bin/yonder-newer <<'SCRIPT'
 printf '\000yonder\n\000\007\143\0059.0.0'
 cat > /dev/null
 SCRIPT
-# Sends a protocol version 1 hello that accepts the client, then a message with ID 7 and an unknown kind.
+# Sends a protocol version 1 hello that accepts the client, then a message with ID 7 and an unknown kind in
+# the first piece of the stream.
 cat > /usr/local/bin/yonder-other-build <<'SCRIPT'
 #!/bin/sh
 printf '\000yonder\n\000\017\001\0050.1.0\000\001/\000\001\000\000\000'
-printf '\000\000\000\002\007\011'
+printf '\000\010\000\000\000\000\000\002\007\011'
 cat > /dev/null
 SCRIPT
 cat > /usr/local/bin/yonder-silent <<'SCRIPT'

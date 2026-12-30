@@ -12,11 +12,15 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{Notify, mpsc, watch},
-    time::{Instant, MissedTickBehavior, interval},
+    time::{Instant, MissedTickBehavior, interval, timeout},
 };
 use tokio_io_timeout::{TimeoutReader, TimeoutWriter};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
+use super::{
+    process::{Reader, Writer},
+    stream::{self, Stream, record::RecordDecoder, stream},
+};
 use crate::protocol::{
     frame::{Frame, FrameCodec, FrameError},
     message::Message,
@@ -30,8 +34,7 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// Period of silence after which either side treats the connection as dead.
 pub const SILENCE_LIMIT: Duration = Duration::from_secs(15);
 
-/// Maximum frames buffered in each direction. A small change waits behind queued frames from another sync's
-/// upload.
+/// Incoming buffer size for requests to the server, and for both sides of `yonder exec`.
 pub const QUEUE_LENGTH: usize = 4;
 
 /// Incoming buffer size for server replies. A single 1 MiB reply can expand to over 40 MiB in memory when it
@@ -99,6 +102,7 @@ fn ping_id(started: Instant) -> u64 {
 /// Reason a connection ended unexpectedly before either side closed it.
 #[derive(Debug, thiserror::Error)]
 pub enum LinkError {
+    /// Also returned when the peer stays connected without receiving the last frames.
     #[error("the connection was silent for {} seconds", SILENCE_LIMIT.as_secs())]
     Silent,
     #[error(transparent)]
@@ -114,14 +118,56 @@ impl From<FrameError> for LinkError {
     }
 }
 
+/// Builds a [`Link`] over a [`stream()`] whose first connection has already carried the hello.
+///
+/// Works like [`link`], except that the stream notices when the peer has been silent for [`SILENCE_LIMIT`],
+/// and that closing the writer waits until the peer has received every frame.
+pub fn link_over_stream<Ours, Theirs>(
+    frames: FramedRead<Reader, FrameCodec<Message<Theirs>>>,
+    writer: Writer,
+    incoming_length: usize,
+) -> (
+    Link<Ours, Theirs>,
+    impl Future<Output = Result<(), LinkError>>,
+)
+where
+    Ours: Serialize,
+    Theirs: DeserializeOwned,
+{
+    // Records follow the hello, so keep the bytes that were read with it and replace only the decoder.
+    let first = stream::Connection {
+        reader: frames.map_decoder(|_| RecordDecoder),
+        writer,
+    };
+    let (Stream { reader, writer, .. }, carry_stream) = stream(first);
+
+    let reader = Box::pin(TimeoutReader::new(reader));
+    let frames = FramedRead::new(reader, FrameCodec::new());
+    let (link, carry_link) = link(frames, writer, None, incoming_length);
+
+    let carry = async move {
+        tokio::pin!(carry_link);
+        tokio::select! {
+            result = &mut carry_link => result,
+            // The reader still returns the frames that arrived, followed by the reason for the end.
+            () = carry_stream => carry_link.await,
+        }
+    };
+
+    (link, carry)
+}
+
 /// Builds the [`Link`] channels and the driver future that moves frames between those channels and the
-/// underlying connection. `incoming_length` sets how many incoming frames can buffer.
+/// underlying connection. If there is a `silence_limit`, the link ends when nothing arrives for that long.
+/// `incoming_length` sets how many incoming frames can buffer.
 ///
 /// The driver also sends pings and answers the peer's pings. It finishes when the peer closes the
-/// connection, or when `outgoing` is dropped and every queued frame has been sent.
+/// connection, or when `outgoing` is dropped, every queued frame has been sent and the writer is closed.
+/// Closing the writer takes at most [`SILENCE_LIMIT`].
 pub fn link<R, W, Ours, Theirs>(
     mut frames: FramedRead<LimitedReader<R>, FrameCodec<Message<Theirs>>>,
     writer: W,
+    silence_limit: Option<Duration>,
     incoming_length: usize,
 ) -> (
     Link<Ours, Theirs>,
@@ -133,7 +179,8 @@ where
     Ours: Serialize,
     Theirs: DeserializeOwned,
 {
-    let (outgoing, mut to_send) = mpsc::channel(QUEUE_LENGTH);
+    // Queue only one frame, because a small change waits behind every queued frame of another sync's upload.
+    let (outgoing, mut to_send) = mpsc::channel(1);
     let (received, incoming) = mpsc::channel(incoming_length);
     let (measured, round_trip) = watch::channel(None);
 
@@ -152,7 +199,7 @@ where
         // slow link. Time spent blocked while `received` is full does not count here, because we are not
         // reading, and the write timeout covers that interval instead.
         let reader = frames.get_mut().as_mut();
-        reader.set_timeout_pinned(Some(SILENCE_LIMIT));
+        reader.set_timeout_pinned(silence_limit);
 
         while let Some(frame) = frames.next().await {
             let Frame {
@@ -192,7 +239,7 @@ where
 
     let write = async move {
         let mut writer = Box::pin(TimeoutWriter::new(writer));
-        writer.as_mut().set_timeout_pinned(Some(SILENCE_LIMIT));
+        writer.as_mut().set_timeout_pinned(silence_limit);
         let mut writer = FramedWrite::new(writer, FrameCodec::new());
 
         let mut pings = interval(PING_INTERVAL);
@@ -202,7 +249,7 @@ where
             let (request_id, message) = tokio::select! {
                 frame = to_send.recv() => match frame {
                     Some(Frame { request_id, message }) => (request_id, Message::Content(message)),
-                    None => return Ok(()),
+                    None => break,
                 },
                 Ok(()) = unanswered.changed() => (*unanswered.borrow_and_update(), Message::Pong),
                 _ = pings.tick() => (ping_id(started), Message::Ping),
@@ -228,6 +275,13 @@ where
             }
 
             sent?;
+        }
+
+        // Over a stream, this waits until the peer has received every frame. Without a limit, a peer that
+        // stays connected without receiving them would hold the link open.
+        match timeout(SILENCE_LIMIT, writer.close()).await {
+            Ok(closed) => Ok(closed?),
+            Err(_) => Err(LinkError::Silent),
         }
     };
 

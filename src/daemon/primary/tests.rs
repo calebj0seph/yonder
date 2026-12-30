@@ -1,14 +1,41 @@
 use std::time::Duration;
 
-use futures_util::future::join_all;
-use tokio::{sync::watch, time::timeout};
+use futures_util::future::{join, join_all};
+use tokio::{
+    io::{AsyncWriteExt, duplex, split},
+    sync::watch,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+use tokio_util::codec::FramedRead;
 
 use super::*;
 use crate::{
-    protocol::hello::ServerDetails,
+    protocol::{frame::FrameCodec, hello::ServerDetails},
     server::index::tests::many_files,
-    transport::link::{Link, Probe},
+    transport::{
+        link::{Link, LinkError, Probe, QUEUE_LENGTH, link_over_stream},
+        process::Reader,
+    },
 };
+
+fn connection(link: Link<Request, Reply>, ended: JoinHandle<Result<(), LinkError>>) -> Connection {
+    Connection {
+        software_version: String::new(),
+        server: ServerDetails {
+            root: "/srv/yonder".to_owned(),
+            home: None,
+            is_sandboxed: true,
+            boot_id: None,
+            ignores_case: false,
+            pipes: None,
+        },
+        round_trip: Default::default(),
+        link,
+        ended,
+        ssh: None,
+    }
+}
 
 /// Fake server side of a primary connection driven directly by the test.
 struct Server {
@@ -21,26 +48,13 @@ impl Server {
         let (outgoing, requests) = mpsc::channel(100);
         let (replies, incoming) = mpsc::channel(1);
 
-        let connection = Connection {
-            software_version: String::new(),
-            server: ServerDetails {
-                root: "/srv/yonder".to_owned(),
-                home: None,
-                is_sandboxed: true,
-                boot_id: None,
-                ignores_case: false,
-                pipes: None,
-            },
-            round_trip: Default::default(),
-            link: Link {
-                outgoing,
-                incoming,
-                round_trip: watch::channel(None).1,
-                probe: Probe::new().0,
-            },
-            ended: tokio::spawn(std::future::pending()),
-            ssh: None,
+        let link = Link {
+            outgoing,
+            incoming,
+            round_trip: watch::channel(None).1,
+            probe: Probe::new().0,
         };
+        let connection = connection(link, tokio::spawn(std::future::pending()));
 
         let primary = Primary::new("devbox".to_owned(), connection, Budget::default());
         (primary, Self { requests, replies })
@@ -121,4 +135,36 @@ async fn an_unexpected_part_closes_the_connection() {
     let error = listed.unwrap_err();
     assert_eq!(error.code, SERVER_FAILED);
     assert!(error.message.contains("devbox"), "{error:?}");
+}
+
+/// The link reports no error when the cut is between two messages, even if it is inside a record of the
+/// stream.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_waits_fails_when_the_connection_is_cut() {
+    let (near, mut far) = duplex(1024);
+    let (reader, writer) = split(near);
+    let reader: Reader = Box::new(reader);
+    let (link, carry) = link_over_stream(
+        FramedRead::new(reader, FrameCodec::new()),
+        Box::new(writer),
+        QUEUE_LENGTH,
+    );
+    let connection = connection(link, tokio::spawn(carry));
+    let primary = Primary::new("devbox".to_owned(), connection, Budget::default());
+
+    let cut = async {
+        sleep(Duration::from_secs(1)).await;
+        // The length of a record with 9 bytes, of which only one follows.
+        far.write_all(&[0, 9, 0]).await.unwrap();
+        drop(far);
+    };
+    let (answer, ()) = join(primary.list_syncs(), cut).await;
+
+    let error = answer.unwrap_err();
+    assert_eq!(error.code, CONNECTION_LOST);
+    assert!(
+        error.message.ends_with("connection closed"),
+        "{}",
+        error.message
+    );
 }

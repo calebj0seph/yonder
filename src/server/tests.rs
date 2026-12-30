@@ -6,6 +6,7 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
+use tokio_util::io::InspectReader;
 
 use super::*;
 use crate::{
@@ -64,13 +65,13 @@ impl Client {
             async move { serve(reader, writer, Ok(details), stopped(&stop)).await }
         });
 
-        let (reader, mut writer) = split(client_stream);
+        let (reader, writer) = split(client_stream);
+        let (reader, mut writer): (Reader, Writer) = (Box::new(reader), Box::new(writer));
         let details = ClientDetails {
             role: Role::Primary,
         };
-        let reader = Box::pin(TimeoutReader::new(reader));
         let greeting = greet_server(reader, &mut writer, &details).await.unwrap();
-        let (link, carry) = link(greeting.frames, writer, QUEUE_LENGTH);
+        let (link, carry) = link_over_stream(greeting.frames, writer, QUEUE_LENGTH);
 
         let freeze = Arc::new(Notify::new());
         let frozen = Arc::clone(&freeze);
@@ -192,17 +193,14 @@ mod connection {
     async fn refuses_a_client_without_reading_its_hello() {
         let (mut client, server) = duplex(1024);
         client.write_all(b"from the client").await.unwrap();
-        let (mut reader, writer) = split(server);
+        let (reader, writer) = split(server);
+        let reader = InspectReader::new(reader, |_| panic!("the server reads"));
         let refusal = Refusal::RootUnusable("reason".to_owned());
 
-        let error = serve(&mut reader, writer, Err(refusal), pending())
+        let error = serve(reader, writer, Err(refusal), pending())
             .await
             .unwrap_err();
         assert!(matches!(error, ServeError::Refused(_)));
-
-        let mut unread = [0; 15];
-        reader.read_exact(&mut unread).await.unwrap();
-        assert_eq!(&unread, b"from the client");
     }
 }
 

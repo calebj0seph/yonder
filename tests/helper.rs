@@ -29,7 +29,7 @@ use yonder::{
         message::{DirectoryId, SyncKey},
     },
     sync::id::Id,
-    transport::link::{Link, LinkError, QUEUE_LENGTH, link},
+    transport::link::{Link, LinkError, QUEUE_LENGTH, SILENCE_LIMIT, link},
 };
 
 /// Login shell used by tests and its startup file. macOS `/bin/sh` reads no startup file even when
@@ -200,7 +200,7 @@ async fn connect(
 ) {
     let reader = Box::pin(tokio_io_timeout::TimeoutReader::new(stdout));
     let greeting = receive_banner(reader).await.unwrap();
-    let (link, carry) = link(greeting.frames, stdin, QUEUE_LENGTH);
+    let (link, carry) = link(greeting.frames, stdin, Some(SILENCE_LIMIT), QUEUE_LENGTH);
     (link, tokio::spawn(carry))
 }
 

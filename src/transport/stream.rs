@@ -47,8 +47,9 @@ fn weight(bytes: &[u8]) -> usize {
 }
 
 /// Weight of unacknowledged pieces at which a connection gets no more. It is a little more than the 2 MiB
-/// that OpenSSH allows on the way, so it doesn't slow a connection down.
-const CONNECTION_LIMIT: usize = 3 * 1024 * 1024;
+/// that OpenSSH allows on the way, so it doesn't slow a connection down. It isn't larger, because a small
+/// change waits behind these pieces.
+const CONNECTION_LIMIT: usize = 2 * 1024 * 1024 + 512 * 1024;
 
 /// Maximum weight of the pieces that one side sends before the other side's reader has taken them. Neither
 /// side keeps more pieces than this in memory for one direction, even if the other side ignores the limit.

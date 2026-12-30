@@ -3,7 +3,7 @@
 use std::{convert::Infallible, io, mem, sync::Arc, time::Duration};
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::Notify,
     time::{Instant, sleep_until},
 };
@@ -17,6 +17,7 @@ use super::{
     Added, ConnectionId, Shared, StreamError,
     record::{Record, RecordDecoder, encode_acknowledgement, encode_piece},
 };
+use crate::transport::process::{Reader, Writer};
 
 /// Encoded pieces are collected up to about this length and written at once.
 const WRITE_LENGTH: usize = 256 * 1024;
@@ -24,9 +25,6 @@ const WRITE_LENGTH: usize = 256 * 1024;
 /// Minimum time between an acknowledgement and the next one without a piece, because that one costs a packet
 /// of its own.
 const ACKNOWLEDGEMENT_INTERVAL: Duration = Duration::from_millis(1);
-
-pub type Reader = Box<dyn AsyncRead + Send + Unpin>;
-pub type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// Both directions of one connection.
 pub struct Connection {

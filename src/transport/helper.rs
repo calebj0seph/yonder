@@ -1,12 +1,13 @@
 //! Connections to `yonder exec-helper`, each running one remote program.
 
 use tokio::{process::Child, task::JoinHandle, time::Instant};
+use tokio_io_timeout::TimeoutReader;
 
 use super::{
     CONNECT_TIME_LIMIT,
     error::ConnectError,
-    greeted, limited,
-    link::{Link, LinkError, QUEUE_LENGTH, link},
+    greeted,
+    link::{Link, LinkError, QUEUE_LENGTH, SILENCE_LIMIT, link},
     process::{Pipes, SshProcess},
     remote::SshCommand,
     start,
@@ -53,10 +54,10 @@ async fn attempt(ssh: &SshCommand, pipes: Pipes) -> Result<HelperConnection, Con
     } = start(ssh, pipes).await?;
 
     let deadline = Instant::now() + CONNECT_TIME_LIMIT;
-    let banner = receive_banner(limited(stdout));
+    let banner = receive_banner(Box::pin(TimeoutReader::new(stdout)));
     let (greeting, ssh, _) = greeted(child, stderr, deadline, banner).await?;
 
-    let (link, carry) = link(greeting.frames, stdin, QUEUE_LENGTH);
+    let (link, carry) = link(greeting.frames, stdin, Some(SILENCE_LIMIT), QUEUE_LENGTH);
     Ok(HelperConnection {
         link,
         ended: tokio::spawn(carry),

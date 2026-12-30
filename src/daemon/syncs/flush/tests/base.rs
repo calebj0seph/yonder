@@ -376,7 +376,8 @@ async fn automatic_flushes_go_on_with_the_base_after_a_full_disk() {
     sleep(2 * LAST_RETRY).await;
     place.expect_equal("devbox");
     let sent = place.network.transferred("devbox") - before;
-    assert!(sent < 2 * FEW, "{sent}");
+    // Most of these bytes are pings. Sending even one file would still exceed the limit.
+    assert!(sent < 3 * FEW, "{sent}");
 }
 
 /// The base has forgotten `large`, yet still has the file on disk.

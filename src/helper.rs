@@ -69,7 +69,7 @@ use crate::{
     server::{self, ProgramDirectory, ProgramLock},
     sync::id::Id,
     transport::{
-        link::{Link, QUEUE_LENGTH, link},
+        link::{Link, QUEUE_LENGTH, SILENCE_LIMIT, link},
         remote::DataRoot,
     },
 };
@@ -183,6 +183,7 @@ pub async fn serve(
     let (mut link, carry) = link(
         FramedRead::new(reader, FrameCodec::new()),
         writer,
+        Some(SILENCE_LIMIT),
         QUEUE_LENGTH,
     );
     let mut carry = Box::pin(carry);

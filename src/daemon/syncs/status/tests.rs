@@ -149,9 +149,10 @@ mod differences {
         assert!(!theirs.join("gone").exists());
     }
 
-    /// The index spans more frames than the intermediate queues can hold, which on a busy machine can take
-    /// longer than the idle timeout.
-    #[tokio::test(start_paused = true)]
+    /// The index spans more frames than the queues can hold, so the server's worker thread waits for room. The
+    /// clock isn't paused, because it would stand still during that wait, and the stream needs its timer to
+    /// acknowledge what has arrived and so make room.
+    #[tokio::test]
     async fn can_come_from_an_index_with_many_parts() {
         let (network, syncs) = with_sync().await;
         write_on_server(&network, &syncs, &many_files(12_000)).await;

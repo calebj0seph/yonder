@@ -16,12 +16,11 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, duplex, split},
+    io::{AsyncReadExt, duplex, split},
     sync::{Notify, mpsc, watch},
     task::JoinHandle,
     time::{Instant, sleep, sleep_until},
 };
-use tokio_io_timeout::TimeoutReader;
 use tokio_util::io::{InspectReader, InspectWriter};
 
 use super::{
@@ -43,7 +42,8 @@ use crate::{
     transport::{
         CONNECT_TIME_LIMIT, Connection,
         error::ConnectError,
-        link::{ANSWER_QUEUE_LENGTH, Link, QUEUE_LENGTH, link},
+        link::{ANSWER_QUEUE_LENGTH, Link, QUEUE_LENGTH, link_over_stream},
+        process::{Reader, Writer},
     },
 };
 
@@ -422,7 +422,14 @@ impl Network {
                     let condition = host.condition;
                     host.served = Some(tokio::spawn(async move {
                         if let Condition::Answers(answer) = condition {
-                            serve_strangely(reader, writer, &details, answer, &has_panicked).await;
+                            serve_strangely(
+                                Box::new(reader),
+                                Box::new(writer),
+                                &details,
+                                answer,
+                                &has_panicked,
+                            )
+                            .await;
                             return Ok(());
                         }
 
@@ -438,13 +445,14 @@ impl Network {
                 let details = ClientDetails {
                     role: Role::Primary,
                 };
-                let (reader, mut writer) = split(stream);
-                let reader = Box::pin(TimeoutReader::new(reader));
+                let (reader, writer) = split(stream);
+                let (reader, mut writer): (Reader, Writer) = (Box::new(reader), Box::new(writer));
                 let greeting = greet_server(reader, &mut writer, &details)
                     .await
                     .map_err(|_| ConnectError::Closed(Default::default()))?;
 
-                let (mut link, carry) = link(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
+                let (mut link, carry) =
+                    link_over_stream(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
                 let (outgoing, requests) = mpsc::channel::<Frame<Request>>(1);
                 let to_server = std::mem::replace(&mut link.outgoing, outgoing);
 
@@ -655,15 +663,15 @@ pub fn no_helper() -> DialHelper {
 }
 
 async fn serve_strangely(
-    reader: impl AsyncRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
+    reader: Reader,
+    mut writer: Writer,
     details: &ServerDetails,
     answer: fn(&Request) -> Vec<Reply>,
     has_panicked: &AtomicBool,
 ) {
-    let reader = Box::pin(TimeoutReader::new(reader));
     let greeting = greet_client(reader, &mut writer, details).await.unwrap();
-    let (mut link, carry): (Link<Reply, Request>, _) = link(greeting.frames, writer, QUEUE_LENGTH);
+    let (mut link, carry): (Link<Reply, Request>, _) =
+        link_over_stream(greeting.frames, writer, QUEUE_LENGTH);
 
     let answering = async {
         let mut is_open = false;

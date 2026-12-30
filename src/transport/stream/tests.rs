@@ -5,7 +5,6 @@ use tokio::{
     task::{JoinHandle, yield_now},
     time::{sleep, timeout},
 };
-use tokio_io_timeout::TimeoutReader;
 use tokio_util::{bytes::BytesMut, codec::FramedRead};
 
 use super::{
@@ -14,10 +13,6 @@ use super::{
         encode_piece,
     },
     *,
-};
-use crate::{
-    protocol::frame::{Frame, FrameCodec},
-    transport::link::{Link, LinkError, QUEUE_LENGTH, link},
 };
 use wire::{Condition, Wire, connect, connection, delayed};
 
@@ -882,59 +877,5 @@ mod acknowledgements {
         assert!(times.len() > 10, "{} acknowledgements", times.len());
         let distances = times.windows(2).map(|pair| pair[1] - pair[0]);
         assert!(distances.min() >= Some(Duration::from_millis(1)));
-    }
-}
-
-/// The stream takes the place of a link's connection.
-mod under_a_link {
-    use super::*;
-
-    type Text = Link<String, String>;
-
-    fn link_over(stream: Stream) -> (Text, impl Future<Output = Result<(), LinkError>>) {
-        let reader = Box::pin(TimeoutReader::new(stream.reader));
-        link(
-            FramedRead::new(reader, FrameCodec::new()),
-            stream.writer,
-            QUEUE_LENGTH,
-        )
-    }
-
-    fn frame(request_id: u64, length: usize) -> Frame<String> {
-        Frame {
-            request_id,
-            message: "x".repeat(length),
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn carries_frames_of_all_sizes_in_order() {
-        let pair = start([delayed(50); 4]);
-        let (near, carry_near) = link_over(pair.near);
-        let (mut far, carry_far) = link_over(pair.far);
-        tokio::spawn(carry_near);
-        tokio::spawn(carry_far);
-
-        let lengths = (0..60).map(|number| match number % 3 {
-            0 => 10,
-            1 => 40_000,
-            _ => 1_000_000,
-        });
-        let frames: Vec<_> = (0..)
-            .zip(lengths)
-            .map(|(id, length)| frame(id, length))
-            .collect();
-
-        let send = async {
-            for frame in &frames {
-                near.outgoing.send(frame.clone()).await.unwrap();
-            }
-        };
-        let receive = async {
-            for frame in &frames {
-                assert!(far.incoming.recv().await.as_ref() == Some(frame));
-            }
-        };
-        future::join(send, receive).await;
     }
 }

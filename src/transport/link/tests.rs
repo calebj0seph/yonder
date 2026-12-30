@@ -1,10 +1,14 @@
 use futures_util::future;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf, duplex, split},
-    time::{sleep, timeout},
+    time::sleep,
 };
+use tokio_util::bytes::BytesMut;
 
-use super::*;
+use super::{
+    super::stream::record::{Acknowledgement, encode_acknowledgement, encode_piece},
+    *,
+};
 
 type Codec = FrameCodec<Message<String>>;
 
@@ -21,6 +25,7 @@ fn start(
     link(
         FramedRead::new(reader, FrameCodec::new()),
         writer,
+        Some(SILENCE_LIMIT),
         QUEUE_LENGTH,
     )
 }
@@ -50,6 +55,14 @@ fn frame<M>(request_id: u64, message: M) -> Frame<M> {
         request_id,
         message,
     }
+}
+
+fn assert_cut(error: &LinkError) {
+    assert!(
+        matches!(error, LinkError::Frame(FrameError::Io(error))
+            if error.kind() == io::ErrorKind::UnexpectedEof),
+        "{error}"
+    );
 }
 
 mod heartbeat {
@@ -336,13 +349,15 @@ mod ending {
         let (near, far) = duplex(1024);
         let (link, carry) = start(near);
 
-        for id in 0..3 {
-            let message = frame(id, "last words".to_owned());
-            link.outgoing.send(message).await.unwrap();
-        }
-
-        drop(link);
-        carry.await.unwrap();
+        let send = async move {
+            for id in 0..3 {
+                let message = frame(id, "last words".to_owned());
+                link.outgoing.send(message).await.unwrap();
+            }
+            drop(link);
+        };
+        let (result, ()) = future::join(carry, send).await;
+        result.unwrap();
 
         let mut peer = Peer::new(far);
         let mut ids = Vec::new();
@@ -383,11 +398,102 @@ mod ending {
         far.write_all(&[0, 0, 0, 9]).await.unwrap();
         far.shutdown().await.unwrap();
 
-        let error = carry.await.unwrap_err();
-        assert!(
-            matches!(&error, LinkError::Frame(FrameError::Io(e))
-                if e.kind() == io::ErrorKind::UnexpectedEof),
-            "{error}"
-        );
+        assert_cut(&carry.await.unwrap_err());
+    }
+}
+
+mod over_a_stream {
+    use super::*;
+
+    fn start(
+        connection: DuplexStream,
+    ) -> (
+        Link<String, String>,
+        impl Future<Output = Result<(), LinkError>>,
+    ) {
+        let (reader, writer) = split(connection);
+        let reader: Reader = Box::new(reader);
+        link_over_stream(
+            FramedRead::new(reader, FrameCodec::new()),
+            Box::new(writer),
+            QUEUE_LENGTH,
+        )
+    }
+
+    /// Sends a record every 10 seconds, which carries no bytes and confirms none.
+    async fn stay_without_receiving(mut peer: DuplexStream) {
+        let nothing = Acknowledgement {
+            received: 0,
+            delivered: 0,
+        };
+        let mut record = BytesMut::new();
+        encode_acknowledgement(nothing, &mut record);
+
+        while peer.write_all(&record).await.is_ok() {
+            sleep(Duration::from_secs(10)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stays_open_while_records_arrive_without_a_message() {
+        let (near, far) = duplex(1024);
+        let (_link, carry) = start(near);
+        tokio::spawn(stay_without_receiving(far));
+
+        let ended = timeout(4 * SILENCE_LIMIT, carry).await;
+        assert!(ended.is_err(), "the connection ended: {ended:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn loses_no_message_when_it_ends() {
+        let (near, far) = duplex(1024);
+        let (near, carry_near) = start(near);
+        let (mut far, carry_far) = start(far);
+        let ended = tokio::spawn(future::join(carry_near, carry_far));
+
+        let count = 2 * QUEUE_LENGTH as u64;
+        for id in 0..count {
+            let message = frame(id, "x".repeat(100_000));
+            near.outgoing.send(message).await.unwrap();
+        }
+        drop(near);
+
+        // The connection has ended by the time that the last messages are taken.
+        sleep(SILENCE_LIMIT).await;
+        for id in 0..count {
+            assert_eq!(far.incoming.recv().await.unwrap().request_id, id);
+        }
+        assert!(matches!(ended.await.unwrap(), (Ok(()), Ok(()))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ends_after_15_seconds_when_the_last_message_is_never_received() {
+        let (near, far) = duplex(1024);
+        let (link, carry) = start(near);
+        tokio::spawn(stay_without_receiving(far));
+
+        let message = frame(1, "last words".to_owned());
+        link.outgoing.send(message).await.unwrap();
+        let started = Instant::now();
+        drop(link);
+        let result = timeout(2 * SILENCE_LIMIT, carry)
+            .await
+            .expect("the connection stays open");
+
+        assert!(matches!(result, Err(LinkError::Silent)));
+        assert_eq!(started.elapsed().as_secs(), 15);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_a_connection_that_is_cut_inside_a_message() {
+        let (near, mut far) = duplex(1024);
+        let (_link, carry) = start(near);
+
+        let mut record = BytesMut::new();
+        encode_piece(0, &[0, 0, 0, 9], &mut record);
+        far.write_all(&record).await.unwrap();
+        far.shutdown().await.unwrap();
+
+        assert_cut(&carry.await.unwrap_err());
     }
 }

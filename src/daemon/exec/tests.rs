@@ -25,7 +25,7 @@ use crate::{
     sync::chunks::tests::noise,
     transport::{
         error::ConnectError,
-        link::{QUEUE_LENGTH, link},
+        link::{LinkError, QUEUE_LENGTH, SILENCE_LIMIT, link},
     },
 };
 
@@ -170,10 +170,7 @@ fn connect(connected: &mpsc::UnboundedSender<Helper>) -> HelperConnection {
 
 fn join<Ours, Theirs>(
     stream: DuplexStream,
-) -> (
-    Link<Ours, Theirs>,
-    JoinHandle<Result<(), crate::transport::link::LinkError>>,
-)
+) -> (Link<Ours, Theirs>, JoinHandle<Result<(), LinkError>>)
 where
     Ours: serde::Serialize + Send + 'static,
     Theirs: serde::de::DeserializeOwned + Send + 'static,
@@ -183,6 +180,7 @@ where
     let (link, carry) = link(
         FramedRead::new(reader, FrameCodec::new()),
         writer,
+        Some(SILENCE_LIMIT),
         QUEUE_LENGTH,
     );
     (link, tokio::spawn(carry))
@@ -839,7 +837,7 @@ mod while_it_runs {
         }
 
         // Messages already in flight between the two queues can also fit on top of the queue capacity.
-        let queued = 2 * QUEUE_LENGTH;
+        let queued = 1 + QUEUE_LENGTH;
         assert!((queued..queued + 8).contains(&sent), "{sent}");
 
         for _ in 0..sent {

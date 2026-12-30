@@ -5,10 +5,9 @@ use std::{process::Stdio, time::Duration};
 
 use tempfile::TempDir;
 use tokio::{
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, Command},
     time::timeout,
 };
-use tokio_io_timeout::TimeoutReader;
 use yonder::{
     protocol::{
         frame::Frame,
@@ -17,7 +16,8 @@ use yonder::{
     },
     sync::id::Id,
     transport::{
-        link::{LimitedReader, Link, QUEUE_LENGTH, link},
+        link::{Link, QUEUE_LENGTH, link_over_stream},
+        process::Reader,
         stream::MAX_CONNECTIONS,
     },
 };
@@ -28,7 +28,7 @@ const TIME_LIMIT: Duration = Duration::from_secs(10);
 struct Server {
     process: Child,
     input: ChildStdin,
-    greeting: Greeting<ServerDetails, LimitedReader<ChildStdout>, Message<Reply>>,
+    greeting: Greeting<ServerDetails, Reader, Message<Reply>>,
 }
 
 impl Server {
@@ -42,7 +42,7 @@ impl Server {
             .spawn()
             .unwrap();
         let mut input = process.stdin.take().unwrap();
-        let output = Box::pin(TimeoutReader::new(process.stdout.take().unwrap()));
+        let output: Reader = Box::new(process.stdout.take().unwrap());
 
         let details = ClientDetails { role };
         let greeting = greet_server(output, &mut input, &details).await.unwrap();
@@ -77,7 +77,7 @@ impl First {
             input,
             greeting,
         } = Server::start(root, Role::Primary).await;
-        let (link, carry) = link(greeting.frames, input, QUEUE_LENGTH);
+        let (link, carry) = link_over_stream(greeting.frames, Box::new(input), QUEUE_LENGTH);
         tokio::spawn(carry);
 
         let mut first = Self { link, process };

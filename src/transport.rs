@@ -7,7 +7,6 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, timeout, timeout_at},
 };
-use tokio_io_timeout::TimeoutReader;
 
 use crate::protocol::{
     frame::FrameError,
@@ -15,9 +14,9 @@ use crate::protocol::{
     message::{Reply, Request},
 };
 use error::{ConnectError, Ending, diagnose};
-use link::{ANSWER_QUEUE_LENGTH, LimitedReader, Link, LinkError, link};
+use link::{ANSWER_QUEUE_LENGTH, Link, LinkError, link_over_stream};
 use output::OutputReader;
-use process::{Pipes, Reader, SshProcess};
+use process::{Pipes, SshProcess};
 use remote::{DataRoot, SshCommand};
 
 pub mod destination;
@@ -100,11 +99,11 @@ async fn attempt(
         child,
         stderr,
         deadline,
-        greet_server(limited(stdout), &mut writer, details),
+        greet_server(stdout, &mut writer, details),
     )
     .await?;
 
-    let (mut link, carry) = link(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
+    let (mut link, carry) = link_over_stream(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
     let carried = tokio::spawn(carry);
 
     // The server sends its hello without waiting for ours, so only a ping reply proves our write path works.
@@ -141,10 +140,6 @@ async fn start(ssh: &SshCommand, pipes: Pipes) -> Result<SshProcess, ConnectErro
         program: ssh.program.clone(),
         source,
     })
-}
-
-fn limited(reader: Reader) -> LimitedReader<Reader> {
-    Box::pin(TimeoutReader::new(reader))
 }
 
 /// Waits for the hello or banner from the remote command started by `ssh`, or diagnoses why none arrived.
