@@ -660,42 +660,6 @@ mod executable_bits {
             expect_success(&flush(&syncs).await);
         }
 
-        /// Nobody has changed the file on the server.
-        #[tokio::test]
-        async fn that_need_a_new_file_name_nothing_as_restored_after_a_lost_connection() {
-            let (network, syncs) = with_sync(&["devbox"]).await;
-            expect_success(&flush(&syncs).await);
-
-            let theirs = network.path("devbox/my-project/file");
-            let mut login_count = network.login_count("devbox");
-            let mut lost_count = 0;
-            for (number, budget) in (200..2600).step_by(60).enumerate() {
-                fs::hard_link(&theirs, network.path(&format!("link-{number}"))).unwrap();
-                let new_mode = if number % 2 == 0 { 0o755 } else { 0o644 };
-                set_mode(&network.path("my-project/file"), new_mode);
-
-                network.cut("devbox").await;
-                network.cut_after("devbox", &[budget]);
-
-                let mut copy = flush(&syncs).await;
-                if copy.error.is_some() {
-                    // The connection broke before the data root was open.
-                    let devbox = server("devbox");
-                    syncs.servers.forget_failure(&devbox).await.unwrap();
-                    copy = flush(&syncs).await;
-                }
-
-                let restored = &expect_success(&copy).restored.paths;
-                assert_eq!(*restored, [""; 0], "after {budget} bytes");
-                assert_eq!(mode(&theirs) & 0o100, new_mode & 0o100);
-
-                lost_count += usize::from(network.login_count("devbox") > login_count + 1);
-                login_count = network.login_count("devbox");
-            }
-
-            assert!(lost_count > 0);
-        }
-
         #[tokio::test]
         async fn are_restored_after_someone_changed_them_on_the_server() {
             let (network, syncs) = with_sync(&["devbox"]).await;
@@ -1575,35 +1539,6 @@ mod failure {
         assert!(message.ends_with("and 1199 more paths failed"), "{message}");
     }
 
-    /// The server could have restored drifted files before the connection broke, without the client
-    /// receiving the reply.
-    #[tokio::test]
-    async fn is_not_mistaken_for_a_restored_path_after_a_lost_connection() {
-        let (network, syncs) = with_sync(&["devbox"]).await;
-        let paths = || (0..1200).map(|number| number.to_string());
-        for path in paths() {
-            fs::write(network.path("my-project").join(path), [0; 200]).unwrap();
-        }
-        expect_success(&flush(&syncs).await);
-
-        for path in paths() {
-            fs::write(network.path("devbox/my-project").join(path), "theirs").unwrap();
-        }
-
-        network.set_room("devbox", Some(100));
-        network.cut("devbox").await;
-        // The comparison still gets through.
-        network.cut_after("devbox", &[2000]);
-
-        let copy = flush(&syncs).await;
-        let error = expect_failure(&copy, "server-disk-full", 6, "Free some space");
-        assert!(
-            error.message.ends_with("and 1199 more paths failed"),
-            "{error:?}"
-        );
-        assert_eq!(copy.changes.unwrap().restored.count, 0);
-    }
-
     /// Each failure description takes more memory than its path alone, and only the first `MAX_FAILED`
     /// failures are shown.
     #[tokio::test]
@@ -1883,44 +1818,6 @@ mod lost_connection {
         let (network, syncs) = with_sync(&["devbox"]).await;
         cut_connections(&network, 1).await;
         expect_success(&flush(&syncs).await);
-        assert_eq!(network.login_count("devbox"), 3);
-    }
-
-    /// The server restores the file and loses its connection before the reply. It then has nothing left to
-    /// restore, so only the first attempt knows about the file.
-    #[tokio::test]
-    async fn does_not_hide_what_the_flush_overwrote() {
-        thread_local! {
-            static HAS_RESTORED: Cell<bool> = const { Cell::new(false) };
-        }
-
-        let (network, syncs) = with_sync(&["devbox"]).await;
-        drop(syncs);
-
-        let answer = |request: &Request| match request {
-            Request::CompareIndex { .. } if HAS_RESTORED.get() => vec![Reply::IndexEqual],
-            Request::CompareIndex { .. } => {
-                let file = "file".to_owned().try_into().unwrap();
-                vec![Reply::Drifted(vec![file]), Reply::IndexEqual]
-            }
-            Request::Apply { .. } => {
-                HAS_RESTORED.set(true);
-                Vec::new()
-            }
-            request => panic!("{request:?}"),
-        };
-        network.set("devbox", Condition::Answers(answer));
-
-        let syncs = network.syncs();
-        let cut = async {
-            while !HAS_RESTORED.get() {
-                tokio::task::yield_now().await;
-            }
-            network.cut("devbox").await;
-        };
-        let (copy, ()) = tokio::join!(flush(&syncs), cut);
-
-        assert_eq!(expect_success(&copy).restored.paths, ["file"]);
         assert_eq!(network.login_count("devbox"), 3);
     }
 

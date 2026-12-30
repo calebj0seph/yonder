@@ -123,10 +123,6 @@ pub struct Progress {
     /// Paths modified or deleted on the server outside Yonder that the server has now restored.
     pub restored: BTreeSet<WirePath>,
 
-    /// Paths that had drifted before a round that ended mid-flight (for example after a lost connection).
-    /// The server can have restored them without our receiving the reply that says so.
-    pub sent_again: BTreeSet<WirePath>,
-
     pub forgotten: BTreeSet<WirePath>,
 
     /// What the last scan left out.
@@ -141,9 +137,6 @@ pub struct Progress {
 
     /// Count of additional server-side failed paths omitted from `failed`.
     pub more_failed: usize,
-
-    /// Paths in `sent_again` that failed on the server and were therefore not restored.
-    pub failed_again: BTreeSet<WirePath>,
 
     /// Files whose executable bit the server can only update by replacing them. Later rounds send their
     /// content even though nothing has changed them on the server.
@@ -319,16 +312,6 @@ pub async fn run(
         progress.last = None;
         progress.failed.clear();
         progress.more_failed = 0;
-        progress.failed_again.clear();
-
-        // The server can restore these paths before the round fails, and the report then names them. After a
-        // round that succeeds, the server's replies have named every path it restored.
-        let sent_before = progress.sent_again.clone();
-        let drifted_in_scan = drifted
-            .iter()
-            .filter(|path| scanned.scan.index.contains_key(path))
-            .cloned();
-        progress.sent_again.extend(drifted_in_scan);
 
         let before = scanned.git.has_unknown().then(|| index.clone());
         let mut done = source
@@ -344,16 +327,8 @@ pub async fn run(
         }
 
         progress.last = Some(done.index.clone());
-        progress.sent_again = sent_before;
         progress.failed = done.failed;
         progress.more_failed = done.more_failed;
-
-        progress.failed_again = progress
-            .sent_again
-            .iter()
-            .filter(|path| failures.covers(path))
-            .cloned()
-            .collect();
 
         let needs_new_file = if source.caller.is_automatic() {
             // Replacing the file would undo edits on the server that an automatic flush was not asked to

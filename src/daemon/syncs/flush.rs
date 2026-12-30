@@ -2,7 +2,7 @@
 //! automatically for a watched sync.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -600,23 +600,7 @@ fn finish(
         .or(progress.first.as_ref())
         .unwrap_or(&empty);
 
-    let failed_paths: HashSet<_> = progress
-        .failed
-        .iter()
-        .map(|one| one.path.as_str())
-        .collect();
-    let maybe_restored = progress.sent_again.iter().filter(|path| {
-        !progress.failed_again.contains(path)
-            && !path.with_parents().any(|part| failed_paths.contains(part))
-    });
-
-    let restored_paths: BTreeSet<_> = progress
-        .restored
-        .iter()
-        .chain(maybe_restored)
-        .cloned()
-        .collect();
-    let restored_texts = texts(restored_paths, index);
+    let restored_texts = texts(std::mem::take(&mut progress.restored), index);
     let restored = registry
         .blocking_lock()
         .add_unseen(key, &copy.server, restored_texts);
