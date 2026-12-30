@@ -448,7 +448,7 @@ impl Syncs {
                 }
 
                 if error.code == SERVER_FAILED {
-                    return Err(self.explain(server, &source, error).await);
+                    return Err(self.explain(name, &sync, server, caller, error).await);
                 }
 
                 let is_worth_reconnecting =
@@ -562,17 +562,24 @@ impl Syncs {
 
     /// Checks whether a server failure happened because the server no longer has the sync, returning
     /// `not_created` if so.
-    async fn explain(&self, server: &ServerName, source: &Source<'_>, error: CliError) -> CliError {
-        let Ok(primary) = self.primary(server, source.caller).await else {
+    pub(super) async fn explain(
+        &self,
+        name: &SyncName,
+        sync: &Sync,
+        server: &ServerName,
+        caller: Caller,
+        error: CliError,
+    ) -> CliError {
+        let Ok(primary) = self.primary(server, caller).await else {
             return error;
         };
 
         let created = ServerSync {
-            key: source.key(),
+            key: sync.copy(name, server),
             state: RecordState::Created,
         };
         match primary.list_syncs().await {
-            Ok(syncs) if !syncs.contains(&created) => not_created(source.name, source.sync, server),
+            Ok(syncs) if !syncs.contains(&created) => not_created(name, sync, server),
             _ => error,
         }
     }

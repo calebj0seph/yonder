@@ -11,7 +11,7 @@ use super::{Syncs, blocking, flush::texts, status::different_paths};
 use crate::{
     config::ServerName,
     daemon::{
-        primary::{Compared, Primary},
+        primary::{Compared, Primary, SERVER_FAILED},
         registry::SyncState,
         servers::Caller,
     },
@@ -94,6 +94,12 @@ impl Syncs {
             let answer = self.ask_one(server, Caller::Viewer, &compare).await;
             let (mut judgement, error) = match answer {
                 Ok(judgement) => (judgement, None),
+                Err(error) if error.code == SERVER_FAILED => {
+                    let error = self
+                        .explain(name, &sync, server, Caller::Viewer, error)
+                        .await;
+                    (Judgement::default(), Some(error))
+                }
                 Err(error) => (Judgement::default(), Some(error)),
             };
 

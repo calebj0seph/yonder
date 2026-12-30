@@ -1,7 +1,7 @@
 use std::{io::Read, thread};
 
 use super::*;
-use crate::test_directory::TestDirectory;
+use crate::{error::CliError, test_directory::TestDirectory};
 
 /// A configuration file in a temporary directory.
 struct Fixture {
@@ -106,6 +106,24 @@ mod loading {
             assert!(matches!(error, ConfigError::Invalid { .. }));
             assert!(error.to_string().contains(problem), "{error}");
         }
+    }
+
+    /// Some editors and shells on Windows save text as UTF-16 by default.
+    #[test]
+    fn rejects_a_file_in_another_encoding() {
+        let fixture = Fixture::new("");
+        let utf_16: Vec<_> = TWO_SERVERS
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&fixture.path, [&[0xff, 0xfe], &utf_16[..]].concat()).unwrap();
+
+        let error = Config::load(&fixture.path).unwrap_err();
+        assert!(error.to_string().contains("not UTF-8"), "{error}");
+
+        let error = CliError::from(error);
+        assert_eq!((&*error.code, error.exit_code), ("config-invalid", 2));
+        assert!(error.hint.unwrap().contains("Fix the configuration file"));
     }
 }
 

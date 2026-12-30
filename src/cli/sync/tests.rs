@@ -115,6 +115,31 @@ Yonder will delete my-project on devbox automatically as soon as it can, so no a
         assert_eq!(list_text(&reports), expected);
     }
 
+    /// The warning about the server names the next step.
+    #[test]
+    fn does_not_call_a_deletion_on_an_unreachable_server_settled() {
+        let mut sync = report(State::Deleting, Watching::Off, None);
+        sync.watching = None;
+        sync.servers[0].automatic_flushes = None;
+        let reports = Reports {
+            syncs: vec![sync],
+            unavailable_servers: vec![UnavailableServer {
+                server: "devbox".to_owned().try_into().unwrap(),
+                error: error("server-unreachable", 4),
+            }],
+        };
+
+        let expected = "\
+NAME        SERVER  STATE     WATCHED  LAST AUTOMATIC FLUSH  DIRECTORY
+my-project  devbox  deleting  -        -                     /work/my-project
+
+Yonder will delete my-project on devbox automatically as soon as it can.
+
+warning: devbox: server-unreachable!
+hint: mend server-unreachable";
+        assert_eq!(list_text(&reports), expected);
+    }
+
     #[test]
     fn says_what_a_removal_left() {
         let server = |name: &str| name.to_owned().try_into().unwrap();

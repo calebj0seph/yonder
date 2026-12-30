@@ -56,6 +56,18 @@ async fn names_the_side_on_which_a_file_changed() {
     assert_eq!(copy.changed_on_both, [""; 0]);
 }
 
+#[tokio::test]
+async fn says_how_to_create_a_missing_copy_again() {
+    let (network, syncs) = flushed().await;
+    fs::remove_dir_all(network.path("devbox/my-project")).unwrap();
+
+    let copy = verify(&syncs).await;
+    assert_eq!(copy.result, VerificationResult::Failed);
+    let error = copy.error.unwrap();
+    assert_eq!(error.code, "sync-not-created");
+    assert!(error.hint.unwrap().contains("`yonder sync create \""));
+}
+
 /// Git is no longer tracking the file, so the client cannot tell which executable bit is intended.
 #[test]
 fn ignores_a_changed_bit_only_where_the_client_does_not_specify_it() {

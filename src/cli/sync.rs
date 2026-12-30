@@ -781,17 +781,28 @@ fn owed_text(sync: &SyncReport, reports: &Reports) -> String {
         .filter(|on| on.state == State::Deleting)
         .partition(|on| watching::waits_for_login(on, reports));
 
-    let needing_no_action: Vec<_> = others
+    let automatic: Vec<_> = others
         .into_iter()
         .filter(|on| watching::deletion_error(on, reports).is_none())
         .collect();
 
     let mut text = String::new();
-    if !needing_no_action.is_empty() {
+    if !automatic.is_empty() {
+        // The warning about an unavailable server can ask the user to do something.
+        let is_any_unavailable = automatic.iter().any(|on| {
+            let mut unavailable = reports.unavailable_servers.iter();
+            unavailable.any(|unavailable| unavailable.server == on.server)
+        });
+        let no_action = if is_any_unavailable {
+            ""
+        } else {
+            ", so no action is needed"
+        };
+
         text += &format!(
-            "\n\nYonder will delete {} on {} automatically as soon as it can, so no action is needed.",
+            "\n\nYonder will delete {} on {} automatically as soon as it can{no_action}.",
             sync.name,
-            join(needing_no_action.iter().map(|on| &on.server))
+            join(automatic.iter().map(|on| &on.server))
         );
     }
 

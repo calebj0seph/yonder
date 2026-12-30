@@ -351,6 +351,11 @@ fn lock(path: &Path) -> io::Result<File> {
 fn read(path: &Path) -> Result<Option<String>, ConfigError> {
     match fs::read_to_string(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        // `read_to_string` reports text that is not UTF-8 as `InvalidData`.
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Err(ConfigError::Invalid {
+            path: path.to_owned(),
+            source: Error::custom("it is not UTF-8 text"),
+        }),
         result => result.map(Some).map_err(|source| io_error(path, source)),
     }
 }
