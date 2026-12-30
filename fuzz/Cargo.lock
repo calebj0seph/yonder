@@ -1190,6 +1190,8 @@ dependencies = [
  "notify",
  "postcard",
  "redb",
+ "regex-automata",
+ "regex-syntax",
  "rustix",
  "seccompiler",
  "serde",

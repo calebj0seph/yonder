@@ -3,6 +3,8 @@ use std::fs;
 use super::*;
 use crate::test_directory::{TestDirectory, open};
 
+mod git;
+
 /// Returns a synced directory whose `.yonderignore` has this content.
 fn root(content: impl AsRef<[u8]>) -> TestDirectory {
     let root = TestDirectory::new();
@@ -75,116 +77,31 @@ mod patterns {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn apply_to_paths_with_the_separator_of_windows() {
+        let patterns = parse("a/b\nc/*.log\n").unwrap();
+        assert!(patterns.leaves_out_entry(r"a\b".as_ref(), false));
+        assert!(patterns.leaves_out_entry(r"c\d.log".as_ref(), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_to_names_that_are_not_valid_unicode() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let patterns = parse("*.log\na?b\nd/[!a]\n").unwrap();
+        let leaves_out = |path| patterns.leaves_out_entry(OsStr::from_bytes(path).as_ref(), false);
+        for path in [&b"x/\xff.log"[..], b"a\xffb", b"d/\xff"] {
+            assert!(leaves_out(path), "{path:?}");
+        }
+        assert!(!leaves_out(b"a\xff\xffb"));
+    }
+
     #[test]
     fn can_come_from_a_windows_editor() {
         expect("\u{feff}first\r\nsecond\r\n", "first", "third");
         expect("\u{feff}first\r\nsecond\r\n", "second", "third");
-    }
-}
-
-mod git {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
-
-    use super::*;
-
-    /// The content of an ignore file, and paths of which some are left out. Those of directories end
-    /// with `/`.
-    const CASES: &[(&str, &[&str])] = &[
-        ("*.{js,ts}", &["a.js", "a.ts", "a.{js,ts}"]),
-        (
-            ".env.*\n!.env.{prod,stage}",
-            &[".env.prod", ".env.{prod,stage}"],
-        ),
-        ("{a}\nb}\n{c", &["a", "{a}", "b", "b}", "c", "{c"]),
-        ("\\{a\\}", &["a", "{a}"]),
-        ("[{]a[}]", &["a", "{a}"]),
-        ("[!!]{b,c}[d]", &["abd", "a{b,c}d"]),
-        ("[a]{b,c}", &["ab", "ac", "a{b,c}"]),
-        ("a", &["a", "b", "x/a", "a/x"]),
-        ("/a", &["a", "x/a"]),
-        ("a/", &["a", "x/a/", "y/a/z"]),
-        ("a/b", &["a/b", "x/a/b"]),
-        ("*", &["a", ".a", "x/a"]),
-        ("*\n!*/\n!*.rs", &["a", "a.rs", "x/a.rs", "x/b"]),
-        ("a/*\n!a/b", &["a/b", "a/c"]),
-        ("a\n!a/b", &["a/b", "b"]),
-        ("**/a", &["a", "x/a", "x/y/a"]),
-        ("a/**", &["a/", "x/a/b"]),
-        ("/a/**", &["a/b", "a/c/d", "x/a/b"]),
-        ("a/**/b", &["a/b", "a/x/b", "a/x/y/b", "ab"]),
-        ("a**b", &["ab", "axb", "a/b"]),
-        ("a*b", &["ab", "axb", "a/b"]),
-        ("a?b", &["ab", "axb", "a/b"]),
-        ("[a-c]x", &["ax", "dx"]),
-        ("[!a-c]x\n[^d]y", &["ax", "dx", "cy", "dy"]),
-        ("[[:digit:]]", &["1", "a"]),
-        ("# a\n\\#b\n\\!c", &["# a", "a", "#b", "!c"]),
-        ("a  \n b\r\nc\\ ", &["a", " b", "b", "c", "c "]),
-        ("A", &["a", "b"]),
-    ];
-
-    /// Returns the paths that git leaves out. Each case has a directory with its own ignore file.
-    fn left_out_by_git(cases: &[(&str, &[&str])]) -> Vec<String> {
-        let repository = TestDirectory::new();
-        let mut input = Vec::new();
-        for (number, (patterns, paths)) in cases.iter().enumerate() {
-            let root = repository.path().join(number.to_string());
-            fs::create_dir(&root).unwrap();
-            fs::write(root.join(".gitignore"), patterns).unwrap();
-            for path in *paths {
-                // Git looks at the disk to find out what is a directory.
-                if path.ends_with('/') {
-                    fs::create_dir_all(root.join(path)).unwrap();
-                }
-                input.extend(format!("{number}/{}\0", path.trim_end_matches('/')).bytes());
-            }
-        }
-        let git = |arguments: &[&str]| {
-            let mut command = Command::new("git");
-            command
-                .args(["-c", "core.ignoreCase=false", "-c", "core.excludesFile="])
-                .args(arguments)
-                .current_dir(repository.path())
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", repository.path().join("none"))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped());
-            command.spawn().unwrap()
-        };
-        assert!(git(&["init", "-q"]).wait().unwrap().success());
-        let mut check = git(&["check-ignore", "--no-index", "-z", "--stdin"]);
-        let mut stdin = check.stdin.take().unwrap();
-        let written = std::thread::spawn(move || stdin.write_all(&input));
-        let output = check.wait_with_output().unwrap();
-        written.join().unwrap().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let output = String::from_utf8(output.stdout).unwrap();
-        output.split_terminator('\0').map(str::to_owned).collect()
-    }
-
-    fn left_out_by_us(cases: &[(&str, &[&str])]) -> Vec<String> {
-        let mut left_out = Vec::new();
-        for (number, (content, paths)) in cases.iter().enumerate() {
-            let patterns = parse(content).unwrap();
-            for path in *paths {
-                let (name, is_directory) = match path.strip_suffix('/') {
-                    Some(name) => (name, true),
-                    None => (*path, false),
-                };
-                if leaves_out(&patterns, name, is_directory) {
-                    left_out.push(format!("{number}/{}", path.trim_end_matches('/')));
-                }
-            }
-        }
-        left_out
-    }
-
-    #[test]
-    fn leaves_out_the_same_paths() {
-        assert_eq!(left_out_by_us(CASES), left_out_by_git(CASES));
     }
 }
 
@@ -240,73 +157,74 @@ mod file {
     fn names_the_line_of_a_wrong_pattern() {
         let error = parse("target\n[b-a]\n").err().unwrap().to_string();
         assert!(error.starts_with("line 2: "), "{error}");
-        assert!(error.contains("[b-a]"), "{error}");
+        assert!(error.contains("`b-a`"), "{error}");
     }
 
-    /// Someone else can have written the file. It took 20 seconds when each bracket caused a search for
-    /// its end.
     #[test]
-    fn is_refused_quickly_when_no_class_has_an_end() {
-        let started = std::time::Instant::now();
-        assert!(parse("[".repeat(1024 * 1024)).is_err());
-        assert!(parse("[[:".to_owned() + &"[:".repeat(512 * 1024 - 2)).is_err());
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    fn can_have_very_many_names() {
+        let names: String = (0..80_000).map(|name| format!("{name}\n")).collect();
+        let patterns = parse(names).unwrap();
+        assert!(leaves_out(&patterns, "a/79999", false));
+        assert!(!leaves_out(&patterns, "a/80000", false));
     }
 
-    /// The `ignore` crate reads these in another way than git, and could copy a file that the user wants
-    /// to leave out.
+    /// Someone else can have written the file, and each wildcard can cost time for each name.
     #[test]
-    fn cannot_have_a_backslash_that_git_reads_in_another_way() {
-        for pattern in [
-            r"secrets[\-_.]*",
-            r"[!\]]",
-            r"file[[:alnum:]\-_].txt",
-            r"**\.env",
-            r"a/**\b",
-        ] {
-            let error = parse(format!("target\n{pattern}\n")).err().unwrap();
-            assert!(
-                matches!(error, IgnoreFileError::Backslash { line: 2 }),
-                "{error}"
-            );
-        }
-        for pattern in [
-            r"# [\a]", r"\[a]", r"a\*b", r"\**", r"[a]\[", "**/a", r"\\[a]",
-        ] {
-            assert!(parse(pattern).is_ok(), "{pattern}");
-        }
+    fn cannot_have_very_many_wildcards() {
+        assert!(parse("?".repeat(10_000)).is_ok());
+        let error = parse("?".repeat(10_001)).err().unwrap();
+        assert!(
+            matches!(error, IgnoreFileError::TooManyWildcards),
+            "{error}"
+        );
     }
 
-    /// A class matches one byte, as in git, and such a character has more.
     #[test]
-    fn cannot_have_a_class_with_a_character_outside_of_ascii() {
-        for pattern in [
-            "caf[\u{e9}e]",
-            "[e\u{301}]",
-            "[!\u{e9}]",
-            "[a-\u{e9}]",
+    fn cannot_have_patterns_that_need_too_much_memory() {
+        let error = parse(format!("*{}", "a".repeat(1_000_000))).err().unwrap();
+        assert!(matches!(error, IgnoreFileError::TooLong), "{error}");
+    }
+
+    /// Git reads these too, but then a part of the pattern or all of it matches nothing.
+    #[test]
+    fn cannot_have_a_pattern_that_misses_what_it_means() {
+        use PatternError::*;
+
+        for (pattern, expected) in [
+            ("[a", Unclosed),
+            ("[]", Unclosed),
+            ("[ab/\u{e9}", Unclosed),
+            ("[[:alpha:", Unclosed),
+            ("[a\\]", Unclosed),
+            ("caf[\u{e9}e]", NotAscii),
+            ("[e\u{301}]", NotAscii),
+            ("[!\u{e9}]", NotAscii),
+            ("[a-\u{e9}]", NotAscii),
             // The composed form of this sign is an ordinary `K`.
-            "[\u{212a}]",
-            // The name of a group of characters has no end here, so all of this is a class.
-            "[[:\u{e9}:]",
+            ("[\u{212a}]", NotAscii),
+            ("[z-a]", EmptyRange(b'z', b'a')),
+            ("[[:letter:]]", UnknownGroup("letter".to_owned())),
+            ("a\\", Backslash),
+            // The slash at the end only says that the pattern is for directories.
+            ("a\\/", Backslash),
         ] {
             let error = parse(format!("target\n{pattern}\n")).err().unwrap();
-            assert!(
-                matches!(error, IgnoreFileError::NotAscii { line: 2 }),
-                "{error}"
-            );
+            let IgnoreFileError::Pattern { line: 2, error } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(error, expected, "{pattern}");
         }
-        for pattern in ["# [\u{e9}]", "\\[\u{e9}]", "[a]\u{e9}", "\u{e9}?"] {
+        for pattern in ["# [a", "\\[\u{e9}]", "[a]\u{e9}", "\u{e9}?"] {
             assert!(parse(pattern).is_ok(), "{pattern}");
         }
-        let error = parse("[ab/\u{e9}").err().unwrap();
-        assert!(matches!(error, IgnoreFileError::Pattern { .. }), "{error}");
     }
 
     /// Redirected output of old Windows shells has this encoding.
     #[test]
     fn cannot_be_utf_16() {
-        let error = parse(b"\xff\xfet\0a\0").err().unwrap();
-        assert!(matches!(error, IgnoreFileError::Encoding));
+        for content in [&b"\xff\xfet\0a\0"[..], b"t\0a\0"] {
+            let error = parse(content).err().unwrap();
+            assert!(matches!(error, IgnoreFileError::Encoding));
+        }
     }
 }
