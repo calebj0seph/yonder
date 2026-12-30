@@ -114,7 +114,7 @@ mod finds {
 
         let (findings, bits) = place.read("other", &["script"]);
         assert_eq!(bits, [NotSpecified]);
-        assert_eq!((findings.problem, findings.index_files), (None, Vec::new()));
+        assert_eq!(findings.problem, None);
     }
 
     #[test]
@@ -180,10 +180,7 @@ mod finds {
 
         let update = ["submodule", "--quiet", "update", "--init", "--recursive"];
         place.git("my-project", &update);
-        let (findings, bits) = place.read("my-project", &files);
-        assert_eq!(bits, [Yes, No, Yes]);
-        assert_eq!(findings.index_files.len(), 3);
-        assert!(findings.index_files.iter().all(|index| index.is_file()));
+        assert_eq!(place.bits("my-project", &files), [Yes, No, Yes]);
 
         // A sync can also start below the top, or in the submodule itself.
         let below = ["outer/file", "outer/inner/script"];
@@ -279,16 +276,6 @@ mod capitalisation {
             place.bits("large/tools", &["script", "file"]),
             [Yes, NotSpecified]
         );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn can_differ_in_the_path_of_a_submodule() {
-        let place = Place::new();
-        place.create("library", &["script"]);
-        place.add_submodule("my-project", "Library");
-
-        assert_eq!(place.bits("my-project", &["library/script"]), [Yes]);
     }
 }
 
@@ -392,7 +379,6 @@ mod a_repository_of_someone_else {
 
         // Looking for the server takes seconds.
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(findings.index_files, [""; 0].map(PathBuf::from));
     }
 }
 
@@ -540,7 +526,7 @@ mod as_git {
         place.git("large", &sparse);
         fs::create_dir_all(place.path("large/left/deep")).unwrap();
 
-        for (directory, file) in [("large/left/deep", "script"), ("large", "Left/deep/script")] {
+        for (directory, file) in [("large/left/deep", "script"), ("large", "left/deep/script")] {
             let (findings, bits) = place.read(directory, &[file]);
             assert_eq!(bits, [NotSpecified]);
 

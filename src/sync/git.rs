@@ -44,7 +44,7 @@ pub struct Problem {
     pub hides_bits: bool,
 }
 
-/// Problems and git index paths discovered while reading executable bits.
+/// Problems found while reading executable bits.
 #[derive(Clone, Debug, Default)]
 pub struct Findings {
     /// The first problem that hides executable bits, or the first problem overall if none does.
@@ -53,12 +53,6 @@ pub struct Findings {
     /// Directories where a problem prevented reading executable bits, each with a trailing `/` (or empty for
     /// the root).
     unknown: Vec<String>,
-
-    /// Paths of every relevant git index file, for a watcher, including ones git has not created yet.
-    ///
-    /// Git replaces the index file rather than editing it in place, so watch its parent directory. This list
-    /// changes whenever a repository or submodule is added or removed.
-    pub index_files: Vec<PathBuf>,
 }
 
 impl Findings {
@@ -97,7 +91,6 @@ impl Findings {
 pub fn read(root: &Path, index: &mut Index) -> Findings {
     let deadline = Instant::now() + TIME_LIMIT;
     let mut findings = Findings::default();
-    let mut directories = Directories::default();
 
     // Working tree paths relative to `root`, using the same trailing-`/` format as `Findings::unknown`.
     let mut places = vec![String::new()];
@@ -113,7 +106,7 @@ pub fn read(root: &Path, index: &mut Index) -> Findings {
             continue;
         }
 
-        let tree = match WorkingTree::read(root, &place, &mut findings.index_files) {
+        let tree = match WorkingTree::read(root, &place) {
             Ok(Some(tree)) => tree,
             Ok(None) => continue,
             Err(problem) => {
@@ -131,7 +124,7 @@ pub fn read(root: &Path, index: &mut Index) -> Findings {
                 }
                 Tracked::Submodule | Tracked::Collapsed => {
                     strip_directory(path.trim_end_matches('/'), &tree.prefix)
-                        .and_then(|below| directories.find(index, &format!("{place}{below}")))
+                        .map(|below| format!("{place}{below}/"))
                 }
             };
             let Some(directory) = directory else { return };
@@ -169,37 +162,6 @@ fn files_in<'a>(index: &'a mut Index, directory: &'a str) -> impl Iterator<Item 
         })
 }
 
-/// Scan directories indexed by lower-case path, mapping to `None` when several differ only in case.
-#[derive(Default)]
-struct Directories(Option<HashMap<String, Option<String>>>);
-
-impl Directories {
-    /// Returns the path of a directory as it appears in `index`, with a trailing `/`. Its capitalisation can
-    /// differ from the path in git's index.
-    fn find(&mut self, index: &Index, path: &str) -> Option<String> {
-        let exact = WirePath::try_from(path.to_owned()).ok()?;
-        if index.get(&exact) == Some(&Entry::Directory) {
-            return Some(format!("{path}/"));
-        }
-
-        let names = self.0.get_or_insert_with(|| {
-            let mut names = HashMap::new();
-            let directories = index
-                .iter()
-                .filter(|(_, entry)| **entry == Entry::Directory);
-            for (path, _) in directories {
-                names
-                    .entry(path.as_str().to_lowercase())
-                    .and_modify(|name| *name = None)
-                    .or_insert_with(|| Some(format!("{}/", path.as_str())));
-            }
-            names
-        });
-
-        names.get(&path.to_lowercase())?.clone()
-    }
-}
-
 /// A scanned file paired with its path relative to the working tree and its executable bit.
 type FileOnDisk<'a> = (&'a str, &'a mut Executable);
 
@@ -214,13 +176,9 @@ struct WorkingTree {
 }
 
 impl WorkingTree {
-    /// Reads the git index of the working tree at `place` within `root`, and records its index path in
-    /// `index_files`. Returns `None` when git tracks nothing there.
-    fn read(
-        root: &Path,
-        place: &str,
-        index_files: &mut Vec<PathBuf>,
-    ) -> Result<Option<Self>, Problem> {
+    /// Reads the git index of the working tree at `place` within `root`. Returns `None` when git tracks
+    /// nothing there.
+    fn read(root: &Path, place: &str) -> Result<Option<Self>, Problem> {
         let found = Repository::find(&root.join(place), place.is_empty(), root)
             .map_err(|(top, refused)| explain(&top, refused))?;
         let Some(Repository { top, git_directory }) = found else {
@@ -229,9 +187,8 @@ impl WorkingTree {
 
         let (git_directory, _) =
             open(&git_directory, root).map_err(|refused| explain(&top, refused))?;
-        let path = git_directory.join("index");
-        index_files.push(path.clone());
 
+        let path = git_directory.join("index");
         let content = match open(&path, root).and_then(|(_, file)| Ok(index_file::read(file)?)) {
             Ok(content) => content,
             // A new repository has no index file before its first `git add`.

@@ -174,17 +174,13 @@ mod from_git {
         fs::write(world.network.path(".git/index"), "broken").unwrap();
     }
 
-    /// Returns the server index cached by the daemon for the next flush.
-    async fn kept(world: &World) -> Arc<crate::sync::index::Index> {
+    /// Returns the bit of `script` in the server index that the daemon keeps for the next flush.
+    async fn bit_of_script(world: &World) -> Executable {
         let turns = world.syncs.turns.of(&world.id().await);
         let copy = turns.copy(&server("devbox"));
         let known = copy.known.lock().await;
-        Arc::clone(&known.as_ref().unwrap().index)
-    }
-
-    async fn bit_of_script(world: &World) -> Executable {
         let script = "script".to_owned().try_into().unwrap();
-        kept(world).await[&script].executable()
+        known.as_ref().unwrap().index[&script].executable()
     }
 
     #[tokio::test(start_paused = true)]
@@ -199,8 +195,7 @@ mod from_git {
         assert_eq!(bit_of_script(&world).await, Executable::Yes);
     }
 
-    /// Periodic checks still run without resending files or reallocating the cached index when nothing
-    /// changed.
+    /// Periodic checks still run without resending files when nothing changed.
     #[tokio::test(start_paused = true)]
     async fn that_cannot_be_read_lead_to_nothing_while_nothing_changes() {
         let world = world().await;
@@ -209,7 +204,6 @@ mod from_git {
         world.edit("file", "new");
         sleep(SOON).await;
         let before = world.automatic().await.unwrap();
-        let index = kept(&world).await;
         let change_count = world.network.change_count("devbox");
 
         sleep(HOUR).await;
@@ -219,7 +213,6 @@ mod from_git {
         assert!((1..=checks).contains(&(after.flush_count - before.flush_count)));
 
         assert_eq!(world.network.change_count("devbox"), change_count);
-        assert!(Arc::ptr_eq(&index, &kept(&world).await), "another copy");
     }
 
     #[tokio::test(start_paused = true)]

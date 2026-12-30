@@ -313,18 +313,9 @@ pub async fn run(
         progress.failed.clear();
         progress.more_failed = 0;
 
-        let before = scanned.git.has_unknown().then(|| index.clone());
-        let mut done = source
+        let done = source
             .run_round(primary, &scanned, index, drifted, &mut failures, progress)
             .await?;
-
-        if let Some(before) = before {
-            // When git executable bits are unknown, `for_server` builds a fresh index per flush even if
-            // nothing changed. Reuse `before` when equal so the existing allocation is shared and keeps
-            // its budget accounting if it came from the server.
-            let after = done.index.clone();
-            done.index = blocking(move || if *before == *after { before } else { after }).await;
-        }
 
         progress.last = Some(done.index.clone());
         progress.failed = done.failed;
