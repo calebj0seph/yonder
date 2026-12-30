@@ -3,9 +3,13 @@
 use std::{
     collections::BTreeSet,
     sync::{Arc, atomic::AtomicU64},
+    time::Duration,
 };
 
-use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit, mpsc},
+    time::timeout,
+};
 use tracing::info;
 
 use super::bulk::Bulk;
@@ -110,7 +114,11 @@ impl Primary {
                 };
                 info!("the connection to {name} ended: {reason}");
                 requests.end(&reason);
-                drop(ssh);
+                if let Some(mut ssh) = ssh {
+                    // Without its goodbye, the login can stay on the server for hours, because the reset that Windows
+                    // sends for a killed program can arrive too early to count.
+                    let _ = timeout(Duration::from_secs(1), ssh.wait()).await;
+                }
             }
         });
         Self {
