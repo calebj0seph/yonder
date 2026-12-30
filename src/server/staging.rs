@@ -6,26 +6,28 @@
 use std::{
     collections::HashSet,
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::Path,
 };
 
-use cap_std::fs::Dir;
+use cap_std::{ambient_authority, fs::Dir};
 
 use super::{
     directory::Counted,
     system::{self, Status},
     tree,
 };
-use crate::sync::{
-    id::Id,
-    index::{ContentId, Entry},
-    path::WirePath,
+use crate::{
+    protocol::message::FilePart,
+    sync::{
+        id::Id,
+        index::{ContentId, Entry},
+        path::WirePath,
+    },
 };
 
 #[cfg(test)]
 use crate::test_moments::{self, Moment};
-#[cfg(test)]
-use std::path::Path;
 
 #[cfg(test)]
 mod tests;
@@ -86,6 +88,12 @@ impl Staging {
         if system::status(&all, id.as_str())?.is_none() {
             all.create_dir(id.as_str())?;
         }
+        Self::find(private, id)
+    }
+
+    /// Opens the staging directory of a sync, if there is one.
+    fn find(private: &Dir, id: &Id) -> io::Result<Self> {
+        let all = system::open_directory(private, DIRECTORY)?;
         let directory = system::open_directory(&all, id.as_str())?;
         Ok(Self {
             directory,
@@ -208,8 +216,13 @@ impl Staging {
 
     /// Creates an empty file, which will have this size.
     pub fn create(&mut self, size: u64) -> io::Result<(File, Staged)> {
-        self.check_room(size)?;
         let name = self.next_name();
+        self.create_as(name, size)
+    }
+
+    /// As [`create`](Self::create), with a name that no other file has.
+    pub fn create_as(&mut self, name: String, size: u64) -> io::Result<(File, Staged)> {
+        self.check_room(size)?;
         let file = system::create_file(&self.directory, &name)?;
         Ok((file, Staged { name, size }))
     }
@@ -278,6 +291,18 @@ impl Incoming {
     pub fn into_staged(self) -> (WirePath, Staged) {
         (self.path, self.staged)
     }
+}
+
+/// Writes a part of a file that another process has created in the staging directory of a sync. That process alone
+/// decides whether the file gets a place, so this needs no lock. It creates nothing, because the client can be one
+/// to which the data root does not belong.
+pub fn store(root: &Path, part: &FilePart) -> io::Result<()> {
+    let root = Dir::open_ambient_dir(root, ambient_authority())?;
+    let staging = Staging::find(&root.open_dir(".yonder")?, &part.key.id)?;
+    let content = part.content.decompress().map_err(io::Error::other)?;
+    let mut file = system::open_for_writing(&staging.directory, part.name.as_str())?;
+    file.seek(SeekFrom::Start(part.offset))?;
+    staging.write(&mut file, &content)
 }
 
 /// Returns the syncs that have a staging directory.

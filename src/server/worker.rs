@@ -425,6 +425,7 @@ impl Worker {
                 }
                 return Reply::FileGivenUp;
             }
+            Request::StorePart(_) => return Reply::Stored(false),
         };
         answered.unwrap_or_else(|error| {
             self.close();

@@ -130,6 +130,19 @@ pub enum Request {
     /// Says that no more of the file with this number comes. It can arrive when the next flush has already
     /// started another file, which then goes on. The server answers with [`Reply::FileGivenUp`].
     GiveUpFile { key: SyncKey, number: u64 },
+    /// Writes a part of a file that another connection has started with [`Transfer::Bulk`]. Only a connection that
+    /// has not opened the data root can send this. The server answers with [`Reply::Stored`].
+    StorePart(FilePart),
+}
+
+/// A part of a large file that can come at any time while the file is on its way.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePart {
+    pub key: SyncKey,
+    /// The name of the file in its [`Transfer::Bulk`].
+    pub name: Id,
+    pub offset: u64,
+    pub content: Compressed,
 }
 
 /// How many syncs a server has open at once for one client. Requests about others wait until one of these has
@@ -161,6 +174,7 @@ impl Request {
             | Self::FileData { .. }
             | Self::EndFile { .. }
             | Self::GiveUpFile { .. }
+            | Self::StorePart(_)
             | Self::OpenRoot { .. }
             | Self::ListSyncs
             | Self::CreateSync(_)
@@ -184,7 +198,8 @@ impl Request {
             | Self::AddToRecipe { key, .. }
             | Self::FileData { key, .. }
             | Self::EndFile { key, .. }
-            | Self::GiveUpFile { key, .. } => Some(key),
+            | Self::GiveUpFile { key, .. }
+            | Self::StorePart(FilePart { key, .. }) => Some(key),
         }
     }
 
@@ -217,7 +232,9 @@ impl Request {
                 changes.contents.compressed_length() + paths.sum::<usize>()
             }
             Self::AddToRecipe { chunks, .. } => chunks.len() * CHUNK,
-            Self::FileData { content, .. } => content.compressed_length(),
+            Self::FileData { content, .. } | Self::StorePart(FilePart { content, .. }) => {
+                content.compressed_length()
+            }
             _ => 0,
         };
         REQUEST + content
@@ -225,7 +242,7 @@ impl Request {
 }
 
 /// How the content of a large file gets to the server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Transfer {
     /// The client sends all of it.
     Whole,
@@ -235,6 +252,13 @@ pub enum Transfer {
     Missing {
         /// The most chunks that the recipe has.
         chunk_count: u32,
+    },
+    /// As [`Missing`](Self::Missing), but the chunks come over other connections, at any place of the file and in
+    /// any order. The client sends the end of the file when the server has stored all of them.
+    Bulk {
+        chunk_count: u32,
+        /// Tells the file from every other one on its way.
+        name: Id,
     },
 }
 
@@ -341,6 +365,8 @@ pub enum Reply {
     /// The server could not do what the request asks, for a reason that only a person can use.
     /// It can have done a part of it, and it has given up a file that was on its way.
     Failed(Failure),
+    /// Whether the part of a file is at its place. The file can be not on its way any more, or the disk full.
+    Stored(bool),
 }
 
 /// A sync as the server's record describes it.

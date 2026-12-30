@@ -8,6 +8,7 @@ use std::{
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tracing::info;
 
+use super::bulk::Bulk;
 use crate::{
     error::{CliError, DISK_FULL_HINT},
     protocol::{
@@ -62,6 +63,8 @@ pub struct Primary {
     automatic_places: Semaphore,
     outgoing: mpsc::Sender<Frame<Request>>,
     requests: Arc<Requests>,
+    /// The connections for large files. One of those has none itself.
+    pub bulk: Option<Arc<Bulk>>,
 }
 
 /// What a server has. It counts for the server's budget, unless the client has the same index anyway.
@@ -118,6 +121,7 @@ impl Primary {
             automatic_places: Semaphore::new(MAX_AUTOMATIC_FLUSHES),
             outgoing: link.outgoing,
             requests,
+            bulk: None,
         }
     }
 

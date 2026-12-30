@@ -131,6 +131,11 @@ pub struct AddArguments {
     /// name in the PATH
     #[arg(long, verbatim_doc_comment, value_name = "PROGRAM", value_parser = parse::<SshProgram>)]
     ssh: Option<SshProgram>,
+    /// How many connections carry a large file, up to 16.
+    /// See `yonder server --help`
+    #[arg(long, verbatim_doc_comment, value_name = "NUMBER", default_value = "1",
+        value_parser = clap::value_parser!(u8).range(1..=16))]
+    connections: u8,
 }
 
 #[derive(Debug, Args)]
@@ -150,6 +155,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
             root,
             remote_command,
             ssh,
+            connections,
         }) => {
             if config.servers.contains_key(&name) {
                 return Err(config::ConfigError::ServerExists(name).into());
@@ -160,6 +166,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
                 remote_command,
                 ssh,
                 exec_ready: Default::default(),
+                connections,
             };
             let can_ask = !is_json && io::stdin().is_terminal();
             let check = match check(&config, &server).await {

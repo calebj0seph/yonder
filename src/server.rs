@@ -384,6 +384,15 @@ async fn answer(
                     });
                 }
             },
+            (Request::StorePart(part), None) => {
+                let root = root.to_owned();
+                running.spawn(async move {
+                    let stored = spawn_blocking(move || staging::store(&root, &part)).await;
+                    let stored = stored.expect("storing a part does not panic");
+                    reply(Reply::Stored(stored.is_ok())).await;
+                    Ok(())
+                });
+            }
             (_, None) => {
                 let message = "the client has not opened the data root";
                 reply(Reply::Failed(Failure(message.to_owned()))).await;
@@ -438,7 +447,8 @@ impl OpenRoot {
             | Request::AddToRecipe { .. }
             | Request::FileData { .. }
             | Request::EndFile { .. }
-            | Request::GiveUpFile { .. } => Reply::RootOpened,
+            | Request::GiveUpFile { .. }
+            | Request::StorePart(_) => Reply::RootOpened,
         }
     }
 }

@@ -694,6 +694,8 @@ impl World {
     /// Creates the sync from a base that something has edited in the same way as the client's directory.
     async fn new(edits: &[Edit]) -> Self {
         let network = network(&["devbox"]);
+        // Some cases send their large files over other connections.
+        network.allow_connections(1 + edits.len() as u8 % 3);
         bits::prepare(&network.path("my-project"));
         let syncs = network.syncs();
         fs::create_dir(network.path("base")).unwrap();

@@ -43,6 +43,8 @@ pub struct FlushedCopy {
     /// The paths that kept the server from being up to date.
     pub failed: Vec<FailedPath>,
     pub error: Option<CliError>,
+    /// Why a large file did not get all connections that the user allows.
+    pub connections_error: Option<CliError>,
 }
 
 /// What a flush did on a server. The paths of directories end with `/`.

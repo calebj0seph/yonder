@@ -85,7 +85,17 @@ is off by default:
   [servers.devbox]
   exec_ready = 2
 WARNING: Every program that can use Yonder can then run commands on the server
-without a new login.";
+without a new login.
+
+On a fast line with a long round trip, such as 1 Gbps and 200 ms, one connection
+is too slow for the line. Up to 16 others can carry each file of 32 MiB or more,
+beside the one for everything else:
+  [servers.devbox]
+  connections = 8
+1 means one connection for everything, and is the default. Run `yonder daemon
+restart` for a changed number to take effect. Each connection is a login. A
+firewall that limits new connections, such as `ufw limit`, can refuse some, and
+for a short time also the next commands.";
 
 const RESTRICTED_LOGIN_HELP: &str = "\
 Restricted logins:

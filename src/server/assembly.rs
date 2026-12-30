@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     protocol::recipe::{Chunk, ChunkSet},
-    sync::{chunks, index::Entry, path::WirePath},
+    sync::{chunks, id::Id, index::Entry, path::WirePath},
 };
 
 #[cfg(test)]
@@ -30,6 +30,8 @@ pub struct Recipe {
     pub path: WirePath,
     /// The size of the file, as the client announced it.
     size: u64,
+    /// The name of the new file for other connections, if they send the chunks.
+    name: Option<Id>,
     /// The length of all chunks so far.
     length: u64,
     chunk_count: usize,
@@ -45,10 +47,11 @@ struct Places {
 }
 
 impl Recipe {
-    pub fn new(path: WirePath, size: u64, room: OwnedSemaphorePermit) -> Self {
+    pub fn new(path: WirePath, size: u64, name: Option<Id>, room: OwnedSemaphorePermit) -> Self {
         Self {
             path,
             size,
+            name,
             length: 0,
             chunk_count: 0,
             places: HashMap::new(),
@@ -105,11 +108,15 @@ impl Assembly {
         let Recipe {
             path,
             size,
+            name,
             mut places,
             room,
             ..
         } = recipe;
-        let (mut file, staged) = staging.create(size)?;
+        let (mut file, staged) = match name {
+            Some(name) => staging.create_as(name.as_str().to_owned(), size)?,
+            None => staging.create(size)?,
+        };
         for content in old.into_iter().flat_map(chunks::split) {
             let Ok(content) = content else { break };
             if let Some(places) = places.remove(&Chunk::of(&content))
@@ -161,6 +168,10 @@ impl Assembly {
         steps: &Steps,
     ) -> io::Result<Result<(), &'static str>> {
         let file = system::open_file(&staging.directory, &self.staged.name)?;
+        // Another connection can have written far behind the end, and reading that would take very long.
+        if file.metadata()?.len() != self.staged.size {
+            return Ok(Err(OTHER_CONTENT));
+        }
         let content = Counted { file, steps }.hash()?;
         Ok(if entry.has_content_of(&Entry::file(content)) {
             Ok(())

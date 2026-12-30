@@ -9,7 +9,7 @@ use std::{
 };
 
 use etcetera::BaseStrategy;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use toml_edit::{DocumentMut, Item, Table};
 
 use crate::{
@@ -51,6 +51,29 @@ pub struct Server {
     /// login, and without a touch of a key that asks for one.
     #[serde(default, skip_serializing_if = "ReadyCount::is_zero")]
     pub exec_ready: ReadyCount,
+    /// How many connections carry a large file, beside the one for everything else. With 1, that one does it.
+    #[serde(
+        default = "one",
+        deserialize_with = "connection_count",
+        skip_serializing_if = "is_one"
+    )]
+    pub connections: u8,
+}
+
+fn one() -> u8 {
+    1
+}
+
+fn is_one(count: &u8) -> bool {
+    *count == 1
+}
+
+/// With 16, even a line of 1 Gbps with a round trip of 200 ms is full.
+fn connection_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let count = u8::deserialize(deserializer)?;
+    let is_valid = (1..=16).contains(&count);
+    let invalid = || D::Error::custom("`connections` has to be a number from 1 to 16");
+    is_valid.then_some(count).ok_or_else(invalid)
 }
 
 /// What decides which copy of a sync a server name leads to, and how. Two are equal only when both lead to the
@@ -198,6 +221,7 @@ impl Config {
             remote_command,
             ssh: _,
             exec_ready: _,
+            connections: _,
         } = server.clone();
         Some(Route {
             destination,

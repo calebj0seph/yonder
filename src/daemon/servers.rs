@@ -15,6 +15,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
+    bulk::{Bulk, LoginFailure},
     primary::{Primary, requests::memory::Budget},
     registry::{OwedDeletion, Registry},
     syncs::{blocking, registry_unavailable},
@@ -53,7 +54,7 @@ pub const MAX_HELPER_LOGINS: usize = 4;
 type Connecting = Pin<Box<dyn Future<Output = Result<Connection, ConnectError>> + Send>>;
 
 /// Opens a connection. Tests join it to a server in the same process.
-pub type Dial = Box<dyn Fn(SshCommand, DataRoot) -> Connecting + Send + Sync>;
+pub type Dial = Arc<dyn Fn(SshCommand, DataRoot, Role) -> Connecting + Send + Sync>;
 
 type ConnectingToHelper =
     Pin<Box<dyn Future<Output = Result<HelperConnection, ConnectError>> + Send>>;
@@ -68,10 +69,10 @@ pub fn dial_helper_with_ssh() -> DialHelper {
 
 /// Returns the function that connects with the system's `ssh`.
 pub fn dial_with_ssh() -> Dial {
-    Box::new(|ssh, root| {
+    Arc::new(|ssh, root, role| {
         Box::pin(async move {
             let details = ClientDetails {
-                role: Role::Primary,
+                role,
                 session: SessionId::random(),
             };
             transport::connect(&ssh, &root, &details).await
@@ -131,6 +132,7 @@ struct State {
     ready: Ready,
     /// The last login to the helper that failed. The connection in `outcome` can stay open meanwhile.
     helper_failure: Option<Failure>,
+    bulk_failure: LoginFailure,
     /// The syncs for which an earlier connection ended before the server answered to every change. The
     /// server can still make these changes until another connection opens the data root.
     unfinished: BTreeSet<SyncKey>,
@@ -257,7 +259,7 @@ impl Servers {
         let config = self.existing_config().await?;
         let configured = config.server(name)?;
         let ssh = config.serve_command(configured);
-        let is_first = {
+        let (is_first, bulk_failure) = {
             let mut state = server.state.lock().unwrap();
             if state.ssh.as_ref() != Some(&ssh) {
                 if caller.is_automatic() {
@@ -289,12 +291,13 @@ impl Servers {
                 return Err(error.clone());
             }
             state.disconnect();
-            is_first
+            (is_first, Arc::clone(&state.bulk_failure))
         };
 
         let budget = server.budget.clone();
+        let bulk = Bulk::new(&self.dial, &ssh, configured, bulk_failure);
         let connected = self
-            .log_in(configured, ssh.clone(), name, caller, budget)
+            .log_in(configured, ssh.clone(), name, caller, budget, bulk)
             .await;
         let (outcome, result) = match connected {
             Ok(primary) => {
@@ -332,10 +335,13 @@ impl Servers {
         name: &ServerName,
         caller: Caller,
         budget: Budget,
+        bulk: Arc<Bulk>,
     ) -> Result<Arc<Primary>, Failure> {
-        match (self.dial)(ssh, server.root.clone()).await {
+        match (self.dial)(ssh, server.root.clone(), Role::Primary).await {
             Ok(connection) => {
-                let primary = Primary::new(name.to_string(), connection, budget);
+                let mut primary = Primary::new(name.to_string(), connection, budget);
+                bulk.close_after(primary.ended());
+                primary.bulk = Some(bulk);
                 match primary.open_root(self.client.clone()).await {
                     Ok(()) => Ok(Arc::new(primary)),
                     Err(error) => Err(Failure::other(name, error, caller)),
@@ -426,6 +432,11 @@ impl Servers {
         }
     }
 
+    /// Returns why a server does not have all connections for large files that the user allows.
+    pub fn bulk_failure(&self, name: &ServerName) -> Option<CliError> {
+        self.current(name)?.bulk.as_ref()?.failure()
+    }
+
     /// Waits until a command can connect, if an automatic flush has just failed to do so. The user did not
     /// see that attempt, so its error would be a surprise.
     pub async fn wait_after_watcher(&self, name: &ServerName) {
@@ -506,6 +517,7 @@ impl Servers {
                 state.outcome = Outcome::NotTried;
             }
             state.helper_failure = None;
+            *state.bulk_failure.lock().unwrap() = None;
             state.ready = Ready::default();
             state.is_used = true;
         }
@@ -578,6 +590,7 @@ impl State {
         self.is_used = false;
         self.ready = Ready::default();
         self.helper_failure = None;
+        self.bulk_failure = Default::default();
     }
 
     /// Closes the connection, which would keep the data root locked.

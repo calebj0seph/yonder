@@ -472,6 +472,7 @@ impl Source<'_> {
         let skipped = skipped.map(|path| (path.clone(), Unread::Changing));
         sent.unread.extend(skipped);
         failures.changing.extend(std::mem::take(&mut sent.given_up));
+        progress.sent.bytes += sent.bulk_bytes;
         let is_outdated = sent.is_outdated;
         let scan = Arc::clone(scanned);
         let server = index;
@@ -539,7 +540,7 @@ impl Source<'_> {
         // Dropping `missing` after an error ends the wait of the thread. It cannot travel in the queue, because
         // a message that arrives while the queue closes stays there.
         let (missing, awaited) = mpsc::channel(1);
-        let sender = Sender::new(
+        let mut sender = Sender::new(
             Arc::clone(self.root),
             ignore_file,
             self.syncs.seen(self.name, self.sync),
@@ -549,6 +550,7 @@ impl Source<'_> {
             Arc::clone(&failures.refused),
             awaited,
         );
+        sender.bulk.clone_from(&primary.bulk);
         let read = async {
             match blocking(move || sender.send(plan)).await {
                 Ok(sent) => Ok(sent),

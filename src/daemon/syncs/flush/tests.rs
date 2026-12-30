@@ -38,6 +38,7 @@ use crate::{
 };
 
 mod base;
+mod bulk;
 mod changes_meanwhile;
 mod convergence;
 mod convergence_with_changes_meanwhile;

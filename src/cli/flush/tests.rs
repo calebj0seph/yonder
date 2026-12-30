@@ -15,6 +15,7 @@ fn copy(server: &str) -> FlushedCopy {
         left_out: Vec::new(),
         failed: Vec::new(),
         error: None,
+        connections_error: None,
     }
 }
 
@@ -90,6 +91,20 @@ fn the_text_names_every_restored_path() {
         text.ends_with("restored  (5 more, for which there was no space)"),
         "{text}"
     );
+}
+
+#[test]
+fn the_text_says_why_large_files_are_slow() {
+    let mut error = CliError::usage("refused".to_owned());
+    error.hint = Some("Try the login.".to_owned());
+    let copied = FlushedCopy {
+        connections_error: Some(error),
+        ..copy("devbox")
+    };
+    let expected =
+        "is open: refused\n  Try the login. Then run `yonder server check devbox`, after";
+    let text = flush_text(&report(vec![copied]));
+    assert!(text.contains(expected), "{text}");
 }
 
 #[test]

@@ -37,7 +37,7 @@ use crate::{
         change::ContentSource,
         frame::Frame,
         hello::{ClientDetails, Role, ServerDetails, SessionId, greet_client, greet_server},
-        message::{Reply, Request},
+        message::{FilePart, Reply, Request},
     },
     server::{self, ServeError, staging::ROOM, tests::server_details},
     test_directory::TestDirectory,
@@ -169,6 +169,14 @@ impl Network {
             format!("[servers.{name}]\ndestination = \"{name}\"\nroot = \"/srv/yonder\"\n")
         });
         fs::write(self.config_path(), servers.collect::<String>()).unwrap();
+    }
+
+    /// Lets every server in the configuration have this many connections for large files.
+    pub fn allow_connections(&self, count: u8) {
+        let config = fs::read_to_string(self.config_path()).unwrap();
+        let with_count = format!("root = \"/srv/yonder\"\nconnections = {count}\n");
+        let config = config.replace("root = \"/srv/yonder\"\n", &with_count);
+        fs::write(self.config_path(), config).unwrap();
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -344,7 +352,7 @@ impl Network {
     pub fn dial(&self) -> Dial {
         let hosts = Arc::clone(&self.hosts);
         let has_panicked = Arc::clone(&self.has_panicked);
-        Box::new(move |ssh, _| {
+        Arc::new(move |ssh, _, role| {
             // The destination comes before the remote command.
             let name = ssh.arguments[ssh.arguments.len() - 2].clone();
             let hosts = Arc::clone(&hosts);
@@ -383,7 +391,7 @@ impl Network {
                     let writer = InspectWriter::new(writer, count(&host.transferred));
                     let freeze = Arc::clone(&host.freeze);
                     let condition = host.condition;
-                    host.served = Some(tokio::spawn(async move {
+                    let served = tokio::spawn(async move {
                         if let Condition::Answers(answer) = condition {
                             serve_strangely(reader, writer, &details, answer, &has_panicked).await;
                             return Ok(());
@@ -394,10 +402,13 @@ impl Network {
                             result = &mut served => result,
                             () = freeze.notified() => pending().await,
                         }
-                    }));
+                    });
+                    if role == Role::Primary {
+                        host.served = Some(served);
+                    }
                 }
                 let details = ClientDetails {
-                    role: Role::Primary,
+                    role,
                     session: SessionId::random(),
                 };
                 let (reader, mut writer) = split(stream);
@@ -556,7 +567,7 @@ fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
             let path = path.as_str();
             is_in(path.as_bytes()).then(|| path.to_owned())
         }
-        Request::FileData { content, .. } => {
+        Request::FileData { content, .. } | Request::StorePart(FilePart { content, .. }) => {
             let content = content.decompress().unwrap();
             is_in(&content).then(|| "a large file".to_owned())
         }

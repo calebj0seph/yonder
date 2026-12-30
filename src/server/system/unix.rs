@@ -116,6 +116,12 @@ pub fn open_file(directory: &Dir, name: &str) -> io::Result<File> {
     }
 }
 
+/// Opens a file that is there for writing.
+pub fn open_for_writing(directory: &Dir, name: &str) -> io::Result<File> {
+    let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(openat(directory, name, flags, Mode::empty())?.into())
+}
+
 /// Creates a file for writing, where nothing has the name yet.
 pub fn create_file(directory: &Dir, name: &str) -> io::Result<File> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;

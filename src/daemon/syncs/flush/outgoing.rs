@@ -17,13 +17,14 @@ use tokio::sync::mpsc;
 
 use super::plan::{CopySource, Plan, PlannedPut};
 use crate::{
+    daemon::bulk::{self, Bulk, Upload},
     daemon::local::OpenDirectory,
     daemon::primary::requests::memory::Counted,
     daemon::syncs::scan::Seen,
     protocol::{
         change::{Changes, ContentSource, MAX_CHANGES, MAX_PATHS_LENGTH, Put, Removal},
         content::{Compressed, MAX_CONTENT_LENGTH},
-        message::{Request, SyncKey, Transfer},
+        message::{FilePart, Request, SyncKey, Transfer},
         recipe::ChunkSet,
     },
     sync::{
@@ -90,6 +91,8 @@ pub struct Sent {
     pub unread: Vec<(WirePath, Unread)>,
     /// Those in `unread` of which the server has got a part for nothing.
     pub given_up: Vec<WirePath>,
+    /// The size of the parts that went over bulk connections, after the compression.
+    pub bulk_bytes: u64,
     /// Whether the plan ended early, because it relies on a `.yonderignore` that is not there any more.
     pub is_outdated: bool,
 }
@@ -130,6 +133,8 @@ pub struct Sender {
     refused: Arc<AtomicU64>,
     /// Gets the chunks that the server needs, once for each recipe.
     missing: mpsc::Receiver<Counted<ChunkSet>>,
+    /// The other connections to the server.
+    pub bulk: Option<Arc<Bulk>>,
     /// Whether a part of the current large file has been sent.
     has_sent_data: bool,
     sent: Sent,
@@ -159,6 +164,7 @@ impl Sender {
             last_file,
             refused,
             missing,
+            bulk: None,
             has_sent_data: false,
             sent: Sent::default(),
         }
@@ -434,11 +440,14 @@ impl Sender {
         };
         // Reading the whole file can take long.
         self.opener.close();
-        if put.replaces_file && seen.size >= MIN_COMPARED_FILE {
+        // The logins can start while we read the file.
+        let bulk = self.bulk.as_ref().filter(|_| seen.size >= bulk::MIN_SIZE);
+        let parts = bulk.and_then(Bulk::parts);
+        if parts.is_some() || put.replaces_file && seen.size >= MIN_COMPARED_FILE {
             let is_wanted = || !self.queue.is_closed();
             match Recipe::read(put, &mut file, seen.size, is_wanted)? {
                 Reading::Complete(recipe) => {
-                    return self.send_parts(put, &mut file, seen.size, &recipe);
+                    return self.send_parts(put, &mut file, seen.size, &recipe, parts);
                 }
                 Reading::Changed => return Ok(None),
                 Reading::TooMany => file.rewind()?,
@@ -462,7 +471,7 @@ impl Sender {
         let is_complete = self.read_parts(&mut file, seen.size, |sender, part| {
             hasher.update(part);
             // The answer to the start of the file has the reason of a refusal.
-            Ok(!sender.is_refused(number) && sender.send_data(put, &handle, part)?)
+            Ok(!sender.is_refused(number) && sender.send_data(put, &handle, part, None)?)
         })?;
         if self.is_refused(number) {
             return Ok(Some(put.entry));
@@ -525,23 +534,34 @@ impl Sender {
     }
 
     /// Sends a part that was just read from a large file. Returns `false` and sends nothing when the file has
-    /// moved, because the user can have changed it after that.
+    /// moved, because the user can have changed it after that. With an `upload`, the part goes to its place in that,
+    /// and a lost part gives `false` as well.
     fn send_data(
         &mut self,
         put: &PlannedPut,
         file: &fs::File,
         content: &[u8],
+        upload: Option<(&mut Upload, u64)>,
     ) -> Result<bool, Failure> {
         if !source::leads_to(self.root.handle(), &put.path, file)? {
             return Ok(false);
         }
-        let data = Request::FileData {
-            key: self.key.clone(),
-            content: Compressed::new(content),
+        let (key, content) = (self.key.clone(), Compressed::new(content));
+        let Some((upload, offset)) = upload else {
+            self.queue(Request::FileData { key, content }, Step::FilePart)?;
+            self.has_sent_data = true;
+            return Ok(true);
         };
-        self.queue(data, Step::FilePart)?;
+        self.check_source()?;
         self.has_sent_data = true;
-        Ok(true)
+        self.sent.bulk_bytes += content.compressed_length() as u64;
+        let name = upload.name.clone();
+        Ok(upload.send(Request::StorePart(FilePart {
+            key,
+            name,
+            offset,
+            content,
+        })))
     }
 
     fn end_file(&mut self, number: u64, entry: Entry) -> Result<(), Interrupted> {
@@ -576,6 +596,16 @@ impl Sender {
     /// leaves out and writes in between. If the synced directory is still in its place, everything comes from
     /// before a move, after which no flush could correct what the server has.
     fn queue(&mut self, request: Request, step: Step) -> Result<(), Interrupted> {
+        self.check_source()?;
+        // The connection can be slow.
+        self.opener.close();
+        self.queue
+            .blocking_send(Outgoing { request, step })
+            .map_err(|_| Interrupted::Closed)
+    }
+
+    /// Fails when something that was read before may not go to the server any more, or when nobody wants it.
+    fn check_source(&self) -> Result<(), Interrupted> {
         #[cfg(test)]
         test_moments::reach(self.root.path(), Moment::Between);
         let now = self.seen.read_ignore_file(&self.root);
@@ -587,11 +617,10 @@ impl Sender {
         }
         #[cfg(test)]
         test_moments::reach(self.root.path(), Moment::Between);
-        // The connection can be slow.
-        self.opener.close();
-        self.queue
-            .blocking_send(Outgoing { request, step })
-            .map_err(|_| Interrupted::Closed)
+        if self.queue.is_closed() {
+            return Err(Interrupted::Closed);
+        }
+        Ok(())
     }
 
     fn report_newer(&mut self, put: &PlannedPut, entry: Entry) {
