@@ -29,7 +29,15 @@ pub fn rules(path: &Path) -> String {
 
     // The first line is the name.
     let rules = text.lines().nth(1).unwrap();
-    rules.replace(&current_user().unwrap(), "USER")
+    let user = current_user().unwrap();
+    let rules = rules.replace(&user, "USER");
+
+    // Windows writes the built-in administrator, whose SID ends in 500, as `LA`.
+    if user.ends_with("-500") {
+        rules.replace(";LA)", ";USER)")
+    } else {
+        rules
+    }
 }
 
 fn descriptor(text: &str) -> SecurityDescriptor {

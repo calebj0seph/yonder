@@ -76,8 +76,13 @@ fn takes_access_from_another_account_that_had_it() {
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let us = text.trim().trim_matches('"').rsplit('"').next().unwrap();
 
+    // Windows writes the built-in administrator, whose SID ends in 500, as `LA`.
+    let us = if us.ends_with("-500") { "LA" } else { us };
+    let mut expected = ["OW", us];
+    expected.sort_unstable();
+
     for path in files.iter().chain([&directory]) {
-        assert_eq!(accounts(path), ["OW", us], "{}", path.display());
+        assert_eq!(accounts(path), expected, "{}", path.display());
     }
 }
 
