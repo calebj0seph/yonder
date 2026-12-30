@@ -13,6 +13,7 @@ mod from_the_file_system {
     fn make_executable(world: &World, path: &str) {
         let file = world.network.path("my-project").join(path);
         fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+
         let watchers = &world.network.watchers;
         watchers.report_change(path, ChangeKind::Modified);
     }
@@ -26,9 +27,11 @@ mod from_the_file_system {
     async fn arrive_without_the_content() {
         let world = World::watched(&["devbox"]).await;
         let before = world.automatic().await.unwrap();
+
         make_executable(&world, "file");
         sleep(SOON).await;
         assert!(is_executable(&world, "file"));
+
         let after = world.automatic().await.unwrap();
         assert_eq!(after.error, None);
         assert_eq!(after.flush_count, before.flush_count + 1);
@@ -43,12 +46,15 @@ mod from_the_file_system {
         let copy = world.network.path("devbox/my-project/script");
         fs::write(&copy, "content").unwrap();
         fs::hard_link(copy, world.network.path("elsewhere")).unwrap();
+
         world.edit("script", "content");
         make_executable(&world, "script");
         sleep(SOON).await;
+
         let error = world.automatic().await.unwrap().error.unwrap();
         assert_eq!(error.code, "executable-bit-not-set");
         assert!(!is_executable(&world, "script"));
+
         let status = world.syncs.status(name("my-project")).await.unwrap();
         let differences = status.syncs[0].servers[0].differences.as_ref();
         assert_eq!(differences.unwrap().change, ["script"]);
@@ -67,15 +73,18 @@ mod from_the_file_system {
         world.syncs = world.network.syncs_with_check(schedule::CHECK_INTERVAL);
         world.create(&["devbox"], true).await.unwrap();
         sleep(SOON).await;
+
         let copy = world.network.path("devbox/my-project/file");
         fs::hard_link(copy, world.network.path("elsewhere")).unwrap();
         make_executable(&world, "file");
         sleep(SOON).await;
+
         let before = world.automatic().await.unwrap();
         sleep(HOUR).await;
         let after = world.automatic().await.unwrap();
         let checks = HOUR.as_secs() / schedule::CHECK_INTERVAL.as_secs();
         assert!((1..=checks).contains(&(after.flush_count - before.flush_count)));
+
         let error = after.error.unwrap();
         assert_eq!(error.code, "executable-bit-not-set");
         let hint = error.hint.unwrap();
@@ -87,11 +96,13 @@ mod from_the_file_system {
         world.edit("other", "content");
         sleep(SOON).await;
         assert_eq!(world.on("devbox", "other").as_deref(), Some("content"));
+
         world.network.set_room("devbox", Some(0));
         world.edit("other", "new");
         sleep(SOON).await;
         let error = world.automatic().await.unwrap().error.unwrap();
         assert_eq!(error.code, "server-disk-full");
+
         world.network.set_room("devbox", None);
         sleep(schedule::LAST_RETRY).await;
         assert_eq!(world.on("devbox", "other").as_deref(), Some("new"));
@@ -108,12 +119,14 @@ mod from_the_file_system {
         let world = World::watched(&["devbox"]).await;
         world.edit("other", "content");
         sleep(SOON).await;
+
         let copy = world.network.path("devbox/my-project/file");
         fs::hard_link(copy, world.network.path("elsewhere")).unwrap();
         world.network.set_room("devbox", Some(0));
         make_executable(&world, "file");
         make_executable(&world, "other");
         sleep(SOON).await;
+
         assert!(is_executable(&world, "other"));
         assert!(!is_executable(&world, "file"));
         let error = world.automatic().await.unwrap().error.unwrap();
@@ -143,13 +156,16 @@ mod from_git {
         for file in ["file", "script"] {
             fs::write(root.join("my-project").join(file), "content").unwrap();
         }
+
         run(&root, &["init"]);
         run(&root, &["add", "my-project"]);
         run(&root, &["update-index", "--chmod=+x", "my-project/script"]);
+
         let syncs = network.syncs_with_check(schedule::CHECK_INTERVAL);
         let world = World { network, syncs };
         world.create(&["devbox"], true).await.unwrap();
         sleep(SOON).await;
+
         assert_eq!(bit_of_script(&world).await, Executable::Yes);
         world
     }
@@ -175,6 +191,7 @@ mod from_git {
     async fn that_cannot_be_read_do_not_keep_files_from_being_copied() {
         let world = world().await;
         break_index(&world);
+
         world.edit("file", "new");
         sleep(SOON).await;
         assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
@@ -188,15 +205,18 @@ mod from_git {
     async fn that_cannot_be_read_lead_to_nothing_while_nothing_changes() {
         let world = world().await;
         break_index(&world);
+
         world.edit("file", "new");
         sleep(SOON).await;
         let (before, index) = (world.automatic().await.unwrap(), kept(&world).await);
         let change_count = world.network.change_count("devbox");
+
         sleep(HOUR).await;
         let after = world.automatic().await.unwrap();
         assert_eq!(after.error, None);
         let checks = HOUR.as_secs() / schedule::CHECK_INTERVAL.as_secs();
         assert!((1..=checks).contains(&(after.flush_count - before.flush_count)));
+
         assert_eq!(world.network.change_count("devbox"), change_count);
         assert!(Arc::ptr_eq(&index, &kept(&world).await), "another copy");
     }
@@ -205,6 +225,7 @@ mod from_git {
     async fn that_cannot_be_read_are_named_by_commands() {
         let world = world().await;
         break_index(&world);
+
         let sync = name("my-project");
         let status = world.syncs.status(sync.clone()).await.unwrap();
         let shown = &status.syncs[0];

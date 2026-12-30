@@ -24,11 +24,13 @@ impl Leader {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+
         let mut line = String::new();
         let mut output = BufReader::new(leader.stdout.take().unwrap());
         let leader = Self(leader);
         output.read_line(&mut line).unwrap();
         assert!(!line.is_empty(), "no program printed an ID: {script}");
+
         let ids = line.split_whitespace().map(|id| id.parse().unwrap());
         let ids = ids.map(|id| Pid::from_raw(id).unwrap()).collect();
         (leader, ids)
@@ -54,6 +56,7 @@ fn is_running(id: Pid) -> bool {
         let found = Command::new("sh").args(["-c", &script]).status();
         return found.unwrap().success();
     }
+
     let threads = std::fs::read_dir(format!("/proc/{id}/task"));
     threads.into_iter().flatten().flatten().any(|thread| {
         let status = std::fs::read_to_string(thread.path().join("stat"));
@@ -65,6 +68,7 @@ fn is_running(id: Pid) -> bool {
 async fn ends_processes_in_other_groups() {
     let script = r#"perl -e 'setpgrp; $| = 1; print "$$\n"; exec @ARGV' sleep 1000 &"#;
     let (mut leader, ids) = Leader::start(script);
+
     end(leader.id()).await;
     assert!(!is_running(ids[0]));
     assert!(leader.0.try_wait().unwrap().is_none(), "the leader ended");
@@ -94,6 +98,7 @@ async fn ends_a_process_whose_main_thread_has_ended() {
             pthread_exit(NULL);
         }";
     std::fs::write(&source, code).unwrap();
+
     // `cc` is available wherever Rust itself builds.
     let mut compiler = Command::new("cc");
     compiler.args(["-pthread", "-o"]).args([&program, &source]);
@@ -101,6 +106,7 @@ async fn ends_a_process_whose_main_thread_has_ended() {
 
     let (leader, ids) = Leader::start(&format!("{} &", program.display()));
     assert!(is_running(ids[0]));
+
     end(leader.id()).await;
     assert!(!is_running(ids[0]));
 }
@@ -110,6 +116,7 @@ async fn ends_a_process_whose_main_thread_has_ended() {
 async fn kills_a_process_that_ignores_sigterm() {
     let script = r#"sh -c 'trap "" TERM; echo $$; while :; do sleep 1000; done' &"#;
     let (leader, ids) = Leader::start(script);
+
     let started = Instant::now();
     end(leader.id()).await;
     assert!(!is_running(ids[0]));
@@ -125,6 +132,7 @@ async fn ends_a_process_that_starts_during_the_end() {
         file.display()
     );
     let (leader, _) = Leader::start(&script);
+
     end(leader.id()).await;
     let id = std::fs::read_to_string(file).unwrap();
     assert!(!is_running(
@@ -135,8 +143,10 @@ async fn ends_a_process_that_starts_during_the_end() {
 #[tokio::test]
 async fn leaves_a_process_that_started_its_own_session() {
     let (leader, ids) = Leader::start(&format!("{SETSID} sh -c 'echo $$; exec sleep 1000' &"));
+
     end(leader.id()).await;
     assert!(is_running(ids[0]));
+
     kill_process(ids[0], Signal::KILL).unwrap();
 }
 
@@ -144,6 +154,7 @@ async fn leaves_a_process_that_started_its_own_session() {
 #[tokio::test]
 async fn does_not_wait_for_a_process_that_has_ended() {
     let (leader, _) = Leader::start("true & echo $!");
+
     let ended = tokio::time::timeout(Duration::from_secs(4), end(leader.id()));
     ended.await.expect("it waits for a process without an end");
 }

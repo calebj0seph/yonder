@@ -146,6 +146,7 @@ mod adding {
     #[test]
     fn keeps_the_rest_of_the_file() {
         let fixture = Fixture::new(TWO_SERVERS);
+
         add_server(&fixture.path, &name("new"), &server()).unwrap();
         assert!(fixture.text().starts_with(TWO_SERVERS));
         assert_eq!(
@@ -160,6 +161,7 @@ mod adding {
     #[test]
     fn refuses_a_name_that_exists() {
         let fixture = Fixture::new(TWO_SERVERS);
+
         let error = add_server(&fixture.path, &name("devbox"), &server()).unwrap_err();
         assert!(matches!(error, ConfigError::ServerExists(_)));
         assert_eq!(fixture.text(), TWO_SERVERS);
@@ -168,12 +170,14 @@ mod adding {
     #[test]
     fn keeps_every_server_that_is_added_at_the_same_time() {
         let fixture = Fixture::without_file();
+
         thread::scope(|scope| {
             for number in 0..16 {
                 let path = &fixture.path;
                 scope.spawn(move || add_server(path, &name(&format!("s{number}")), &server()));
             }
         });
+
         assert_eq!(Config::load(&fixture.path).unwrap().servers.len(), 16);
     }
 }
@@ -186,6 +190,7 @@ mod replacing_the_file {
     fn never_writes_to_the_old_file() {
         let fixture = Fixture::new(TWO_SERVERS);
         let mut old = File::open(&fixture.path).unwrap();
+
         add_server(&fixture.path, &name("new"), &server()).unwrap();
         let mut text = String::new();
         old.read_to_string(&mut text).unwrap();
@@ -197,6 +202,7 @@ mod replacing_the_file {
         let fixture = Fixture::new(TWO_SERVERS);
         let other = fixture.path.with_file_name("config.toml.new");
         fs::write(&other, "mine").unwrap();
+
         add_server(&fixture.path, &name("new"), &server()).unwrap();
         assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
     }
@@ -208,6 +214,7 @@ mod replacing_the_file {
 
         let fixture = Fixture::new(TWO_SERVERS);
         fs::set_permissions(&fixture.path, fs::Permissions::from_mode(0o600)).unwrap();
+
         add_server(&fixture.path, &name("new"), &server()).unwrap();
         let mode = fs::metadata(&fixture.path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -229,9 +236,11 @@ mod replacing_the_file {
     fn keeps_the_access_rules() {
         let fixture = Fixture::new(TWO_SERVERS);
         let path = fixture.path.to_str().unwrap();
+
         // Remove inherited directory rules and leave only full control for whoever owns the file.
         icacls(&[path, "/inheritance:r", "/grant:r", "*S-1-3-4:F"]);
         let before = icacls(&[path]);
+
         add_server(&fixture.path, &name("new"), &server()).unwrap();
         assert_eq!(icacls(&[path]), before);
     }
@@ -243,6 +252,7 @@ mod replacing_the_file {
         let path = fixture.path.to_str().unwrap();
         icacls(&[path, "/inheritance:r", "/grant:r", "*S-1-3-4:F"]);
         let before = icacls(&[path]);
+
         // Files created here can be renamed, but whoever owns them cannot change their access rules.
         let directory = fixture.path.parent().unwrap();
         let rule = "*S-1-3-4:(OI)(CI)M";
@@ -266,6 +276,7 @@ mod replacing_the_file {
         let target = fixture.path.with_file_name("linked.toml");
         fs::rename(&fixture.path, &target).unwrap();
         std::os::unix::fs::symlink("linked.toml", &fixture.path).unwrap();
+
         add_server(&fixture.path, &name("new"), &server()).unwrap();
         assert!(fixture.path.is_symlink());
         assert!(
@@ -283,6 +294,7 @@ mod removing {
     fn keeps_the_rest_of_the_file() {
         let fixture = Fixture::new(TWO_SERVERS);
         remove_server(&fixture.path, &name("build.box")).unwrap();
+
         let end = TWO_SERVERS.find("\n[servers.\"build.box\"]").unwrap();
         assert_eq!(fixture.text(), TWO_SERVERS[..end]);
     }
@@ -290,12 +302,14 @@ mod removing {
     #[test]
     fn keeps_the_comments_at_the_top() {
         const TOP: &str = "# For every machine.\n\n# ssh = \"other-ssh\"\n\n";
+
         let tables = ["first", "second"].map(|name| {
             format!("[servers.{name}]\ndestination = \"{name}\"\nroot = \"~/yonder\"\n")
         });
         let dotted = ["first", "second"].map(|name| {
             format!("servers.{name}.destination = \"{name}\"\nservers.{name}.root = \"~/yonder\"\n")
         });
+
         for [first, second] in [tables, dotted] {
             for line_end in ["\n", "\r\n"] {
                 let text = format!("{TOP}{first}{second}").replace('\n', line_end);
@@ -308,6 +322,7 @@ mod removing {
                     for server in removed {
                         remove_server(&fixture.path, &name(server)).unwrap();
                     }
+
                     // The parser always writes line feeds.
                     assert_eq!(
                         fixture.text(),
@@ -326,6 +341,7 @@ mod removing {
                 "# A server.\n\n[servers.{name}]\ndestination = \"{name}\"\nroot = \"~/yonder\"\n"
             )
         });
+
         for (removed, rest) in [("first", &second), ("second", &first)] {
             let fixture = Fixture::new(&format!("{first}{second}"));
             remove_server(&fixture.path, &name(removed)).unwrap();

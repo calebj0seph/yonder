@@ -20,10 +20,12 @@ fn kinds(exists: bool, are_combined: bool) -> Vec<ChangeKind> {
     if exists {
         fs::write(&place, "").unwrap();
     }
+
     let notices = COMBINED.into_iter().flat_map(|kind| {
         let event = Event::new(kind).add_path(place.clone());
         notices(directory.path(), Ok(event), are_combined)
     });
+
     let kinds = notices.map(|notice| match notice {
         Notice::Change(change) => change.kind,
         other => panic!("{other:?}"),

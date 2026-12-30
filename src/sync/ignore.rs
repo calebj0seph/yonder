@@ -148,6 +148,7 @@ fn read_found(
     if !metadata.is_file() {
         return Err(IgnoreFileError::NotAFile);
     }
+
     // Another entry can have replaced `.yonderignore` since the metadata check.
     let name = WirePath::try_from(IGNORE_FILE.to_owned()).expect("the name is a path");
     let (file, stat) = match Opener::new(root).open(&name)? {
@@ -155,12 +156,14 @@ fn read_found(
         Opened::Gone => return Ok(None),
         Opened::OtherKind => return Err(IgnoreFileError::NotAFile),
     };
+
     let identity = identity(&file.metadata()?);
     let mut content = Vec::new();
     file.take(MAX_SIZE + 1).read_to_end(&mut content)?;
     if content.len() as u64 > MAX_SIZE {
         return Err(IgnoreFileError::TooLarge);
     }
+
     Ok(Some(IgnoreFile {
         content,
         stat,
@@ -172,13 +175,16 @@ impl Patterns {
     /// Parses the contents of a `.yonderignore` file.
     pub fn parse(content: &[u8]) -> Result<Self, IgnoreFileError> {
         let text = str::from_utf8(content).map_err(|_| IgnoreFileError::Encoding)?;
+
         // Reject NUL bytes, because a UTF-16 file can have them between ASCII characters and silently
         // exclude nothing.
         if text.contains('\0') {
             return Err(IgnoreFileError::Encoding);
         }
+
         // Some Windows editors put a byte order mark first.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+
         let mut names = HashMap::<_, Vec<_>>::new();
         let mut paths = HashMap::<_, Vec<_>>::new();
         let mut expressions = Vec::new();
@@ -191,10 +197,12 @@ impl Patterns {
             if text.starts_with('#') {
                 continue;
             }
+
             wildcards += text.matches(['*', '?', '[']).count();
             if wildcards > MAX_WILDCARDS {
                 return Err(IgnoreFileError::TooManyWildcards);
             }
+
             let parsed = pattern::parse(line, text);
             match parsed.map_err(|error| IgnoreFileError::Pattern { line, error })? {
                 None => {}
@@ -206,6 +214,7 @@ impl Patterns {
                 }
             }
         }
+
         let config = meta::Config::new()
             .match_kind(MatchKind::All)
             .utf8_empty(false)
@@ -214,6 +223,7 @@ impl Patterns {
             .hybrid_cache_capacity(MAX_CACHE);
         let mut builder = meta::Regex::builder();
         let built = builder.configure(config).build_many_from_hir(&expressions);
+
         Ok(Self {
             names,
             paths,
@@ -230,6 +240,7 @@ impl Patterns {
             // A name that is not valid Unicode stays as it is.
             _ => Cow::Borrowed(path.as_os_str().as_encoded_bytes()),
         };
+
         if cfg!(windows) && text.contains(&b'\\') {
             for byte in text.to_mut() {
                 if *byte == b'\\' {
@@ -237,7 +248,9 @@ impl Patterns {
                 }
             }
         }
+
         let name = text.rsplit(|byte| *byte == b'/').next().unwrap_or(&text);
+
         let mut found = PatternSet::new(self.rules.len());
         let input = Input::new(&*text);
         self.expression
@@ -250,6 +263,7 @@ impl Patterns {
             .into_iter()
             .chain(self.paths.get(&*text));
         let rules = found.chain(literal.flatten());
+
         let last = rules
             .filter(|rule| is_directory || !rule.is_for_directories)
             .max_by_key(|rule| rule.line);

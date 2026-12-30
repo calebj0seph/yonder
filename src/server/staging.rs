@@ -66,12 +66,15 @@ const MAX_UNFLUSHED: u64 = 64 * 1024 * 1024;
 /// Staging directory for one sync.
 pub struct Staging {
     pub directory: Dir,
+
     /// Combined with `count` to give each staged file a name that has not been used before. The index can
     /// still record names from an earlier message.
     prefix: String,
+
     count: u64,
     #[cfg(test)]
     private: Dir,
+
     /// Key identifying this sync to [`test_moments`].
     #[cfg(test)]
     pub id: String,
@@ -92,6 +95,7 @@ impl Staging {
         if system::status(&all, id.as_str())?.is_none() {
             all.create_dir(id.as_str())?;
         }
+
         Self::find(private, id)
     }
 
@@ -99,6 +103,7 @@ impl Staging {
     fn find(private: &Dir, id: &Id) -> io::Result<Self> {
         let all = system::open_directory(private, DIRECTORY)?;
         let directory = system::open_directory(&all, id.as_str())?;
+
         Ok(Self {
             directory,
             prefix: Id::random().as_str()[..16].to_owned(),
@@ -136,13 +141,16 @@ impl Staging {
             system::create_symlink(content, &self.directory, &name)?;
             return Ok(Staged { name, size });
         }
+
         let (mut file, staged) = self.create(size)?;
         let written = file.write_all(content);
         drop(file);
+
         if written.is_err() {
             // The disk can be full, and a subsequent file may be smaller.
             self.discard(&staged);
         }
+
         written.map(|()| staged)
     }
 
@@ -160,10 +168,13 @@ impl Staging {
         let Ok(modified) = from.file.metadata().and_then(|file| file.modified()) else {
             return Ok(None);
         };
+
         let (mut file, staged) = self.create(status.size)?;
+
         let copied = (|| {
             let mut hasher = blake3::Hasher::new();
             let mut buffer = vec![0; status.size.clamp(1, COPY_BUFFER) as usize];
+
             // Cap reads at the initial size because another program can append faster than we read.
             let mut rest = from.by_ref().take(status.size);
             loop {
@@ -173,30 +184,38 @@ impl Staging {
                 if length == 0 {
                     break;
                 }
+
                 hasher.update(&buffer[..length]);
                 self.write(&mut file, &buffer[..length])?;
+
                 #[cfg(test)]
                 if let Some(action) = DURING_COPY.take() {
                     action();
                 }
             }
+
             let content = ContentId(hasher.finalize().into());
             if !entry.has_content_of(&Entry::file(content)) {
                 return Ok(false);
             }
+
             if let Some(mode) = mode {
                 system::set_mode(&self.directory, &staged.name, mode)?;
             }
+
             if keeps_time {
                 // Set the modification time last, once nothing else will write to the copy.
                 file.set_modified(modified)?;
             }
+
             Ok(true)
         })();
+
         drop(file);
         if !matches!(copied, Ok(true)) {
             self.discard(&staged);
         }
+
         copied.map(|is_copied| is_copied.then_some(staged))
     }
 
@@ -243,10 +262,12 @@ impl Staging {
     pub fn write_at(&self, file: &mut File, offset: u64, part: &[u8]) -> io::Result<()> {
         file.seek(SeekFrom::Start(offset))?;
         self.write(file, part)?;
+
         let end = offset + part.len() as u64;
         if offset / MAX_UNFLUSHED != end / MAX_UNFLUSHED {
             file.sync_data()?;
         }
+
         Ok(())
     }
 
@@ -258,9 +279,11 @@ impl Staging {
             Ok(room) => room.parse().unwrap(),
             Err(_) => room,
         };
+
         if size > room {
             return Err(io::ErrorKind::StorageFull.into());
         }
+
         Ok(())
     }
 
@@ -286,6 +309,7 @@ impl Incoming {
         let Some(missing) = self.missing.checked_sub(part.len() as u64) else {
             return Err(io::Error::other("the client sent more than it announced"));
         };
+
         staging.write(&mut self.file, part)?;
         self.hasher.update(part);
         self.missing = missing;
@@ -316,6 +340,7 @@ impl Incoming {
 pub fn store(root: &Path, part: &FilePart) -> io::Result<()> {
     let root = Dir::open_ambient_dir(root, ambient_authority())?;
     let staging = Staging::find(&root.open_dir(".yonder")?, &part.key.id)?;
+
     let content = part.content.decompress().map_err(io::Error::other)?;
     let mut file = system::open_for_writing(&staging.directory, part.name.as_str())?;
     staging.write_at(&mut file, part.offset, &content)
@@ -327,11 +352,13 @@ pub fn syncs(private: &Dir) -> io::Result<Vec<Id>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         all => all?,
     };
+
     let mut syncs = Vec::new();
     for entry in all {
         let name = entry?.file_name().into_string();
         syncs.extend(name.ok().and_then(|name| Id::try_from(name).ok()));
     }
+
     Ok(syncs)
 }
 

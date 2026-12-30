@@ -22,6 +22,7 @@ async fn echo(pipes: Pipes, length: usize) -> Duration {
     let mut sent = vec![0; length];
     getrandom::fill(&mut sent).unwrap();
     let mut received = vec![0; length];
+
     let start = Instant::now();
     let (written, read) = tokio::join!(
         async {
@@ -31,9 +32,11 @@ async fn echo(pipes: Pipes, length: usize) -> Duration {
         process.stdout.read_exact(&mut received)
     );
     let elapsed = start.elapsed();
+
     written.unwrap();
     read.unwrap();
     assert!(sent == received, "the data changed on the way");
+
     elapsed
 }
 
@@ -41,17 +44,21 @@ async fn echo(pipes: Pipes, length: usize) -> Duration {
 #[ignore = "needs tests/ssh/run.sh"]
 async fn uploads_intact_data_much_faster_over_overlapped_pipes() {
     const MIB: usize = 1024 * 1024;
+
     let speed = async |pipes, mib: u32| {
         let elapsed = echo(pipes, mib as usize * MIB).await;
         f64::from(mib) / elapsed.as_secs_f64()
     };
+
     // Other work on this machine slows both down.
     let ordinary = speed(Pipes::Ordinary, 16).await;
     let overlapped = speed(Pipes::Overlapped, 256).await;
+
     let speeds = format!(
         "{overlapped:.0} MiB/s over overlapped pipes, {ordinary:.1} MiB/s over ordinary ones"
     );
     println!("{speeds}");
+
     // We have measured 12 to 20 times the speed.
     assert!(overlapped > 4.0 * ordinary, "{speeds}");
 }

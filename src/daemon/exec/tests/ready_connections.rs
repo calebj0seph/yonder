@@ -49,6 +49,7 @@ impl World {
             let logins = Arc::clone(&logins);
             move |_| Box::pin(log_in(Arc::clone(&logins), connected.clone()))
         });
+
         let daemon = Daemon::with_dial(dial, helpers).await;
         let world = Self { daemon, logins };
         world.configure("exec_ready = 0", &format!("exec_ready = {exec_ready}"));
@@ -71,6 +72,7 @@ impl World {
         if !config.contains("exec_ready") {
             config += "exec_ready = 0\n";
         }
+
         assert!(config.contains(from), "{config}");
         fs::write(path, config.replace(from, to)).unwrap();
     }
@@ -106,6 +108,7 @@ impl World {
             assert_eq!(receive(command).await, FromProgram::Started);
             began.elapsed()
         });
+
         let mut helpers = JoinSet::new();
         let start_programs = async {
             while let Some(mut helper) = self.daemon.helpers.recv().await {
@@ -117,6 +120,7 @@ impl World {
                 });
             }
         };
+
         select! {
             times = join_all(started) => times,
             () = start_programs => unreachable!("the test can log in"),
@@ -157,20 +161,26 @@ async fn log_in(
         let time = LOGIN_TIME + logins.delay;
         (time, logins.failure, logins.is_silent)
     };
+
     let _in_progress = InProgress(Arc::clone(&logins));
     sleep(time).await;
+
     let logins = logins.lock().unwrap();
     if let Some(failure) = failure {
         return Err(failure());
     }
+
     let (near, far) = duplex(1024);
     let (reader, mut writer) = split(far);
     let reader = Box::pin(TimeoutReader::new(reader));
     let frames = FramedRead::new(reader, FrameCodec::new());
+
     let (sender, mut sent) = duplex(1024);
     let (helper, carry) = link(frames, sender, QUEUE_LENGTH);
+
     // Ignore send errors if the test has already ended.
     let _ = connected.send(helper);
+
     let silence = Arc::clone(&logins.silence);
     let lifetime = logins.lifetime.unwrap_or(24 * HOUR);
     tokio::spawn(async move {
@@ -186,12 +196,14 @@ async fn log_in(
             let _ = copy(&mut sent, &mut sink()).await;
             pending().await
         };
+
         select! {
             _ = carry => {}
             () = sleep(lifetime) => {}
             () = pass_on => {}
         }
     });
+
     let (link, ended) = join(near);
     Ok(HelperConnection {
         link,
@@ -239,6 +251,7 @@ mod use_by_commands {
     async fn starts_a_program_without_a_login_after_the_first_one() {
         let mut world = World::new(2).await;
         assert!(world.run().await >= LOGIN_TIME);
+
         for used in 1..5 {
             sleep(SOON).await;
             assert_eq!(world.login_count(), used + 2);
@@ -249,15 +262,18 @@ mod use_by_commands {
     #[tokio::test(start_paused = true)]
     async fn replaces_only_what_was_used_after_several_commands_at_once() {
         let mut world = World::after_a_command(1).await;
+
         let commands: Vec<_> = (0..4).map(|_| world.daemon.exec()).collect();
         sleep(SOON).await;
         // Three logins for the remaining commands and one to replace the used ready connection.
         assert_eq!(world.login_count(), 2 + 4);
+
         let mut helpers = world.ready();
         let requests = helpers
             .iter_mut()
             .filter_map(|helper| helper.incoming.try_recv().ok());
         assert_eq!(requests.count(), commands.len());
+
         let most = world.logins.lock().unwrap().most_in_progress;
         assert!(most <= MAX_HELPER_LOGINS + 1, "{most} logins at once");
     }
@@ -267,12 +283,15 @@ mod use_by_commands {
     async fn logs_in_after_two_seconds_when_they_are_silent() {
         let mut world = World::after_a_command(3).await;
         let mut silent = world.ready();
+
         world.change_logins(|logins| logins.silence.notify_waiters());
         let (started, login_count) = (Instant::now(), world.login_count());
         let time = world.run().await;
         assert!(time < LOGIN_TIME + Duration::from_secs(3), "{time:?}");
+
         let login = world.logins.lock().unwrap().starts[login_count];
         assert_eq!((login - started).as_secs(), 2);
+
         for helper in &mut silent {
             expect_closed(helper).await;
         }
@@ -286,13 +305,16 @@ mod use_by_commands {
         world.run().await;
         // The ready logins finish one second apart, so their connections expire one second apart too.
         sleep(SOON + LOGIN_TIME / 2).await;
+
         world.change_logins(|logins| {
             logins.silence.notify_waiters();
             logins.lifetime = None;
         });
+
         let (started, login_count) = (Instant::now(), world.login_count());
         let _command = world.daemon.exec();
         sleep(SOON).await;
+
         let login = world.logins.lock().unwrap().starts[login_count];
         assert_eq!((login - started).as_millis(), 2000);
     }
@@ -307,14 +329,17 @@ mod use_by_commands {
                 logins.silence.notify_waiters();
                 logins.delay = 2 * LOGIN_TIME;
             });
+
             let mut commands = vec![world.exec()];
             sleep(LOGIN_TIME / 10).await;
             commands.extend((0..MAX_HELPER_LOGINS).map(|_| world.exec()));
+
             let mut started = world.start_times(commands).await;
             // The other commands start concurrently, so any of them can get the last login slot.
             started[1..].sort();
             times.push(started);
         }
+
         for (without, with) in times[0].iter().zip(&times[1]) {
             assert!(*with <= *without + Duration::from_secs(2), "{times:?}");
         }
@@ -329,23 +354,28 @@ mod use_by_commands {
             let mut world = World::new(exec_ready).await;
             world.run().await;
             world.change_logins(|logins| logins.delay = LOGIN_TIME * 7 / 2);
+
             // Fill every login slot before the first ready connection finishes logging in.
             let others: Vec<_> = (0..MAX_HELPER_LOGINS).map(|_| world.exec()).collect();
             sleep(LOGIN_TIME / 2).await;
+
             world.change_logins(|logins| {
                 logins.is_silent = true;
                 logins.delay = 2 * LOGIN_TIME;
             });
             sleep(LOGIN_TIME).await;
+
             world.change_logins(|logins| {
                 logins.silence.notify_waiters();
                 logins.is_silent = false;
                 logins.delay = Duration::ZERO;
             });
+
             let last = world.exec();
             times.push(world.start_times(vec![last]).await);
             drop(others);
         }
+
         assert_eq!(times[0], times[1]);
     }
 
@@ -354,17 +384,21 @@ mod use_by_commands {
     async fn keeps_only_those_that_became_ready_while_another_one_was_silent() {
         let mut world = World::new(3).await;
         world.run().await;
+
         // Wait until the second ready login has started so the delay below applies only to the third. After
         // the next sleep, the first two connections are ready and the third is still logging in.
         sleep(LOGIN_TIME * 3 / 2).await;
         world.change_logins(|logins| logins.delay = LOGIN_TIME);
         sleep(LOGIN_TIME).await;
+
         world.change_logins(|logins| logins.silence.notify_waiters());
         let _command = world.daemon.exec();
         sleep(LOGIN_TIME * 21 / 10).await;
+
         let [mut first, mut second, mut new] = world.ready().try_into().ok().unwrap();
         expect_closed(&mut first).await;
         expect_closed(&mut second).await;
+
         let _next = world.daemon.exec();
         let request = timeout(LOGIN_TIME / 2, new.incoming.recv()).await;
         let message = request
@@ -379,14 +413,17 @@ mod use_by_commands {
     async fn before_a_place_and_a_connection() -> (World, Vec<Started>) {
         let mut world = World::new(1).await;
         world.run().await;
+
         let mut others = vec![world.exec()];
         sleep(LOGIN_TIME / 10).await;
         world.change_logins(|logins| logins.delay = HOUR);
         others.extend((1..MAX_HELPER_LOGINS).map(|_| world.exec()));
         sleep(LOGIN_TIME / 10).await;
         world.change_logins(|logins| logins.delay = Duration::ZERO);
+
         // One login per slot for `others`, plus one for the ready connection.
         assert_eq!(world.logins_in_progress(), MAX_HELPER_LOGINS + 1);
+
         (world, others)
     }
 
@@ -405,6 +442,7 @@ mod use_by_commands {
     async fn leaves_a_command_its_place_when_another_one_takes_the_new_one() {
         let (mut world, _others) = before_a_place_and_a_connection().await;
         let servers = Arc::clone(&world.daemon.syncs.servers);
+
         // Takes the ready connection as soon as it arrives, then drops it immediately.
         let other = tokio::spawn(async move {
             sleep(LOGIN_TIME * 8 / 10).await;
@@ -412,10 +450,12 @@ mod use_by_commands {
                 .await
                 .is_err()
         });
+
         let first = world.exec();
         sleep(LOGIN_TIME / 10).await;
         let commands = vec![first, world.exec()];
         let times = world.start_times(commands).await;
+
         assert!(other.await.unwrap(), "it kept the connection");
         assert_eq!(times, [LOGIN_TIME * 18 / 10, LOGIN_TIME * 27 / 10]);
     }
@@ -425,6 +465,7 @@ mod use_by_commands {
         let mut world = World::new(1).await;
         world.run().await;
         sleep(LOGIN_TIME / 2).await;
+
         for time in world.run_at_once(MAX_HELPER_LOGINS + 1).await {
             assert!(time < LOGIN_TIME * 3 / 2, "{time:?}");
         }
@@ -437,6 +478,7 @@ mod use_by_commands {
             world.run().await;
             sleep(LOGIN_TIME / 2).await;
         }
+
         sleep(SOON).await;
         assert_eq!(world.login_count(), 3 + 2);
     }
@@ -459,8 +501,10 @@ mod end {
         let mut world = World::after_a_command(2).await;
         let mut ready = world.ready();
         ready.pop();
+
         let (_command, _run) = world.daemon.exec();
         sleep(SOON).await;
+
         assert!(ready[0].incoming.try_recv().is_ok());
         assert_eq!(world.login_count(), 3 + 2);
     }
@@ -469,10 +513,13 @@ mod end {
     async fn comes_ten_minutes_after_the_login() {
         let mut world = World::after_a_command(1).await;
         let mut ready = world.ready();
+
         sleep(Duration::from_secs(9 * 60)).await;
         expect_open(&mut ready[0]);
+
         sleep(Duration::from_secs(60)).await;
         expect_closed(&mut ready[0]).await;
+
         sleep(HOUR).await;
         assert_eq!(world.login_count(), 2);
 
@@ -489,6 +536,7 @@ mod end {
         sleep(Duration::from_secs(9 * 60)).await;
         world.run().await;
         let mut ready = world.ready();
+
         sleep(Duration::from_secs(60)).await;
         for helper in &mut ready {
             expect_closed(helper).await;
@@ -513,15 +561,18 @@ mod end {
         ] {
             let mut world = World::after_a_command(2).await;
             let mut ready = world.ready();
+
             world.configure(from, to);
             // Listing syncs triggers a configuration reload.
             let _ = world.daemon.syncs.answer(SyncRequest::List).await;
+
             for helper in &mut ready[left..] {
                 expect_closed(helper).await;
             }
             for helper in &mut ready[..left] {
                 expect_open(helper);
             }
+
             sleep(HOUR).await;
             assert_eq!(world.login_count(), 3);
         }
@@ -534,10 +585,12 @@ mod end {
         world.run().await;
         sleep(LOGIN_TIME / 2).await;
         assert_eq!(world.logins_in_progress(), 1);
+
         world.configure("exec_ready = 2", "exec_ready = 0");
         world.daemon.ask(SyncRequest::List).await;
         sleep(LOGIN_TIME / 10).await;
         assert_eq!(world.logins_in_progress(), 0);
+
         sleep(HOUR).await;
         assert_eq!(world.login_count(), 2);
     }
@@ -546,6 +599,7 @@ mod end {
     async fn right_after_each_login_leads_to_no_more_logins_than_commands_ask_for() {
         let world = World::new(2).await;
         world.change_logins(|logins| logins.lifetime = Some(LOGIN_TIME / 2));
+
         for count in 1..=2 {
             let (_command, _run) = world.daemon.exec();
             sleep(HOUR).await;
@@ -560,12 +614,15 @@ mod end {
         for exec_ready in [0, 1] {
             let mut world = World::after_a_command(exec_ready).await;
             world.daemon.network.set_delay("devbox", SOON);
+
             let (mut command, _run) = world.daemon.exec();
             sleep(2 * LOGIN_TIME).await;
             assert_eq!(world.login_count(), 2 + exec_ready);
+
             drop(world.ready());
             let started = timeout(HOUR, next(&mut command.incoming)).await;
             assert_eq!(started.unwrap(), Some(Answer::Starting));
+
             let mut helper = world.ready().pop().unwrap();
             let message = helper.incoming.recv().await.unwrap().message;
             assert!(matches!(message, ToHelper::Start(_)), "{message:?}");
@@ -587,9 +644,11 @@ mod end {
         let mut world = World::after_a_command(2).await;
         let (mut command, _run) = world.daemon.exec();
         let [mut used, mut other] = world.ready().try_into().ok().unwrap();
+
         used.incoming.recv().await.unwrap();
         let answer = FromHelper::NotStarted(NotStarted::OtherDirectory);
         used.outgoing.send(frame(answer)).await.unwrap();
+
         assert_eq!(error(&mut command).await.code, "server-changed");
         expect_closed(&mut other).await;
     }
@@ -603,9 +662,11 @@ async fn are_not_used_after_the_server_was_configured_in_another_way() {
         let mut world = World::new(1).await;
         world.run().await;
         sleep(wait).await;
+
         world.configure("/srv/yonder", "/srv/other");
         sleep(LOGIN_TIME).await;
         let mut old = world.ready();
+
         // Ask for a helper connection directly, as a command would with its primary connection already open.
         let _helper = world.daemon.syncs.servers.helper(&server()).await;
         assert_eq!(world.login_count(), 3);
@@ -619,14 +680,17 @@ async fn leave_the_rest_alone_when_their_number_changes() {
     let (mut command, _run, helper) = world.daemon.exec_started().await;
     sleep(SOON).await;
     let login_count = world.daemon.network.login_count("devbox");
+
     world.configure("exec_ready = 1", "exec_ready = 3");
     world.run().await;
     assert_eq!(world.daemon.network.login_count("devbox"), login_count);
+
     send(&helper, FromProgram::Ended { status: 7 }).await;
     assert_eq!(
         receive(&mut command).await,
         FromProgram::Ended { status: 7 }
     );
+
     sleep(SOON).await;
     assert_eq!(world.ready().len(), 3);
 }
@@ -660,16 +724,19 @@ mod failed_login {
         world.change_logins(|logins| logins.delay = HOUR);
         world.run().await;
         assert_eq!(world.logins_in_progress(), 1);
+
         world.change_logins(|logins| {
             logins.delay = Duration::ZERO;
             logins.failure = Some(lost);
         });
         let (mut failed, _run) = world.daemon.exec();
         sleep(LOGIN_TIME / 10).await;
+
         world.change_logins(|logins| logins.failure = None);
         for time in world.run_at_once(3).await {
             assert!(time < LOGIN_TIME * 3 / 2, "{time:?}");
         }
+
         assert_eq!(error(&mut failed).await.code, "server-unreachable");
     }
 
@@ -696,11 +763,13 @@ mod failed_login {
     async fn that_the_server_refused_leaves_the_ready_connections() {
         let mut world = World::after_a_command(2).await;
         world.change_logins(|logins| logins.failure = Some(refused));
+
         for _ in 0..2 {
             assert!(world.run().await < LOGIN_TIME);
             sleep(SOON).await;
         }
         assert_eq!(world.login_count(), 4);
+
         let (mut command, _run) = world.daemon.exec();
         assert_eq!(error(&mut command).await.code, "server-auth-failed");
     }

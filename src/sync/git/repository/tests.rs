@@ -21,9 +21,11 @@ fn a_share_is_known_in_every_form() {
             "{path}"
         );
     }
+
     for path in [r"\\?\GLOBALROOT\Device\Mup\server\share", r"\\.\pipe\name"] {
         assert!(share(path.as_ref()).is_some(), "{path}");
     }
+
     let local = [
         r"C:\repository",
         "C:/repository",
@@ -43,6 +45,7 @@ fn a_share_is_known_in_every_form() {
 fn a_share_is_opened_only_for_a_directory_on_it() {
     let refused = |path: &str, root: &str| leaves_machine(path.as_ref(), root.as_ref());
     let root = r"\\server\share\my-project";
+
     assert!(!refused(r"\\server\share\my-project", root));
     assert!(refused(r"\\server\other\repository", root));
     assert!(refused(r"\\other\share\repository", root));
@@ -71,8 +74,10 @@ fn links_are_followed_by_ourselves() {
     fs::create_dir_all(root.join("one/two")).unwrap();
     link_directory(&root.join("one"), &root.join("link"));
     link_directory(&root.join("link"), &root.join("second"));
+
     let path = root.join("second/two/../two");
     let (resolved, _) = open(&path, Path::new("elsewhere")).unwrap();
+
     assert_eq!(fs::canonicalize(&resolved).unwrap(), root.join("one/two"));
     assert!(resolved.ends_with("one/two"), "{resolved:?}");
 }
@@ -83,9 +88,11 @@ fn a_way_up_through_many_directories_is_no_circle() {
     let place = TestDirectory::new();
     let top = fs::canonicalize(place.path()).unwrap();
     fs::write(top.join("file"), "").unwrap();
+
     let count = MAX_LINKS + 5;
     let root = top.join("d/".repeat(count));
     fs::create_dir_all(&root).unwrap();
+
     let (found, _) = open(&root.join("../".repeat(count)).join("file"), &root).unwrap();
     assert_eq!(found, top.join("file"));
 }
@@ -95,6 +102,7 @@ fn links_that_lead_in_a_circle_come_to_an_end() {
     let place = TestDirectory::new();
     let link = place.path().join("link");
     link_directory(&link, &link);
+
     assert!(open(&link, Path::new("elsewhere")).is_err());
 }
 
@@ -115,7 +123,9 @@ fn a_link_to_a_share_that_appears_at_any_moment_is_not_opened() {
         // Without Windows developer mode, only an administrator can create file symlinks.
         return;
     }
+
     fs::write(&current, "gitdir: repository").unwrap();
+
     let has_ended = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -127,6 +137,7 @@ fn a_link_to_a_share_that_appears_at_any_moment_is_not_opened() {
                 let _ = symlink_file(target, &new);
             }
         });
+
         let mut counts = [0; 2];
         let started = std::time::Instant::now();
         let mut unexpected = None;
@@ -147,6 +158,7 @@ fn a_link_to_a_share_that_appears_at_any_moment_is_not_opened() {
                 },
             }
         }
+
         has_ended.store(true, Ordering::Relaxed);
         assert!(unexpected.is_none(), "{unexpected:?} after {counts:?}");
         assert!(counts.iter().all(|count| *count > 0), "{counts:?}");

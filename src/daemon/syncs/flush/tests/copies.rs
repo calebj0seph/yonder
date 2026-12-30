@@ -15,11 +15,14 @@ async fn flush_after(change: impl FnOnce(&Network, &Path)) -> (Network, u64) {
         fs::write(ours.join(file), noise(seed as u64, SIZE)).unwrap();
     }
     expect_success(&flush(&syncs).await);
+
     let before = network.transferred("devbox");
     change(&network, &ours);
     expect_success(&flush(&syncs).await);
+
     let theirs = interrupted_server::tree(&network.path("devbox/my-project"));
     assert!(theirs == interrupted_server::tree(&ours));
+
     let sent = network.transferred("devbox") - before;
     (network, sent / SIZE as u64)
 }
@@ -39,6 +42,7 @@ async fn sends_no_file_that_was_moved_or_copied() {
     })
     .await;
     assert_eq!(sent, 0);
+
     // A build has to notice that `other` is a different file now.
     let files = ["before", "devbox/my-project/other"].map(|file| network.path(file));
     let [before, copied] = files.map(|file| fs::metadata(file).unwrap().modified().unwrap());
@@ -61,6 +65,7 @@ async fn sends_one_of_two_files_that_change_places() {
 async fn sends_a_file_whose_source_changes_on_the_server_meanwhile() {
     let (_, sent) = flush_after(|network, ours| {
         rename(ours, "old/a", "new");
+
         let source = network.path("devbox/my-project/old/a");
         let is_copy = |request: &Request| matches!(request, Request::Apply { .. });
         network.before("devbox", is_copy, move || {
@@ -76,6 +81,7 @@ async fn sends_a_file_whose_source_changes_on_the_server_meanwhile() {
 async fn sends_a_file_when_there_is_no_space_for_the_copy() {
     let (_, sent) = flush_after(|network, ours| {
         fs::copy(ours.join("other"), ours.join("copy")).unwrap();
+
         network.set_room("devbox", Some(1000));
         let room = network.path("devbox/.yonder").join(ROOM);
         let is_start = |request: &Request| matches!(request, Request::StartFile { .. });

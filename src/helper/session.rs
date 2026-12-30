@@ -30,6 +30,7 @@ pub async fn end(leader: Pid) {
         if signalled.is_empty() {
             return;
         }
+
         // A process can spawn another before exiting, so re-scan the session after they exit.
         let ended = join_all(signalled.iter().map(Process::ended));
         if is_grace_over {

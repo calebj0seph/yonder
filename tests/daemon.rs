@@ -77,6 +77,7 @@ impl Drop for User {
             }
             return;
         }
+
         // The daemon did not stop cleanly, so kill the process ID recorded in its log.
         let log = self.log();
         let started = log
@@ -109,6 +110,7 @@ fn kill(process_id: u64) {
         command
     } else {
         let mut command = Command::new("sh");
+
         // The daemon is not a direct child process, so poll until it exits.
         let script = if cfg!(target_os = "macos") {
             "kill -9 $0; while kill -0 $0; do :; done"
@@ -118,6 +120,7 @@ fn kill(process_id: u64) {
         command.args(["-c", script, &id]).stderr(Stdio::null());
         command
     };
+
     command.output().unwrap();
 }
 
@@ -140,6 +143,7 @@ mod start {
         let mut command = user.command(&["start", "--json"]);
         command.env("XDG_STATE_HOME", long_link(&user));
         let (_, document) = result(&command.output().unwrap());
+
         assert_eq!(document["error"]["code"], "daemon-start-failed");
         let message = document["error"]["message"].as_str().unwrap();
         assert!(message.contains("xxx"), "{message}");
@@ -153,10 +157,12 @@ mod start {
         let user = User::new();
         let id = user.start("start");
         let link = long_link(&user);
+
         let run = |argument: &str| {
             let mut command = user.command(&[argument, "--json"]);
             result(&command.env("XDG_STATE_HOME", &link).output().unwrap())
         };
+
         assert_eq!(process_id(&run("status")), id);
         assert_eq!(process_id(&run("start")), id);
         assert_eq!(run("stop").0, 0);
@@ -175,11 +181,14 @@ mod start {
         let mut command = user.command(&["start"]);
         let mut command = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut output = command.stdout.take().unwrap();
+
         let (ended, end) = mpsc::channel();
         thread::spawn(move || ended.send(io::copy(&mut output, &mut io::sink())));
+
         // The daemon would hold the output open for as long as it runs.
         let read = end.recv_timeout(Duration::from_secs(10));
         assert!(read.expect("the output has not ended").unwrap() > 0);
+
         assert!(command.wait().unwrap().success());
         assert_eq!(user.run("status").1["running"], true);
     }
@@ -198,6 +207,7 @@ mod start {
             .output()
             .unwrap();
         let id = process_id(&result(&output));
+
         let open = fs::read_dir(format!("/proc/{id}/fd")).unwrap();
         // The daemon can close a file while we look, but not one that it has inherited.
         open.filter_map(|entry| fs::read_link(entry.unwrap().path()).ok())
@@ -210,6 +220,7 @@ mod start {
     fn does_not_pass_on_open_files() {
         let open = open_files_after_inheriting(2);
         assert!(!open.iter().any(|file| file.ends_with("inherited")));
+
         let nothing = open.iter().filter(|file| *file == Path::new("/dev/null"));
         assert_eq!(nothing.count(), 3, "standard streams: {open:?}");
     }
@@ -230,12 +241,14 @@ mod start {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             command.spawn().unwrap()
         };
+
         let commands: Vec<_> = (0..8).map(|_| start()).collect();
         let mut ids: Vec<_> = commands
             .into_iter()
             .map(|command| process_id(&result(&command.wait_with_output().unwrap())))
             .collect();
         ids.dedup();
+
         assert_eq!(ids, [user.start("status")]);
     }
 
@@ -244,6 +257,7 @@ mod start {
         let user = User::new();
         let crashed = user.start("start");
         kill(crashed);
+
         assert!(user.state_directory().join("daemon.json").exists());
         assert_eq!(user.run("status").1["running"], false);
         assert_ne!(user.start("start"), crashed);
@@ -254,6 +268,7 @@ mod start {
         let user = User::new();
         user.run("status");
         fs::create_dir(user.state_directory().join("daemon.json")).unwrap();
+
         let (exit_code, document) = user.run("start");
         assert_eq!(document["error"]["code"], "daemon-start-failed");
         assert_eq!(exit_code, 7);
@@ -269,6 +284,7 @@ mod stop {
         user.start("start");
         assert_eq!(user.run("stop").1["stopped"], true);
         assert_eq!(user.run("status").1["running"], false);
+
         let log = user.log();
         assert!(log.trim_end().ends_with("stopped"), "{log}");
     }
@@ -318,12 +334,15 @@ mod restart {
             .filter(|&place| program[place..].starts_with(build))
             .collect();
         assert!(!places.is_empty());
+
         for place in places {
             program[place + build.len() - 1] = b'x';
         }
+
         let path = directory.join(format!("other{}", std::env::consts::EXE_SUFFIX));
         fs::copy(env!("CARGO_BIN_EXE_yonder"), &path).unwrap();
         fs::write(&path, program).unwrap();
+
         // Apple silicon Macs refuse to execute a modified binary until it is re-signed.
         #[cfg(target_os = "macos")]
         {
@@ -331,6 +350,7 @@ mod restart {
             let signed = codesign.args(["--force", "--sign", "-"]).arg(&path);
             assert!(signed.status().unwrap().success());
         }
+
         path
     }
 }
@@ -344,6 +364,7 @@ mod run {
         let mut command = user.command(&["run"]);
         let mut daemon = command.stderr(Stdio::piped()).spawn().unwrap();
         let mut lines = BufReader::new(daemon.stderr.take().unwrap()).lines();
+
         let line = lines.next().unwrap().unwrap();
         assert!(line.contains("started"), "{line}");
         assert_eq!(user.start("status"), u64::from(daemon.id()));

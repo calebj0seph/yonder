@@ -34,8 +34,10 @@ pub enum FrameError {
     /// [`MAX_FRAME_LENGTH`].
     #[error("could not transfer a frame: {0}")]
     Io(#[from] io::Error),
+
     #[error("could not encode or decode a frame: {0}")]
     Encoding(#[from] postcard::Error),
+
     #[error(
         "received a message that this build of Yonder does not recognise (ID {request_id}, \
          starts with \"{}\")",
@@ -90,11 +92,13 @@ impl<M: DeserializeOwned> Decoder for FrameCodec<M> {
             return Ok(None);
         };
         self.is_inside_frame = false;
+
         let (request_id, encoded) = postcard::take_from_bytes(&encoded)?;
         let message = decode_exact(encoded).map_err(|_| FrameError::UnknownMessage {
             request_id,
             start: encoded[..encoded.len().min(MAX_SAMPLE_LENGTH)].to_vec(),
         })?;
+
         Ok(Some(Frame {
             request_id,
             message,

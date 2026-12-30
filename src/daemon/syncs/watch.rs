@@ -56,7 +56,9 @@ impl Syncs {
             let keys = syncs.map(|(name, sync)| sync.key(name)).collect();
             (keys, registry.owed_deletions().to_vec())
         };
+
         self.start_deletion(self.prepare_deletion(&owed));
+
         for key in keys {
             let _turn = self.turn(&key.id).await;
             self.update_watch(&key).await;
@@ -73,6 +75,7 @@ impl Syncs {
             // in-progress startup cannot set `Watching::On` after we set `Watching::Off` below.
             running.shutdown().await;
         }
+
         self.turns.of(sync).watching.send_replace(Watching::Off);
     }
 
@@ -84,12 +87,15 @@ impl Syncs {
         let sync = self.registry.lock().await.sync(key).cloned();
         let exists = sync.is_some();
         let sync = sync.filter(|sync| sync.state == SyncState::Started);
+
         if sync.is_some() && matches!(*turns.watching.borrow(), Watching::On | Watching::Starting) {
             return;
         }
+
         self.end_watch(&key.id).await;
         turns.changes.stop();
         turns.root.close();
+
         let Some(sync) = sync else {
             turns.forget_automatic();
             if !exists {
@@ -99,20 +105,25 @@ impl Syncs {
                 // handle it.
                 self.start_deletion_with_directory(key.clone());
             }
+
             return;
         };
+
         turns.watching.send_replace(Watching::Starting);
+
         let mut tasks = Tasks::new();
         for server in sync.servers.keys() {
             let copying = copying::keep_copying(Arc::downgrade(self), key.clone(), server.clone());
             tasks.spawn(copying);
         }
+
         tasks.spawn(keep_watching(
             Arc::downgrade(self),
             turns,
             key.name.clone(),
             sync,
         ));
+
         self.watches.lock().unwrap().insert(key.id.clone(), tasks);
     }
 
@@ -137,12 +148,14 @@ async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName
         else {
             return;
         };
+
         let started = start(start_watcher, &turns, &sync.directory, needs, seen.clone());
         let error = match started.await {
             Ok(watcher) => {
                 if turns.watching.send_replace(Watching::On) != Watching::On {
                     info!("watching {name}");
                 }
+
                 retry = None;
                 keep_running(
                     watcher,
@@ -155,25 +168,32 @@ async fn keep_watching(syncs: Weak<Syncs>, turns: Arc<SyncTurns>, name: SyncName
             }
             Err(error) => Some(error),
         };
+
         if let Some(mut error) = error {
             // Windows can report a deleted or moved directory as permission denied.
             let directory = sync.directory.clone();
             if !blocking(move || directory.is_in_place()).await {
                 error = WatchError::RootGone;
             }
+
             let Some(syncs) = syncs.upgrade() else { return };
+
             // Close the directory handle while not watching so the user can unmount the drive.
             turns.root.close();
             let is_deleted = syncs.is_directory_deleted(&sync.id).await;
+
             turns.changes.stop();
             turns.watching.send_replace(Watching::Failed {
                 error: not_watched(&name, &sync, &error),
             });
+
             if is_deleted {
                 return syncs.start_deletion_with_directory(sync.key(&name));
             }
+
             drop(syncs);
             warn!("not watching {name}: {error:?}");
+
             let wait = schedule::next_retry(retry);
             retry = Some(wait);
             sleep(wait).await;
@@ -193,10 +213,12 @@ async fn open_root(turns: &SyncTurns, directory: &LocalDirectory) -> Result<(), 
         let directory = directory.clone();
         let opened = blocking(move || directory.open()).await;
         let opened = opened.map_err(|error| WatchError::Failed(error.to_string()))?;
+
         // Call `keep` after `.await` rather than inside `blocking`, because the blocking thread continues if
         // this task is aborted and must not store an open handle after the watch has ended.
         turns.root.keep(opened.ok_or(WatchError::RootGone)?);
     }
+
     Ok(())
 }
 
@@ -209,6 +231,7 @@ async fn start(
     seen: Seen,
 ) -> Result<Watcher, WatchError> {
     open_root(turns, directory).await?;
+
     let (turns, directory) = (Arc::clone(turns), directory.clone());
     blocking(move || {
         let sightings = seen.registry.blocking_lock().sightings().clone();
@@ -217,17 +240,21 @@ async fn start(
         turns
             .changes
             .start(directory.path(), needs, note_ignore_file);
+
         let changes = Arc::clone(&turns.changes);
         let on_notice = Box::new(move |notice| changes.report(notice));
         let watcher = start_watcher(directory.path(), on_notice)?;
+
         // `start_watcher` watches by path, so another directory could have taken the path meanwhile.
         let root = directory.open();
         let root = root.map_err(|error| WatchError::Failed(error.to_string()))?;
         let root = root.ok_or(WatchError::RootGone)?;
+
         // `.yonderignore` may already have existed before the watch started.
         if let Err(error) = seen.look(&root) {
             warn!("could not record whether there is a `.yonderignore`: {error}");
         }
+
         // The directory may have changed before the watcher started.
         turns.changes.add();
         Ok(watcher)
@@ -254,6 +281,7 @@ async fn keep_running(
                 None => pending().await,
             }
         };
+
         let need = select! {
             need = needed.recv() => need,
             () = start_now => {
@@ -263,10 +291,12 @@ async fn keep_running(
                 return None;
             }
         };
+
         let now = Instant::now();
         let wanted = match need {
             Some(Need::Ended(error)) => return Some(error),
             None => return Some(WatchError::Failed("the file watcher stopped".to_owned())),
+
             Some(Need::Watches) => {
                 changes.take_new_watches();
                 watcher = blocking(move || {
@@ -274,11 +304,13 @@ async fn keep_running(
                     watcher
                 })
                 .await;
+
                 // Trigger a scan to pick up changes in the new directories before their watches were
                 // installed.
                 changes.add();
                 continue;
             }
+
             Some(Need::IgnoreFile) => {
                 let seen = seen.clone();
                 let store = move || seen.registry.blocking_lock().store_sighting(&seen.key);
@@ -288,6 +320,7 @@ async fn keep_running(
                 }
                 continue;
             }
+
             // The user may grant access to the unreadable directory at any time, and only a new watcher
             // notices that.
             Some(Need::Incomplete) => now + schedule::LAST_RETRY,
@@ -297,6 +330,7 @@ async fn keep_running(
                 last_repair.map_or(now, |last| now.max(last + schedule::REPAIR_INTERVAL))
             }
         };
+
         start_again = Some(start_again.map_or(wanted, |at: Instant| at.min(wanted)));
     }
 }
@@ -308,8 +342,10 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
          changes.",
         start_command(name, true)
     );
+
     let (code, message, hint) = match error {
         WatchError::RootGone => return local_root_missing(name, sync),
+
         WatchError::NetworkDrive => (
             "watch-unsupported",
             "the directory is on a network drive or another system, so this machine may not be \
@@ -317,6 +353,7 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
                 .to_owned(),
             format!("Run `yonder flush {name}` after editing files to copy your changes."),
         ),
+
         // Both come from the open file limit.
         WatchError::TooManyDirectories | WatchError::TooManyWatchers
             if cfg!(target_os = "macos") =>
@@ -331,6 +368,7 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
                 ),
             )
         }
+
         WatchError::TooManyDirectories => (
             "watch-limit",
             "the system limit on watched directories has been reached (ignored directories count \
@@ -342,6 +380,7 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
                  {again}"
             ),
         ),
+
         WatchError::TooManyWatchers => (
             "watch-limit",
             "the system limit on file watchers or open files has been reached".to_owned(),
@@ -351,8 +390,10 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
                  {again}"
             ),
         ),
+
         WatchError::Failed(reason) => ("watch-failed", reason.clone(), again),
     };
+
     let directory = &sync.directory;
     let message = format!("could not watch `{directory}`: {message}");
     CliError::new(code, 6, message, hint)

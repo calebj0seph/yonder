@@ -23,6 +23,7 @@ fn main() {
         println!("cargo::rerun-if-changed={path}");
         hash(Path::new(path), &mut hasher);
     }
+
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     println!(
         "cargo::rustc-env=YONDER_BUILD={version}+{:016x}",
@@ -32,6 +33,7 @@ fn main() {
 
 fn hash(path: &Path, hasher: &mut DefaultHasher) {
     path.hash(hasher);
+
     if path.is_dir() {
         let entries = fs::read_dir(path).unwrap();
         let mut paths: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();

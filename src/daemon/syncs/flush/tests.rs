@@ -61,10 +61,12 @@ fn named(names: &[&str]) -> FlushedSyncs {
 async fn with_sync(servers: &[&str]) -> (Network, Arc<Syncs>) {
     let network = network(servers);
     fs::write(network.path("my-project/file"), "content").unwrap();
+
     let syncs = network.syncs();
     create(&network, &syncs, "my-project", servers)
         .await
         .unwrap();
+
     (network, syncs)
 }
 
@@ -113,6 +115,7 @@ async fn flush_after(
     }
 
     FIRST.set(Some(Box::new(first)));
+
     let answer = |request: &Request| match request {
         Request::CompareIndex { .. } => match FIRST.take() {
             Some(first) => first(),
@@ -123,6 +126,7 @@ async fn flush_after(
             overwritten: Vec::new(),
         }],
     };
+
     network.set("devbox", Condition::Answers(answer));
     flush(&network.syncs()).await
 }
@@ -145,9 +149,11 @@ fn expect_failure(copy: &FlushedCopy, code: &str, exit_code: u8, hint: &str) -> 
         (code, exit_code),
         "{error:?}"
     );
+
     let actual = error.hint.as_deref().unwrap_or_default();
     assert!(actual.contains(hint), "{error:?}");
     assert!(!actual.contains("--yes"), "{error:?}");
+
     error
 }
 
@@ -157,11 +163,13 @@ mod changes {
     #[tokio::test]
     async fn are_counted_and_named() {
         let (network, syncs) = with_sync(&["devbox"]).await;
+
         let write = |path: &str, content: &str| {
             let path = network.path("my-project").join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, content).unwrap();
         };
+
         write("directory/old", "old");
         write("ignored", "old");
         write("lost", "old");
@@ -172,7 +180,9 @@ mod changes {
         write(".yonderignore", "ignored\n");
         fs::remove_dir_all(network.path("my-project/directory")).unwrap();
         fs::remove_file(network.path("devbox/my-project/lost")).unwrap();
+
         let copy = flush(&syncs).await;
+
         let paths = |paths: &[&str]| -> PathList {
             let paths: Vec<_> = paths.iter().map(|path| (*path).to_owned()).collect();
             paths.into()
@@ -184,6 +194,7 @@ mod changes {
             restored: paths(&["lost"]),
             kept: paths(&["ignored"]),
         };
+
         assert_eq!(expect_success(&copy), &expected);
         assert!(network.path("devbox/my-project/ignored").exists());
 
@@ -201,6 +212,7 @@ mod changes {
         }
         fs::create_dir(network.path("my-project/directory")).unwrap();
         expect_success(&flush(&syncs).await);
+
         let theirs = network.path("devbox/my-project");
         for file in ["edited", "gone-here", "large"] {
             fs::write(theirs.join(file), "theirs").unwrap();
@@ -208,11 +220,13 @@ mod changes {
         fs::remove_file(theirs.join("gone-there")).unwrap();
         fs::remove_dir(theirs.join("directory")).unwrap();
         fs::write(theirs.join("directory"), "theirs").unwrap();
+
         for file in ["edited", "file", "gone-there", "untouched"] {
             fs::write(network.path("my-project").join(file), "new").unwrap();
         }
         fs::write(network.path("my-project/large"), vec![7; 100_000]).unwrap();
         fs::remove_file(network.path("my-project/gone-here")).unwrap();
+
         let copy = flush(&syncs).await;
         let overwritten = ["directory/", "edited", "gone-here", "gone-there", "large"];
         assert_eq!(expect_success(&copy).restored.paths, overwritten);
@@ -226,14 +240,17 @@ mod changes {
         fs::create_dir(ours.join("docs")).unwrap();
         fs::write(ours.join("docs/page"), "old").unwrap();
         expect_success(&flush(&syncs).await);
+
         fs::rename(ours.join("docs"), ours.join("Docs")).unwrap();
         fs::write(ours.join("Docs/page"), "new").unwrap();
         fs::rename(ours.join("file"), ours.join("FILE")).unwrap();
+
         let copy = flush(&syncs).await;
         let changes = expect_success(&copy);
         assert_eq!(changes.copied.paths, ["Docs/", "Docs/page", "FILE"]);
         assert_eq!(changes.removed.paths, ["docs/", "docs/page", "file"]);
         assert_eq!(changes.restored.paths, [""; 0]);
+
         let mut names: Vec<_> = fs::read_dir(network.path("devbox/my-project"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -249,12 +266,15 @@ mod changes {
 
         let (network, syncs) = with_sync(&["devbox"]).await;
         expect_success(&flush(&syncs).await);
+
         let ours = network.path("my-project");
         fs::create_dir(ours.join("docs")).unwrap();
         fs::write(ours.join("docs/page"), "content").unwrap();
         expect_success(&flush(&syncs).await);
+
         fs::rename(ours.join("file"), ours.join("FILE")).unwrap();
         fs::rename(ours.join("docs"), ours.join("Docs")).unwrap();
+
         let locked = ["FILE", "Docs/page"].map(|path| {
             let mut options = fs::File::options();
             options
@@ -263,16 +283,20 @@ mod changes {
                 .open(ours.join(path))
                 .unwrap()
         });
+
         let copy = flush(&syncs).await;
         drop(locked);
+
         assert!(!copy.up_to_date);
         let failed: BTreeSet<_> = copy.failed.iter().map(|one| &*one.path).collect();
         let expected = ["Docs/page", "FILE", "docs/page", "file"];
         assert_eq!(failed, BTreeSet::from(expected));
+
         for path in ["file", "docs/page"] {
             let theirs = network.path("devbox/my-project").join(path);
             assert!(theirs.is_file(), "{path}");
         }
+
         expect_success(&flush(&syncs).await);
     }
 
@@ -284,11 +308,14 @@ mod changes {
         fs::create_dir(&ours).unwrap();
         fs::write(ours.join("a"), "old").unwrap();
         expect_success(&flush(&syncs).await);
+
         let theirs = network.path("devbox/my-project/src");
         fs::write(theirs.join("a"), "theirs").unwrap();
         fs::write(theirs.join("other"), "theirs").unwrap();
+
         fs::remove_dir_all(&ours).unwrap();
         fs::write(&ours, "a file").unwrap();
+
         let copy = flush(&syncs).await;
         assert!(!theirs.join("a").exists());
         expect_failure(&copy, "path-blocked", 6, "yonder path");
@@ -301,11 +328,13 @@ mod changes {
     async fn can_be_a_directory_whose_name_was_a_device_once() {
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
+
         let root = fs::canonicalize(network.path("my-project")).unwrap();
         let names = ["aux", "con", "nul.d"];
         for name in names {
             fs::create_dir(root.join(name)).unwrap();
         }
+
         let file = (
             "aux".to_owned().try_into().unwrap(),
             Entry::file(ContentId([0; 32])),
@@ -314,9 +343,11 @@ mod changes {
             vec![Reply::IndexPart(vec![file]), Reply::IndexEnd]
         });
         let copy = copy.await;
+
         for name in names {
             fs::remove_dir(root.join(name)).unwrap();
         }
+
         let changes = expect_success(&copy);
         assert_eq!(changes.copied.paths, ["con/", "file", "nul.d/"]);
         assert_eq!(changes.changed.paths, ["aux/"]);
@@ -329,6 +360,7 @@ mod changes {
         let (network, syncs) = with_sync(&["devbox"]).await;
         let socket = network.path("my-project/socket");
         let _socket = std::os::unix::net::UnixListener::bind(socket).unwrap();
+
         let copy = flush(&syncs).await;
         expect_success(&copy);
         assert_eq!(copy.left_out[0].path, "socket");
@@ -339,8 +371,10 @@ mod changes {
     async fn reach_a_server_whose_index_the_daemon_does_not_know() {
         let (network, syncs) = with_sync(&["devbox"]).await;
         expect_success(&flush(&syncs).await);
+
         drop(syncs);
         fs::remove_file(network.path("my-project/file")).unwrap();
+
         let copy = flush(&network.syncs()).await;
         assert_eq!(expect_success(&copy).removed.paths, ["file"]);
         assert!(!network.path("devbox/my-project/file").exists());
@@ -354,11 +388,13 @@ mod changes {
         let mut noise = vec![0; 10 * 1024 * 1024];
         getrandom::fill(&mut noise).unwrap();
         fs::write(network.path("my-project/large"), &noise).unwrap();
+
         let long = "name".repeat(50);
         for number in 0..1500 {
             let path = network.path(&format!("my-project/{number}-{long}"));
             fs::write(path, []).unwrap();
         }
+
         assert_eq!(expect_success(&flush(&syncs).await).copied.count, 1502);
         let copied = fs::read(network.path("devbox/my-project/large")).unwrap();
         assert!(copied == noise);
@@ -384,11 +420,13 @@ mod executable_bits {
             fs::write(theirs(path), "edited").unwrap();
         }
         fs::write(network.path("my-project/c"), new).unwrap();
+
         let key = key(syncs, "my-project").await.unwrap();
         let server = server("devbox");
         let (copy, ..) = syncs
             .flush_copy(&key, &server, Caller::Watcher, &CancellationToken::new())
             .await;
+
         // On Windows, it does not count as a change of `a` that git tracks the file or stops tracking it.
         let changed = if cfg!(windows) {
             &["c"][..]
@@ -396,8 +434,10 @@ mod executable_bits {
             &["a", "c"]
         };
         expect_changed(&copy, changed, &[]);
+
         let read = |path: &str| fs::read_to_string(theirs(path)).unwrap();
         assert_eq!(["a", "b", "c"].map(read), ["edited", "edited", new]);
+
         expect_changed(&flush(syncs).await, &[], &["a", "b"]);
         assert_eq!(["a", "b"].map(read), ["old"; 2]);
     }
@@ -426,12 +466,14 @@ mod executable_bits {
             let (ours, theirs) = ("my-project/file", "devbox/my-project/file");
             let (ours, theirs) = (network.path(ours), network.path(theirs));
             expect_success(&flush(&syncs).await);
+
             let before = fs::metadata(&theirs).unwrap().ino();
             for (bit, expected) in [(0o755, 0o100), (0o644, 0)] {
                 set_mode(&ours, bit);
                 expect_changed(&flush(&syncs).await, &["file"], &[]);
                 assert_eq!(mode(&theirs) & 0o100, expected);
             }
+
             assert_eq!(fs::metadata(&theirs).unwrap().ino(), before);
         }
 
@@ -442,6 +484,7 @@ mod executable_bits {
                 fs::write(network.path("my-project").join(path), "old").unwrap();
             }
             expect_success(&flush(&syncs).await);
+
             for (bit, new) in [(0o755, "one"), (0o644, "two")] {
                 set_mode(&network.path("my-project/a"), bit);
                 expect_edits_until_a_command(&network, &syncs, new).await;
@@ -460,11 +503,13 @@ mod executable_bits {
                     set_mode(theirs, 0o000);
                 },
             ];
+
             for change in changes {
                 let (network, syncs) = with_sync(&["devbox"]).await;
                 let theirs = network.path("devbox/my-project/file");
                 let outside = network.path("outside");
                 expect_success(&flush(&syncs).await);
+
                 change(&theirs, &outside);
                 set_mode(&network.path("my-project/file"), 0o755);
                 expect_success(&flush(&syncs).await);
@@ -484,12 +529,14 @@ mod executable_bits {
                 fs::write(ours(number), "").unwrap();
             }
             expect_success(&flush(&syncs).await);
+
             fs::create_dir(network.path("outside")).unwrap();
             for number in 0..COUNT {
                 let theirs = network.path(&format!("devbox/my-project/{number}"));
                 fs::hard_link(theirs, network.path(&format!("outside/{number}"))).unwrap();
                 set_mode(&ours(number), 0o755);
             }
+
             expect_success(&flush(&syncs).await);
         }
 
@@ -500,15 +547,19 @@ mod executable_bits {
                 // `root` can write everywhere.
                 return;
             }
+
             let (network, syncs) = with_sync(&["devbox"]).await;
             expect_success(&flush(&syncs).await);
+
             let directory = network.path("devbox/my-project");
             fs::hard_link(directory.join("file"), network.path("elsewhere")).unwrap();
             set_mode(&network.path("my-project/file"), 0o755);
             set_mode(&directory, 0o555);
+
             let copy = flush(&syncs).await;
             set_mode(&directory, 0o755);
             expect_failure(&copy, "path-failed", 6, "who can write to that path");
+
             expect_success(&flush(&syncs).await);
         }
 
@@ -517,6 +568,7 @@ mod executable_bits {
         async fn that_need_a_new_file_name_nothing_as_restored_after_a_lost_connection() {
             let (network, syncs) = with_sync(&["devbox"]).await;
             expect_success(&flush(&syncs).await);
+
             let theirs = network.path("devbox/my-project/file");
             let mut login_count = network.login_count("devbox");
             let mut lost_count = 0;
@@ -524,8 +576,10 @@ mod executable_bits {
                 fs::hard_link(&theirs, network.path(&format!("link-{number}"))).unwrap();
                 let bit = if number % 2 == 0 { 0o755 } else { 0o644 };
                 set_mode(&network.path("my-project/file"), bit);
+
                 network.cut("devbox").await;
                 network.cut_after("devbox", &[budget]);
+
                 let mut copy = flush(&syncs).await;
                 if copy.error.is_some() {
                     // The connection broke before the data root was open.
@@ -533,12 +587,15 @@ mod executable_bits {
                     syncs.servers.forget_failure(&devbox).await.unwrap();
                     copy = flush(&syncs).await;
                 }
+
                 let restored = &expect_success(&copy).restored.paths;
                 assert_eq!(*restored, [""; 0], "after {budget} bytes");
                 assert_eq!(mode(&theirs) & 0o100, bit & 0o100);
+
                 lost_count += usize::from(network.login_count("devbox") > login_count + 1);
                 login_count = network.login_count("devbox");
             }
+
             assert!(lost_count > 0);
         }
 
@@ -548,11 +605,13 @@ mod executable_bits {
             let sync = name("my-project");
             let theirs = network.path("devbox/my-project/file");
             expect_success(&flush(&syncs).await);
+
             set_mode(&theirs, 0o755);
             let verified = syncs.verify(&sync, BTreeSet::new());
             let verified = verified.await.unwrap().servers.remove(0);
             assert_eq!(verified.result, VerificationResult::Different);
             assert_eq!(verified.changed_on_server, ["file"]);
+
             expect_changed(&flush(&syncs).await, &[], &["file"]);
             assert_eq!(mode(&theirs), 0o644);
             expect_changed(&flush(&syncs).await, &[], &[]);
@@ -564,11 +623,14 @@ mod executable_bits {
             let ignore_file = network.path("my-project/.yonderignore");
             fs::write(&ignore_file, "").unwrap();
             expect_success(&flush(&syncs).await);
+
             fs::write(&ignore_file, "file\n").unwrap();
             expect_success(&flush(&syncs).await);
+
             let theirs = network.path("devbox/my-project/file");
             set_mode(&theirs, 0o755);
             fs::write(&ignore_file, "").unwrap();
+
             let copy = flush(&syncs).await;
             assert_eq!(expect_success(&copy).restored.paths, ["file"]);
             assert_eq!(mode(&theirs), 0o644);
@@ -604,6 +666,7 @@ mod executable_bits {
                 let path = root.join(file);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, *file).unwrap();
+
                 let bit = if file.ends_with("script") { "+x" } else { "-x" };
                 test_git::run(&root, &["add", &format!("--chmod={bit}"), file]);
             }
@@ -634,10 +697,12 @@ mod executable_bits {
             git(&network, &["init", "--quiet"]);
             git(&network, &["add", "file"]);
             expect_success(&flush(&syncs).await);
+
             git(&network, &["update-index", "--chmod=+x", "file"]);
             let report = syncs.status(name("my-project")).await.unwrap();
             let differences = report.syncs[0].servers[0].differences.as_ref().unwrap();
             assert_eq!(differences.change, ["file"]);
+
             expect_changed(&flush(&syncs).await, &["file"], &[]);
             expect_changed(&flush(&syncs).await, &[], &[]);
         }
@@ -649,6 +714,7 @@ mod executable_bits {
                 fs::write(network.path("my-project").join(path), "old").unwrap();
             }
             expect_success(&flush(&syncs).await);
+
             let remove = ["rm", "--quiet", "--cached", "a"];
             for (change, new) in [(&["add", "a"][..], "one"), (&remove, "two")] {
                 git(&network, change);
@@ -662,6 +728,7 @@ mod executable_bits {
             let (network, syncs) = with_repository(&[]).await;
             let sync = name("my-project");
             expect_success(&flush(&syncs).await);
+
             for (change, expected) in [
                 (&["add", "file"][..], Executable::No),
                 (
@@ -673,8 +740,10 @@ mod executable_bits {
                 let status = syncs.status(sync.clone()).await.unwrap();
                 let differences = status.syncs[0].servers[0].differences.as_ref();
                 assert_eq!(*differences.unwrap(), DifferentPaths::default());
+
                 let verified = syncs.verify(&sync, BTreeSet::new()).await.unwrap();
                 assert_eq!(verified.servers[0].result, VerificationResult::Equal);
+
                 // The server still updates its index with the new executable state.
                 let change_count = network.change_count("devbox");
                 expect_changed(&flush(&syncs).await, &[], &[]);
@@ -691,8 +760,10 @@ mod executable_bits {
             git(&network, &["init", "--quiet"]);
             git(&network, &["add", "file"]);
             expect_success(&flush(&syncs).await);
+
             git(&network, &["update-index", "--split-index"]);
             fs::write(network.path("my-project/file"), "new").unwrap();
+
             let copy = flush(&syncs).await;
             let hint = "git update-index --no-split-index";
             expect_failure(&copy, "executable-bits-unclear", 6, hint);
@@ -727,8 +798,10 @@ mod executable_bits {
                 report.servers.remove(0).differences.unwrap()
             };
             assert_eq!(differences().await, DifferentPaths::default());
+
             let verified = syncs.verify(&sync, BTreeSet::new()).await.unwrap();
             assert_eq!(verified.servers[0].result, VerificationResult::Unclear);
+
             let change_count = network.change_count("devbox");
             let copy = flush(&syncs).await;
             expect_failure(&copy, "executable-bits-unclear", 6, "--no-split-index");
@@ -741,6 +814,7 @@ mod executable_bits {
                 flush(&syncs).await.changes.unwrap().changed.paths,
                 ["edited"]
             );
+
             git(&network, &["update-index", "--no-split-index"]);
             expect_changed(&flush(&syncs).await, &[], &[]);
         }
@@ -752,6 +826,7 @@ mod executable_bits {
             test_git::run(&network.path("my-project/library"), &["init", "--quiet"]);
             add(&network, "library", &["file"]);
             fs::write(network.path("my-project/library/.git/index"), "damaged").unwrap();
+
             // With the second pattern, the directory itself stays.
             for pattern in ["library", "library/*"] {
                 let patterns = format!(".git\n{pattern}\n");
@@ -767,8 +842,10 @@ mod executable_bits {
             let empty: Vec<_> = empty.collect();
             let submodules = empty.iter().map(String::as_str).chain(["used"]);
             add_submodules(&network, &submodules.collect::<Vec<_>>());
+
             test_git::run(&network.path("my-project/used"), &["init", "--quiet"]);
             add(&network, "used", &["script"]);
+
             assert_eq!(bit(&syncs, "used/script").await, Executable::Yes);
         }
 
@@ -780,11 +857,14 @@ mod executable_bits {
             let sparse = ["sparse-checkout", "set", "--sparse-index", "kept"];
             git(&network, &sparse);
             expect_success(&flush(&syncs).await);
+
             fs::create_dir(network.path("my-project/left")).unwrap();
             fs::write(network.path("my-project/left/script"), "left/script").unwrap();
+
             let copy = flush(&syncs).await;
             let hint = "Add `left` to the sparse checkout";
             expect_failure(&copy, "executable-bits-unclear", 6, hint);
+
             git(&network, &["sparse-checkout", "add", "left"]);
             expect_success(&flush(&syncs).await);
             assert_eq!(bit(&syncs, "left/script").await, Executable::Yes);
@@ -814,12 +894,16 @@ mod changed_large_file {
         let mut content = noise(1, SIZE);
         fs::write(network.path("my-project/file"), &content).unwrap();
         expect_success(&flush(&syncs).await);
+
         change(&mut content);
         fs::write(network.path("my-project/file"), &content).unwrap();
+
         let before = network.transferred("devbox");
         expect_success(&flush(&syncs).await);
+
         let copied = fs::read(network.path("devbox/my-project/file")).unwrap();
         assert!(copied == content);
+
         (network.transferred("devbox") - before) as usize
     }
 
@@ -851,6 +935,7 @@ mod changed_large_file {
             let mut content = noise(1, length);
             fs::write(&ours, &content).unwrap();
             expect_success(&flush(&syncs).await);
+
             content[10] ^= 1;
             assert_eq!(split(&*content).count(), chunk_count);
             fs::write(&ours, &content).unwrap();
@@ -868,9 +953,11 @@ mod changed_large_file {
         fs::create_dir(&ours).unwrap();
         fs::write(ours.join("file"), noise(1, 1_000_000)).unwrap();
         expect_success(&flush(&syncs).await);
+
         let theirs = network.path("devbox/my-project/directory");
         fs::remove_dir_all(&theirs).unwrap();
         fs::write(&theirs, "theirs").unwrap();
+
         let content = noise(2, 1_000_000);
         fs::write(ours.join("file"), &content).unwrap();
         expect_success(&flush(&syncs).await);
@@ -888,6 +975,7 @@ mod changed_large_file {
                 fs::create_dir(file).unwrap();
             },
         ];
+
         let (network, syncs) = with_sync(&["devbox"]).await;
         for (number, change) in changes.iter().enumerate() {
             fs::write(
@@ -896,9 +984,11 @@ mod changed_large_file {
             )
             .unwrap();
             expect_success(&flush(&syncs).await);
+
             change(&network.path("devbox/my-project/file"));
             let content = noise(number as u64 + 1, 300_000);
             fs::write(network.path("my-project/file"), &content).unwrap();
+
             assert_eq!(
                 expect_success(&flush(&syncs).await).restored.paths,
                 ["file"]
@@ -935,11 +1025,13 @@ mod unfinished_file {
     ) -> (Arc<Syncs>, tokio::task::JoinHandle<FlushedCopy>) {
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
+
         let root = network.path("my-project");
         // The recipe fits into one message.
         fs::write(root.join("file"), noise(1, 100_000)).unwrap();
         FILES.take();
         ON_RECIPE.set(Some(Box::new(move || on_recipe(&root))));
+
         network.set(
             "devbox",
             Condition::Answers(|request| match request {
@@ -964,9 +1056,11 @@ mod unfinished_file {
                 }
             }),
         );
+
         let syncs = network.syncs();
         // An automatic flush connects only after a command.
         command_connection(&syncs).await;
+
         let flush = tokio::spawn({
             let syncs = Arc::clone(&syncs);
             async move {
@@ -978,6 +1072,7 @@ mod unfinished_file {
                     .0
             }
         });
+
         (syncs, flush)
     }
 
@@ -1017,12 +1112,14 @@ mod unfinished_file {
     async fn is_given_up_when_the_answer_takes_too_long() {
         let flush = start_flush(|_| Vec::new()).await;
         wait_until(|[started, _]| !started.is_empty()).await;
+
         // The clock stands still by itself while a thread waits for the answer.
         tokio::time::pause();
         while !flush.is_finished() {
             advance(Duration::from_millis(100)).await;
         }
         tokio::time::resume();
+
         let copy = flush.await.unwrap();
         expect_failure(&copy, "server-not-responding", 4, "");
         expect_given_up().await;
@@ -1044,10 +1141,12 @@ mod unfinished_file {
         let flush = start_flush_for(Caller::Watcher, move |root| {
             fs::write(root.join("file"), noise(content.get(), 100_000)).unwrap();
             content.set(content.get() + 1);
+
             let mut missing = crate::protocol::recipe::ChunkSet::default();
             missing.insert(0);
             vec![Reply::Missing(missing), changed()]
         });
+
         let copy = flush.await.1.await.unwrap();
         assert!(copy.error.is_some());
         wait_until(|[started, given_up]| given_up.last() == started.last()).await;
@@ -1059,9 +1158,11 @@ mod unfinished_file {
     async fn is_given_up_at_once_when_a_command_needs_the_sync() {
         let (syncs, flush) = start_flush_for(Caller::Watcher, |_| Vec::new()).await;
         wait_until(|[started, _]| !started.is_empty()).await;
+
         let sync = key(&syncs, "my-project").await.unwrap();
         let turn = timeout(Duration::from_secs(10), syncs.turn(&sync.id)).await;
         turn.expect("the command waits for the server");
+
         let copy = flush.await.unwrap();
         assert_eq!(copy.error.unwrap().code, INTERRUPTED);
         expect_given_up().await;
@@ -1076,10 +1177,12 @@ mod unfinished_file {
             fs::write(root.join("file"), noise(2, 100_000)).unwrap();
             fs::remove_file(root.join("file")).unwrap();
             fs::rename(root, root.with_file_name("moved")).unwrap();
+
             let mut missing = crate::protocol::recipe::ChunkSet::default();
             missing.insert(0);
             vec![Reply::Missing(missing), changed()]
         });
+
         let copy = flush.await.await.unwrap();
         expect_failure(&copy, "local-root-missing", 6, "");
         expect_given_up().await;
@@ -1093,15 +1196,18 @@ mod unfinished_file {
         create(&network, &syncs, "other", &["devbox"])
             .await
             .unwrap();
+
         // Two of these files have more chunks than the server accepts.
         let write = |seed| {
             for sync in ["my-project", "other"] {
                 fs::write(network.path(sync).join("file"), noise(seed, 5_000_000)).unwrap();
             }
         };
+
         write(1);
         flush_named(&syncs, "other").await;
         expect_success(&flush(&syncs).await);
+
         write(2);
         let before = network.change_count("devbox");
         let cancelled = tokio::spawn({
@@ -1115,11 +1221,13 @@ mod unfinished_file {
                     .0
             }
         });
+
         while network.change_count("devbox") == before {
             tokio::task::yield_now().await;
         }
         cancelled.abort();
         assert!(cancelled.await.unwrap_err().is_cancelled());
+
         // Checking status on `my-project` must not keep the unfinished file open either.
         syncs.status(name("my-project")).await.unwrap();
         expect_success(&flush_named(&syncs, "other").await);
@@ -1132,11 +1240,13 @@ mod unfinished_file {
 async fn an_interrupted_flush_ends_after_the_answers() {
     let (network, syncs) = with_sync(&["devbox"]).await;
     expect_success(&flush(&syncs).await);
+
     // More files than can be in flight without a reply at once.
     for number in 0..200 {
         let file = network.path(&format!("my-project/{number}"));
         fs::write(file, crate::sync::chunks::tests::noise(number, 60_000)).unwrap();
     }
+
     network.set_delay("devbox", Duration::from_secs(1));
     let before = network.change_count("devbox");
     let interrupted = tokio::spawn({
@@ -1150,9 +1260,11 @@ async fn an_interrupted_flush_ends_after_the_answers() {
                 .0
         }
     });
+
     while network.change_count("devbox") == before {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+
     let _turn = syncs
         .turn(&key(&syncs, "my-project").await.unwrap().id)
         .await;
@@ -1171,17 +1283,20 @@ async fn a_flush_whose_command_has_gone_gives_way_to_a_stop() {
             _ => Vec::new(),
         }),
     );
+
     drop(syncs);
     let syncs = network.syncs();
     let flush = tokio::spawn({
         let syncs = Arc::clone(&syncs);
         async move { flush(&syncs).await }
     });
+
     tokio::time::sleep(Duration::from_secs(5)).await;
     let my_project = name("my-project");
     let mut stop = pin!(syncs.stop(&my_project));
     let while_the_command_waits = timeout(Duration::from_secs(600), &mut stop).await;
     assert!(while_the_command_waits.is_err());
+
     flush.abort();
     let after_that = timeout(2 * INTERRUPTION_LIMIT, stop).await;
     after_that.expect("the flush gave way").unwrap();
@@ -1191,6 +1306,7 @@ async fn a_flush_whose_command_has_gone_gives_way_to_a_stop() {
 #[tokio::test]
 async fn files_that_a_pattern_left_out_for_a_while_get_their_new_content() {
     let (network, syncs) = with_sync(&["devbox"]).await;
+
     // The sizes are on both sides of the limits above which Yonder sends a file in another way.
     let files = [("small", 10), ("large", 90_000), ("chunks", 200_000)];
     let write = |seed| {
@@ -1199,16 +1315,20 @@ async fn files_that_a_pattern_left_out_for_a_while_get_their_new_content() {
             fs::write(network.path("my-project").join(file), content).unwrap();
         }
     };
+
     let ignore_file = network.path("my-project/.yonderignore");
     write(1);
     fs::write(&ignore_file, "# none\n").unwrap();
     expect_success(&flush(&syncs).await);
+
     fs::write(&ignore_file, "small\nlarge\nchunks\n").unwrap();
     let copy = flush(&syncs).await;
     assert_eq!(expect_success(&copy).kept.count, 3);
+
     write(2);
     fs::write(&ignore_file, "# none\n").unwrap();
     expect_success(&flush(&syncs).await);
+
     for (file, _) in files {
         let [ours, theirs] = ["my-project", "devbox/my-project"]
             .map(|root| fs::read(network.path(root).join(file)).unwrap());
@@ -1237,16 +1357,20 @@ async fn files_that_another_one_with_the_same_size_and_time_replaced_arrive_once
             let file = fs::File::options().write(true).open(&path).unwrap();
             file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
         };
+
         if is_known {
             fs::write(&path, crate::sync::chunks::tests::noise(1, size)).unwrap();
             expect_success(&flush(&syncs).await);
         }
+
         write(2);
         syncs.status(name("my-project")).await.unwrap();
         write(3);
+
         expect_success(&flush(&syncs).await);
         let copy = fs::read(network.path("devbox/my-project/file")).unwrap();
         assert!(copy == fs::read(&path).unwrap(), "{size}");
+
         let before = network.change_count("devbox");
         assert_eq!(
             expect_success(&flush(&syncs).await),
@@ -1277,6 +1401,7 @@ mod selection {
             let around = FlushedSyncs::Around(network.path(directory));
             assert_eq!(flushed_names(&syncs, around).await, ["my-project"]);
         }
+
         let around = FlushedSyncs::Around(network.path("devbox"));
         let error = syncs.flush(around, BTreeSet::new(), None).await;
         assert_eq!(expect_error(error, "sync-not-found").exit_code, 3);
@@ -1290,6 +1415,7 @@ mod selection {
             .await
             .unwrap();
         syncs.stop(&name("my-project")).await.unwrap();
+
         let report = syncs.flush(FlushedSyncs::All, BTreeSet::new(), None).await;
         let report = report.unwrap();
         assert_eq!(report.syncs.len(), 1);
@@ -1300,6 +1426,7 @@ mod selection {
     #[tokio::test]
     async fn can_be_one_server() {
         let (network, syncs) = with_sync(&["buildbox", "devbox"]).await;
+
         let servers = BTreeSet::from([server("devbox")]);
         let report = syncs.flush(named(&["my-project"]), servers, None).await;
         let report = report.unwrap();
@@ -1312,10 +1439,12 @@ mod selection {
     async fn refuses_an_unknown_name() {
         let (network, syncs) = with_sync(&["devbox"]).await;
         network.configure(&["buildbox", "devbox"]);
+
         let flush = async |syncs: &Arc<Syncs>, sync: &str, on: &str| {
             let servers = BTreeSet::from([server(on)]);
             syncs.flush(named(&[sync]), servers, None).await
         };
+
         for (sync, on, code) in [
             ("other", "devbox", "sync-not-found"),
             ("my-project", "gone", "server-not-found"),
@@ -1337,6 +1466,7 @@ mod failure {
             let file = network.path("my-project").join(number.to_string());
             fs::write(file, [0; 200]).unwrap();
         }
+
         let copy = flush(&syncs).await;
         expect_failure(&copy, "server-disk-full", 6, "Free some space");
         assert_eq!(copy.failed.len(), 1000);
@@ -1354,13 +1484,16 @@ mod failure {
             fs::write(network.path("my-project").join(path), [0; 200]).unwrap();
         }
         expect_success(&flush(&syncs).await);
+
         for path in paths() {
             fs::write(network.path("devbox/my-project").join(path), "theirs").unwrap();
         }
+
         network.set_room("devbox", Some(100));
         network.cut("devbox").await;
         // The comparison still gets through.
         network.cut_after("devbox", &[2000]);
+
         let copy = flush(&syncs).await;
         let error = expect_failure(&copy, "server-disk-full", 6, "Free some space");
         assert!(
@@ -1380,6 +1513,7 @@ mod failure {
             let file = network.path("my-project").join(number.to_string());
             fs::write(file, [0; 200]).unwrap();
         }
+
         let key = key(&syncs, "my-project").await.unwrap();
         let name = key.name.clone();
         let sync = syncs.sync(&key).await.unwrap();
@@ -1395,6 +1529,7 @@ mod failure {
             lone_commands: &turns.lone_commands,
             abandoned: &CancellationToken::new(),
         };
+
         let primary = command_connection(&syncs).await;
         let mut progress = rounds::Progress::default();
         let flushed = rounds::run(&source, &primary, None, &mut progress).await;
@@ -1408,6 +1543,7 @@ mod failure {
         fs::write(network.path("my-project/other"), "content").unwrap();
         let someones = network.path("devbox/my-project/file");
         fs::write(&someones, "someone's").unwrap();
+
         let copy = flush(&syncs).await;
         expect_failure(
             &copy,
@@ -1431,17 +1567,20 @@ mod failure {
 
         let (network, syncs) = with_sync(&["devbox"]).await;
         fs::write(network.path("my-project/other"), "content").unwrap();
+
         let mut options = fs::File::options();
         let locked = options
             .read(true)
             .share_mode(0)
             .open(network.path("my-project/file"))
             .unwrap();
+
         let copy = flush(&syncs).await;
         expect_failure(&copy, "file-unreadable", 6, "Close any program");
         assert_eq!(copy.failed[0].path, "file");
         // The unlocked file is still copied to the server.
         assert!(network.path("devbox/my-project/other").exists());
+
         drop(locked);
         expect_success(&flush(&syncs).await);
     }
@@ -1455,6 +1594,7 @@ mod failure {
         fs::create_dir(&place).unwrap();
         fs::write(place.join("x"), "x").unwrap();
         expect_success(&flush(&syncs).await);
+
         fs::remove_dir_all(&place).unwrap();
         fs::write(&place, "a file").unwrap();
         let file = fs::File::options().write(true).open(&place).unwrap();
@@ -1465,11 +1605,13 @@ mod failure {
         let locked = Locked::new(&network.path("my-project"), "a".as_ref());
         // `root` can read everything.
         let Some(locked) = locked else { return };
+
         let copy = flush(&syncs).await;
         assert!(network.path("devbox/my-project/a/x").exists());
         expect_failure(&copy, "file-unreadable", 6, "Close any program");
         assert_eq!(copy.failed.len(), 1);
         assert_eq!(copy.failed[0].path, "a");
+
         drop(locked);
         expect_success(&flush(&syncs).await);
         assert!(network.path("devbox/my-project/a").is_file());
@@ -1480,6 +1622,7 @@ mod failure {
         let (network, syncs) = with_sync(&["devbox"]).await;
         let path = network.path("my-project/database");
         fs::write(&path, "0").unwrap();
+
         let known = LocalDirectory::find(&network.path("my-project")).unwrap();
         let count = AtomicUsize::new(1);
         let rewrite = move |moment| {
@@ -1489,6 +1632,7 @@ mod failure {
             }
         };
         test_moments::set(known.path(), Some(Arc::new(rewrite)));
+
         let copy = flush(&syncs).await;
         test_moments::set(known.path(), None);
         expect_failure(&copy, "file-changing", 6, "`.yonderignore`");
@@ -1500,6 +1644,7 @@ mod failure {
     async fn says_how_to_start_a_stopped_sync() {
         let (network, syncs) = with_sync(&["devbox"]).await;
         syncs.stop(&name("my-project")).await.unwrap();
+
         let copy = flush(&syncs).await;
         expect_failure(&copy, "sync-stopped", 6, "`yonder sync start my-project`");
         let without_watching = "`yonder sync start my-project --no-watch`";
@@ -1514,6 +1659,7 @@ mod failure {
     async fn deletes_nothing_when_the_local_directory_is_gone() {
         let (network, syncs) = with_sync(&["devbox"]).await;
         expect_success(&flush(&syncs).await);
+
         replace_directory(&network);
         let copy = flush(&syncs).await;
         expect_failure(
@@ -1529,10 +1675,12 @@ mod failure {
     #[tokio::test]
     async fn never_copies_the_files_of_yonder() {
         let (network, syncs) = with_sync(&["devbox"]).await;
+
         // Simulates moving Yonder's client directory into the synced directory with a symlink back.
         let moved = network.path("my-project/client");
         fs::rename(network.path("client"), &moved).unwrap();
         link_directory(&moved, &network.path("client"));
+
         let copy = flush(&syncs).await;
         expect_failure(
             &copy,
@@ -1541,6 +1689,7 @@ mod failure {
             "Choose a separate directory",
         );
         assert!(!network.path("devbox/my-project/client").exists());
+
         let created = create(&network, &syncs, "my-project", &["devbox"]).await;
         expect_error(created, "directory-reserved");
     }
@@ -1570,9 +1719,11 @@ mod failure {
         fs::create_dir_all(network.path("my-project/a/b")).unwrap();
         fs::write(network.path("my-project/a/b/large"), &noise).unwrap();
         expect_success(&flush(&syncs).await);
+
         fs::remove_dir_all(network.path("devbox/my-project")).unwrap();
         let copy = flush(&syncs).await;
         expect_failure(&copy, "sync-not-created", 6, "`yonder sync create \"");
+
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
@@ -1589,6 +1740,7 @@ mod failure {
     async fn says_how_to_create_the_sync_in_a_new_data_root() {
         let (network, syncs) = with_sync(&["devbox"]).await;
         expect_success(&flush(&syncs).await);
+
         fs::rename(network.path("devbox"), network.path("moved")).unwrap();
         fs::create_dir(network.path("devbox")).unwrap();
         let copy = flush(&syncs).await;
@@ -1600,6 +1752,7 @@ mod failure {
         let (network, syncs) = with_sync(&["buildbox", "devbox"]).await;
         drop(syncs);
         network.set("buildbox", Condition::Down);
+
         let copies = flush_all(&network.syncs()).await;
         expect_failure(&copies[0], "server-unreachable", 4, "server check buildbox");
         expect_success(&copies[1]);
@@ -1614,6 +1767,7 @@ mod lost_connection {
         let mut noise = vec![0; 60_000];
         getrandom::fill(&mut noise).unwrap();
         fs::write(network.path("my-project/file"), noise).unwrap();
+
         network.cut("devbox").await;
         network.cut_after("devbox", &vec![2000; count]);
     }
@@ -1631,10 +1785,12 @@ mod lost_connection {
     async fn does_not_hide_what_the_flush_overwrote() {
         let (network, syncs) = with_sync(&["devbox"]).await;
         expect_success(&flush(&syncs).await);
+
         for budget in (200..2000).step_by(60) {
             fs::write(network.path("devbox/my-project/file"), "theirs").unwrap();
             network.cut("devbox").await;
             network.cut_after("devbox", &[budget]);
+
             let mut copy = flush(&syncs).await;
             if copy.error.is_some() {
                 // The connection broke before the data root was open.
@@ -1645,6 +1801,7 @@ mod lost_connection {
                     .unwrap();
                 copy = flush(&syncs).await;
             }
+
             let restored = &expect_success(&copy).restored.paths;
             assert_eq!(*restored, ["file"], "after {budget} bytes");
         }
@@ -1670,6 +1827,7 @@ mod lost_connection {
         let (network, syncs) = with_sync(&["devbox"]).await;
         network.freeze("devbox");
         network.set("devbox", Condition::Down);
+
         let copy = timeout(Duration::from_secs(20), flush(&syncs)).await;
         expect_failure(
             &copy.unwrap(),
@@ -1684,6 +1842,7 @@ mod lost_connection {
         let (network, syncs) = with_sync(&["devbox"]).await;
         network.cut("devbox").await;
         network.set("devbox", Condition::RefusesLogins);
+
         for _ in 0..3 {
             expect_failure(&flush(&syncs).await, "server-auth-failed", 4, "ssh devbox");
         }
@@ -1700,6 +1859,7 @@ mod wait_for_the_next_request {
         let (network, primary) = connect().await;
         let (_queue, mut outgoing) = tokio::sync::mpsc::channel(1);
         network.cut("devbox").await;
+
         let mut answers = Answers::new();
         let next = next(&mut outgoing, &mut answers, &primary);
         let next = timeout(Duration::from_secs(5), next).await;
@@ -1714,11 +1874,13 @@ mod wait_for_the_next_request {
         let (_queue, mut outgoing) = tokio::sync::mpsc::channel(1);
         let pending = primary.send(Request::ListSyncs).await.unwrap();
         let mut answers = Answers::from([(Step::FilePart, pending)]);
+
         let next = next(&mut outgoing, &mut answers, &primary);
         let next = timeout(Duration::from_secs(5), next).await;
         let Next::Answer(step, reply, _) = next.expect("the wait goes on").unwrap() else {
             panic!("there is no request");
         };
+
         assert_eq!(step, Step::FilePart);
         assert!(matches!(reply, Reply::Syncs(_)));
         assert!(answers.is_empty());
@@ -1733,6 +1895,7 @@ async fn a_lost_connection_ends_the_wait_for_a_place() {
     for _ in 0..MAX_OPEN_SYNCS {
         places.push(primary.place_for_flush(false).await.unwrap());
     }
+
     network.cut("devbox").await;
     let place = timeout(Duration::from_secs(5), primary.place_for_flush(false)).await;
     expect_error(place.expect("the wait goes on"), CONNECTION_LOST);
@@ -1746,6 +1909,7 @@ async fn a_refused_file_does_not_count_as_a_change() {
     let (network, syncs) = with_sync(&["devbox"]).await;
     drop(syncs);
     fs::write(network.path("my-project/file"), vec![7; 70_000]).unwrap();
+
     let answer = |request: &Request| {
         let mut failed = Vec::new();
         match request {
@@ -1761,11 +1925,13 @@ async fn a_refused_file_does_not_count_as_a_change() {
             }
             _ => {}
         }
+
         vec![Reply::Changed {
             failed,
             overwritten: Vec::new(),
         }]
     };
+
     network.set("devbox", Condition::Answers(answer));
     let syncs = network.syncs();
     let copy = timeout(TIME_LIMIT, flush(&syncs)).await;
@@ -1809,6 +1975,7 @@ mod places {
             fs::write(network.path(name).join("file"), vec![7; 70_000]).unwrap();
             create(&network, &syncs, name, &["devbox"]).await.unwrap();
         }
+
         drop(syncs);
         network.set(
             "devbox",
@@ -1820,12 +1987,15 @@ mod places {
                     }
                     _ => {}
                 }
+
                 Vec::new()
             }),
         );
+
         let syncs = network.syncs();
         // An automatic flush connects only after a command.
         command_connection(&syncs).await;
+
         (network, syncs, names)
     }
 
@@ -1845,6 +2015,7 @@ mod places {
             };
             (one.clone(), tokio::spawn(flush))
         });
+
         flushes.collect()
     }
 
@@ -1860,6 +2031,7 @@ mod places {
         let first = STARTED.with_borrow(|started| started[0].clone());
         flushes.remove(&first).unwrap().abort();
         wait_for(MAX_OPEN_SYNCS + 1).await;
+
         network.set("devbox", Condition::Down);
         network.cut("devbox").await;
         for flush in flushes.into_values() {
@@ -1886,6 +2058,7 @@ mod places {
                 .as_ref(),
             Some(waiting)
         );
+
         let copy = automatic.remove(waiting).unwrap().await.unwrap();
         assert_eq!(copy.error.unwrap().code, INTERRUPTED);
     }
@@ -1898,6 +2071,7 @@ mod time_limit {
     #[tokio::test]
     async fn ends_only_the_wait() {
         let (_network, syncs) = with_sync(&["devbox"]).await;
+
         // Hold the scan lock so the flush cannot finish before the time limit expires.
         let scan = Arc::clone(
             &syncs
@@ -1906,6 +2080,7 @@ mod time_limit {
                 .scan,
         );
         let scan = scan.lock_owned().await;
+
         let limit = Some(Duration::ZERO);
         let report = syncs.flush(named(&["my-project"]), BTreeSet::new(), limit);
         let report = report.await.unwrap();
@@ -1915,6 +2090,7 @@ mod time_limit {
             5,
             "Run the same command again",
         );
+
         let list = syncs.list().await.unwrap();
         assert_eq!(states(&list), [("my-project", "devbox", State::Flushing)]);
 
@@ -1930,12 +2106,15 @@ mod time_limit {
 async fn what_a_flush_overwrote_is_shown_by_the_next_one_when_nobody_saw_it() {
     let (network, syncs) = with_sync(&["devbox"]).await;
     expect_success(&flush(&syncs).await);
+
     fs::write(network.path("devbox/my-project/file"), "theirs").unwrap();
     let limit = Some(Duration::ZERO);
     let unseen = syncs.flush(named(&["my-project"]), BTreeSet::new(), limit);
     assert!(!unseen.await.unwrap().syncs[0].servers[0].up_to_date);
+
     let copy = flush(&syncs).await;
     assert_eq!(expect_success(&copy).restored.paths, ["file"]);
+
     let copy = flush(&syncs).await;
     assert_eq!(expect_success(&copy), &CopyChanges::default());
 }
@@ -1945,11 +2124,13 @@ async fn what_a_flush_overwrote_is_shown_by_the_next_one_when_nobody_saw_it() {
 async fn a_directory_that_a_link_replaces_after_the_scan_is_not_copied() {
     let (network, syncs) = with_sync(&["devbox"]).await;
     drop(syncs);
+
     let directory = network.path("my-project").join("directory");
     let secret = network.path("secret");
     for parent in [&directory, &secret] {
         fs::create_dir_all(parent.join("name")).unwrap();
     }
+
     let old = network.path("my-project/old");
     let copy = flush_after(&network, move || {
         fs::rename(&directory, old).unwrap();
@@ -1957,6 +2138,7 @@ async fn a_directory_that_a_link_replaces_after_the_scan_is_not_copied() {
         vec![Reply::IndexEnd]
     });
     let copy = copy.await;
+
     let copied = &expect_success(&copy).copied.paths;
     assert!(copied.iter().any(|path| path == "old/name/"), "{copied:?}");
     assert!(
@@ -2003,6 +2185,7 @@ mod strange_server {
             }],
         })
         .await;
+
         expect_failure(&copy, "server-file-changing", 6, "Stop the program");
         assert_eq!(copy.changes.unwrap().restored.count, 0);
     }
@@ -2017,6 +2200,7 @@ mod strange_server {
             }],
         })
         .await;
+
         expect_failure(&copy, "server-failed", 1, "");
     }
 
@@ -2026,6 +2210,7 @@ mod strange_server {
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
         fs::write(network.path("my-project/file"), vec![7; 70_000]).unwrap();
+
         let answer = |request: &Request| match request {
             Request::CompareIndex { .. } => vec![Reply::IndexEnd],
             _ => {
@@ -2039,9 +2224,11 @@ mod strange_server {
                 }]
             }
         };
+
         network.set("devbox", Condition::Answers(answer));
         let syncs = network.syncs();
         flush(&syncs).await;
+
         let copy = syncs
             .turns
             .of(&key(&syncs, "my-project").await.unwrap().id)
@@ -2075,6 +2262,7 @@ mod strange_server {
                 let paths: Vec<_> = paths.into_iter().flatten().collect();
                 let part = paths.iter().map(|path| (path.clone(), Entry::Directory));
                 let part = part.collect();
+
                 vec![
                     Reply::Drifted(paths),
                     Reply::IndexPart(part),
@@ -2093,6 +2281,7 @@ mod strange_server {
             request => panic!("{request:?}"),
         })
         .await;
+
         assert!(!copy.up_to_date);
         let puts = PUTS.take();
         assert!(
@@ -2114,11 +2303,14 @@ mod strange_server {
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
         fs::write(network.path("my-project/large"), vec![7; 1_000_000]).unwrap();
+
         let answer = |request: &Request| {
             let path = |path: &str| WirePath::try_from(path.to_owned()).unwrap();
+
             let failed = match request {
                 Request::CompareIndex { .. } => {
                     COUNTS.with_borrow_mut(|counts| counts[1] += 1);
+
                     let old = Entry::file(ContentId::of(b"old"));
                     let content = plain_file(b"content");
                     let index = vec![(path("file"), content), (path("large"), old)];
@@ -2137,11 +2329,13 @@ mod strange_server {
                 }
                 _ => Vec::new(),
             };
+
             vec![Reply::Changed {
                 failed,
                 overwritten: Vec::new(),
             }]
         };
+
         network.set("devbox", Condition::Answers(answer));
         let copy = flush(&network.syncs()).await;
         expect_failure(&copy, "server-busy", 6, "Wait for the other flushes");
@@ -2174,15 +2368,18 @@ mod strange_server {
             }
         })
         .await;
+
         let error = expect_failure(&copy, "path-blocked", 6, "yonder path my-project");
         assert!(!error.message.contains('\u{1b}'), "{error:?}");
         assert!(error.message.contains("in the way on the server"));
+
         // The server's message is quoted so that quotes inside it cannot break out of the quotation.
         let (_, quoted) = error.message.split_once("The server says: \"").unwrap();
         let (_, after) = quoted.split_once('"').unwrap();
         assert!(after.starts_with(", and "), "{error:?}");
         assert!(quoted.len() < 3000);
         assert!(!error.hint.unwrap().contains("rm"));
+
         assert_eq!(copy.failed.len(), MAX_FAILED);
         assert!(!copy.failed[0].message.contains("rm"));
     }
@@ -2204,6 +2401,7 @@ mod strange_server {
             }
         })
         .await;
+
         assert_eq!(copy.failed, []);
         assert_eq!(copy.changes, Some(CopyChanges::default()));
         expect_failure(&copy, "server-failed", 1, "");
@@ -2244,6 +2442,7 @@ mod memory_of_an_index {
         IS_STUCK.set(is_stuck);
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
+
         network.set("devbox", Condition::Answers(answer));
         let syncs = network.syncs();
         let primary = command_connection(&syncs).await;
@@ -2256,6 +2455,7 @@ mod memory_of_an_index {
             id: Id::random(),
         };
         let digest = Digest::of(&Index::new());
+
         let compared = primary.compare_index(key, digest, FileCheck::None).await;
         compared.map(drop).map_err(|error| error.code.into_owned())
     }
@@ -2263,11 +2463,13 @@ mod memory_of_an_index {
     #[tokio::test]
     async fn counts_while_a_flush_uses_it() {
         let (network, syncs, primary) = with_server(true).await;
+
         let sent_before = network.change_count("devbox");
         let flush = tokio::spawn(async move { flush(&syncs).await });
         while network.change_count("devbox") == sent_before {
             tokio::task::yield_now().await;
         }
+
         let other = get_other_index(&primary).await;
         assert_eq!(other, Err("server-answer-too-large".to_owned()));
         assert!(!flush.is_finished(), "the flush has failed as well");
@@ -2276,6 +2478,7 @@ mod memory_of_an_index {
     #[tokio::test]
     async fn counts_as_long_as_it_is_kept_for_the_next_flush() {
         let (_network, syncs, primary) = with_server(false).await;
+
         // The server never agrees, so the last index that the client keeps is not its own.
         assert_eq!(flush(&syncs).await.error.unwrap().code, SERVER_FAILED);
         let other = get_other_index(&primary).await;
@@ -2296,14 +2499,17 @@ mod memory_of_an_index {
             HAS_COMPARED.set(false);
             let (network, syncs) = with_sync(&["devbox"]).await;
             drop(syncs);
+
             let root = network.path("my-project");
             fs::write(root.join("old"), "content").unwrap();
             if !has_change {
                 fs::remove_file(root.join("file")).unwrap();
             }
+
             let Some(_locked) = Locked::new(&root, "old".as_ref()) else {
                 return;
             };
+
             network.set(
                 "devbox",
                 Condition::Answers(|request| match request {
@@ -2321,6 +2527,7 @@ mod memory_of_an_index {
                     }],
                 }),
             );
+
             let syncs = network.syncs();
             let primary = command_connection(&syncs).await;
             expect_failure(&flush(&syncs).await, "file-unreadable", 6, "");
@@ -2337,6 +2544,7 @@ mod restored_paths {
         let theirs = network.path("devbox/my-project").join(file);
         fs::write(&theirs, "their edit").unwrap();
         fs::write(network.path("my-project").join(file), "our edit").unwrap();
+
         let (key, server) = (key(syncs, "my-project").await.unwrap(), server("devbox"));
         let token = CancellationToken::new();
         let flushed = syncs.flush_copy(&key, &server, Caller::Watcher, &token);
@@ -2356,6 +2564,7 @@ mod restored_paths {
         let (network, syncs) = synced().await;
         restore(&network, &syncs, "file").await;
         drop(syncs);
+
         for expected in [&["file"][..], &[]] {
             // The confirmation has to outlast the daemon too.
             let syncs = network.syncs();
@@ -2368,8 +2577,10 @@ mod restored_paths {
     async fn stay_when_a_command_confirms_what_it_got_before() {
         let (network, syncs) = synced().await;
         restore(&network, &syncs, "file").await;
+
         let shown = syncs.flush(named(&["my-project"]), BTreeSet::new(), None);
         let shown = shown.await.unwrap();
+
         restore(&network, &syncs, "other").await;
         syncs.confirm(&shown).await;
         assert_eq!(
@@ -2382,12 +2593,14 @@ mod restored_paths {
     async fn stay_when_a_command_confirms_those_of_an_older_sync_with_the_name() {
         let (network, syncs) = synced().await;
         restore(&network, &syncs, "file").await;
+
         let shown = syncs.flush(named(&["my-project"]), BTreeSet::new(), None);
         let shown = shown.await.unwrap();
         assert_eq!(
             expect_success(&shown.syncs[0].servers[0]).restored.paths,
             ["file"]
         );
+
         syncs.delete(name("my-project"), false, true).await.unwrap();
         create(&network, &syncs, "my-project", &["devbox"])
             .await
@@ -2395,6 +2608,7 @@ mod restored_paths {
         fs::write(network.path("my-project/file"), "content").unwrap();
         expect_success(&flush(&syncs).await);
         restore(&network, &syncs, "file").await;
+
         syncs.confirm(&shown).await;
         assert_eq!(
             expect_success(&flush(&syncs).await).restored.paths,
@@ -2408,9 +2622,11 @@ mod restored_paths {
         let (network, syncs) = synced().await;
         let registry = network.path("client/syncs.json");
         fs::remove_file(&registry).unwrap();
+
         fs::write(network.path("my-project/file"), "new").unwrap();
         expect_success(&flush(&syncs).await);
         assert!(!registry.exists());
+
         restore(&network, &syncs, "file").await;
         assert!(registry.exists());
     }
@@ -2451,6 +2667,7 @@ mod restored_paths_after_an_answer_without_room {
             }
             _ => {}
         }
+
         vec![Reply::Changed {
             failed,
             overwritten,
@@ -2461,6 +2678,7 @@ mod restored_paths_after_an_answer_without_room {
         CHANGE_COUNT.set(0);
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
+
         let root = network.path("my-project");
         // One message has room for the first four.
         for (number, file) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
@@ -2469,6 +2687,7 @@ mod restored_paths_after_an_answer_without_room {
         if HAS_LARGE_FILE.get() {
             fs::write(root.join("large"), noise(9, 100_000)).unwrap();
         }
+
         network.set("devbox", Condition::Answers(answer));
         // All requests are in flight before the first reply arrives.
         network.set_delay("devbox", Duration::from_secs(1));
@@ -2498,6 +2717,7 @@ mod restored_paths_after_an_answer_without_room {
     async fn are_kept_when_the_flush_gives_way() {
         HAS_LARGE_FILE.set(false);
         let (network, syncs) = with_changes().await;
+
         let sent_before = network.change_count("devbox");
         let flush = tokio::spawn({
             let syncs = Arc::clone(&syncs);
@@ -2506,8 +2726,10 @@ mod restored_paths_after_an_answer_without_room {
         while network.change_count("devbox") < sent_before + 2 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+
         // The server has not received the changes yet.
         assert_eq!(CHANGE_COUNT.get(), 0);
+
         flush.abort();
         syncs.stop(&name("my-project")).await.unwrap();
         expect_kept(&syncs).await;
@@ -2544,6 +2766,7 @@ mod memory_of_failed_paths {
                 if COMPARISON_COUNT.get() > 1 {
                     return Vec::new();
                 }
+
                 let index =
                     (0..PATH_COUNT.get()).map(|number| (long_path(number), Entry::Directory));
                 let index: Vec<_> = index.collect();
@@ -2572,6 +2795,7 @@ mod memory_of_failed_paths {
         COMPARISON_COUNT.set(0);
         let (network, syncs) = with_sync(&["devbox"]).await;
         drop(syncs);
+
         network.set("devbox", Condition::Answers(answer));
         let syncs = network.syncs();
         let primary = command_connection(&syncs).await;
@@ -2583,11 +2807,13 @@ mod memory_of_failed_paths {
         let (_network, syncs, primary) = with_server(10_000).await;
         let used_before = primary.budget().used();
         let flush = tokio::spawn(async move { flush(&syncs).await });
+
         // After this, the flush is waiting for the second index comparison.
         sleep(Duration::from_secs(10)).await;
         // The index has each path once too.
         let both = 2 * 10_000 * PATH_LENGTH;
         assert!(primary.budget().used() >= used_before + both);
+
         // The server never answers.
         expect_failure(&flush.await.unwrap(), "server-not-responding", 4, "");
         assert_eq!(primary.budget().used(), used_before);
@@ -2610,11 +2836,13 @@ mod turns {
         drop(syncs);
         network.set("buildbox", Condition::Answers(|_| Vec::new()));
         let syncs = network.syncs();
+
         let stuck = tokio::spawn({
             let syncs = Arc::clone(&syncs);
             async move { flush_all(&syncs).await }
         });
         tokio::task::yield_now().await;
+
         let servers = BTreeSet::from([server("devbox")]);
         let flushed = syncs.flush(named(&["my-project"]), servers, None).await;
         expect_success(&flushed.unwrap().syncs[0].servers[0]);
@@ -2641,6 +2869,7 @@ mod turns {
 async fn a_flush_leaves_another_sync_alone_that_got_the_name_while_it_waited() {
     let (network, syncs) = with_sync(&["devbox"]).await;
     let key = key(&syncs, "my-project").await.unwrap();
+
     let turn = syncs.turn(&key.id).await;
     let flushed = tokio::spawn({
         let syncs = Arc::clone(&syncs);
@@ -2648,6 +2877,7 @@ async fn a_flush_leaves_another_sync_alone_that_got_the_name_while_it_waited() {
         async move { syncs.flush(names, BTreeSet::new(), None).await }
     });
     sleep(Duration::from_secs(1)).await;
+
     let other = Sync {
         id: Id::random(),
         ..syncs.sync(&key).await.unwrap()
@@ -2656,6 +2886,7 @@ async fn a_flush_leaves_another_sync_alone_that_got_the_name_while_it_waited() {
         content.syncs.insert(key.name, other);
     });
     changed.await.unwrap();
+
     drop(turn);
     let report = flushed.await.unwrap().unwrap();
     let error = report.syncs[0].servers[0].error.as_ref().unwrap();

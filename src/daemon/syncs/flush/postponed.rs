@@ -19,6 +19,7 @@ pub struct PostponedFiles {
     /// Paths refused by the server, paired with the client's entry at the time. Descendants of these paths
     /// are skipped too, while a different local entry at the path is treated as new and retried.
     pub refused: Vec<(FailedPath, Entry)>,
+
     /// Large files that changed locally while being sent. Because the writer is likely still modifying them,
     /// they stay skipped even if their content changes.
     pub changing: BTreeSet<WirePath>,
@@ -61,6 +62,7 @@ impl Postponed {
             *self = Self::default();
             return;
         }
+
         self.files = failed;
         if has_tried {
             let wait = next_retry(self.retry.map(|(_, wait)| wait));

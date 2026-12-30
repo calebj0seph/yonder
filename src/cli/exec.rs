@@ -102,22 +102,27 @@ pub struct ExecArguments {
     /// The name of the sync
     #[arg(value_name = "NAME", value_parser = parse::<SyncName>)]
     sync: SyncName,
+
     /// The server on which the command runs
     #[arg(long, value_parser = parse::<ServerName>)]
     server: ServerName,
+
     /// Forward standard input to the command (otherwise
     /// the command receives empty input)
     #[arg(long, verbatim_doc_comment)]
     stdin: bool,
+
     // Overrides the global `--json` help text with `yonder exec`'s stderr behaviour.
     /// Print Yonder errors as JSON on the last line of
     /// standard error
     #[arg(long, verbatim_doc_comment)]
     json: bool,
+
     /// Single command string for the server's login shell.
     /// If omitted, Yonder reads it from standard input
     #[arg(verbatim_doc_comment, num_args = 0.., allow_hyphen_values = true)]
     command: Vec<OsString>,
+
     /// Program and arguments, not parsed by the shell
     #[arg(last = true, value_name = "PROGRAM")]
     program: Vec<OsString>,
@@ -134,10 +139,12 @@ pub struct HelperArguments {
     /// with `~/`
     #[arg(long, value_parser = parse::<DataRoot>)]
     root: DataRoot,
+
     /// Ignored (accepted so wrapper scripts adding `--no-sandbox` for `yonder serve`
     /// work with all commands)
     #[arg(long, hide = true)]
     no_sandbox: bool,
+
     /// Start a new session for the command
     #[arg(long, hide = true)]
     new_session: bool,
@@ -154,6 +161,7 @@ pub async fn exec(arguments: ExecArguments, is_json: bool) -> ExitCode {
             print_error(error);
         }
     };
+
     let request = match ExecRequest::try_from(arguments) {
         Ok(request) => request,
         Err(error) => {
@@ -161,6 +169,7 @@ pub async fn exec(arguments: ExecArguments, is_json: bool) -> ExitCode {
             return error.exit_code.into();
         }
     };
+
     let is_in_line = Cell::new(false);
     let status = run(request, is_json, &is_in_line).await;
     let status = status.unwrap_or_else(|error| {
@@ -170,6 +179,7 @@ pub async fn exec(arguments: ExecArguments, is_json: bool) -> ExitCode {
         print(&error);
         FAILED
     });
+
     status.into()
 }
 
@@ -180,6 +190,7 @@ impl TryFrom<ExecArguments> for ExecRequest {
         let into_words = |words: Vec<_>| words.into_iter().map(into_bytes).collect();
         let command: Result<Vec<_>, _> = into_words(arguments.command);
         let program: Result<Vec<_>, _> = into_words(arguments.program);
+
         Ok(Self {
             sync: arguments.sync,
             server: arguments.server,
@@ -202,10 +213,12 @@ fn shell_command(
         ([text], []) => ShellCommand::Text(unix_text(text)),
         _ => ShellCommand::Words([words, program].concat()),
     };
+
     let (first, length) = match &command {
         ShellCommand::Text(text) => (text, text.len() + 1),
         ShellCommand::Words(words) => (&words[0], words.iter().map(|word| word.len() + 1).sum()),
     };
+
     let mistake = if first.trim_ascii().is_empty() {
         "the command is empty"
     } else if first.contains(&0) {
@@ -227,6 +240,7 @@ fn shell_command(
     } else {
         return Ok(command);
     };
+
     Err(CliError::usage(mistake.to_owned()))
 }
 
@@ -237,18 +251,22 @@ fn is_bare_shell(command: &ShellCommand) -> bool {
         ShellCommand::Text(text) => String::from_utf8_lossy(text).into_owned(),
         ShellCommand::Words(words) => String::from_utf8_lossy(&words.join(&b' ')).into_owned(),
     };
+
     let mut words = text.split_whitespace();
     let name = words.next().and_then(|shell| shell.rsplit('/').next());
     let options: Vec<_> = words.collect();
+
     let is_known = |word: &&str| {
         let letters = word.strip_prefix('-').unwrap_or_default();
         let has_letters = letters.bytes().all(|byte| byte.is_ascii_alphabetic());
         *word == "pipefail" || !letters.is_empty() && has_letters && !letters.contains('c')
     };
+
     // `bash -o` lists the settings.
     let lists_settings = options
         .last()
         .is_some_and(|word| word.ends_with(['o', 'O']));
+
     name.is_some_and(|name| ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(&name))
         && options.iter().all(is_known)
         && !lists_settings
@@ -264,16 +282,19 @@ fn read_command(has_input: bool) -> Result<Vec<u8>, CliError> {
     {
         return Err(CliError::usage("no program after `--`".to_owned()));
     }
+
     if has_input || io::stdin().is_terminal() {
         let message = "no command provided. Pass it in quotes at the end, or send it on standard input \
                        without `--stdin`";
         return Err(CliError::usage(message.to_owned()));
     }
+
     let mut command = Vec::new();
     // Account for an optional 3-byte UTF-8 BOM and at most one stripped `\r` per remaining byte.
     let mut input = io::stdin().take(3 + 2 * MAX_COMMAND_LENGTH as u64);
     let read = input.read_to_end(&mut command);
     read.map_err(|error| CliError::usage(format!("could not read standard input ({error})")))?;
+
     Ok(command)
 }
 
@@ -295,6 +316,7 @@ pub fn print_warning(warning: &CliError, is_json: bool) {
         let _ = writeln!(io::stderr(), "{document}");
         return;
     }
+
     let _ = writeln!(io::stderr(), "warning: {}", warning.message);
     if let Some(hint) = &warning.hint {
         let _ = writeln!(io::stderr(), "hint: {hint}");
@@ -321,9 +343,11 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
     let interrupt = Notify::new();
     // Number of input messages we may currently send.
     let window = Semaphore::new(0);
+
     let output = async {
         let mut output = Output::new(tokio::io::stdout(), io::stdout().is_terminal());
         let mut errors = Output::new(tokio::io::stderr(), io::stderr().is_terminal());
+
         let print = async {
             while let Some(answer) = next::<_, Answer>(&mut incoming).await {
                 let message = match answer {
@@ -338,6 +362,7 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
                     Answer::FromProgram(message) => message,
                     Answer::Failed(error) => return Err(error),
                 };
+
                 let written = match message {
                     FromProgram::Started => {
                         has_started.set(true);
@@ -355,6 +380,7 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
                     }
                     FromProgram::Ended { status } => return Ok(status),
                 };
+
                 match written {
                     // The next program in a pipeline can stop reading early, as `head` does.
                     Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(NO_READER),
@@ -365,9 +391,11 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
                     Ok(()) => {}
                 }
             }
+
             if is_starting.get() {
                 return Err(outcome_unknown("the daemon stopped"));
             }
+
             Err(CliError::new(
                 "daemon-stopped",
                 7,
@@ -375,13 +403,16 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
                 "Nothing has run. Run the command again.".to_owned(),
             ))
         };
+
         let ended = print.await;
         output.finish().await;
         errors.finish().await;
         ended
     };
+
     let input = async {
         let mut stdin = has_input.then(tokio::io::stdin);
+
         loop {
             let message = select! {
                 () = interrupt.notified() => ToProgram::Interrupt,
@@ -394,10 +425,12 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
                     Err(error) => return format!("could not read standard input ({error})"),
                 },
             };
+
             // Sending fails only when the daemon disconnects, which `output` handles.
             let _ = outgoing.send(frame(message)).await;
         }
     };
+
     let interrupted = async {
         // Without a handler, the OS terminates this process.
         let _ = ctrl_c().await;
@@ -406,6 +439,7 @@ async fn run(request: ExecRequest, is_json: bool, is_in_line: &Cell<bool>) -> Re
             let _ = ctrl_c().await;
         }
     };
+
     select! {
         ended = output => ended,
         cause = input => Err(outcome_unknown(&cause)),
@@ -419,6 +453,7 @@ async fn read_chunk(stdin: &mut Option<Stdin>, window: &Semaphore) -> io::Result
     let Some(stdin) = stdin else {
         return pending().await;
     };
+
     let permit = window.acquire().await.expect("nothing closes it");
     let mut chunk = vec![0; CHUNK_LENGTH];
     let length = stdin.read(&mut chunk).await?;
@@ -430,6 +465,7 @@ async fn read_chunk(stdin: &mut Option<Stdin>, window: &Semaphore) -> io::Result
 /// Writer for a remote command's output stream.
 struct Output<W> {
     writer: W,
+
     /// Trailing bytes of an incomplete UTF-8 sequence waiting for the next chunk. `None` unless writing to
     /// a Windows console, which accepts only Unicode.
     unfinished: Option<Vec<u8>>,
@@ -465,6 +501,7 @@ impl<W: AsyncWrite + Unpin> Output<W> {
         } else {
             self.writer.write_all(bytes).await?;
         }
+
         self.writer.flush().await
     }
 }
@@ -510,6 +547,7 @@ pub fn exec_helper(arguments: &HelperArguments) -> Result<(), CliError> {
             root,
         )
     };
+
     ended.map_err(|error| CliError::unexpected("helper-failed", error.to_string()))
 }
 

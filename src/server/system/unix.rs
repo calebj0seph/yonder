@@ -80,6 +80,7 @@ fn read_status(directory: impl AsFd, name: impl Arg + Copy) -> io::Result<Status
         FileType::Symlink => Kind::Symlink,
         _ => Kind::Special,
     };
+
     let is_own = raw.user == *USER || *USER == 0;
     Ok(Status {
         kind,
@@ -105,6 +106,7 @@ pub fn free_space(directory: &Dir) -> io::Result<u64> {
     if found.f_blocks == 0 {
         return Ok(u64::MAX);
     }
+
     Ok(found.f_bavail.saturating_mul(found.f_frsize))
 }
 
@@ -146,9 +148,11 @@ pub fn copy_attributes(from: &File, to: &File, has_same_time: bool) -> io::Resul
     let access = if from.is_dir() { 0o700 } else { 0 };
     let mode = from.mode() & 0o777 | access;
     fchmod(to, Mode::from_raw_mode(mode as RawMode))?;
+
     if has_same_time {
         to.set_modified(from.modified()?)?;
     }
+
     Ok(())
 }
 

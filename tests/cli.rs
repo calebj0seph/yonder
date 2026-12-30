@@ -54,6 +54,7 @@ mod output {
                 "remote_command": "yonder",
             }],
         });
+
         assert_eq!(json(&output), expected);
         assert_eq!(output.status.code(), Some(0));
     }
@@ -121,6 +122,7 @@ mod errors {
             let output = run(&configured(DEVBOX), &exec);
             assert_eq!(output.stdout, b"");
             assert_eq!(output.status.code(), Some(2));
+
             let errors = String::from_utf8(output.stderr).unwrap();
             let last: Value = serde_json::from_str(errors.lines().last().unwrap()).unwrap();
             assert_eq!(last["error"]["code"], "usage");
@@ -135,9 +137,11 @@ mod errors {
         #[cfg(windows)]
         let arguments: [std::ffi::OsString; 1] =
             [std::os::windows::ffi::OsStringExt::from_wide(&[0xd800])];
+
         let exec = ["exec", "my-project", "--server", "devbox", "--", "echo"];
         let output = command(&configured(DEVBOX), &exec).args(arguments).output();
         let output = output.unwrap();
+
         assert_eq!(output.stdout, b"");
         assert_eq!(output.status.code(), Some(2), "{output:?}");
     }
@@ -145,9 +149,11 @@ mod errors {
     #[test]
     fn refuses_a_command_that_nobody_can_run() {
         let exec = ["exec", "my-project", "--server", "devbox", "--"];
+
         // Exceeds the limit by so little that a reader ignoring the UTF-8 BOM would stop before the last
         // line.
         let long = ["\u{feff}ls", &"\r\n".repeat(130_046), "exit 17"].concat();
+
         for (arguments, input, expected) in [
             (&exec[..4], " \r\n", "the command is empty"),
             (&exec[..4], &long, "longer than 127 KiB"),
@@ -157,9 +163,11 @@ mod errors {
             let directory = configured(DEVBOX);
             let file = directory.path().join("input");
             fs::write(&file, input).unwrap();
+
             let mut command = command(&directory, arguments);
             command.stdin(fs::File::open(file).unwrap());
             let output = command.output().unwrap();
+
             let errors = String::from_utf8(output.stderr).unwrap();
             assert!(errors.contains(expected), "{errors}");
             assert_eq!(output.status.code(), Some(2));
@@ -172,6 +180,7 @@ mod errors {
         let exec = ["exec", "my-project", "--", "cargo", "--json"];
         let output = run(&configured(DEVBOX), &exec);
         assert_eq!(output.stdout, b"");
+
         let errors = String::from_utf8(output.stderr).unwrap();
         assert!(errors.contains("--server"), "{errors}");
         assert!(!errors.contains(r#""schema""#), "{errors}");
@@ -200,10 +209,12 @@ mod errors {
         let home = directory.path().join(OsStr::from_bytes(b"\xff"));
         fs::create_dir(&home).unwrap();
         let root = directory.path().to_str().unwrap();
+
         let output = command(&directory, &["serve", "--stdio", "--root", root])
             .env("HOME", home)
             .output()
             .unwrap();
+
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text.contains("contains the home directory"), "{text}");
     }
@@ -220,10 +231,12 @@ mod errors {
         let directory = configured(&format!("ssh = 'client'\n{DEVBOX}"));
         let program = format!("client{}", std::env::consts::EXE_SUFFIX);
         fs::copy(env!("CARGO_BIN_EXE_yonder"), directory.path().join(program)).unwrap();
+
         let output = command(&directory, &["server", "check", "devbox"])
             .current_dir(directory.path())
             .output()
             .unwrap();
+
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(
             text.starts_with("error: could not start `client`"),

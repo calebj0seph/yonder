@@ -33,6 +33,7 @@ impl Place {
     pub fn new() -> Self {
         let directory = TestDirectory::new();
         fs::create_dir(directory.path().join("my-project")).unwrap();
+
         Self {
             directory,
             refused: Arc::default(),
@@ -64,13 +65,16 @@ impl Place {
     ) -> (Sender, Plan, Queues) {
         let (queue, outgoing) = mpsc::channel(capacity);
         let (missing, awaited) = mpsc::channel(1);
+
         let key = SyncKey {
             name: "my-project".to_owned().try_into().unwrap(),
             id: Id::random(),
         };
+
         let directory = LocalDirectory::find(&self.root()).unwrap();
         let root = Arc::new(directory.open().unwrap().unwrap());
         let ignore_file = ignore::read(root.handle(), || Ok::<_, IgnoreFileError>(())).unwrap();
+
         let registry = Registry::open(self.directory.path().join("syncs.json")).unwrap();
         let seen = Seen {
             registry: Arc::new(tokio::sync::Mutex::new(registry)),
@@ -79,6 +83,7 @@ impl Place {
                 id: Id::random(),
             },
         };
+
         let sender = Sender::new(
             root,
             ignore_file,
@@ -89,6 +94,7 @@ impl Place {
             Arc::clone(&self.refused),
             awaited,
         );
+
         let puts = paths.iter().map(|one| {
             // Treat any large file on disk as having been scanned with its current content and metadata.
             let content = fs::read(self.root().join(one)).unwrap_or_default();
@@ -96,6 +102,7 @@ impl Place {
                 let metadata = fs::metadata(self.root().join(one)).unwrap();
                 Stat::of(&metadata).unwrap()
             });
+
             PlannedPut {
                 path: path(one),
                 entry: seen.map_or(entry, |_| plain_file(&content)),
@@ -105,10 +112,12 @@ impl Place {
                 copied_from: None,
             }
         });
+
         let plan = Plan {
             puts: puts.collect(),
             ..Plan::default()
         };
+
         (sender, plan, Queues { outgoing, missing })
     }
 
@@ -173,9 +182,11 @@ fn changes(messages: Vec<Outgoing>) -> Vec<Changes> {
 fn a_file_that_changed_after_the_scan_is_sent_as_it_is_now() {
     let place = Place::new();
     place.write("file", b"now");
+
     let (sent, messages) = place.send(&["file"], || {});
     let now = plain_file(b"now");
     assert_eq!(sent.unwrap().newer, [(path("file"), now)]);
+
     let [changes] = changes(messages).try_into().unwrap();
     assert_eq!(changes.puts[0].entry, now);
     assert_eq!(changes.contents.decompress().unwrap(), b"now");
@@ -185,10 +196,12 @@ fn a_file_that_changed_after_the_scan_is_sent_as_it_is_now() {
 fn a_small_file_that_only_grows_is_sent_as_it_was_at_the_start() {
     let place = Place::new();
     place.write("log", b"start");
+
     let known = LocalDirectory::find(&place.root())
         .unwrap()
         .path()
         .to_owned();
+
     let log = place.root().join("log");
     let grow = move |moment| {
         if moment == Moment::FileRead {
@@ -196,10 +209,12 @@ fn a_small_file_that_only_grows_is_sent_as_it_was_at_the_start() {
             std::io::Write::write_all(&mut log, b" and more").unwrap();
         }
     };
+
     let (sent, messages) = place.send(&["log"], || {
         test_moments::set(&known, Some(Arc::new(grow)));
     });
     test_moments::set(&known, None);
+
     assert_eq!(sent.unwrap().unread, []);
     let [changes] = changes(messages).try_into().unwrap();
     assert_eq!(changes.contents.decompress().unwrap(), b"start");
@@ -217,6 +232,7 @@ fn a_file_is_sent_with_its_executable_bit() {
             let permissions = fs::Permissions::from_mode(0o755);
             fs::set_permissions(place.root().join("a"), permissions).unwrap();
         }
+
         let scanned = Entry::File {
             content: ContentId([0; 32]),
             executable: if cfg!(unix) {
@@ -225,14 +241,17 @@ fn a_file_is_sent_with_its_executable_bit() {
                 Executable::Yes
             },
         };
+
         let (sender, mut plan, queues) = place.sender(scanned, &["a"], true, 1000);
         if let Entry::File { executable, .. } = &mut plan.puts[0].entry {
             *executable = scanned.executable();
         }
+
         // Tell the sender that the server needs no chunks when comparing a large file.
         queues.missing.try_send(ChunkSet::default().into()).unwrap();
         let (sent, messages) = send_all(sender, plan, queues);
         assert_eq!(sent.unwrap().unread, []);
+
         let entry = match messages.last().unwrap().request.clone() {
             Request::Apply { changes, .. } => changes.puts[0].entry,
             Request::EndFile { entry, .. } => entry,
@@ -247,9 +266,11 @@ fn a_file_whose_content_the_server_has_is_not_read() {
     let place = Place::new();
     let (sender, mut plan, queues) = place.sender(CHANGED, &["a"], true, 1000);
     plan.puts[0].has_content = true;
+
     let (sent, messages) = send_all(sender, plan, queues);
     let sent = sent.unwrap();
     assert!(sent.newer.is_empty() && sent.gone.is_empty() && sent.unread.is_empty());
+
     let [changes] = changes(messages).try_into().unwrap();
     assert_eq!(
         (changes.puts[0].entry, changes.puts[0].source.clone()),
@@ -261,8 +282,10 @@ fn a_file_whose_content_the_server_has_is_not_read() {
 fn a_file_that_is_gone_is_removed() {
     let place = Place::new();
     place.write("b", b"");
+
     let (sent, messages) = place.send(&["a", "b"], || {});
     assert_eq!(sent.unwrap().gone, [path("a")]);
+
     let [first, last] = changes(messages).try_into().unwrap();
     assert_eq!(first.puts.len(), 1);
     assert_eq!(last.removals, [Removal::Remove(path("a"))]);
@@ -273,6 +296,7 @@ fn a_directory_that_is_gone_is_not_sent() {
     let place = Place::new();
     let (sent, messages) = place.send_as(Entry::Directory, &["a"], || {});
     assert_eq!(sent.unwrap().gone, [path("a")]);
+
     let sent = changes(messages);
     assert!(sent.iter().all(|changes| changes.puts.is_empty()));
 }
@@ -291,6 +315,7 @@ fn nothing_is_removed_when_the_whole_directory_is_gone() {
 fn a_file_with_something_else_in_its_place_is_not_removed() {
     let place = Place::new();
     fs::create_dir(place.root().join("a")).unwrap();
+
     let (sent, messages) = place.send(&["a"], || {});
     assert_eq!(sent.unwrap().unread, [(path("a"), Unread::Changing)]);
     assert!(messages.is_empty());
@@ -302,6 +327,7 @@ fn a_link_in_the_place_of_a_file_is_not_followed() {
     let place = Place::new();
     fs::write(place.directory.path().join("secret"), "secret").unwrap();
     std::os::unix::fs::symlink("../secret", place.root().join("a")).unwrap();
+
     let (sent, messages) = place.send(&["a"], || {});
     assert_eq!(sent.unwrap().unread, [(path("a"), Unread::Changing)]);
     assert!(messages.is_empty());
@@ -316,11 +342,15 @@ fn a_directory_can_be_renamed_while_a_message_waits() {
     fs::create_dir_all(directory.join("nested")).unwrap();
     place.write("directory/nested/a", b"");
     let rename = || fs::rename(&directory, place.root().join("renamed"));
+
     let (mut sender, _, queues) = place.sender(CHANGED, &[], true, 1);
+
     // Fill the single-slot queue so the next `queue` call blocks.
     sender.queue(Request::ListSyncs, Step::Change).unwrap();
+
     sender.opener.open(&path("directory/nested/a")).unwrap();
     rename().unwrap_err();
+
     let started = Instant::now();
     thread::scope(|scope| {
         scope.spawn(move || sender.queue(Request::ListSyncs, Step::Change));
@@ -328,6 +358,7 @@ fn a_directory_can_be_renamed_while_a_message_waits() {
             assert!(started.elapsed() < Duration::from_secs(30), "{error}");
             thread::yield_now();
         }
+
         // Drop the receiver so the blocked `queue` call unblocks and exits.
         drop(queues);
     });
@@ -343,7 +374,9 @@ fn a_file_in_a_directory_that_was_moved_is_not_sent() {
     for file in ["d/1", "d/2"] {
         place.write(file, b"content");
     }
+
     let known = LocalDirectory::find(&root).unwrap().path().to_owned();
+
     let count = std::sync::atomic::AtomicUsize::new(0);
     let move_away = move |moment| {
         // Move the directory after reading `d/1` and before opening `d/2`.
@@ -352,11 +385,14 @@ fn a_file_in_a_directory_that_was_moved_is_not_sent() {
             fs::write(root.join("hidden/2"), "secret").unwrap();
         }
     };
+
     let (sent, messages) = place.send(&["d/1", "d/2"], || {
         test_moments::set(&known, Some(Arc::new(move_away)));
     });
     test_moments::set(&known, None);
+
     assert_eq!(sent.unwrap().gone, [path("d/2")]);
+
     let contents = changes(messages)
         .into_iter()
         .map(|changes| changes.contents);
@@ -377,6 +413,7 @@ mod a_directory_that_a_link_replaces {
             fs::rename(&directory, place.root().join("old")).unwrap();
             link_directory(target, &directory);
         });
+
         let expected = [(path("directory/a"), Unread::Changing)];
         assert_eq!(sent.unwrap().unread, expected);
         assert!(messages.is_empty());
@@ -437,8 +474,10 @@ mod large_file {
         let place = Place::new();
         let content: Vec<_> = (0..SIZE).map(|number| number as u8).collect();
         place.write("a", &content);
+
         let (sent, messages) = place.send_new("a");
         sent.unwrap();
+
         let mut received = Vec::new();
         let mut steps = Vec::new();
         for Outgoing { request, step } in messages {
@@ -454,7 +493,9 @@ mod large_file {
                 request => panic!("{request:?}"),
             }
         }
+
         assert!(received == content);
+
         let part = Step::FilePart;
         assert_eq!(
             steps,
@@ -468,6 +509,7 @@ mod large_file {
         let place = Place::new();
         place.write("a", &vec![0; SIZE]);
         place.refuse(1);
+
         let (_, messages) = place.send_new("a");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].step, Step::StartFile(1));
@@ -481,8 +523,10 @@ fn a_file_from_the_base_is_sent_as_its_size() {
     place.write("a", b"content");
     let (sender, mut plan, queues) = place.sender(CHANGED, &["a", "gone"], false, 1000);
     plan.base = Some(sender.key.clone());
+
     let (sent, messages) = send_all(sender, plan, queues);
     assert_eq!(sent.unwrap().gone, [path("gone")]);
+
     let [changes] = changes(messages).try_into().unwrap();
     let puts = changes
         .puts
@@ -498,10 +542,13 @@ fn a_large_file_from_the_base_that_has_grown_is_sent_as_the_scan_saw_it() {
     let place = Place::new();
     let size = MAX_SMALL_FILE as usize + 1;
     place.write("log", &vec![0; size]);
+
     let (sender, mut plan, queues) = place.sender(CHANGED, &["log"], false, 1000);
     plan.base = Some(sender.key.clone());
     place.write("log", &vec![0; size + 10]);
+
     let (_, messages) = send_all(sender, plan, queues);
+
     let [changes] = changes(messages).try_into().unwrap();
     let source = &changes.puts[0].source;
     assert_eq!(*source, ContentSource::Base(size as u64));
@@ -513,16 +560,19 @@ fn the_last_copy_of_a_file_that_goes_deletes_it_in_the_same_message() {
     let place = Place::new();
     place.write("b", b"content");
     place.write("c", b"content");
+
     let (sender, mut plan, queues) = place.sender(CHANGED, &["b", "c"], false, 1000);
     for (put, is_last_use) in plan.puts.iter_mut().zip([false, true]) {
         let path = path("a");
         put.copied_from = Some(CopySource { path, is_last_use });
     }
+
     let (_, messages) = send_all(sender, plan, queues);
     let sent = changes(messages).into_iter().map(|one| {
         let copies = one.puts.into_iter().map(|put| put.path);
         (copies.collect::<Vec<_>>(), one.removals)
     });
+
     let expected = [
         (vec![path("b")], vec![]),
         (vec![path("c")], vec![Removal::Remove(path("a"))]),

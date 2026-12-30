@@ -20,6 +20,7 @@ impl Server {
     fn connect() -> (Primary, Self) {
         let (outgoing, requests) = mpsc::channel(100);
         let (replies, incoming) = mpsc::channel(1);
+
         let connection = Connection {
             software_version: String::new(),
             server: ServerDetails {
@@ -38,6 +39,7 @@ impl Server {
             ended: tokio::spawn(std::future::pending()),
             ssh: None,
         };
+
         let primary = Primary::new("devbox".to_owned(), connection, Budget::default());
         (primary, Self { requests, replies })
     }
@@ -59,6 +61,7 @@ async fn large_indexes_of_several_syncs_arrive_at_the_same_time() {
     // Each index takes about 11 MiB, fitting together within the 48 MiB test budget.
     let index = many_files(10_000);
     let entries: Vec<_> = index.clone().into_iter().collect();
+
     let (primary, mut server) = Server::connect();
     let compare = async |number| {
         let key = SyncKey {
@@ -68,20 +71,24 @@ async fn large_indexes_of_several_syncs_arrive_at_the_same_time() {
         let digest = Digest::of(&Index::new());
         primary.compare_index(key, digest, FileCheck::Changed).await
     };
+
     let serve = async {
         let mut ids = Vec::new();
         for _ in 0..COUNT {
             ids.push(server.requests.recv().await.unwrap().request_id);
         }
+
         for part in entries.chunks(500) {
             for id in &ids {
                 server.reply(*id, Reply::IndexPart(part.to_vec())).await;
             }
         }
+
         for id in ids {
             server.reply(id, Reply::IndexEnd).await;
         }
     };
+
     let (compared, ()) = tokio::join!(join_all((0..COUNT).map(compare)), serve);
     for compared in compared {
         let received = compared.unwrap().index.unwrap();
@@ -94,6 +101,7 @@ async fn large_indexes_of_several_syncs_arrive_at_the_same_time() {
 async fn an_unexpected_part_closes_the_connection() {
     let (primary, mut server) = Server::connect();
     let list = primary.list_syncs();
+
     let answer = async {
         let request = server.requests.recv().await.unwrap();
         let part = many_files(1).into_iter().collect();
@@ -102,9 +110,11 @@ async fn an_unexpected_part_closes_the_connection() {
             .await;
         server.replies.closed().await;
     };
+
     let ended = async { tokio::join!(list, answer) };
     let ended = timeout(Duration::from_secs(10), ended).await;
     let (listed, ()) = ended.expect("the connection stays open");
+
     let error = listed.unwrap_err();
     assert_eq!(error.code, SERVER_FAILED);
     assert!(error.message.contains("devbox"), "{error:?}");

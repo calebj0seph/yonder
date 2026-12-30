@@ -14,10 +14,12 @@ pub fn rules(path: &Path) -> String {
     let directory = TestDirectory::new();
     let saved = directory.path().join("rules");
     icacls(path, &["/save", saved.to_str().unwrap()]);
+
     let bytes = fs::read(saved).unwrap();
     let units = bytes.as_chunks().0.iter();
     let units: Vec<_> = units.map(|unit| u16::from_le_bytes(*unit)).collect();
     let text = String::from_utf16(&units).unwrap();
+
     // The first line is the name.
     let rules = text.lines().nth(1).unwrap();
     rules.replace(&current_user().unwrap(), "USER")

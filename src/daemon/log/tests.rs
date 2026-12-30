@@ -10,9 +10,11 @@ fn read(log: &LogFile) -> [String; 2] {
 fn keeps_only_the_latest_messages() {
     let directory = TestDirectory::new();
     let mut log = LogFile::create(directory.path().join("daemon.log"), 20).unwrap();
+
     for number in 0..5 {
         writeln!(log, "message {number}").unwrap();
     }
+
     assert_eq!(read(&log), ["message 2\nmessage 3\n", "message 4\n"]);
 }
 
@@ -20,9 +22,11 @@ fn keeps_only_the_latest_messages() {
 fn keeps_the_log_of_the_previous_daemon() {
     let directory = TestDirectory::new();
     let path = directory.path().join("daemon.log");
+
     let mut previous = LogFile::create(path.clone(), 20).unwrap();
     writeln!(previous, "previous").unwrap();
     drop(previous);
+
     let log = LogFile::create(path, 20).unwrap();
     assert_eq!(read(&log), ["previous\n", ""]);
 }

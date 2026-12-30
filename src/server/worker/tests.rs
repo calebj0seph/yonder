@@ -70,17 +70,20 @@ async fn a_client_cannot_send_without_end_to_many_syncs() {
     let (root, _directory) = root().await;
     let (replies, _received) = mpsc::channel(1);
     let mut workers = Workers::new(root, replies);
+
     let content = content();
     let request = |id: u64| {
         let key = named(&format!("sync-{}", id % 100));
         let content = content.clone();
         (key.name.clone(), Request::FileData { key, content })
     };
+
     let count = (MAX_ALL_UNANSWERED / request(0).1.weight()) as u64;
     for id in 0..count {
         let (name, request) = request(id);
         workers.send(&name, frame(id, request)).unwrap();
     }
+
     let (name, request) = request(count);
     let error = workers.send(&name, frame(count, request));
     assert!(matches!(error, Err(ServeError::TooMuchUnanswered)));
@@ -92,17 +95,20 @@ async fn a_client_cannot_send_without_end() {
     let (root, _directory) = root().await;
     let (replies, _received) = mpsc::channel(1);
     let mut workers = Workers::new(root, replies);
+
     let key = key();
     let request = Request::FileData {
         key: key.clone(),
         content: content(),
     };
     let count = MAX_UNANSWERED / request.weight();
+
     // The spawned worker does not run until this task yields, so all requests remain unanswered.
     for id in 0..count {
         let request = frame(id as u64, request.clone());
         workers.send(&key.name, request).unwrap();
     }
+
     let error = workers.send(&key.name, frame(0, request));
     assert!(matches!(error, Err(ServeError::TooMuchUnanswered)));
 }
@@ -111,15 +117,18 @@ async fn a_client_cannot_send_without_end() {
 async fn an_answered_request_makes_room_for_another() {
     let (root, _directory) = root().await;
     let (replies, mut received) = mpsc::channel(1);
+
     let key = key();
     root.records
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let mut workers = Workers::new(root, replies);
     for id in 0..3 {
         workers.send(&key.name, frame(id, compare(&key))).unwrap();
         assert_eq!(received.recv().await.unwrap().request_id, id);
+
         let queue = &workers.shared.queues.lock().unwrap()[&key.name];
         assert_eq!(queue.unanswered.load(Ordering::Relaxed), 0);
         assert_eq!(workers.shared.unanswered.load(Ordering::Relaxed), 0);
@@ -135,8 +144,10 @@ async fn a_deletion_of_an_older_sync_leaves_a_file_on_its_way_alone() {
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let mut worker = Worker::new(root);
     let mut answer = |request| worker.answer(request, &|_| true);
+
     let content = b"content";
     let start = Request::StartFile {
         key: key.clone(),
@@ -150,6 +161,7 @@ async fn a_deletion_of_an_older_sync_leaves_a_file_on_its_way_alone() {
         overwritten: Vec::new(),
     };
     assert_eq!(answer(start), changed);
+
     let older = SyncKey {
         id: Id::random(),
         ..key.clone()
@@ -158,6 +170,7 @@ async fn a_deletion_of_an_older_sync_leaves_a_file_on_its_way_alone() {
         had_directory: false,
     };
     assert_eq!(answer(Request::DeleteSync(older)), deleted);
+
     let content = Compressed::new(content);
     let data = Request::FileData { key, content };
     assert_eq!(answer(data), changed);
@@ -177,8 +190,10 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
             .unwrap()
             .unwrap();
     }
+
     let (replies, mut received) = mpsc::channel(1000);
     let mut workers = Workers::new(root, replies);
+
     let (open, waiting) = keys.split_at(MAX_OPEN_SYNCS);
     for (number, key) in open.iter().enumerate() {
         let start = Request::StartFile {
@@ -188,9 +203,11 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
             size: 3,
             transfer: Transfer::Whole,
         };
+
         workers.send(&key.name, frame(0, start)).unwrap();
         received.recv().await.unwrap();
     }
+
     // Fill the unanswered-request budget as full as a compliant client can.
     let mut left = MAX_ALL_UNANSWERED;
     for key in waiting {
@@ -200,6 +217,7 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
                 key: key.clone(),
                 content: request,
             };
+
             while request.weight() <= left.min(left_for_sync) {
                 left -= request.weight();
                 left_for_sync -= request.weight();
@@ -208,6 +226,7 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
         }
     }
     assert!(left < 2048, "{left}");
+
     for (number, key) in open.iter().enumerate() {
         let give_up = Request::GiveUpFile {
             key: key.clone(),
@@ -215,6 +234,7 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
         };
         workers.send(&key.name, frame(2, give_up)).unwrap();
     }
+
     let answered = async { while received.recv().await.unwrap().request_id != 1 {} };
     timeout(Duration::from_secs(20), answered).await.unwrap();
 }
@@ -234,6 +254,7 @@ mod life {
                 .unwrap()
                 .unwrap();
         }
+
         let (replies, received) = mpsc::channel(4);
         (Workers::new(root, replies), keys, received, directory)
     }
@@ -253,6 +274,7 @@ mod life {
             let request = request.unwrap_or_else(|| compare(&key));
             workers.send(&key.name, frame(0, request)).unwrap();
             received.recv().await.unwrap();
+
             let started = Instant::now();
             workers.ended().await.unwrap().unwrap();
             assert!(started.elapsed() < IDLE_LIMIT);
@@ -263,10 +285,12 @@ mod life {
     #[tokio::test(start_paused = true)]
     async fn ends_some_time_after_the_last_request() {
         let (mut workers, keys, mut received, _directory) = with_syncs(1).await;
+
         workers
             .send(&keys[0].name, frame(0, compare(&keys[0])))
             .unwrap();
         received.recv().await.unwrap();
+
         let started = Instant::now();
         workers.ended().await.unwrap().unwrap();
         assert_eq!(started.elapsed().as_secs(), IDLE_LIMIT.as_secs());
@@ -281,12 +305,14 @@ mod life {
             workers.send(&key.name, frame(0, compare(key))).unwrap();
             assert_eq!(received.recv().await.unwrap().message, Reply::IndexEqual);
         }
+
         assert!(started.elapsed() < IDLE_LIMIT);
     }
 
     #[tokio::test(start_paused = true)]
     async fn goes_on_while_a_file_is_on_its_way() {
         let (mut workers, keys, mut received, _directory) = with_syncs(MAX_OPEN_SYNCS + 8).await;
+
         let start = Request::StartFile {
             key: keys[0].clone(),
             number: 1,
@@ -296,10 +322,12 @@ mod life {
         };
         workers.send(&keys[0].name, frame(0, start)).unwrap();
         received.recv().await.unwrap();
+
         for key in &keys[1..] {
             workers.send(&key.name, frame(0, compare(key))).unwrap();
             received.recv().await.unwrap();
         }
+
         let data = Request::FileData {
             key: keys[0].clone(),
             content: Compressed::new(b"new"),
@@ -319,6 +347,7 @@ mod life {
     #[tokio::test(start_paused = true)]
     async fn goes_on_however_long_the_next_part_of_a_file_takes() {
         let (mut workers, keys, mut received, _directory) = with_syncs(1).await;
+
         let start = Request::StartFile {
             key: keys[0].clone(),
             number: 1,
@@ -330,6 +359,7 @@ mod life {
             key: keys[0].clone(),
             content: Compressed::new(b"new"),
         };
+
         for request in [start, data] {
             workers.send(&keys[0].name, frame(0, request)).unwrap();
             let answer = received.recv().await.unwrap().message;
@@ -344,6 +374,7 @@ mod life {
         for transfer in [Transfer::Whole, Transfer::Missing { chunk_count: 1 }] {
             let (mut workers, keys, mut received, directory) = with_syncs(MAX_OPEN_SYNCS + 8).await;
             std::fs::write(directory.path().join("sync-0/file"), "someone's").unwrap();
+
             let start = Request::StartFile {
                 key: keys[0].clone(),
                 number: 1,
@@ -354,10 +385,12 @@ mod life {
             workers.send(&keys[0].name, frame(0, start)).unwrap();
             let refused = received.recv().await.unwrap().message;
             assert!(matches!(refused, Reply::Changed { failed, .. } if failed.len() == 1));
+
             for key in &keys[1..] {
                 workers.send(&key.name, frame(0, compare(key))).unwrap();
                 received.recv().await.unwrap();
             }
+
             let key = keys[0].clone();
             let rest = match transfer {
                 Transfer::Whole => Request::FileData {
@@ -369,6 +402,7 @@ mod life {
                     chunks: vec![Chunk::of(b"new")],
                 },
             };
+
             workers.send(&keys[0].name, frame(0, rest)).unwrap();
             let answer = received.recv().await.unwrap().message;
             let taken = Reply::Changed {
@@ -390,11 +424,13 @@ mod life {
             for id in ids {
                 workers.send(&key.name, frame(id, compare(&key))).unwrap();
             }
+
             for id in ids {
                 let answer = timeout(Duration::from_secs(10), received.recv()).await;
                 let answer = answer.expect("the request got lost").unwrap();
                 assert_eq!(answer.request_id, id);
             }
+
             for _ in 0..round % 50 {
                 tokio::task::yield_now().await;
             }
@@ -408,15 +444,18 @@ async fn a_client_hears_of_a_long_request_only_while_it_gets_further() {
     let (root, _directory) = root().await;
     let (replies, mut received) = mpsc::channel(10);
     let workers = Workers::new(root, replies);
+
     let run = Run {
         name: key().name,
         shared: Arc::clone(&workers.shared),
         requests: mpsc::unbounded_channel().1,
         unanswered: Arc::default(),
     };
+
     let work = sleep(6 * WORKING_INTERVAL - Duration::from_secs(1));
     let mut steps = [true, false, true, false, false].into_iter();
     run.report(7, work, || steps.next().unwrap()).await;
+
     for _ in 0..2 {
         let reply = received.try_recv().unwrap();
         assert_eq!((reply.request_id, reply.message), (7, Reply::Working));
@@ -430,25 +469,30 @@ async fn a_client_whose_sync_waits_for_a_place_hears_of_the_progress_of_the_othe
     let (root, _directory) = root().await;
     let (replies, mut received) = mpsc::channel(100);
     let workers = Workers::new(Arc::clone(&root), replies);
+
     let run = |requests| Run {
         name: key().name,
         shared: Arc::clone(&workers.shared),
         requests,
         unanswered: Arc::default(),
     };
+
     let _open = workers
         .shared
         .may_open
         .acquire_many(MAX_OPEN_SYNCS as u32)
         .await;
+
     let (waiting, requests) = mpsc::unbounded_channel();
     let _waiting = tokio::spawn(run(requests).work(Worker::new(root)));
+
     // Advance the progress counter before this sync starts waiting, so it does not count as progress during
     // the wait.
     workers
         .shared
         .progress_count
         .fetch_add(3, Ordering::Relaxed);
+
     waiting.send(frame(7, compare(&key()))).unwrap();
     sleep(3 * WORKING_INTERVAL).await;
     assert!(received.is_empty());
@@ -461,7 +505,9 @@ async fn a_client_whose_sync_waits_for_a_place_hears_of_the_progress_of_the_othe
             sleep(Duration::from_secs(1)).await;
         }
     };
+
     busy.report(1, work, busy.follow(Arc::clone(&steps))).await;
+
     let replies = std::iter::from_fn(|| received.try_recv().ok());
     let heard = replies.filter(|reply| reply.request_id == 7).count();
     assert!(heard >= 4, "{heard}");
@@ -479,6 +525,7 @@ async fn requests_about_one_sync_run_in_their_order() {
     let (root, directory) = root().await;
     let (replies, mut received) = mpsc::channel(1);
     let mut workers = Workers::new(root, replies);
+
     let key = key();
     let empty = Request::Apply {
         key: key.clone(),
@@ -489,6 +536,7 @@ async fn requests_about_one_sync_run_in_their_order() {
             contents: Compressed::new(b""),
         },
     };
+
     let requests = [
         Request::CreateSync(key.clone()),
         empty.clone(),
@@ -500,10 +548,12 @@ async fn requests_about_one_sync_run_in_their_order() {
         let request = frame(0, request);
         workers.send(&key.name, request).unwrap();
     }
+
     let mut answers = Vec::new();
     for _ in 0..5 {
         answers.push(received.recv().await.unwrap().message);
     }
+
     let had_directory = true;
     assert_eq!(answers[0], Reply::SyncCreated(Vec::new()));
     assert_eq!(
@@ -529,6 +579,7 @@ async fn a_correction_that_failed_comes_before_the_next_request() {
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let path = "file".to_owned().try_into().unwrap();
     let record = Some(Record::unread(Entry::Directory));
     let sync = root.records.open_sync(&key).unwrap();
@@ -538,6 +589,7 @@ async fn a_correction_that_failed_comes_before_the_next_request() {
     let path = "file".to_owned().try_into().unwrap();
     let mut worker = Worker::new(root);
     worker.corrections = vec![(path, None)];
+
     let compare = compare(&key);
     assert_eq!(worker.answer(compare, &|_| true), Reply::IndexEqual);
     assert!(worker.corrections.is_empty());
@@ -552,6 +604,7 @@ async fn corrections_of_an_old_index_never_get_into_a_new_one() {
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let path: WirePath = "file".to_owned().try_into().unwrap();
     let record = Some(Record::unread(Entry::Directory));
     let mut worker = Worker::new(root);
@@ -563,6 +616,7 @@ async fn corrections_of_an_old_index_never_get_into_a_new_one() {
         worker.answer(create, &|_| true),
         Reply::SyncCreated(Vec::new())
     );
+
     let index = &worker.open(&key).unwrap().index;
     assert_eq!(index.get(&path).unwrap(), None);
 }
@@ -576,8 +630,10 @@ async fn after_an_error_a_file_without_its_place_has_no_record() {
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let path: WirePath = "file".to_owned().try_into().unwrap();
     let entry = Entry::file(ContentId::of(b"new"));
+
     let mut worker = Worker::new(Arc::clone(&root));
     let open = worker.open(&key).unwrap();
     let unplaced = Unplaced {
@@ -585,17 +641,20 @@ async fn after_an_error_a_file_without_its_place_has_no_record() {
         path: path.clone(),
         previous: None,
     };
+
     let changed = open.index.change(|entries| {
         entries.set(&path, Some(&Record::unread(entry)))?;
         entries.set_unplaced(&[unplaced])
     });
     changed.unwrap();
+
     worker.close();
     let staging = directory
         .path()
         .join(".yonder/staging")
         .join(key.id.as_str());
     assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+
     let index = root.records.open_sync(&key).unwrap().index;
     assert_eq!(index.get(&path).unwrap(), None);
 }
@@ -607,20 +666,25 @@ async fn an_index_is_closed_before_the_data_root_is_free() {
     let directory = tempfile::tempdir().unwrap();
     let client = Id::random();
     let key = key();
+
     for _ in 0..20 {
         let root = open_root(directory.path(), client.clone(), &mpsc::channel(1).0)
             .await
             .unwrap();
         root.records.create(&client, &key, None).unwrap().unwrap();
+
         let mut worker = Worker::new(Arc::new(root));
         assert_eq!(worker.answer(compare(&key), &|_| true), Reply::IndexEqual);
+
         drop(worker);
         let lock = std::fs::File::open(directory.path().join(".yonder/lock")).unwrap();
         while lock.try_lock().is_err() {}
+
         let private = directory.path().join(".yonder/indexes");
         for index in std::fs::read_dir(private).unwrap() {
             redb::Database::open(index.unwrap().path()).unwrap();
         }
+
         drop(lock);
     }
 }
@@ -634,9 +698,11 @@ async fn an_answer_names_what_a_failed_request_overwrote_before() {
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let path = || "file".to_owned().try_into().unwrap();
     let mut worker = Worker::new(root);
     worker.overwritten = vec![path()];
+
     let fails = Request::FileData {
         key: key.clone(),
         content: content(),
@@ -644,6 +710,7 @@ async fn an_answer_names_what_a_failed_request_overwrote_before() {
     let answer = worker.answer(fails, &|_| true);
     assert!(matches!(answer, Reply::Failed(_)), "{answer:?}");
     assert!(!worker.can_end());
+
     let start = Request::StartFile {
         key,
         number: 1,
@@ -668,14 +735,17 @@ async fn what_failed_requests_overwrote_has_a_limit() {
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let paths = (0..100_000).map(|number| format!("file-{number}").try_into().unwrap());
     let mut worker = Worker::new(root);
     worker.overwritten = paths.collect();
+
     let fails = Request::FileData {
         key: key.clone(),
         content: content(),
     };
     worker.answer(fails, &|_| true);
+
     let kept = worker.overwritten.iter().map(|path| path.as_str().len());
     let length = kept.sum::<usize>();
     assert!((1..=MAX_OVERWRITTEN_LENGTH).contains(&length), "{length}");
@@ -691,17 +761,21 @@ async fn an_index_that_someone_moves_or_replaces_is_lost_at_once() {
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let mut worker = Worker::new(root);
     let compare = compare(&key);
     let index = format!(".yonder/indexes/{}.redb", key.id.as_str());
     let [index, moved] = [&index, "moved"].map(|path| directory.path().join(path));
+
     assert_eq!(worker.answer(compare.clone(), &|_| true), Reply::IndexEqual);
+
     std::fs::rename(&index, &moved).unwrap();
     let answer = worker.answer(compare.clone(), &|_| true);
     assert!(matches!(answer, Reply::IndexLost(_)), "{answer:?}");
 
     std::fs::rename(moved, &index).unwrap();
     assert_eq!(worker.answer(compare.clone(), &|_| true), Reply::IndexEqual);
+
     // Only Unix server builds check whether the index file was replaced by another inode.
     #[cfg(has_server)]
     {
@@ -730,6 +804,7 @@ async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let content = ContentId::of(b"content");
     let index = |modes: [Executable; 4]| -> Vec<(WirePath, Entry)> {
         let names = ["a", "b", "c", "gone"].into_iter();
@@ -742,6 +817,7 @@ async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them
         };
         names.zip(modes).map(entry).collect()
     };
+
     let known = index([NotSpecified, NotSpecified, Yes, NotSpecified]);
     let records = known
         .iter()
@@ -749,6 +825,7 @@ async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them
     let sync = root.records.open_sync(&key).unwrap();
     sync.index.set_all(&records.collect::<Vec<_>>()).unwrap();
     drop(sync);
+
     for (name, mode) in [("a", 0o755), ("b", 0o644), ("c", 0o644)] {
         let file = directory.path().join("my-project").join(name);
         std::fs::write(&file, "content").unwrap();
@@ -768,6 +845,7 @@ async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them
             digest: Digest::of(&Index::new()),
             check,
         };
+
         let entries = std::cell::RefCell::new(Vec::new());
         let answer = worker.answer(compare, &|reply| {
             if let Reply::IndexPart(part) = reply {
@@ -775,6 +853,7 @@ async fn modes_that_the_index_does_not_have_are_shown_when_a_check_asks_for_them
             }
             true
         });
+
         assert_eq!(answer, Reply::IndexEnd);
         assert_eq!(entries.into_inner(), *expected, "{check:?}");
     }
@@ -792,14 +871,17 @@ async fn only_a_check_of_all_files_tells_other_modes_from_other_content() {
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let [content, mode, both] = ["content", "mode", "both"].map(|name| {
         let text = if name == "mode" { "old" } else { "new" };
         let bits = if name == "content" { 0o755 } else { 0o644 };
+
         let file = directory.path().join("my-project").join(name);
         std::fs::write(&file, text).unwrap();
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(bits)).unwrap();
         WirePath::try_from(name.to_owned()).unwrap()
     });
+
     let entry = Entry::File {
         content: ContentId::of(b"old"),
         executable: Executable::Yes,
@@ -826,6 +908,7 @@ async fn only_a_check_of_all_files_tells_other_modes_from_other_content() {
             digest: Digest::of(&Index::new()),
             check,
         };
+
         let replies = std::cell::RefCell::new(Vec::new());
         worker.answer(compare, &|reply| {
             if matches!(reply, Reply::Drifted(_) | Reply::OtherModes(_)) {
@@ -833,6 +916,7 @@ async fn only_a_check_of_all_files_tells_other_modes_from_other_content() {
             }
             true
         });
+
         assert_eq!(replies.into_inner(), expected, "{check:?}");
     }
 }
@@ -848,6 +932,7 @@ async fn a_slow_sync_does_not_hold_up_another() {
             .unwrap()
             .unwrap();
     }
+
     let path = "missing".to_owned().try_into().unwrap();
     let entry = Entry::file(ContentId([0; 32]));
     let sync = root.records.open_sync(&slow).unwrap();
@@ -858,11 +943,13 @@ async fn a_slow_sync_does_not_hold_up_another() {
 
     let (replies, mut received) = mpsc::channel(1);
     let mut workers = Workers::new(root, replies);
+
     let check = Request::CompareIndex {
         key: slow.clone(),
         digest: Digest::of(&Index::new()),
         check: FileCheck::All,
     };
+
     workers.send(&slow.name, frame(0, check)).unwrap();
     while received.is_empty() {
         sleep(Duration::from_millis(1)).await;
@@ -870,10 +957,12 @@ async fn a_slow_sync_does_not_hold_up_another() {
     workers
         .send(&quick.name, frame(1, compare(&quick)))
         .unwrap();
+
     let unanswered = |key: &SyncKey| {
         let queue = &workers.shared.queues.lock().unwrap()[&key.name];
         queue.unanswered.load(Ordering::Relaxed)
     };
+
     let answered = async {
         while unanswered(&quick) > 0 {
             sleep(Duration::from_millis(1)).await;
@@ -882,6 +971,7 @@ async fn a_slow_sync_does_not_hold_up_another() {
     let answered = timeout(Duration::from_secs(60), answered).await;
     answered.expect("the other sync waits for the slow one");
     assert!(unanswered(&slow) > 0);
+
     let mut reply = received.recv().await.unwrap();
     while reply.request_id == 0 {
         reply = received.recv().await.unwrap();
@@ -899,6 +989,7 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let file = directory.path().join("my-project/file");
     let write = |content: &str| {
         std::fs::write(&file, content).unwrap();
@@ -906,10 +997,12 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
         file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
     };
+
     write("old");
     let entry = Entry::file(ContentId::of(b"old"));
     let path = "file".to_owned().try_into().unwrap();
     let index = Index::from([(path, entry)]);
+
     let records = index
         .iter()
         .map(|(path, entry)| (path.clone(), Some(Record::unread(*entry))));
@@ -925,18 +1018,23 @@ async fn a_file_that_a_check_disproved_stays_drifted_over_a_new_connection() {
             digest: Digest::of(&index),
             check,
         };
+
         let has_drifted = std::cell::Cell::new(false);
         let answer = worker.answer(compare, &|part| {
             has_drifted.set(has_drifted.get() || matches!(part, Reply::Drifted(_)));
             true
         });
+
         assert_eq!(answer, Reply::IndexEqual);
+
         // Close the index synchronously because the next round reuses the open root and could otherwise
         // reopen the index before the previous worker finishes closing it.
         worker.close();
         has_drifted.get()
     };
+
     assert!(!drifts(FileCheck::Changed));
+
     write("new");
     assert!(drifts(FileCheck::All));
     assert!(drifts(FileCheck::Changed));
@@ -951,12 +1049,14 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
         .create(&root.client, &key, None)
         .unwrap()
         .unwrap();
+
     let mut worker = Worker::new(root);
     let staging = directory
         .path()
         .join(".yonder/staging")
         .join(key.id.as_str());
     let staged = || std::fs::read_dir(&staging).unwrap().count();
+
     let start = |worker: &mut Worker| {
         let path = "large".to_owned().try_into().unwrap();
         let start = Request::StartFile {
@@ -968,8 +1068,10 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
         };
         worker.answer(start, &|_| true);
     };
+
     start(&mut worker);
     assert_eq!(staged(), 1);
+
     let digest = Digest::of(&Index::new());
     // `yonder sync status` can ask this in the middle of a flush.
     let status = Request::CompareIndex {
@@ -996,6 +1098,7 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
         digest,
         check,
     };
+
     for next in [apply, flush] {
         start(&mut worker);
         worker.answer(next, &|_| true);
@@ -1052,6 +1155,7 @@ mod recipes_of_all_syncs {
             let Reply::Changed { mut failed, .. } = answer else {
                 panic!("{answer:?}");
             };
+
             failed.pop().map(|failed| failed.reason)
         }
 
@@ -1066,6 +1170,7 @@ mod recipes_of_all_syncs {
         let mut syncs = Syncs::new().await;
         assert_eq!(syncs.start(0), None);
         assert_eq!(syncs.start(1), Some(FailureReason::NoRoom));
+
         // The client can have sent the recipe already.
         assert!(matches!(syncs.send_recipe(1), Reply::Changed { .. }));
     }
@@ -1076,9 +1181,11 @@ mod recipes_of_all_syncs {
     async fn stay_when_the_client_gives_up_an_earlier_file() {
         let mut syncs = Syncs::new().await;
         assert_eq!(syncs.start(0), None);
+
         let given_up = syncs.ask(0, |key| Request::GiveUpFile { key, number: 0 });
         assert_eq!(given_up, Reply::FileGivenUp);
         assert!(syncs.start(1).is_some());
+
         syncs.ask(0, |key| Request::GiveUpFile { key, number: 1 });
         assert_eq!(syncs.start(1), None);
     }
@@ -1091,6 +1198,7 @@ mod recipes_of_all_syncs {
                 syncs.send_recipe(0);
                 let content = Compressed::new(b"x");
                 syncs.ask(0, |key| Request::FileData { key, content });
+
                 let entry = Entry::file(ContentId::of(&[b'x'; COUNT]));
                 let ended = syncs.ask(0, |key| Request::EndFile { key, entry });
                 assert!(matches!(ended, Reply::Changed { failed, .. } if failed.is_empty()));
@@ -1123,10 +1231,12 @@ mod recipes_of_all_syncs {
             }),
             ("with its sync", |syncs| syncs.workers[0].0.close()),
         ];
+
         for (name, end) in ends {
             let mut syncs = Syncs::new().await;
             assert_eq!(syncs.start(0), None);
             assert!(syncs.start(1).is_some(), "{name}");
+
             end(&mut syncs);
             assert_eq!(syncs.start(1), None, "{name}");
         }

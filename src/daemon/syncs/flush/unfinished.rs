@@ -33,6 +33,7 @@ impl<'a> Unfinished<'a> {
             request if request.gives_up_file() => None,
             _ => self.number,
         };
+
         // Update `number` only after the request is sent, because until then the server still holds the
         // previous file.
         let pending = self.primary.send(request).await?;

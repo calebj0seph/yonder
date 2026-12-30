@@ -22,6 +22,7 @@ pub struct History {
     flush_count: u64,
     sent_files: u64,
     sent_bytes: u64,
+
     /// Approximate send counts per path. Counts can be lower than the true total once more than
     /// [`MAX_PATHS`] distinct paths have been sent.
     paths: HashMap<String, u64>,
@@ -75,6 +76,7 @@ impl History {
         if self.flush_count == 0 {
             return None;
         }
+
         let paths = self.paths.iter().filter(|(_, count)| **count > 1);
         let mut most_sent: Vec<_> = paths
             .map(|(path, count)| SentPath {
@@ -84,6 +86,7 @@ impl History {
             .collect();
         most_sent.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
         most_sent.truncate(MAX_REPORTED);
+
         let last = self.last.as_ref();
         Some(AutomaticFlushes {
             last_seconds_ago: last.map(|last| last.at.elapsed().unwrap_or_default().as_secs()),

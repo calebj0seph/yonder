@@ -41,6 +41,7 @@ pub async fn create(
 ) -> Result<SyncReport, CliError> {
     let servers: BTreeSet<_> = servers.iter().map(|name| server(name)).collect();
     let path = network.path(directory);
+
     let created = syncs
         .create(name(directory), path, servers, false, None, None)
         .await;
@@ -73,12 +74,15 @@ mod create {
         let network = network(&["buildbox", "devbox"]);
         let syncs = network.syncs();
         let servers = ["buildbox", "devbox"];
+
         let report = create(&network, &syncs, "my-project", &servers)
             .await
             .unwrap();
+
         let reported = report.servers.iter();
         let reported: Vec<_> = reported.map(|on| (on.server.as_str(), on.state)).collect();
         assert_eq!(reported, servers.map(|server| (server, State::Connected)));
+
         for server in servers {
             assert!(network.path(server).join("my-project").is_dir());
         }
@@ -88,6 +92,7 @@ mod create {
     async fn changes_nothing_for_a_sync_that_exists() {
         let network = network(&["devbox"]);
         let syncs = network.syncs();
+
         let first = create(&network, &syncs, "my-project", &["devbox"]).await;
         let second = create(&network, &syncs, "my-project", &["devbox"]).await;
         assert_eq!(first.unwrap().id, second.unwrap().id);
@@ -97,6 +102,7 @@ mod create {
     async fn says_whether_the_sync_is_new() {
         let network = network(&["devbox"]);
         let syncs = network.syncs();
+
         for is_new in [true, false] {
             let servers = BTreeSet::from([server("devbox")]);
             let path = network.path("my-project");
@@ -113,11 +119,14 @@ mod create {
         let network = network(&servers);
         fs::create_dir(network.path("my-feature")).unwrap();
         let syncs = network.syncs();
+
         let base = create(&network, &syncs, "my-project", &servers).await;
         base.unwrap();
+
         for server in servers {
             fs::write(network.path(server).join("my-project/cache"), server).unwrap();
         }
+
         let create_with_copy = || {
             let servers = servers.map(|one| one.to_owned().try_into().unwrap());
             let (name, base) = (name("my-feature"), name("my-project"));
@@ -134,6 +143,7 @@ mod create {
 
         network.set_room("devbox", Some(1));
         expect_error(create_with_copy().await, "server-disk-full");
+
         let [first, second] = servers.map(|server| network.path(server).join("my-feature/cache"));
         assert_eq!(fs::read_to_string(&first).unwrap(), "buildbox");
         fs::remove_file(&first).unwrap();
@@ -163,6 +173,7 @@ mod create {
             );
             created.await
         };
+
         create("my-project").await.unwrap();
         fs::rename(network.path("my-project"), network.path("My-Project")).unwrap();
         create("My-Project").await.unwrap();
@@ -172,6 +183,7 @@ mod create {
     async fn makes_one_sync_for_two_commands_at_once() {
         let network = network(&["devbox"]);
         let syncs = network.syncs();
+
         let (first, second) = tokio::join!(
             create(&network, &syncs, "my-project", &["devbox"]),
             create(&network, &syncs, "my-project", &["devbox"]),
@@ -186,6 +198,7 @@ mod create {
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
+
         let other = create(&network, &syncs, "my-project", &["buildbox"]).await;
         expect_error(other, "sync-exists");
     }
@@ -198,6 +211,7 @@ mod create {
         create(&network, &syncs, "my-project", &["buildbox", "devbox"])
             .await
             .unwrap();
+
         let fewer = create(&network, &syncs, "my-project", &["devbox"]).await;
         let error = expect_error(fewer, "sync-exists");
         assert!(!error.hint.unwrap().contains("--name"));
@@ -210,8 +224,10 @@ mod create {
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
+
         let inside = network.path("my-project/inside");
         fs::create_dir(&inside).unwrap();
+
         let servers = BTreeSet::from([server("devbox")]);
         let created = syncs
             .create(name("inside"), inside, servers, false, None, None)
@@ -225,6 +241,7 @@ mod create {
         let network = network(&["devbox"]);
         let syncs = network.syncs();
         fs::create_dir(network.path("client/inside")).unwrap();
+
         for directory in ["", "client", "client/inside"] {
             let servers = BTreeSet::from([server("devbox")]);
             let path = network.path(directory);
@@ -234,6 +251,7 @@ mod create {
             let error = expect_error(created, "directory-reserved");
             assert!(error.message.contains("client"), "{error:?}");
         }
+
         assert_eq!(network.login_count("devbox"), 0);
     }
 
@@ -253,11 +271,13 @@ mod create {
             // `root` can read everything.
             return;
         }
+
         let network = network(&["devbox"]);
         let outer = network.path("outer");
         fs::create_dir_all(outer.join("inner")).unwrap();
         let set_mode = |mode| fs::set_permissions(&outer, fs::Permissions::from_mode(mode));
         set_mode(0o000).unwrap();
+
         let servers = BTreeSet::from([server("devbox")]);
         let created = network
             .syncs()
@@ -271,6 +291,7 @@ mod create {
             )
             .await;
         set_mode(0o700).unwrap();
+
         let error = expect_error(created, "directory-unusable");
         assert!(!error.hint.unwrap().contains("existing"));
     }
@@ -280,9 +301,11 @@ mod create {
         let network = network(&["buildbox", "devbox"]);
         network.set("devbox", Condition::Down);
         let syncs = network.syncs();
+
         let created = create(&network, &syncs, "my-project", &["buildbox", "devbox"]).await;
         let error = expect_error(created, "server-unreachable");
         assert!(error.message.starts_with("devbox: "), "{error:?}");
+
         assert!(!network.path("buildbox/my-project").exists());
         assert_eq!(states(&syncs.list().await.unwrap()), []);
     }
@@ -293,6 +316,7 @@ mod create {
         let syncs = network.syncs();
         syncs.list().await.unwrap();
         network.freeze("devbox");
+
         let created = create(&network, &syncs, "my-project", &["buildbox", "devbox"]).await;
         expect_error(created, "server-connection-lost");
         assert!(!network.path("buildbox/my-project").exists());
@@ -303,6 +327,7 @@ mod create {
         let network = network(&["devbox"]);
         fs::create_dir(network.path("devbox/my-project")).unwrap();
         let syncs = network.syncs();
+
         let created = create(&network, &syncs, "my-project", &["devbox"]).await;
         expect_error(created, "server-directory-exists");
         assert_eq!(states(&syncs.list().await.unwrap()), []);
@@ -315,11 +340,13 @@ mod create {
         fs::create_dir(&taken).unwrap();
         let syncs = network.syncs();
         let servers = ["buildbox", "devbox"];
+
         let created = create(&network, &syncs, "my-project", &servers).await;
         let error = expect_error(created, "server-directory-exists");
         assert!(error.message.contains("exists on buildbox"), "{error:?}");
         // The directory belongs to this sync now, so another name would not help.
         assert!(!error.hint.unwrap().contains("--name"));
+
         let expected = [
             ("my-project", "buildbox", State::Connected),
             ("my-project", "devbox", State::NotCreated),
@@ -345,8 +372,10 @@ mod create {
         create(&network, &syncs, "my-project", &servers)
             .await
             .unwrap();
+
         // Simulate the server losing its sync record while keeping the directory.
         fs::remove_file(network.path("devbox/.yonder/syncs/my-project.json")).unwrap();
+
         let created = create(&network, &syncs, "my-project", &servers).await;
         let error = expect_error(created, "server-directory-exists");
         assert!(!format!("{error:?}").contains("sync delete"), "{error:?}");
@@ -362,10 +391,12 @@ mod create {
             .await
             .unwrap();
         syncs.delete(name("my-project"), false, true).await.unwrap();
+
         let record = network.path("devbox/.yonder/syncs/my-project.json");
         fs::write(&record, "{").unwrap();
         let created = create(&network, &syncs, "my-project", &["devbox"]).await;
         expect_error(created, "server-failed");
+
         let id = key(&syncs, "my-project").await.unwrap().id;
 
         drop(syncs);
@@ -381,6 +412,7 @@ mod create {
             .await
             .unwrap();
         fs::remove_file(network.path("client/syncs.json")).unwrap();
+
         let syncs = network.syncs();
         let created = create(&network, &syncs, "my-project", &["devbox"]).await;
         expect_error(created, "server-root-of-other-client");
@@ -392,8 +424,10 @@ mod create {
             .forget_failure(&server("devbox"))
             .await
             .unwrap();
+
         let reports = syncs.list().await.unwrap();
         assert_eq!(reports.syncs[0].servers[0].state, State::Orphan);
+
         let created = create(&network, &syncs, "my-project", &["devbox"]).await;
         expect_error(created, "server-name-taken");
     }
@@ -409,18 +443,22 @@ mod list {
         create(&network, &syncs, "my-project", &["buildbox", "devbox"])
             .await
             .unwrap();
+
         network.cut("devbox").await;
         network.set("devbox", Condition::Down);
+
         let mut reports = syncs.list().await.unwrap();
         // The first `list` can still see the previous connection before noticing it closed.
         if reports.unavailable_servers[0].error.code == "server-connection-lost" {
             reports = syncs.list().await.unwrap();
         }
+
         let expected = [
             ("my-project", "buildbox", State::Connected),
             ("my-project", "devbox", State::Disconnected),
         ];
         assert_eq!(states(&reports), expected);
+
         let [unavailable] = &reports.unavailable_servers[..] else {
             panic!("{reports:?}");
         };
@@ -431,15 +469,18 @@ mod list {
     async fn asks_all_servers_at_the_same_time() {
         let network = network(&["buildbox", "devbox"]);
         let syncs = network.syncs();
+
         // Another client holds both server locks, so neither server responds until `other` is dropped.
         let other = network.syncs();
         other.list().await.unwrap();
+
         let mut list = std::pin::pin!(syncs.list());
         let wait = std::time::Duration::from_millis(200);
         assert!(tokio::time::timeout(wait, &mut list).await.is_err());
         for server in ["buildbox", "devbox"] {
             assert_eq!(network.login_count(server), 2);
         }
+
         drop(other);
         assert_eq!(states(&list.await.unwrap()), []);
     }
@@ -457,6 +498,7 @@ mod list {
         let network = network(&["devbox"]);
         make_orphan(&network).await;
         fs::remove_dir(network.path("devbox/my-project")).unwrap();
+
         let reports = network.syncs().list().await.unwrap();
         assert_eq!(states(&reports), [("my-project", "devbox", State::Orphan)]);
         assert_eq!(reports.syncs[0].servers[0].path, None);
@@ -470,6 +512,7 @@ mod list {
             .await
             .unwrap();
         replace_directory(&network);
+
         let expected = [("my-project", "devbox", State::LocalRootMissing)];
         assert_eq!(states(&syncs.list().await.unwrap()), expected);
     }
@@ -481,17 +524,21 @@ mod list {
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
+
         network.configure(&[]);
         let reports = syncs.list().await.unwrap();
         assert_eq!(
             states(&reports),
             [("my-project", "devbox", State::Disconnected)]
         );
+
         let error = &reports.unavailable_servers[0].error;
         assert_eq!(error.code, "server-not-found");
+
         // The missing server is referenced by a sync, so the hint mentions `--skip-unreachable`.
         let hint = |error: &CliError| error.hint.clone().unwrap();
         assert!(hint(error).contains("--skip-unreachable"), "{error:?}");
+
         let deleted = syncs.delete(name("my-project"), false, true).await;
         let error = expect_error(deleted, "server-not-found");
         assert_eq!(hint(&error).matches("--skip-unreachable").count(), 1);
@@ -511,6 +558,7 @@ async fn a_missing_configuration_file_is_the_only_thing_that_a_list_complains_ab
         .await
         .unwrap();
     fs::remove_file(network.config_path()).unwrap();
+
     for reports in [syncs.list().await, syncs.status(name("my-project")).await] {
         let error = &reports.unwrap().unavailable_servers[0].error;
         assert!(error.message.contains("is missing"), "{error:?}");
@@ -534,6 +582,7 @@ mod status {
                 .await
                 .unwrap();
         }
+
         let reports = syncs.status(name("other")).await.unwrap();
         assert_eq!(states(&reports), [("other", "devbox", State::Connected)]);
     }
@@ -547,6 +596,7 @@ mod status {
             .await
             .unwrap();
         fs::remove_dir(network.path("devbox/my-project")).unwrap();
+
         let reports = syncs.status(name("my-project")).await.unwrap();
         assert_eq!(reports.syncs[0].servers[0].path, None);
     }
@@ -569,6 +619,7 @@ mod stop {
             .await
             .unwrap();
         syncs.stop(&name("my-project")).await.unwrap();
+
         drop(syncs);
         let syncs = network.syncs();
         let stopped = [("my-project", "devbox", State::Stopped)];
@@ -588,6 +639,7 @@ mod stop {
             Ended,
             Replaced,
         }
+
         for connection in [Connection::Open, Connection::Ended, Connection::Replaced] {
             let network = network(&["devbox"]);
             fs::write(network.path("my-project/file"), "content").unwrap();
@@ -595,6 +647,7 @@ mod stop {
             create(&network, &syncs, "my-project", &["devbox"])
                 .await
                 .unwrap();
+
             let answer = |request: &Request| match request {
                 Request::Apply { .. } => vec![Reply::Working],
                 Request::DeleteSync(_) => vec![Reply::SyncDeleted {
@@ -604,8 +657,10 @@ mod stop {
                 Request::CompareIndex { .. } => vec![Reply::IndexEnd],
                 _ => vec![Reply::Syncs(Vec::new())],
             };
+
             network.set("devbox", Condition::Answers(answer));
             network.cut("devbox").await;
+
             let flush = tokio::spawn({
                 let syncs = Arc::clone(&syncs);
                 async move {
@@ -613,6 +668,7 @@ mod stop {
                     syncs.flush(names, BTreeSet::new(), None).await
                 }
             });
+
             let devbox = server("devbox");
             let has_started = || {
                 let primary = syncs.servers.current(&devbox);
@@ -622,19 +678,23 @@ mod stop {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             flush.abort();
+
             let sync = name("my-project");
             syncs.delete(sync.clone(), false, true).await.unwrap();
             create(&network, &syncs, "my-project", &["devbox"])
                 .await
                 .unwrap();
+
             if connection != Connection::Open {
                 network.set("devbox", Condition::Down);
                 network.cut("devbox").await;
             }
+
             if connection == Connection::Replaced {
                 let connected = syncs.servers.primary(&devbox, Caller::Command).await;
                 assert!(connected.is_err());
             }
+
             let stopped = timeout(Duration::from_secs(1), syncs.stop(&sync)).await;
             let stopped = stopped.unwrap_or_else(|_| panic!("held up, {connection:?}"));
             assert_eq!(stopped.unwrap().unfinished_servers, [], "{connection:?}");
@@ -652,15 +712,18 @@ async fn only_a_rename_moves_a_sync_to_another_directory() {
     for name in ["my-project", "other"] {
         create(&network, &syncs, name, &["devbox"]).await.unwrap();
     }
+
     let expect_refusal = async |path, code| {
         let servers = BTreeSet::from([server("devbox")]);
         let path = network.path(path);
         let created = syncs.create(name("my-project"), path, servers, false, None, None);
         expect_error(created.await, code);
     };
+
     fs::rename(network.path("my-project"), network.path("other/renamed")).unwrap();
     expect_refusal("copy", "local-root-missing").await;
     expect_refusal("other/renamed", "directory-taken").await;
+
     // Another entry now occupies the old path, so Yonder cannot treat the rename as a move.
     fs::rename(network.path("other/renamed"), network.path("renamed")).unwrap();
     fs::write(network.path("my-project"), "").unwrap();
@@ -678,6 +741,7 @@ mod start {
             .await
             .unwrap();
         replace_directory(&network);
+
         let started = syncs.start(&name("my-project"), false).await;
         expect_error(started, "local-root-missing");
     }
@@ -692,11 +756,13 @@ mod start {
             .await
             .unwrap();
         fs::rename(network.path("my-project"), network.path("renamed")).unwrap();
+
         let sync = name("my-project");
         let verified = syncs.verify(&sync, BTreeSet::new()).await;
         let by_state = expect_error(verified, "local-root-missing");
         syncs.stop(&sync).await.unwrap();
         let by_request = expect_error(syncs.start(&sync, false).await, "local-root-missing");
+
         for error in [by_state, by_request] {
             let hint = error.hint.unwrap();
             assert!(hint.contains("--server devbox --no-watch`"), "{hint}");
@@ -715,10 +781,12 @@ mod start {
             // `root` can read everything.
             return;
         }
+
         let network = network(&["devbox"]);
         let outer = network.path("outer");
         fs::create_dir_all(outer.join("inner")).unwrap();
         let syncs = network.syncs();
+
         let servers = BTreeSet::from([server("devbox")]);
         let created = syncs.create(
             name("inner"),
@@ -729,11 +797,13 @@ mod start {
             None,
         );
         created.await.unwrap();
+
         let set_mode = |mode| fs::set_permissions(&outer, fs::Permissions::from_mode(mode));
         set_mode(0o000).unwrap();
         let started = syncs.start(&name("inner"), true).await;
         set_mode(0o700).unwrap();
         expect_error(started, "local-root-missing");
+
         let report = syncs.list().await.unwrap().syncs.remove(0);
         assert_eq!(report.watching, Some(Watching::Off));
     }
@@ -750,8 +820,10 @@ mod delete {
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
+
         let output = network.path("devbox/my-project/output");
         fs::write(output, "").unwrap();
+
         syncs.delete(name("my-project"), false, true).await.unwrap();
         assert!(!network.path("devbox/my-project").exists());
         assert!(network.path("my-project/file").exists());
@@ -765,16 +837,19 @@ mod delete {
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
+
         let deleted = syncs.delete(name("my-project"), false, false).await;
         let error = expect_error(deleted, "confirmation-required");
         let directory = "devbox: /srv/yonder/my-project";
         assert!(error.message.contains(directory), "{error:?}");
+
         assert!(network.path("devbox/my-project").is_dir());
     }
 
     #[tokio::test]
     async fn changes_nothing_when_a_server_is_unreachable() {
         let (network, syncs) = with_unreachable_devbox().await;
+
         let deleted = syncs.delete(name("my-project"), false, true).await;
         let error = expect_error(deleted, "server-unreachable");
         assert!(error.hint.unwrap().contains("--skip-unreachable"));
@@ -790,6 +865,7 @@ mod delete {
             .await
             .unwrap();
         network.freeze("devbox");
+
         let deleted = syncs.delete(name("my-project"), false, true).await;
         expect_error(deleted, "server-connection-lost");
         assert!(network.path("buildbox/my-project").is_dir());
@@ -802,6 +878,7 @@ mod delete {
         fs::create_dir(network.path("devbox/my-project")).unwrap();
         let created = create(&network, &syncs, "my-project", &["buildbox", "devbox"]).await;
         expect_error(created, "server-directory-exists");
+
         let deletion = syncs.delete(name("my-project"), false, true).await.unwrap();
         let deleted: Vec<_> = deletion.deleted.iter().map(|d| d.server.as_str()).collect();
         assert_eq!(deleted, ["buildbox"]);
@@ -811,6 +888,7 @@ mod delete {
     #[tokio::test]
     async fn can_skip_an_unreachable_server() {
         let (network, syncs) = with_unreachable_devbox().await;
+
         let deletion = syncs.delete(name("my-project"), true, true).await.unwrap();
         assert_eq!(deletion.skipped, [server("devbox")]);
         assert!(!network.path("buildbox/my-project").exists());
@@ -823,9 +901,11 @@ mod delete {
         create(&network, &network.syncs(), "my-project", &["devbox"])
             .await
             .unwrap();
+
         network.set("devbox", Condition::Down);
         let deleted = network.syncs().delete(name("my-project"), true, true).await;
         deleted.unwrap();
+
         network.set("devbox", Condition::Up);
         let reports = network.syncs().list().await.unwrap();
         assert_eq!(states(&reports), [("my-project", "devbox", State::Orphan)]);
@@ -838,13 +918,16 @@ mod delete {
         let syncs = network.syncs();
         let sync = "my-project";
         create(&network, &syncs, sync, &["devbox"]).await.unwrap();
+
         let config = network.config_path();
         let away = network.path("client/away");
         fs::rename(&config, &away).unwrap();
+
         for skips_unreachable in [false, true] {
             let deleted = syncs.delete(name(sync), skips_unreachable, true).await;
             expect_error(deleted, "config-missing");
         }
+
         fs::rename(&away, &config).unwrap();
         let reports = syncs.list().await.unwrap();
         assert_eq!(states(&reports), [(sync, "devbox", State::Connected)]);
@@ -859,13 +942,16 @@ mod delete {
         create(&network, &syncs, "my-project", &["buildbox", "devbox"])
             .await
             .unwrap();
+
         network.hold_deletions("devbox", true);
         let deleted = tokio::spawn({
             let syncs = Arc::clone(&syncs);
             async move { syncs.delete(name("my-project"), false, true).await }
         });
+
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert!(!network.path("buildbox/my-project").exists());
+
         let created = create(&network, &syncs, "my-project", &["buildbox"]);
         let created = tokio::time::timeout(Duration::from_secs(10), created).await;
         created.expect("the name is still in use").unwrap();
@@ -885,6 +971,7 @@ mod delete {
             .await
             .unwrap();
         network.set_delay("devbox", Duration::from_secs(40));
+
         let deleted = syncs.delete(name("my-project"), false, true);
         let others = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -892,6 +979,7 @@ mod delete {
             syncs.stop(&name("my-project")).await.unwrap();
             assert!(started.elapsed() < Duration::from_secs(1));
         };
+
         let (deleted, ()) = tokio::join!(deleted, others);
         deleted.unwrap();
         assert!(!network.path("devbox/my-project").exists());
@@ -909,13 +997,16 @@ mod delete {
         )
         .await
         .unwrap();
+
         network.set("devbox", Condition::Answers(|_| vec![Reply::Working]));
         let syncs = network.syncs();
+
         let deleted = async |skips_unreachable| {
             let deleted = syncs.delete(name("my-project"), skips_unreachable, true);
             let deleted = tokio::time::timeout(Duration::from_secs(100), deleted).await;
             deleted.expect("the command still waits")
         };
+
         let error = expect_error(deleted(false).await, "server-not-responding");
         assert!(error.message.contains("Nothing has been deleted"));
         assert!(error.hint.unwrap().contains("--skip-unreachable"));
@@ -934,13 +1025,16 @@ mod delete {
             .await
             .unwrap();
         network.set_delay("devbox", Duration::from_secs(8));
+
         let change = async {
             // Wait until `delete` is waiting for the server to confirm it is reachable.
             tokio::time::sleep(Duration::from_secs(1)).await;
             network.configure(&[]);
         };
+
         let deleted = syncs.delete(name("my-project"), false, true);
         let (deleted, ()) = tokio::join!(deleted, change);
+
         let error = expect_error(deleted, "server-changed");
         assert!(error.message.contains("devbox"), "{error:?}");
         assert!(network.path("devbox/my-project").exists());
@@ -955,24 +1049,29 @@ mod delete {
             .unwrap();
         let syncs = network.syncs();
         network.set_delay("devbox", Duration::from_secs(8));
+
         // `delete` reads the configuration before waiting for this login to check whether the server
         // responds.
         let login = syncs.list();
+
         let delete = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             network.configure(&[]);
             syncs.delete(name("my-project"), false, true).await
         };
+
         let restore = async {
             tokio::time::sleep(Duration::from_secs(2)).await;
             network.configure(&["devbox"]);
         };
+
         let (_, deleted, ()) = tokio::join!(login, delete, restore);
         let error = expect_error(deleted, "server-not-found");
         assert!(
             error.message.contains("Nothing has been deleted"),
             "{error:?}"
         );
+
         assert!(key(&syncs, "my-project").await.is_some());
         assert!(network.path("devbox/my-project").exists());
     }
@@ -984,16 +1083,19 @@ mod delete {
         create(&network, &syncs, "my-project", &["buildbox", "devbox"])
             .await
             .unwrap();
+
         network.set("devbox", Condition::Down);
         network.cut("devbox").await;
         let record = network.path("buildbox/.yonder/syncs/my-project.json");
         fs::write(&record, "{").unwrap();
+
         let deleted = syncs.delete(name("my-project"), true, true).await;
         let error = expect_error(deleted, "server-failed");
         assert!(
             error.message.contains("could not reach devbox"),
             "{error:?}"
         );
+
         network.set("devbox", Condition::Up);
         syncs.server_changed(&server("devbox")).await.unwrap();
         let expected = [
@@ -1001,6 +1103,7 @@ mod delete {
             ("my-project", "devbox", State::Orphan),
         ];
         assert_eq!(states(&syncs.list().await.unwrap()), expected);
+
         let deleted = syncs.delete_orphan(name("my-project"), server("devbox"), true);
         assert_eq!(deleted.await.unwrap().deleted.len(), 1);
     }
@@ -1013,11 +1116,14 @@ mod delete {
         create(&network, &syncs, "my-project", &["buildbox", "devbox"])
             .await
             .unwrap();
+
         let record = network.path("devbox/.yonder/syncs/my-project.json");
         let content = fs::read(&record).unwrap();
         fs::write(&record, "{").unwrap();
+
         let deleted = syncs.delete(name("my-project"), false, true).await;
         let error = expect_error(deleted, "server-failed");
+
         // Do not tell the user to re-run delete, because a new sync may already reuse the name by then.
         let error = format!("{error:?}");
         assert!(
@@ -1026,6 +1132,7 @@ mod delete {
         );
         assert!(!error.contains("the same command"), "{error}");
         assert!(!error.contains("try again"), "{error}");
+
         let expected = [("my-project", "devbox", State::Deleting)];
         assert_eq!(states(&syncs.list().await.unwrap()), expected);
 
@@ -1042,6 +1149,7 @@ mod delete {
         create(&network, &network.syncs(), "my-project", &servers)
             .await
             .unwrap();
+
         network.set("devbox", Condition::Down);
         let syncs = network.syncs();
         (network, syncs)
@@ -1057,6 +1165,7 @@ mod delete_orphan {
         make_orphan(&network).await;
         let syncs = network.syncs();
         let orphan = || (name("my-project"), server("devbox"));
+
         let (sync, server) = orphan();
         expect_error(
             syncs.delete_orphan(sync, server, false).await,
@@ -1077,9 +1186,11 @@ mod delete_orphan {
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
+
         let config = fs::read_to_string(network.config_path()).unwrap();
         let config = config.replace("[servers.devbox]", "[servers.renamed]");
         fs::write(network.config_path(), config).unwrap();
+
         let reports = syncs.list().await.unwrap();
         let on_renamed: Vec<_> = states(&reports)
             .into_iter()
@@ -1101,6 +1212,7 @@ mod delete_orphan {
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
+
         let deleted = syncs.delete_orphan(name("my-project"), server("devbox"), true);
         expect_error(deleted.await, "sync-in-use");
         assert!(network.path("devbox/my-project").is_dir());
@@ -1111,10 +1223,12 @@ mod delete_orphan {
     async fn deletes_only_where_it_has_found_the_orphan() {
         let network = network(&["devbox", "backup"]);
         make_orphan(&network).await;
+
         // Disconnect first because a running server holds files open in the data root.
         network.cut("devbox").await;
         fs::remove_dir(network.path("backup")).unwrap();
         copy_directory(&network.path("devbox"), &network.path("backup"));
+
         let config = network.config_path();
         let is_meant = |request: &Request| matches!(request, Request::ListSyncs);
         network.before("devbox", is_meant, move || {
@@ -1123,6 +1237,7 @@ mod delete_orphan {
             assert_ne!(to_backup, content);
             fs::write(&config, to_backup).unwrap();
         });
+
         let syncs = network.syncs();
         let deleted = syncs.delete_orphan(name("my-project"), server("devbox"), true);
         deleted.await.unwrap();
@@ -1136,10 +1251,12 @@ mod delete_orphan {
     async fn leaves_another_orphan_in_a_new_data_root_alone() {
         let network = network(&["devbox"]);
         let [root, old, new] = ["devbox", "old", "new"].map(|path| network.path(path));
+
         make_orphan(&network).await;
         network.cut("devbox").await;
         fs::rename(&root, &old).unwrap();
         fs::create_dir(&root).unwrap();
+
         make_orphan(&network).await;
         network.cut("devbox").await;
         fs::rename(&root, &new).unwrap();
@@ -1150,6 +1267,7 @@ mod delete_orphan {
             fs::rename(&root, &old).unwrap();
             fs::rename(&new, &root).unwrap();
         });
+
         let syncs = network.syncs();
         let deleted = syncs.delete_orphan(name("my-project"), server("devbox"), true);
         expect_error(deleted.await, ROOT_REPLACED);
@@ -1171,6 +1289,7 @@ mod path {
         create(&network, &syncs, "other", &["buildbox", "devbox"])
             .await
             .unwrap();
+
         let path = syncs.path(&name("my-project"), None).await.unwrap();
         assert!(path.ends_with("devbox/my-project"), "{path}");
 
@@ -1189,6 +1308,7 @@ mod path {
         fs::create_dir(network.path("devbox/my-project")).unwrap();
         let created = create(&network, &syncs, "my-project", &["buildbox", "devbox"]).await;
         expect_error(created, "server-directory-exists");
+
         let path = syncs
             .path(&name("my-project"), Some(server("devbox")))
             .await;
@@ -1202,6 +1322,7 @@ mod path {
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
+
         let path = syncs
             .path(&name("my-project"), Some(server("buildbox")))
             .await;
@@ -1217,6 +1338,7 @@ async fn an_unknown_server_has_the_same_error_in_every_command() {
     create(&network, &syncs, "my-project", &["devbox"])
         .await
         .unwrap();
+
     let sync = name("my-project");
     for (on, code) in [("unknown", "server-not-found"), ("buildbox", "usage")] {
         let servers = BTreeSet::from([server(on)]);
@@ -1240,6 +1362,7 @@ mod server_change {
                 .await
                 .unwrap();
         }
+
         network.configure(&["buildbox"]);
         let server = server("devbox");
         let answer = syncs.answer(SyncRequest::ServerChanged { server }).await;
@@ -1260,8 +1383,10 @@ mod replaced_data_root {
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
+
         fs::rename(network.path("devbox"), network.path("moved")).unwrap();
         fs::create_dir(network.path("devbox")).unwrap();
+
         (network, syncs)
     }
 
@@ -1287,6 +1412,7 @@ mod replaced_data_root {
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
+
         assert!(network.path("devbox/my-project").is_dir());
         assert_eq!(network.login_count("devbox"), 2);
     }
@@ -1298,6 +1424,7 @@ async fn make_orphan(network: &Network) {
     create(network, &syncs, "my-project", &["devbox"])
         .await
         .unwrap();
+
     let key = key(&syncs, "my-project").await.unwrap();
     let servers = [server("devbox")].into();
     syncs.forget(&key, &servers, Vec::new()).await.unwrap();
@@ -1325,9 +1452,11 @@ impl Syncs {
 
 pub fn copy_directory(from: &Path, to: &Path) {
     fs::create_dir(to).unwrap();
+
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let to = to.join(entry.file_name());
+
         if entry.file_type().unwrap().is_dir() {
             copy_directory(&entry.path(), &to);
         } else {

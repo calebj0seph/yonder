@@ -62,6 +62,7 @@ impl Git {
     /// Returns `None` if `git` is unavailable or older than 2.52, where `a/b**/c` wrongly matches `a/bc`.
     fn new() -> Option<Self> {
         let directory = TestDirectory::new();
+
         let output = test_git::command(directory.path(), &["--version"])
             .output()
             .ok()?;
@@ -72,6 +73,7 @@ impl Git {
         if (numbers.next().unwrap(), numbers.next().unwrap()) < (2, 52) {
             return None;
         }
+
         test_git::run(directory.path(), &["init", "-q"]);
         Some(Self(directory))
     }
@@ -80,6 +82,7 @@ impl Git {
     fn check(&self) -> Child {
         let settings = ["-c", "core.ignoreCase=false", "-c", "core.excludesFile="];
         let arguments = ["check-ignore", "--no-index", "-z", "--stdin"];
+
         let mut command = test_git::command(self.0.path(), &[&settings[..], &arguments].concat());
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         command.spawn().unwrap()
@@ -98,20 +101,24 @@ impl Git {
                 if path.ends_with('/') {
                     fs::create_dir_all(root.join(path)).unwrap();
                 }
+
                 let path = compose(path.trim_end_matches('/'));
                 input.extend(format!("{number}/{path}\0").bytes());
             }
         }
+
         let mut check = self.check();
         let mut stdin = check.stdin.take().unwrap();
         let written = std::thread::spawn(move || stdin.write_all(&input));
         let output = check.wait_with_output().unwrap();
         written.join().unwrap().unwrap();
+
         // The status is 1 when git leaves out nothing.
         assert!(
             output.status.code().is_some_and(|code| code < 2),
             "{output:?}"
         );
+
         let output = String::from_utf8(output.stdout).unwrap();
         let left_out: HashSet<_> = output.split_terminator('\0').collect();
 
@@ -182,6 +189,7 @@ fn part() -> impl Strategy<Value = (String, [String; 4])> {
     let covered = || uniform4(select(COVERED).prop_map(str::to_owned));
     let one = || uniform4(select([TEXTS, &["[", "\\", "/"]].concat()).prop_map(str::to_owned));
     let class = (select(&["", "", "!", "^"][..]), vec(select(MEMBERS), 1..5));
+
     prop_oneof![
         5 => select(TEXTS).prop_map(move |text| (text.to_owned(), same(text))),
         2 => Just(("/".to_owned(), same("/"))),
@@ -202,6 +210,7 @@ fn part() -> impl Strategy<Value = (String, [String; 4])> {
 fn line() -> impl Strategy<Value = (String, Vec<String>)> {
     let start = select(&["", "", "", "!", "!", "/", "!/"][..]);
     let end = select(&["", "", "", "", "/", "  ", "\\ ", "\\", "\r"][..]);
+
     (start, vec(part(), 1..5), end).prop_map(|(start, parts, end)| {
         let pattern: String = parts.iter().map(|(pattern, _)| &**pattern).collect();
         let end_of_name = if end == "\\ " { " " } else { "" };
@@ -209,6 +218,7 @@ fn line() -> impl Strategy<Value = (String, Vec<String>)> {
             let names = parts.iter().map(|(_, names)| &*names[index]);
             names.chain([end_of_name]).collect()
         };
+
         (format!("{start}{pattern}{end}"), (0..4).map(name).collect())
     })
 }
@@ -224,6 +234,7 @@ fn case() -> impl Strategy<Value = Case> {
             if parse(&line).is_ok() {
                 content = format!("{content}\n{line}");
             }
+
             for name in names {
                 let mut parts = name.split('/').filter(|part| !part.is_empty()).peekable();
                 // On Windows, git treats a backslash as a path separator, and names of only dots or spaces
@@ -232,12 +243,14 @@ fn case() -> impl Strategy<Value = Case> {
                     !part.trim_matches(['.', ' ']).is_empty()
                         && !(cfg!(windows) && part.contains('\\'))
                 };
+
                 if parts.peek().is_some() && parts.clone().all(is_name) {
                     let path = parts.collect::<Vec<_>>().join("/");
                     paths.extend([format!("{path}/1"), format!("a/{path}"), path]);
                 }
             }
         }
+
         (content, paths.into_iter().collect())
     })
 }
@@ -254,6 +267,7 @@ fn config() -> ProptestConfig {
 #[test]
 fn leaves_out_the_same_paths() {
     let Some(git) = Git::new() else { return };
+
     let paths = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
     let cases = CASES
         .iter()
@@ -264,6 +278,7 @@ fn leaves_out_the_same_paths() {
 #[test]
 fn has_the_same_groups_of_characters() {
     let Some(git) = Git::new() else { return };
+
     let groups =
         "alnum alpha blank cntrl digit graph lower print punct space upper xdigit".split(' ');
     let characters = ('\u{1}'..='\u{7f}').filter(|char| !['/', '\\'].contains(char));

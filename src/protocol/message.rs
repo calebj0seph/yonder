@@ -53,8 +53,10 @@ pub enum Request {
     /// Every other request except [`StorePart`](Self::StorePart) requires the lock. A client that only
     /// checks a server does not send this request, so it never waits on another client.
     OpenRoot { client: Id },
+
     /// Requests the [`ServerSync`] record of every sync in the data root.
     ListSyncs,
+
     /// Creates a sync's record and directory. Repeating this request finishes an interrupted attempt and
     /// changes nothing after a completed one. If someone deleted the directory since creation, the server
     /// recreates it and clears the index as well, because a client can rely on the index without reading
@@ -62,10 +64,12 @@ pub enum Request {
     ///
     /// Creating the first sync binds the data root to this client.
     CreateSync(SyncKey),
+
     /// Records the paths Yonder put into sync `key`, including forgotten ones, starting a
     /// [`CreateWithCopy`](Self::CreateWithCopy) for the new sync with ID `new`. The server replies with
     /// [`Reply::PathsListed`].
     ListPaths { key: SyncKey, new: Id },
+
     /// Creates a sync as [`CreateSync`](Self::CreateSync) does. If the sync does not exist yet, the server
     /// copies entries from `base` that Yonder did not put there. A [`ListPaths`](Self::ListPaths) for this
     /// sync must precede this request.
@@ -75,9 +79,11 @@ pub enum Request {
         /// Paths to skip during the copy, together with everything under them.
         skipped: Vec<WirePath>,
     },
+
     /// Deletes a sync's directory and everything inside it, then removes its record. Succeeds if no such
     /// sync exists, so repeating the request finishes an interrupted deletion.
     DeleteSync(SyncKey),
+
     /// Requests the server's index for a sync unless its digest matches `digest`. The server replies with
     /// [`Reply::IndexEqual`], or with zero or more [`Reply::IndexPart`] replies followed by
     /// [`Reply::IndexEnd`].
@@ -93,15 +99,19 @@ pub enum Request {
         digest: Digest,
         check: FileCheck,
     },
+
     /// Applies file and directory changes. The server replies with [`Reply::Changed`].
     Apply {
         key: SyncKey,
+
         /// Base sync from whose directory the server copies
         /// [`ContentSource::Base`](super::change::ContentSource::Base) entries. This sync does not need to
         /// still exist.
         base: Option<SyncKey>,
+
         changes: Changes,
     },
+
     /// Starts transferring a file that is too large for [`Apply`](Self::Apply). The server replies with
     /// [`Reply::Changed`], listing `path` in `failed` immediately if it refuses the file (for example
     /// because something is in the way). If the server runs out of disk space later, the reply to that
@@ -121,20 +131,25 @@ pub enum Request {
         size: u64,
         transfer: Transfer,
     },
+
     /// Appends chunks to the active file's recipe for [`Transfer::Missing`] or [`Transfer::Bulk`]. The
     /// server replies with [`Reply::Changed`]. Once the chunks' lengths sum to the file's size, the server
     /// reuses matching chunks from its own existing file at that path and sends [`Reply::Missing`] before
     /// [`Reply::Changed`] if any chunks are still needed.
     AddToRecipe { key: SyncKey, chunks: Vec<Chunk> },
+
     /// Sends the next part of the file, or the next chunks the server requested, in order and each as a
     /// whole chunk. The server replies with [`Reply::Changed`] once the content is stored.
     FileData { key: SyncKey, content: Compressed },
+
     /// Moves the staged large file into place if its size and content match `entry`. The server replies
     /// with [`Reply::Changed`].
     EndFile { key: SyncKey, entry: Entry },
+
     /// Aborts the in-flight large file with `number`. If the next flush has already started another file,
     /// this request leaves that newer file untouched. The server replies with [`Reply::FileGivenUp`].
     GiveUpFile { key: SyncKey, number: u64 },
+
     /// Writes a part of a file started on another connection with [`Transfer::Bulk`]. Only a connection
     /// that has not opened the data root can send this. The server replies with [`Reply::Stored`].
     StorePart(FilePart),
@@ -214,6 +229,7 @@ impl Request {
             Self::GiveUpFile { .. } => GIVE_UP_ROOM,
             _ => 0,
         };
+
         [MAX_UNANSWERED + extra, MAX_ALL_UNANSWERED + extra]
     }
 
@@ -223,6 +239,7 @@ impl Request {
         const REQUEST: usize = 1024;
         const CHANGE: usize = 128;
         const CHUNK: usize = 40;
+
         let content = match self {
             Self::Apply { changes, .. } => {
                 let removed = changes.removals.iter().map(Removal::path);
@@ -231,16 +248,19 @@ impl Request {
                     _ => None,
                 });
                 let puts = changes.puts.iter().map(|put| &put.path);
+
                 let paths = removed.chain(puts).chain(sources);
                 let paths = paths.map(|path| CHANGE + path.as_str().len());
                 changes.contents.compressed_length() + paths.sum::<usize>()
             }
+
             Self::AddToRecipe { chunks, .. } => chunks.len() * CHUNK,
             Self::FileData { content, .. } | Self::StorePart(FilePart { content, .. }) => {
                 content.compressed_length()
             }
             _ => 0,
         };
+
         REQUEST + content
     }
 }
@@ -250,6 +270,7 @@ impl Request {
 pub enum Transfer {
     /// The client sends the entire file in sequence.
     Whole,
+
     /// The client sends a recipe, then only the chunks missing from the server's existing file. The server
     /// reserves recipe space up front and refuses the file if all active sync recipes together would exceed
     /// [`MAX_CHUNKS`](super::recipe::MAX_CHUNKS).
@@ -257,6 +278,7 @@ pub enum Transfer {
         /// Maximum number of chunks the recipe will contain.
         chunk_count: u32,
     },
+
     /// Like [`Missing`](Self::Missing), except missing chunks arrive over separate bulk connections at
     /// arbitrary offsets and in any order. The client sends [`Request::EndFile`] once all parts are stored.
     Bulk {
@@ -271,12 +293,15 @@ pub enum Transfer {
 pub enum FileCheck {
     /// Compares the index without reading files on disk.
     None,
+
     /// Checks changed files like [`Changed`](Self::Changed), and also fills in each file's current
     /// executable bit in [`Reply::IndexPart`] where the index does not specify one. The returned parts are
     /// therefore for display and not for planning changes. This check can run in the middle of a flush.
     Modes,
+
     /// Reads files whose size, modification time or inode indicates they may have changed on disk.
     Changed,
+
     /// Reads every file, populates unspecified modes like [`Modes`](Self::Modes), and separates mode-only
     /// changes into [`Reply::OtherModes`] instead of [`Reply::Drifted`].
     All,
@@ -295,6 +320,7 @@ pub struct SyncKey {
 pub struct DirectoryId {
     pub device: u64,
     pub inode: u64,
+
     /// Directory creation timestamp as seconds since 1970 and nanoseconds, used because a new directory can
     /// reuse a deleted directory's inode. `None` on file systems that do not report creation time.
     pub created_at: Option<(i64, u32)>,
@@ -304,70 +330,92 @@ pub struct DirectoryId {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     RootOpened,
+
     /// Another client held the data root lock past the wait limit.
     RootLocked {
         /// Process ID of the server process holding the lock, if known.
         process_id: Option<u32>,
     },
+
     /// The syncs in the data root belong to a different client.
     RootOfOtherClient,
+
     /// Someone deleted or replaced the data root after the client opened it, so the server did not perform
     /// the request and closes the connection after this reply. A new connection uses whichever directory is
     /// at that path now.
     RootReplaced,
+
     /// Progress heartbeat showing the server is still making progress (on this request, or on another sync
     /// while this request waits for an open-sync slot). Further replies to the same request follow.
     Working,
+
     Syncs(Vec<ServerSync>),
+
     /// Sync created, listing any paths that could not be copied from the base.
     SyncCreated(#[serde(deserialize_with = "at_most_max_changes")] Vec<LeftOut>),
+
     PathsListed,
     CreationRefused(CreationRefusal),
     SyncDeleted {
         /// Whether this request deleted a directory. An earlier request can have deleted it already.
         had_directory: bool,
     },
+
     /// The sync directory was not deleted because a `yonder exec` program is still running in it. The client
     /// can retry the request.
     ProgramRuns,
+
     /// Identity of the directory being checked against the index when the request's [`FileCheck`] reads
     /// files. Further replies to the same request follow.
     Compares(DirectoryId),
+
     /// Non-empty batch of paths whose entries on disk differ from the server's index. Further replies to the
     /// same request follow.
     Drifted(Vec<WirePath>),
+
     /// Non-empty batch of paths where only a file's executable bit differs from the server's index. Sent
     /// only for [`FileCheck::All`], and otherwise included in [`Drifted`](Self::Drifted). Further replies to
     /// the same request follow.
     OtherModes(Vec<WirePath>),
+
     IndexEqual,
+
     /// Non-empty batch of entries from the server's index. Further replies to the same request follow.
     IndexPart(Vec<(WirePath, Entry)>),
+
     IndexEnd,
+
     /// The server's index for a sync is missing or damaged even though the sync had one since creation. This
     /// can also follow one or more [`IndexPart`](Self::IndexPart) replies.
     IndexLost(Failure),
+
     /// Non-empty set of recipe chunks the server still needs. A chunk that appears several times in the
     /// recipe is marked only at its first position. [`Changed`](Self::Changed) follows.
     Missing(ChunkSet),
+
     /// The server applied the requested file changes except for the paths in `failed`.
     Changed {
         failed: Vec<FailedPath>,
+
         /// Paths where an external change or deletion to a Yonder-owned entry was undone by this request
         /// (replaced, recreated or deleted), regardless of failures at other paths. Also includes paths
         /// restored by earlier requests that did not receive a [`Changed`](Self::Changed) reply.
         overwritten: Vec<WirePath>,
     },
+
     /// Confirms the in-flight large file has been cancelled. Any accumulated `overwritten` paths are left
     /// for the next [`Changed`](Self::Changed) reply, because the client does not read this reply.
     FileGivenUp,
+
     /// The request failed because the server's disk is full (for example when updating the index). Running
     /// out of space for a single file reports [`Changed`](Self::Changed) instead. Otherwise behaves like
     /// [`Failed`](Self::Failed).
     DiskFull(Failure),
+
     /// The request failed for a reason the client cannot handle automatically, only report to the user. The
     /// server may have completed part of the request and has cancelled any in-flight large file.
     Failed(Failure),
+
     /// Whether the [`FilePart`] was stored. It can be `false`, for example, if the transfer is no longer
     /// active or the disk is full.
     Stored(bool),
@@ -397,6 +445,7 @@ pub enum CreationRefusal {
     /// An entry with the sync's name already exists in the data root and does not belong to any recorded
     /// sync.
     DirectoryExists,
+
     /// Another sync already uses this name, or an earlier sync's deletion was interrupted.
     NameTaken,
 }
@@ -419,6 +468,7 @@ impl From<String> for Failure {
             text.truncate(end);
             text.shrink_to_fit();
         }
+
         Self(text)
     }
 }

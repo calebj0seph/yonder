@@ -40,12 +40,16 @@ pub struct OpenSync {
 /// State of any large file transfer currently in progress.
 pub enum LargeFile {
     None,
+
     /// Refused because something is in the way or there is no room for the recipe or content. The client may
     /// already have sent further parts before learning of the refusal.
     Refused,
+
     Whole(Box<Incoming>),
+
     /// The client is still sending the recipe.
     Recipe(Box<Recipe>),
+
     /// The client is sending the chunks missing on the server.
     Assembly(Box<Assembly>),
 }
@@ -66,8 +70,10 @@ impl OpenSync {
         if !removals.is_sorted_by(|a, b| a > b) || !puts.is_sorted_by(|a, b| a < b) {
             return Err(io::Error::other("the changes are in the wrong order").into());
         }
+
         let contents = changes.contents.decompress().map_err(io::Error::other)?;
         let (new, mut refused) = self.stage(directory, base, changes, &contents)?;
+
         let mut applied = apply(
             directory,
             &self.index,
@@ -76,6 +82,7 @@ impl OpenSync {
             new,
             overwritten,
         )?;
+
         applied.failed.append(&mut refused);
         Ok(applied)
     }
@@ -95,6 +102,7 @@ impl OpenSync {
         let mut rest = contents;
         let mut base = base.map(SyncDirectory::position);
         let mut target = directory.position();
+
         for put in &changes.puts {
             let length = match &put.source {
                 ContentSource::Sent(length) => *length,
@@ -102,13 +110,16 @@ impl OpenSync {
                     new.push(New::of(put, None));
                     continue;
                 }
+
                 ContentSource::Base(size) => {
                     let Some(base) = &mut base else { continue };
+
                     // Preserve the base file's modification time only for new files, so a build
                     // tool notices when an existing file is replaced.
                     let is_replaced = target
                         .find(&put.path)
                         .is_ok_and(|place| place.found.is_some());
+
                     let staging = &mut self.staging;
                     match copy_file(staging, base, &put.path, put, *size, !is_replaced) {
                         Ok(None) => {}
@@ -117,6 +128,7 @@ impl OpenSync {
                     }
                     continue;
                 }
+
                 ContentSource::Copy { from, size } => {
                     let copied = copy_file(&mut self.staging, &mut target, from, put, *size, false);
                     // Ignore disk-full errors here because this message's removals may free enough
@@ -128,11 +140,13 @@ impl OpenSync {
                     continue;
                 }
             };
+
             let Some(content) = rest.split_off(..length as usize) else {
                 return Err(
                     io::Error::other("the message content is shorter than declared").into(),
                 );
             };
+
             let staged = match put.entry {
                 Entry::Directory => Ok(None),
                 Entry::File { content: id, .. } | Entry::Symlink(id)
@@ -154,14 +168,17 @@ impl OpenSync {
                     },
                 },
             };
+
             match staged {
                 Ok(staged) => new.push(New::of(put, staged)),
                 Err(failure) => refused.push(failure),
             }
         }
+
         if !rest.is_empty() {
             return Err(io::Error::other("the message content is longer than declared").into());
         }
+
         Ok((new, refused))
     }
 
@@ -177,10 +194,12 @@ impl OpenSync {
     ) -> Result<Applied, IndexError> {
         self.give_up_file();
         let mut refusal = find_blocked(directory, &self.index, &path, size)?;
+
         let name = match &transfer {
             Transfer::Bulk { name, .. } => Some(name.clone()),
             _ => None,
         };
+
         self.incoming = match transfer {
             _ if refusal.is_some() => LargeFile::Refused,
             Transfer::Whole => match self.staging.receive(path.clone(), size) {
@@ -190,10 +209,12 @@ impl OpenSync {
                     LargeFile::Refused
                 }
             },
+
             Transfer::Missing { chunk_count } | Transfer::Bulk { chunk_count, .. } => {
                 if chunk_count as usize > MAX_CHUNKS {
                     return Err(io::Error::other("the client announced too many chunks").into());
                 }
+
                 match Arc::clone(recipe_room).try_acquire_many_owned(chunk_count) {
                     Ok(room) => LargeFile::Recipe(Box::new(Recipe::new(path, size, name, room))),
                     Err(_) => {
@@ -206,6 +227,7 @@ impl OpenSync {
                 }
             }
         };
+
         Ok(Applied {
             failed: refusal.into_iter().collect(),
             ..Applied::default()
@@ -227,15 +249,18 @@ impl OpenSync {
             }
             _ => return Err(unexpected().into()),
         };
+
         recipe.add(chunks)?;
         if !recipe.is_complete() {
             self.incoming = LargeFile::Recipe(recipe);
             return Ok(Default::default());
         }
+
         let path = recipe.path.clone();
         // Reporting missing chunks reveals the existing file's content, so only reuse a file Yonder owns.
         let record = self.index.get(&path)?;
         let is_ours = record.is_some_and(|record| matches!(record.entry, Entry::File { .. }));
+
         let mut position = directory.position();
         let place = position.find(&path);
         // If no readable Yonder-owned file exists at this path, every chunk is missing.
@@ -244,8 +269,10 @@ impl OpenSync {
             .ok()
             .filter(|_| is_ours)
             .and_then(|place| place.open_file(path.name()).ok()?);
+
         // Cap reads at the initial size because another program could append faster than we read.
         let old = old.map(|(file, status)| file.take(status.size));
+
         let steps = &directory.steps;
         match Assembly::start(*recipe, old, &mut self.staging, steps) {
             Ok((assembly, missing)) => {
@@ -262,6 +289,7 @@ impl OpenSync {
         content: &Compressed,
     ) -> Result<Applied, IndexError> {
         let part = content.decompress().map_err(io::Error::other)?;
+
         let (path, added) = match &mut self.incoming {
             LargeFile::None | LargeFile::Recipe(_) => return Err(unexpected().into()),
             LargeFile::Refused => return Ok(Applied::default()),
@@ -273,6 +301,7 @@ impl OpenSync {
                 assembly.add(&part, &self.staging, &directory.steps),
             ),
         };
+
         match added {
             Ok(()) => Ok(Applied::default()),
             Err(error) => self.refuse(&path, error),
@@ -283,8 +312,10 @@ impl OpenSync {
     /// marking it refused so parts already sent by the client are ignored. Propagates any other error.
     fn refuse(&mut self, path: &WirePath, error: io::Error) -> Result<Applied, IndexError> {
         let failure = disk_full(path, &error).ok_or(error)?;
+
         self.give_up_file();
         self.incoming = LargeFile::Refused;
+
         Ok(Applied {
             failed: vec![failure],
             ..Applied::default()
@@ -307,6 +338,7 @@ impl OpenSync {
                 assembly.into_staged(),
             ),
         };
+
         if let Err(reason) = checked {
             self.staging.discard(&staged);
             return Ok(Applied {
@@ -314,6 +346,7 @@ impl OpenSync {
                 ..Applied::default()
             });
         }
+
         let new = New {
             path,
             entry,
@@ -336,6 +369,7 @@ impl OpenSync {
             LargeFile::Whole(incoming) => incoming.into_staged(),
             LargeFile::Assembly(assembly) => assembly.into_staged(),
         };
+
         self.staging.discard(&staged);
     }
 
@@ -367,12 +401,14 @@ fn copy_file(
     if place.is_mount_point {
         return Ok(None);
     }
+
     let Ok(Some((file, status))) = place.open_file(from.name()) else {
         return Ok(None);
     };
     if status.size != size {
         return Ok(None);
     }
+
     // Use the client's executable bit when specified. Otherwise preserve the source mode only for a base
     // copy at the same path, because a file copied from another path only happens to share content. Keep
     // owner read permission so Yonder can read the file later.

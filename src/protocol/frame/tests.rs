@@ -26,6 +26,7 @@ mod round_trip {
                 .into_iter()
                 .map(|(request_id, message)| Frame { request_id, message })
                 .collect();
+
             let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
             let received: Vec<Frame<Content>> = runtime.block_on(async {
                 let (near, far) = tokio::io::duplex(pipe_size);
@@ -37,6 +38,7 @@ mod round_trip {
                 let receive = FramedRead::new(far, FrameCodec::new()).try_collect();
                 tokio::try_join!(send, receive).unwrap().1
             });
+
             prop_assert_eq!(received, frames);
         }
     }
@@ -62,6 +64,7 @@ mod size_limit {
         FrameCodec::new()
             .encode(frame.clone(), &mut buffer)
             .unwrap();
+
         assert_eq!(buffer.len(), 4 + MAX_FRAME_LENGTH);
         assert_eq!(decode(&buffer).unwrap(), Some(frame));
     }
@@ -79,9 +82,11 @@ mod size_limit {
     fn rejects_a_longer_frame_before_allocating_memory_for_it() {
         let length = u32::try_from(MAX_FRAME_LENGTH + 1).unwrap();
         let mut buffer = BytesMut::from(&length.to_be_bytes()[..]);
+
         let error = FrameCodec::<Content>::new()
             .decode(&mut buffer)
             .unwrap_err();
+
         assert!(matches!(error, FrameError::Io(e) if e.kind() == ErrorKind::InvalidData));
         assert!(buffer.capacity() < MAX_FRAME_LENGTH);
     }
@@ -104,6 +109,7 @@ mod hostile_input {
         let error = FrameCodec::<Message<Request>>::new()
             .decode(&mut BytesMut::from(&bytes[..]))
             .unwrap_err();
+
         assert_eq!(
             error.to_string(),
             "received a message that this build of Yonder does not recognise \

@@ -24,25 +24,30 @@ use crate::{
 async fn serving(syncs: Arc<Syncs>) -> (TestDirectory, StateDirectory) {
     let parent = TestDirectory::new();
     let directory = StateDirectory::at(parent.path().join("yonder")).unwrap();
+
     let endpoint = Endpoint::new(directory.path()).unwrap();
     endpoint.write(&directory.endpoint()).unwrap();
     let lock = directory.lock().await.unwrap();
     let mut listener = endpoint.listen().unwrap();
+
     tokio::spawn(async move {
         serve(&mut listener, endpoint, syncs).await;
         drop(lock);
     });
+
     (parent, directory)
 }
 
 #[tokio::test]
 async fn answers_many_commands_that_stay_connected() {
     let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
+
     let mut commands = Vec::new();
     for _ in 0..200 {
         let daemon = connect(&directory).await.unwrap().unwrap();
         commands.push(daemon.require_our_build().unwrap());
     }
+
     for command in &mut commands {
         let status = command.status().await.unwrap();
         assert_eq!(status.process_id, std::process::id());
@@ -55,12 +60,15 @@ async fn answers_nothing_to_a_program_that_does_not_know_the_key() {
     let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
     let mut program = endpoint.open().await.unwrap();
+
     program.send(&[0; 32]).await.unwrap();
     let greeting = program.receive::<IgnoredAny>().await;
     assert!(matches!(greeting, Ok(Some(_))), "{greeting:?}");
+
     program.send(&[0; 32]).await.unwrap();
     // Sending fails when the daemon has closed the connection already.
     let _ = program.send(&Request::Status).await;
+
     let answer = program.receive::<IgnoredAny>().await;
     assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
 }
@@ -70,6 +78,7 @@ async fn closes_the_connection_of_a_program_that_proves_nothing() {
     let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
     let mut program = endpoint.open().await.unwrap();
+
     let closed =
         tokio::time::timeout(Duration::from_secs(10), program.receive::<IgnoredAny>()).await;
     let closed = closed.expect("the connection stays open");
@@ -80,14 +89,17 @@ async fn closes_the_connection_of_a_program_that_proves_nothing() {
 async fn answers_a_command_while_many_programs_prove_nothing() {
     let (_parent, directory) = serving(Network::new(&[]).syncs()).await;
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
+
     // A Windows named pipe allows fewer than 300 instances, so 300 stalled peers would exhaust it without
     // timeouts. On macOS, a socket refuses connections once 128 wait in the backlog, and real commands retry.
     let count = if cfg!(target_os = "macos") { 100 } else { 300 };
     let programs = join_all((0..count).map(|_| endpoint.open()));
+
     let connected = async { tokio::join!(programs, connect(&directory)) };
     let connected = tokio::time::timeout(Duration::from_secs(10), connected).await;
     let (programs, daemon) = connected.expect("the programs hold every connection");
     assert!(programs.iter().all(Result::is_ok));
+
     let mut daemon = daemon.unwrap().unwrap().require_our_build().unwrap();
     daemon.status().await.unwrap();
 }
@@ -96,6 +108,7 @@ async fn answers_a_command_while_many_programs_prove_nothing() {
 async fn finishes_a_request_of_a_command_that_has_gone() {
     let network = Network::new(&["devbox"]);
     let (_parent, directory) = serving(network.syncs()).await;
+
     let request = SyncRequest::Create {
         base: None,
         skipped: None,
@@ -104,6 +117,7 @@ async fn finishes_a_request_of_a_command_that_has_gone() {
         directory: network.path("devbox"),
         servers: network.config().servers.into_keys().collect(),
     };
+
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
     let (mut command, _) = endpoint.connect().await.unwrap();
     command.send(&Request::Sync(request)).await.unwrap();
@@ -117,6 +131,7 @@ async fn finishes_a_request_of_a_command_that_has_gone() {
     };
     let waited = tokio::time::timeout(Duration::from_secs(10), wait).await;
     waited.expect("the daemon gave up");
+
     let daemon = connect(&directory).await.unwrap().unwrap();
     let mut daemon = daemon.require_our_build().unwrap();
     let reports: Reports = daemon.ask(SyncRequest::List).await.unwrap();
@@ -139,6 +154,7 @@ fn flush_request() -> Request {
 async fn with_strange_server(answer: fn(&protocol::Request) -> Vec<Reply>) -> Network {
     let network = Network::new(&["devbox"]);
     std::fs::create_dir(network.path("my-project")).unwrap();
+
     let create = SyncRequest::Create {
         base: None,
         skipped: None,
@@ -149,6 +165,7 @@ async fn with_strange_server(answer: fn(&protocol::Request) -> Vec<Reply>) -> Ne
     };
     let created = network.syncs().answer(create).await;
     assert!(created.text.starts_with(r#"{"Ok""#));
+
     network.set("devbox", Condition::Answers(answer));
     network
 }
@@ -159,6 +176,7 @@ async fn ends_a_verification_when_its_command_has_gone() {
     // The server never answers a comparison.
     let network = with_strange_server(|_| Vec::new()).await;
     let (_parent, directory) = serving(network.syncs()).await;
+
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
     let (mut command, _) = endpoint.connect().await.unwrap();
     let verify = SyncRequest::Verify {
@@ -166,6 +184,7 @@ async fn ends_a_verification_when_its_command_has_gone() {
         servers: Default::default(),
     };
     command.send(&Request::Sync(verify)).await.unwrap();
+
     tokio::time::sleep(Duration::from_millis(50)).await;
     drop(command);
 
@@ -200,6 +219,7 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
         skips_unreachable: false,
         is_confirmed: true,
     };
+
     for request in [flush_request(), exec()] {
         for next in [stop(), start(), delete()] {
             HAS_STARTED.set(false);
@@ -215,8 +235,10 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
                 _ => Vec::new(),
             })
             .await;
+
             let helper: DialHelper = Box::new(|_| Box::pin(pending()));
             let (_parent, directory) = serving(network.syncs_with_helper(helper)).await;
+
             let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
             let (mut command, _) = endpoint.connect().await.unwrap();
             command.send(&request).await.unwrap();
@@ -227,8 +249,10 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
 
             let daemon = connect(&directory).await.unwrap().unwrap();
             let mut daemon = daemon.require_our_build().unwrap();
+
             let case = format!("{next:?} after {request:?}");
             let answer = tokio::spawn(async move { daemon.ask::<IgnoredAny>(next).await });
+
             // `stop` waits up to a minute for the server's last answer.
             tokio::time::pause();
             for _ in 0..120 {
@@ -239,6 +263,7 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
                     tokio::task::yield_now().await;
                 }
             }
+
             tokio::time::resume();
             // Resume real time because disk I/O runs outside the paused clock.
             let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
@@ -254,10 +279,12 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
     std::fs::create_dir(network.path("my-project")).unwrap();
     std::fs::write(network.path("my-project/file"), "ours").unwrap();
     let (_parent, directory) = serving(network.syncs()).await;
+
     let daemon = async || {
         let daemon = connect(&directory).await.unwrap().unwrap();
         daemon.require_our_build().unwrap()
     };
+
     let create = SyncRequest::Create {
         base: None,
         skipped: None,
@@ -267,21 +294,26 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
         servers: network.config().servers.into_keys().collect(),
     };
     let _: IgnoredAny = daemon().await.ask(create).await.unwrap();
+
     let flush = async |is_confirmed: bool| {
         let request = SyncRequest::Flush {
             syncs: FlushedSyncs::Named([my_project()].into()),
             servers: Default::default(),
             time_limit: None,
         };
+
         let mut daemon = daemon().await;
         let mut report: FlushReport = daemon.ask(request).await.unwrap();
         if is_confirmed {
             daemon.confirm().await;
         }
+
         let copy = report.syncs.remove(0).servers.remove(0);
         copy.changes.unwrap().restored.paths
     };
+
     assert_eq!(flush(true).await, [""; 0]);
+
     std::fs::write(network.path("devbox/my-project/file"), "theirs").unwrap();
     assert_eq!(flush(false).await, ["file"]);
     assert_eq!(flush(true).await, ["file"]);
@@ -291,18 +323,22 @@ async fn what_a_flush_restored_is_known_until_a_command_has_it() {
     // confirmed.
     let theirs = network.path("devbox/my-project/file");
     std::fs::write(&theirs, "theirs").unwrap();
+
     let (has_started, started) = oneshot::channel();
     let is_meant =
         |request: &protocol::Request| matches!(request, protocol::Request::CompareIndex { .. });
     network.before("devbox", is_meant, || has_started.send(()).unwrap());
+
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
     let (mut command, _) = endpoint.connect().await.unwrap();
     command.send(&flush_request()).await.unwrap();
     started.await.unwrap();
     drop(command);
+
     while std::fs::read_to_string(&theirs).ok().as_deref() != Some("ours") {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+
     assert_eq!(flush(true).await, ["file"]);
     assert_eq!(flush(true).await, [""; 0]);
 }

@@ -8,6 +8,7 @@ pub fn table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> String 
         let widths = cells.map(|row| row[column].chars().count());
         widths.max().unwrap_or(0)
     });
+
     let line = |row: &[String; N]| {
         let cells = row.iter().zip(widths);
         let cells: Vec<_> = cells
@@ -15,6 +16,7 @@ pub fn table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> String 
             .collect();
         cells.join("  ").trim_end().to_owned()
     };
+
     let lines: Vec<_> = [&header].into_iter().chain(rows).map(line).collect();
     lines.join("\n")
 }

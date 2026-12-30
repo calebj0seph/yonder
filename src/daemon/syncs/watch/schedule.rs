@@ -43,9 +43,11 @@ pub fn next_retry(previous: Option<Duration>) -> Duration {
 pub enum Ending {
     UpToDate,
     Failed,
+
     /// The connection ended outside a flush. A new local change can reconnect without waiting for the retry
     /// delay.
     Lost,
+
     /// Connecting failed. New local changes still wait at least [`FIRST_RETRY`], because an SSH server can
     /// block an address after a few failed connection attempts.
     Unreachable,
@@ -81,15 +83,18 @@ impl Schedule {
     /// change count and `copied` is the count already copied to the server. Call this whenever `count` grows.
     pub fn due(&mut self, count: u64, copied: u64) -> Option<Instant> {
         let now = Instant::now();
+
         if count <= copied {
             self.waiting = None;
             self.failure = None;
             return None;
         }
+
         let failure = self.failure.as_ref();
         if let Some(failure) = failure.filter(|failure| failure.count == count) {
             return Some(failure.at + failure.retry);
         }
+
         let waiting = match &mut self.waiting {
             Some(waiting) if waiting.copied == copied => waiting,
             waiting => waiting.insert(Waiting {
@@ -99,10 +104,12 @@ impl Schedule {
                 last: now,
             }),
         };
+
         if waiting.count != count {
             waiting.count = count;
             waiting.last = now;
         }
+
         let mut due = (waiting.last + PAUSE).min(waiting.first + LONGEST_WAIT);
         if let Some(rest) = self.rest_until {
             due = due.max(rest);
@@ -110,6 +117,7 @@ impl Schedule {
         if let Some(failure) = failure.filter(|failure| failure.ending == Ending::Unreachable) {
             due = due.max(failure.at + FIRST_RETRY);
         }
+
         Some(due)
     }
 
@@ -117,11 +125,14 @@ impl Schedule {
     /// connection at the current change count.
     pub fn finish(&mut self, started: Instant, count: u64, ending: Ending) {
         let now = Instant::now();
+
         if ending != Ending::Lost {
             let rest = (now - started) * 2;
             self.rest_until = Some(now + rest.clamp(SHORTEST_REST, LONGEST_REST));
         }
+
         self.waiting = None;
+
         let previous = self.failure.take();
         let previous = previous.filter(|previous| previous.count == count);
         self.failure = (ending != Ending::UpToDate).then(|| Failure {

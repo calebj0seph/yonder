@@ -30,7 +30,9 @@ pub const MAX_COMMAND_LENGTH: usize = 127 * 1024;
 pub enum ToHelper {
     /// First message, sent once to start the program.
     Start(Start),
+
     ToProgram(ToProgram),
+
     /// Terminates the program and every other process in its session. The helper closes the connection once
     /// they have exited.
     End,
@@ -73,7 +75,9 @@ pub enum ToProgram {
     /// Standard input chunk of at most [`CHUNK_LENGTH`] bytes. At most [`INPUT_WINDOW`] messages may be sent
     /// ahead of [`FromProgram::InputTaken`] acknowledgements.
     Input(Vec<u8>),
+
     EndInput,
+
     /// Sends `SIGINT` to the program and every other process in its session.
     Interrupt,
 }
@@ -101,9 +105,11 @@ pub enum FromProgram {
     Started,
     Output(Vec<u8>),
     Errors(Vec<u8>),
+
     /// Sent after one [`ToProgram::Input`] chunk has been written to the program's stdin, freeing a slot in
     /// [`INPUT_WINDOW`].
     InputTaken,
+
     /// Final message, sent once the program has exited and every process holding its stdout or stderr pipe
     /// open has closed it.
     Ended {

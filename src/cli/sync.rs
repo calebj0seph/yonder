@@ -286,12 +286,14 @@ pub enum SyncCommand {
         after_long_help = CREATE_HELP
     )]
     Create(CreateArguments),
+
     /// List all syncs and their state on each server
     ///
     /// Queries every configured server. The command still succeeds if some servers do
     /// not respond, and reports which ones failed and why.
     #[command(verbatim_doc_comment, after_long_help = LIST_HELP)]
     List,
+
     /// Show differences between a local directory and its copies
     ///
     /// Lists a sample of changed paths, or all of them with `--json`. It modifies no
@@ -303,6 +305,7 @@ pub enum SyncCommand {
         after_long_help = STATUS_HELP
     )]
     Status(NameArgument),
+
     /// Stop a sync while keeping its copies on the servers
     ///
     /// Yonder stops copying changes, and `yonder flush` and `yonder exec` fail until
@@ -318,6 +321,7 @@ pub enum SyncCommand {
         after_long_help = STOP_HELP
     )]
     Stop(NameArgument),
+
     /// Start a stopped sync, or turn automatic copying on or off
     ///
     /// Yonder watches the directory and copies any pending and future changes. If a
@@ -336,6 +340,7 @@ pub enum SyncCommand {
         after_long_help = START_HELP
     )]
     Start(StartArguments),
+
     /// Delete a sync and its copy on every server
     ///
     /// Removes everything inside the sync's directory on the server, including files
@@ -354,22 +359,28 @@ pub enum SyncCommand {
 pub struct CreateArguments {
     /// Local directory to sync
     directory: PathBuf,
+
     /// Target server (repeat for multiple servers)
     #[arg(long = "server", value_name = "SERVER", required = true, value_parser = parse::<ServerName>)]
     servers: Vec<ServerName>,
+
     /// Sync name [default: directory name]
     #[arg(long, value_parser = parse::<SyncName>)]
     name: Option<SyncName>,
+
     #[command(flatten)]
     watch: WatchArgument,
+
     /// Reuse matching files from this existing sync on
     /// the server instead of uploading them again
     #[arg(long, verbatim_doc_comment, value_name = "SYNC", value_parser = parse::<SyncName>)]
     base: Option<SyncName>,
+
     /// Also copy what Yonder did not put into the base,
     /// such as build output
     #[arg(long, verbatim_doc_comment, requires = "base")]
     with_untracked: bool,
+
     /// Exclude a literal path from `--with-untracked`
     /// (not a pattern, repeat for multiple paths)
     #[arg(long, verbatim_doc_comment, value_name = "PATH", requires = "with_untracked",
@@ -404,18 +415,22 @@ pub struct NameArgument {
 pub struct DeleteArguments {
     #[command(flatten)]
     sync: NameArgument,
+
     /// Confirm deletion (without this, the command fails
     /// and only lists what would be deleted)
     #[arg(long, verbatim_doc_comment)]
     yes: bool,
+
     /// Delete only the copy on this server (repeat for
     /// multiple servers)
     #[arg(long = "server", verbatim_doc_comment, value_name = "SERVER", conflicts_with = "orphan",
         value_parser = parse::<ServerName>)]
     servers: Vec<ServerName>,
+
     /// Delete an orphan copy not tracked by this machine
     #[arg(long, value_name = "SERVER", value_parser = parse::<ServerName>)]
     orphan: Option<ServerName>,
+
     /// Continue if a server is unreachable (an orphan
     /// stays on the server, or with `--server` Yonder
     /// deletes the copy later)
@@ -443,6 +458,7 @@ pub async fn execute(command: SyncCommand) -> Result<Output, CliError> {
                 json: reports_json(&reports),
             })
         }
+
         SyncCommand::Status(NameArgument { name }) => {
             let reports: Reports = ask(SyncRequest::Status { name }).await?;
             let syncs = reports.syncs.iter().map(status_text).collect::<Vec<_>>();
@@ -451,6 +467,7 @@ pub async fn execute(command: SyncCommand) -> Result<Output, CliError> {
                 json: reports_json(&reports),
             })
         }
+
         SyncCommand::Stop(NameArgument { name }) => {
             let Stopped { unfinished_servers } =
                 ask(SyncRequest::Stop { name: name.clone() }).await?;
@@ -462,6 +479,7 @@ pub async fn execute(command: SyncCommand) -> Result<Output, CliError> {
                 json: json!({ "stopped": name, "unfinished_servers": unfinished_servers }),
             })
         }
+
         SyncCommand::Start(StartArguments {
             sync: NameArgument { name },
             watch,
@@ -473,6 +491,7 @@ pub async fn execute(command: SyncCommand) -> Result<Output, CliError> {
             let started: Started = ask(request).await?;
             Ok(started_output(&name, &started))
         }
+
         SyncCommand::Delete(arguments) => delete(arguments).await,
     }
 }
@@ -498,10 +517,12 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
         let message = "the directory path is not valid Unicode";
         return Err(CliError::usage(message.to_owned()));
     }
+
     let name = match arguments.name {
         Some(name) => name,
         None => name_of(&directory)?,
     };
+
     let is_watched = !arguments.watch.no_watch;
     let request = SyncRequest::Create {
         name,
@@ -511,11 +532,14 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
         base: arguments.base.clone(),
         skipped: arguments.with_untracked.then_some(arguments.skip_untracked),
     };
+
     if arguments.with_untracked && io::stderr().is_terminal() {
         eprintln!("Copying the files that Yonder did not put into the base can take a while.");
     }
+
     let created: Creation = ask(request).await?;
     let mut text = creation_text(&created, is_watched, arguments.with_untracked);
+
     // An existing sync keeps whatever base it already had (or none).
     let base = arguments.base.filter(|_| created.is_new);
     if let Some(base) = &base {
@@ -523,11 +547,13 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
             "\n\nEach server will copy matching files from its existing copy of `{base}`."
         );
     }
+
     let mut not_copied = Vec::new();
     for (server, left_out) in &created.left_out {
         text += &left_out_text(server.as_str(), left_out);
         not_copied.push(json!({ "server": server, "left_out": left_out }));
     }
+
     let json = json!({
         "sync": sync_json(&created.sync),
         "created": created.is_new,
@@ -544,6 +570,7 @@ fn started_output(name: &SyncName, started: &Started) -> Output {
         unavailable_servers,
         unfinished_servers,
     } = started;
+
     let text = format!("Started {name}. {}", after_start(name, watching));
     Output {
         text: with_server_warnings(text, unavailable_servers)
@@ -560,6 +587,7 @@ fn started_output(name: &SyncName, started: &Started) -> Output {
 fn creation_text(created: &Creation, is_watched: bool, with_untracked: bool) -> String {
     let text = sync_text(&created.sync);
     let next = after_creation(created, is_watched);
+
     if created.is_new {
         format!("Created {text}\n\n{next}")
     } else {
@@ -568,10 +596,12 @@ fn creation_text(created: &Creation, is_watched: bool, with_untracked: bool) -> 
         } else {
             ""
         };
+
         let what = match &*created.added {
             [] => "This sync already exists".to_owned(),
             added => format!("Added {} to this sync", join(added)),
         };
+
         format!("{what}:\n\n{text}\n\n{next}{copied}")
     }
 }
@@ -591,6 +621,7 @@ fn name_of(directory: &Path) -> Result<SyncName, CliError> {
 async fn delete(arguments: DeleteArguments) -> Result<Output, CliError> {
     let name = arguments.sync.name;
     let removed = BTreeSet::from_iter(arguments.servers);
+
     let request = match arguments.orphan {
         Some(server) => SyncRequest::DeleteOrphan {
             name: name.clone(),
@@ -604,6 +635,7 @@ async fn delete(arguments: DeleteArguments) -> Result<Output, CliError> {
             is_confirmed: arguments.yes,
         },
     };
+
     let deletion: Deletion = ask(request).await?;
     Ok(Output {
         text: deletion_text(&name, &removed, &deletion),
@@ -633,10 +665,12 @@ fn deletion_text(name: &SyncName, removed: &BTreeSet<ServerName>, deletion: &Del
         let (removed, remaining) = (join(removed), join(&deletion.remaining));
         format!("Removed {removed} from {name}, which continues on {remaining}")
     };
+
     for directory in &deletion.deleted {
         let path = escape_controls(&directory.path);
         text += &format!("\n  {}  {path}", directory.server);
     }
+
     if !deletion.missing.is_empty() {
         let missing = join(&deletion.missing);
         text += &format!(
@@ -645,11 +679,13 @@ fn deletion_text(name: &SyncName, removed: &BTreeSet<ServerName>, deletion: &Del
              with `--orphan`"
         );
     }
+
     if !deletion.skipped.is_empty() {
         let skipped = join(&deletion.skipped);
         text += &format!(
             "\n\nwarning: could not reach {skipped}, so the copy may still exist on the server"
         );
+
         if !deletion.owing.is_empty() {
             let owing = join(&deletion.owing);
             text += &format!(
@@ -658,6 +694,7 @@ fn deletion_text(name: &SyncName, removed: &BTreeSet<ServerName>, deletion: &Del
             );
         }
     }
+
     text
 }
 
@@ -688,6 +725,7 @@ fn list_text(reports: &Reports) -> String {
             })
         })
         .collect();
+
     let text = if rows.is_empty() {
         "No syncs configured. Create one with `yonder sync create <DIRECTORY> --server <SERVER>`."
             .to_owned()
@@ -702,6 +740,7 @@ fn list_text(reports: &Reports) -> String {
         ];
         table(header, &rows)
     };
+
     let owed = reports.syncs.iter().map(|sync| owed_text(sync, reports));
     with_warnings(text + &owed.collect::<String>(), reports)
 }
@@ -719,6 +758,7 @@ fn sync_text(sync: &SyncReport) -> String {
             ]
         })
         .collect();
+
     format!(
         "{}\n  directory  {}\n\n{}",
         sync.name,
@@ -733,14 +773,17 @@ fn owed_text(sync: &SyncReport, reports: &Reports) -> String {
     let owing = sync.servers.iter().filter(|on| on.state == State::Deleting);
     let (waiting, others): (Vec<_>, Vec<_>) =
         owing.partition(|on| watching::waits_for_login(on, reports));
+
     let others: Vec<_> = others
         .into_iter()
         .filter(|on| watching::deletion_error(on, reports).is_none())
         .collect();
+
     let join = |servers: &[&ServerReport]| {
         let names: Vec<_> = servers.iter().map(|on| on.server.as_str()).collect();
         names.join(", ")
     };
+
     let mut text = String::new();
     if !others.is_empty() {
         text += &format!(
@@ -749,6 +792,7 @@ fn owed_text(sync: &SyncReport, reports: &Reports) -> String {
             join(&others)
         );
     }
+
     if !waiting.is_empty() {
         text += &format!(
             "\n\nYonder cannot delete {} on {} until the SSH login works.",
@@ -756,6 +800,7 @@ fn owed_text(sync: &SyncReport, reports: &Reports) -> String {
             join(&waiting)
         );
     }
+
     text
 }
 
@@ -811,15 +856,18 @@ fn sync_json(sync: &SyncReport) -> Value {
     if let Some(watching) = &sync.watching {
         document["watching"] = watching_json(watching);
     }
+
     for (index, on) in sync.servers.iter().enumerate() {
         let flushes = on.automatic_flushes.as_ref();
         if let Some(error) = flushes.and_then(|flushes| flushes.error.as_ref()) {
             document["servers"][index]["automatic_flushes"]["error"] = error.json();
         }
+
         if let Some(error) = &on.deletion_error {
             document["servers"][index]["deletion_error"] = error.json();
         }
     }
+
     document
 }
 

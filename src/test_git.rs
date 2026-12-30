@@ -25,12 +25,14 @@ pub fn command(directory: &Path, arguments: &[&str]) -> Command {
             command.env_remove(name);
         }
     }
+
     command
         .args(SETTINGS.iter().flat_map(|setting| ["-c", setting]))
         .args(arguments)
         .current_dir(directory)
         .env("GIT_CONFIG_GLOBAL", "no-such-file")
         .env("GIT_CONFIG_NOSYSTEM", "1");
+
     command
 }
 

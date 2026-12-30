@@ -44,10 +44,12 @@ mod daemon {
             connection.send(&proof(&greeting)).await?;
             Ok(connection)
         };
+
         let daemon = async {
             let mut connection = accept(listener).await?;
             endpoint.exchange_proofs(&mut connection).await
         };
+
         tokio::try_join!(program, daemon).map(|_| ())
     }
 
@@ -63,6 +65,7 @@ mod daemon {
     async fn refuses_a_proof_with_another_key() {
         let (directory, endpoint, mut listener) = listening();
         let other = Endpoint::new(directory.path()).unwrap();
+
         let exchanged = exchange_proofs(&endpoint, &mut listener, |greeting| {
             let proof = other.proof(Side::Command, &CHALLENGE, &greeting.challenge);
             proof.into()
@@ -73,6 +76,7 @@ mod daemon {
     #[tokio::test]
     async fn refuses_a_proof_from_an_earlier_connection() {
         let (_directory, endpoint, mut listener) = listening();
+
         let mut earlier = [0; 32];
         let exchanged = exchange_proofs(&endpoint, &mut listener, |greeting| {
             let proof = endpoint.proof(Side::Command, &CHALLENGE, &greeting.challenge);
@@ -80,6 +84,7 @@ mod daemon {
             earlier
         });
         exchanged.await.unwrap();
+
         let exchanged = exchange_proofs(&endpoint, &mut listener, |_| earlier).await;
         assert_refused(exchanged);
     }
@@ -105,11 +110,13 @@ mod command {
             let mut connection = accept(&mut listener).await.unwrap();
             let challenge = connection.receive().await.unwrap().unwrap();
             connection.send(&greeting(challenge)).await.unwrap();
+
             let received = connection.receive::<serde_json::Value>().await;
             // If a command sends a message it will wait for a reply, so drop the listener to avoid hanging.
             drop((connection, listener));
             received
         };
+
         let command = async { endpoint.connect().await.map(|_| ()) };
         let (received, connected) = tokio::join!(impostor, command);
         assert!(matches!(received, Ok(None)), "{received:?}");
@@ -132,15 +139,18 @@ mod command {
     #[tokio::test]
     async fn is_not_connected_before_the_daemon_accepts_its_proof() {
         let (_directory, endpoint, mut listener) = listening();
+
         let daemon = async {
             let mut connection = accept(&mut listener).await.unwrap();
             let challenge = connection.receive().await.unwrap().unwrap();
             let greeting = greeting(&endpoint, Side::Daemon, challenge);
             connection.send(&greeting).await.unwrap();
+
             let proof = connection.receive::<[u8; 32]>().await;
             assert!(matches!(proof, Ok(Some(_))), "{proof:?}");
             drop((connection, listener));
         };
+
         let command = async { endpoint.connect().await.map(|_| ()) };
         let ((), connected) = tokio::join!(daemon, command);
         assert_eq!(connected.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
@@ -150,6 +160,7 @@ mod command {
     async fn sends_nothing_after_a_proof_with_another_key() {
         let (directory, endpoint, listener) = listening();
         let other = Endpoint::new(directory.path()).unwrap();
+
         refuses(&endpoint, listener, |theirs| {
             greeting(&other, Side::Daemon, theirs)
         })
@@ -180,8 +191,10 @@ mod command {
 async fn a_command_receives_a_long_answer_of_the_daemon() {
     let (_directory, endpoint, mut listener) = listening();
     let (mut daemon, mut command) = connected(&endpoint, &mut listener).await;
+
     let answer = "a".repeat(2 * MAX_LINE_LENGTH);
     let (sent, received) = tokio::join!(daemon.send(&answer), command.receive::<String>());
+
     sent.unwrap();
     assert_eq!(received.unwrap().unwrap().len(), answer.len());
 }
@@ -191,6 +204,7 @@ fn an_endpoint_never_goes_into_an_older_file() {
     let directory = TestDirectory::new();
     let path = directory.path().join("daemon.json");
     fs::write(&path, "older").unwrap();
+
     let endpoint = Endpoint::new(directory.path()).unwrap();
     assert!(endpoint.write(&path).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "older");
@@ -206,6 +220,7 @@ fn only_the_current_user_can_read_the_endpoint_file() {
     let path = directory.path().join("daemon.json");
     let endpoint = Endpoint::new(directory.path()).unwrap();
     endpoint.write(&path).unwrap();
+
     let mode = fs::metadata(path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 }
@@ -221,6 +236,7 @@ mod windows {
     #[tokio::test]
     async fn another_program_cannot_create_an_instance_of_the_pipe() {
         let (_directory, endpoint, mut listener) = listening();
+
         let refused = |when: &str| {
             for limit in [1, 253, 254] {
                 let created = ServerOptions::new()
@@ -228,9 +244,11 @@ mod windows {
                     .create(&endpoint.address);
                 assert!(created.is_err(), "{when}, {limit}: {created:?}");
             }
+
             let created = ServerOptions::new().create(&endpoint.address);
             assert!(created.is_err(), "{when}: {created:?}");
         };
+
         refused("at the start");
 
         let connections = connected(&endpoint, &mut listener).await;
@@ -259,6 +277,7 @@ mod windows {
             assert_eq!([pipe.in_buffer_size, pipe.out_buffer_size], [65536; 2]);
             programs.push(program);
         }
+
         assert_eq!(rules(Path::new(&endpoint.address)), "D:P(A;;FA;;;USER)");
     }
 
@@ -268,6 +287,7 @@ mod windows {
         let (_directory, endpoint, mut listener) = listening();
         let _command = endpoint.open().await.unwrap();
         let mut stream = listener.accept().await.unwrap();
+
         let written = stream.write(&[0; 1024 * 1024]).await.unwrap();
         assert_eq!(written, 64 * 1024);
     }

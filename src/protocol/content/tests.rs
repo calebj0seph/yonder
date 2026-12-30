@@ -12,6 +12,7 @@ fn survives_compression() {
 fn refuses_a_frame_that_expands_beyond_its_declared_length() {
     let huge = zstd::bulk::compress(&vec![0; 64 * MAX_CONTENT_LENGTH], LEVEL).unwrap();
     assert!(huge.len() < 4096);
+
     for (length, error) in [
         (MAX_CONTENT_LENGTH, ContentError::Damaged),
         (64 * MAX_CONTENT_LENGTH, ContentError::TooLong),

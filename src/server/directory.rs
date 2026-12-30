@@ -49,6 +49,7 @@ pub struct SyncDirectory {
 impl SyncDirectory {
     pub fn open(root: &Dir, name: &SyncName, steps: Arc<Steps>) -> io::Result<Self> {
         let mount = system::mount_of(root)?;
+
         let directory = system::open_directory(root, name.as_str()).map_err(|error| {
             let message = match error.kind() {
                 io::ErrorKind::NotFound => format!(
@@ -64,12 +65,14 @@ impl SyncDirectory {
             };
             io::Error::new(error.kind(), message)
         })?;
+
         if system::mount_of(&directory)? != mount {
             return Err(io::Error::other(format!(
                 "something is mounted on `{name}` in the data root, and Yonder never modifies \
                  what is mounted. Unmount it on the server and run the command again"
             )));
         }
+
         Ok(Self {
             directory,
             steps,
@@ -124,11 +127,13 @@ impl Position<'_> {
     pub fn find(&mut self, path: &WirePath) -> Result<Place<'_>, Obstacle> {
         let SyncDirectory { mount, steps, .. } = self.sync;
         steps.add();
+
         let parent = self.enter_parent(path)?;
         let found = system::status(parent, path.name()).map_err(|error| Obstacle {
             path: path.clone(),
             kind: ObstacleKind::Error(error),
         })?;
+
         Ok(Place {
             parent,
             steps,
@@ -141,11 +146,13 @@ impl Position<'_> {
     fn enter_parent(&mut self, path: &WirePath) -> Result<&Dir, Obstacle> {
         let mut directories: Vec<_> = path.with_parents().collect();
         directories.pop();
+
         let names = path.as_str().split('/');
         let open = self.open.iter().map(|(name, _)| name.as_str());
         let shared = open.zip(names.clone().take(directories.len()));
         let shared = shared.take_while(|(open, name)| open == name).count();
         self.open.truncate(shared);
+
         for (name, path) in names.zip(directories).skip(shared) {
             let directory = self.open(name).map_err(|kind| Obstacle {
                 path: WirePath::try_from(path.to_owned()).expect("a part of a path is a path"),
@@ -153,6 +160,7 @@ impl Position<'_> {
             })?;
             self.open.push((name.to_owned(), directory));
         }
+
         Ok(self.current())
     }
 

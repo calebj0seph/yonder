@@ -68,6 +68,7 @@ mod create {
     #[test]
     fn makes_a_directory_with_a_record() {
         let (root, key) = (Root::new(), key("my-project"));
+
         assert_eq!(root.create(&key), Ok(()));
         assert!(root.path("my-project").is_dir());
         assert_eq!(root.state(&key), Some(RecordState::Created));
@@ -80,6 +81,7 @@ mod create {
         let (root, key) = (Root::new(), key("my-project"));
         root.create(&key).unwrap();
         fs::remove_dir_all(root.path(".yonder/indexes")).unwrap();
+
         assert_eq!(root.create(&key), Ok(()));
         assert!(!root.has_index(&key));
     }
@@ -88,6 +90,7 @@ mod create {
     fn makes_the_data_root_belong_to_the_first_client() {
         let root = Root::new();
         assert_eq!(root.records.client().unwrap(), None);
+
         root.create(&key("first")).unwrap();
         assert_eq!(root.records.client().unwrap(), Some(root.client.clone()));
     }
@@ -98,6 +101,7 @@ mod create {
         let (root, key) = (Root::new(), key("my-project"));
         root.create(&key).unwrap();
         fs::remove_file(root.path(".yonder/client")).unwrap();
+
         root.create(&key).unwrap();
         assert_eq!(root.records.client().unwrap(), Some(root.client.clone()));
     }
@@ -107,6 +111,7 @@ mod create {
         let (root, key) = (Root::new(), key("my-project"));
         root.create(&key).unwrap();
         fs::write(root.path("my-project/file"), "").unwrap();
+
         assert_eq!(root.create(&key), Ok(()));
         assert!(root.path("my-project/file").exists());
     }
@@ -116,6 +121,7 @@ mod create {
         let (root, key) = (Root::new(), key("my-project"));
         root.create(&key).unwrap();
         fs::remove_dir(root.path("my-project")).unwrap();
+
         assert_eq!(root.create(&key), Ok(()));
         assert!(root.path("my-project").is_dir());
     }
@@ -124,6 +130,7 @@ mod create {
     fn refuses_a_directory_that_yonder_did_not_create() {
         let (root, key) = (Root::new(), key("my-project"));
         fs::create_dir(root.path("my-project")).unwrap();
+
         assert_eq!(root.create(&key), Err(CreationRefusal::DirectoryExists));
         assert_eq!(root.state(&key), None);
     }
@@ -134,6 +141,7 @@ mod create {
         root.create(&key).unwrap();
         fs::remove_dir(root.path("my-project")).unwrap();
         fs::write(root.path("my-project"), "content").unwrap();
+
         assert_eq!(root.create(&key), Err(CreationRefusal::DirectoryExists));
         let content = fs::read_to_string(root.path("my-project"));
         assert_eq!(content.unwrap(), "content");
@@ -146,6 +154,7 @@ mod create {
         root.create(&key).unwrap();
         fs::rename(root.path("my-project"), root.path("moved")).unwrap();
         std::os::unix::fs::symlink("moved", root.path("my-project")).unwrap();
+
         assert_eq!(root.state(&key), Some(RecordState::Creating));
         assert_eq!(root.create(&key), Err(CreationRefusal::DirectoryExists));
     }
@@ -154,6 +163,7 @@ mod create {
     fn refuses_the_name_of_another_sync() {
         let (root, first) = (Root::new(), key("my-project"));
         root.create(&first).unwrap();
+
         let refused = root.create(&key("my-project"));
         assert_eq!(refused, Err(CreationRefusal::NameTaken));
         assert_eq!(root.state(&first), Some(RecordState::Created));
@@ -167,6 +177,7 @@ mod interrupted_creation {
     fn continues_before_the_directory_exists() {
         let (root, key) = (Root::new(), key("my-project"));
         root.interrupt(&key, RecordState::Creating);
+
         assert_eq!(root.create(&key), Ok(()));
         assert!(root.path("my-project").is_dir());
         assert_eq!(root.state(&key), Some(RecordState::Created));
@@ -178,6 +189,7 @@ mod interrupted_creation {
         let (root, key) = (Root::new(), key("my-project"));
         root.interrupt(&key, RecordState::Creating);
         fs::create_dir(root.path("my-project")).unwrap();
+
         assert_eq!(root.create(&key), Ok(()));
         assert_eq!(root.state(&key), Some(RecordState::Created));
     }
@@ -188,8 +200,10 @@ mod interrupted_creation {
         root.create(&key).unwrap();
         root.interrupt(&key, RecordState::Creating);
         fs::write(root.path("my-project/file"), "").unwrap();
+
         assert_eq!(root.create(&key), Err(CreationRefusal::DirectoryExists));
         assert_eq!(root.state(&key), None);
+
         for left in [".yonder/indexes", ".yonder/staging"] {
             assert_eq!(fs::read_dir(root.path(left)).unwrap().count(), 0);
         }
@@ -201,6 +215,7 @@ mod interrupted_creation {
         let (root, key) = (Root::new(), key("my.project"));
         root.create(&key).unwrap();
         fs::write(root.path(".yonder/syncs/my.project.json.new"), "{").unwrap();
+
         assert_eq!(root.records.list().unwrap().len(), 1);
         assert_eq!(root.create(&key), Ok(()));
     }
@@ -213,6 +228,7 @@ mod index {
     fn belongs_to_one_sync_only() {
         let (root, first) = (Root::new(), key("my-project"));
         root.create(&first).unwrap();
+
         let other = root.records.open_sync(&key("my-project"));
         // The other sync has not lost an index, because it does not exist.
         assert!(matches!(other, Err(IndexError::Io(_))));
@@ -227,6 +243,7 @@ mod delete {
         let (root, key) = (Root::new(), key("my-project"));
         root.create(&key).unwrap();
         fs::write(root.path("my-project/file"), "").unwrap();
+
         root.records.delete(&key).unwrap();
         assert!(!root.path("my-project").exists());
         assert_eq!(root.state(&key), None);
@@ -236,6 +253,7 @@ mod delete {
     fn leaves_a_sync_with_the_same_name_and_another_id() {
         let (root, other) = (Root::new(), key("my-project"));
         root.create(&other).unwrap();
+
         root.records.delete(&key("my-project")).unwrap();
         assert!(root.path("my-project").is_dir());
         assert_eq!(root.state(&other), Some(RecordState::Created));
@@ -245,6 +263,7 @@ mod delete {
     fn leaves_a_directory_that_yonder_did_not_create() {
         let root = Root::new();
         fs::create_dir(root.path("my-project")).unwrap();
+
         root.records.delete(&key("my-project")).unwrap();
         assert!(root.path("my-project").is_dir());
     }
@@ -255,7 +274,9 @@ mod delete {
         let (root, key) = (Root::new(), key("my-project"));
         root.create(&key).unwrap();
         root.interrupt(&key, RecordState::Deleting);
+
         assert_eq!(root.create(&key), Err(CreationRefusal::NameTaken));
+
         root.records.delete(&key).unwrap();
         assert!(!root.path("my-project").exists());
         assert_eq!(root.state(&key), None);
@@ -265,6 +286,7 @@ mod delete {
     fn continues_after_the_directory_is_gone() {
         let (root, key) = (Root::new(), key("my-project"));
         root.interrupt(&key, RecordState::Deleting);
+
         root.records.delete(&key).unwrap();
         assert_eq!(root.state(&key), None);
     }
@@ -274,6 +296,7 @@ mod delete {
 fn says_which_damaged_file_to_delete() {
     let root = Root::new();
     fs::write(root.path(".yonder/syncs/my-project.json"), "{").unwrap();
+
     let error = root.records.list().unwrap_err().to_string();
     let file = "`.yonder/syncs/my-project.json`";
     assert!(error.contains(file), "{error}");
@@ -285,6 +308,7 @@ fn does_not_list_a_sync_as_created_when_its_directory_is_gone() {
     let (root, key) = (Root::new(), key("my-project"));
     root.create(&key).unwrap();
     fs::remove_dir(root.path("my-project")).unwrap();
+
     assert_eq!(root.state(&key), Some(RecordState::Creating));
 }
 
@@ -297,9 +321,11 @@ mod place {
     fn is_lost_when_yonders_own_directory_is_replaced() {
         let root = Root::new();
         assert!(root.records.is_in_place());
+
         fs::rename(root.path(".yonder"), root.path("moved")).unwrap();
         fs::create_dir(root.path(".yonder")).unwrap();
         fs::rename(root.path("moved/syncs"), root.path(".yonder/syncs")).unwrap();
+
         assert!(!root.records.is_in_place());
     }
 
@@ -309,10 +335,12 @@ mod place {
         let path = place.path().join("root");
         fs::create_dir_all(path.join(".yonder")).unwrap();
         let records = Records::open(&path).unwrap();
+
         let old = place.path().join("old");
         fs::rename(&path, &old).unwrap();
         fs::create_dir(&path).unwrap();
         fs::rename(old.join(".yonder"), path.join(".yonder")).unwrap();
+
         assert!(!records.is_in_place());
     }
 }
@@ -341,6 +369,7 @@ mod unplaced {
         let (root, key) = (Root::new(), key("my-project"));
         root.create(&key).unwrap();
         let mut sync = root.records.open_sync(&key).unwrap();
+
         let mut unplaced = Vec::new();
         for (name, previous) in [("new", None), ("replaced", Some(record(b"old")))] {
             let entry = record(b"new").entry;
@@ -352,6 +381,7 @@ mod unplaced {
                 previous,
             });
         }
+
         let changed = sync.index.change(|entries| {
             for one in &unplaced {
                 entries.set(&one.path, Some(&record(b"new")))?;
@@ -359,6 +389,7 @@ mod unplaced {
             entries.set_unplaced(&unplaced)
         });
         changed.unwrap();
+
         (root, key)
     }
 
@@ -380,12 +411,15 @@ mod unplaced {
     #[test]
     fn are_taken_back_before_the_first_staged_file_is_deleted() {
         let (root, key) = interrupted();
+
         let place = Path::new(key.id.as_str());
         let end = |_| panic!("the server ends here on purpose");
         test_moments::set(place, Some(Arc::new(end)));
+
         let repair = AssertUnwindSafe(|| root.records.empty_staging(&key.id));
         assert!(catch_unwind(repair).is_err());
         test_moments::set(place, None);
+
         assert_eq!(staged(&root, &key).len(), 1);
         expect_taken_back(&root, &key);
     }
@@ -398,6 +432,7 @@ mod unplaced {
         let (root, key) = interrupted();
         let placed = root.path("my-project/new");
         fs::hard_link(&staged(&root, &key)[0], &placed).unwrap();
+
         expect_taken_back(&root, &key);
         assert_eq!(fs::read(&placed).unwrap(), b"new");
     }
@@ -407,9 +442,11 @@ mod unplaced {
     #[test]
     fn stay_as_they_are_after_a_later_change() {
         let (root, key) = interrupted();
+
         let index = ServerIndex::open(&root.records.private, &key.id).unwrap();
         index.set_all(&[(path("replaced"), None)]).unwrap();
         drop(index);
+
         let index = root.records.open_sync(&key).unwrap().index;
         assert_eq!(index.get(&path("replaced")).unwrap(), None);
     }
@@ -418,10 +455,12 @@ mod unplaced {
     #[test]
     fn are_taken_back_before_the_sync_is_used_when_the_connection_could_not() {
         let (root, key) = interrupted();
+
         // Hold the index open so `empty_all_staging` cannot repair it yet.
         let index = ServerIndex::open(&root.records.private, &key.id).unwrap();
         root.records.empty_all_staging().unwrap();
         drop(index);
+
         expect_taken_back(&root, &key);
     }
 
@@ -432,13 +471,16 @@ mod unplaced {
         use std::os::windows::fs::OpenOptionsExt;
 
         let (root, key) = interrupted();
+
         let mut options = fs::OpenOptions::new();
         let file = options
             .read(true)
             .share_mode(1)
             .open(&staged(&root, &key)[1]);
+
         root.records.empty_all_staging().unwrap();
         assert!(!root.has_index(&key));
+
         drop(file.unwrap());
         expect_taken_back(&root, &key);
     }
@@ -449,15 +491,18 @@ mod unplaced {
     fn are_taken_back_beside_what_is_left_of_a_copy() {
         for has_index in [true, false] {
             let (root, key) = interrupted();
+
             let new = super::key("new");
             if has_index {
                 root.create(&new).unwrap();
             }
             root.interrupt(&new, RecordState::Creating);
+
             let staging = root.path(".yonder/staging").join(new.id.as_str());
             fs::create_dir_all(staging.join("copy/unit")).unwrap();
             fs::write(staging.join("copy/unit/file"), "").unwrap();
             fs::write(staging.join("list"), "").unwrap();
+
             root.records.empty_all_staging().unwrap();
             assert_eq!(staged(&root, &new).len(), 0, "{has_index}");
             assert_eq!(staged(&root, &key).len(), 0, "{has_index}");
@@ -473,6 +518,7 @@ mod unplaced {
                 .join(format!("{}.redb", key.id.as_str())),
         )
         .unwrap();
+
         root.records.empty_all_staging().unwrap();
         assert_eq!(staged(&root, &key).len(), 0);
     }

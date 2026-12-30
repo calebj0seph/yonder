@@ -13,12 +13,16 @@ mod tests;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Differences {
     pub create: Vec<WirePath>,
+
     /// Includes kind changes, such as a file replacing a directory or vice versa. Entries that were inside a
     /// replaced directory appear in one of the lists below.
     pub change: Vec<WirePath>,
+
     pub remove: Vec<WirePath>,
+
     /// Paths that stay on the server, which Yonder no longer syncs.
     pub forget: Vec<WirePath>,
+
     /// Paths where the server must keep its current entry, because we do not know what is on the client.
     /// Both sides cannot be equal until we do.
     pub keep: Vec<WirePath>,
@@ -50,10 +54,12 @@ pub fn compare(
             Some(_) => {}
         }
     }
+
     for (path, entry) in server {
         if client.contains_key(path) {
             continue;
         }
+
         let list = match absence(path, entry) {
             Absence::Gone => &mut differences.remove,
             Absence::LeftOut => &mut differences.forget,
@@ -61,5 +67,6 @@ pub fn compare(
         };
         list.push(path.clone());
     }
+
     differences
 }

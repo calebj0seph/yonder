@@ -17,6 +17,7 @@ const FILES: &[(&str, Wanted<'_>)] = &[
 fn drifted(place: &Place, reads_all: bool) -> Vec<String> {
     let mut drifted = Vec::new();
     let mut learned = Learned::default();
+
     let index = &place.sync.index;
     let digest = check(&place.directory(), index, reads_all, &mut learned, |part| {
         let (Reply::Drifted(paths) | Reply::OtherModes(paths)) = part else {
@@ -25,9 +26,11 @@ fn drifted(place: &Place, reads_all: bool) -> Vec<String> {
         drifted.extend(paths);
         true
     });
+
     assert_eq!(digest.unwrap(), index.digest().unwrap());
     index.set_all(&learned.confirmed).unwrap();
     index.set_all(&learned.disproved).unwrap();
+
     drifted
         .iter()
         .map(|path| path.as_str().to_owned())
@@ -69,6 +72,7 @@ mod drift {
         let place = Place::with(FILES);
         place.write("a/b", "CONTENT");
         assert_eq!(drifted(&place, false), ["a/b"]);
+
         // The file continues to report as drifted until the client updates it.
         assert_eq!(drifted(&place, false), ["a/b"]);
     }
@@ -94,6 +98,7 @@ mod drift {
         fs::remove_file(place.path("c")).unwrap();
         place.write("a", "content");
         fs::create_dir(place.path("c")).unwrap();
+
         assert_eq!(drifted(&place, false), ["a", "a/b", "c"]);
     }
 
@@ -108,6 +113,7 @@ mod drift {
             })
             .collect();
         place.sync.index.set_all(&records).unwrap();
+
         let mut count = 0;
         let mut learned = Learned::default();
         let directory = place.directory();
@@ -117,6 +123,7 @@ mod drift {
             false
         })
         .unwrap();
+
         assert_eq!(count, 1);
     }
 
@@ -127,6 +134,7 @@ mod drift {
 
         let place = Place::with(&[("link", Wanted::Link("old"))]);
         assert_eq!(drifted(&place, false), [""; 0]);
+
         fs::remove_file(place.path("link")).unwrap();
         symlink("new", place.path("link")).unwrap();
         assert_eq!(drifted(&place, false), ["link"]);
@@ -142,6 +150,7 @@ mod reading {
         let time = fs::metadata(place.path("c")).unwrap().modified().unwrap();
         assert_eq!(drifted(&place, false), [""; 0]);
         assert!(!has_been_seen(&place, "c"));
+
         place.write("c", "CONTENT");
         set_time(&place, "c", time);
         assert_eq!(drifted(&place, false), ["c"]);

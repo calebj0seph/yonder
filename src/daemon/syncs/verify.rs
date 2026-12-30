@@ -49,12 +49,14 @@ impl Syncs {
         let _turn = turns.shared().await;
         self.config().await?;
         let sync = self.sync(&key).await?;
+
         self.refuse_other_servers(name, &sync, &servers).await?;
         let servers = if servers.is_empty() {
             sync.servers.keys().cloned().collect()
         } else {
             servers
         };
+
         // Lock each copy and scan per server so one slow server does not hold up flushes to others. Servers
         // whose scans start concurrently share a single scan.
         let verified = join_all(servers.iter().map(async |server| {
@@ -62,6 +64,7 @@ impl Syncs {
             let _flushes = copy.known.lock().await;
             let scanned = self.scan(name, &sync, Reads::All).await?;
             let scanned = scanned.ok_or_else(|| self.root_missing(name, &sync))?;
+
             let compare = async |primary: Arc<Primary>| {
                 let compared =
                     primary.compare_index(sync.copy(name, server), scanned.digest, FileCheck::All);
@@ -71,6 +74,7 @@ impl Syncs {
                     index,
                     ..
                 } = compared.await?;
+
                 let scanned = Arc::clone(&scanned);
                 let judge = move || {
                     let scanned = match &index {
@@ -81,19 +85,23 @@ impl Syncs {
                     let index = index.as_ref().map_or(&*scan.index, |index| index);
                     Judgement::new(scan, index, &drifted, &other_modes)
                 };
+
                 Ok(blocking(judge).await)
             };
+
             let (mut judgement, error) = match self.ask_one(server, Caller::Viewer, &compare).await
             {
                 Ok(judgement) => (judgement, None),
                 Err(error) => (Judgement::default(), Some(error)),
             };
+
             let problem = scanned.git.problem.as_ref();
             if judgement.result == Some(VerificationResult::Equal)
                 && problem.is_some_and(|problem| problem.hides_bits)
             {
                 judgement.result = Some(VerificationResult::Unclear);
             }
+
             let copy = VerifiedCopy {
                 server: server.clone(),
                 result: judgement.result.unwrap_or(VerificationResult::Failed),
@@ -102,18 +110,23 @@ impl Syncs {
                 changed_on_both: judgement.changed_on_both,
                 error,
             };
+
             Ok::<_, CliError>((copy, scanned.local_files()))
         }))
         .await;
         let verified = verified.into_iter().collect::<Result<Vec<_>, _>>()?;
+
         // The user may have deleted the local directory while the servers replied.
         self.sync(&key).await?;
+
         let (servers, local_files): (_, Vec<_>) = verified.into_iter().unzip();
+
         // Servers may have used different scans, so pick the one with the most left-out paths because it
         // explains the most.
         let mut problems = local_files.iter().map(|one| &one.executable_problem);
         let problem = problems.find_map(Clone::clone);
         let local_files = local_files.into_iter().max_by_key(|one| one.left_out.len());
+
         Ok(Verification {
             name: name.clone(),
             directory: sync.directory.display_path(),
@@ -153,6 +166,7 @@ impl Judgement {
         };
         let other_modes = other_modes.iter().filter(is_specified);
         let drifted: BTreeSet<_> = drifted.iter().chain(other_modes).collect();
+
         // If a path was skipped or unreadable during the scan, the client may still match `index`, so keep
         // it out of `on_both`.
         let (known, unknown): (Vec<_>, Vec<_>) = drifted.into_iter().partition(|path| {
@@ -161,6 +175,7 @@ impl Judgement {
                     .get(path)
                     .is_none_or(|entry| scan.absence(path, entry) == Absence::Gone)
         });
+
         // Paths where both sides differ from the server's index have not been compared directly against each
         // other.
         let (on_both, mut on_server): (Vec<_>, Vec<_>) =
@@ -170,11 +185,13 @@ impl Judgement {
                     (Some(ours), Some(theirs)) => !ours.looks_like(theirs),
                     (ours, theirs) => ours.is_some() || theirs.is_some(),
                 });
+
         let on_both_paths: HashSet<_> = on_both.iter().map(|path| path.as_str()).collect();
         let mut differences = different_paths(scan, index);
         for paths in [&mut differences.change, &mut differences.remove] {
             paths.retain(|path| !on_both_paths.contains(path.trim_end_matches('/')));
         }
+
         let is_unread = scan.left_out.iter().any(|one| one.reason.is_unread());
         let result = if !on_server.is_empty()
             || !differences.change.is_empty()
@@ -186,8 +203,10 @@ impl Judgement {
         } else {
             VerificationResult::Equal
         };
+
         on_server.extend(unknown);
         on_server.sort();
+
         Self {
             result: Some(result),
             differences: Some(differences),

@@ -82,9 +82,11 @@ pub fn dial_with_ssh() -> Dial {
 
 pub struct Servers {
     client: Id,
+
     /// Path to the configuration file. Re-read on each operation so edits take effect immediately and no
     /// command falls back to an older version.
     config: PathBuf,
+
     registry: Arc<tokio::sync::Mutex<Registry>>,
     dial: Dial,
     dial_helper: DialHelper,
@@ -95,14 +97,19 @@ pub struct Servers {
 struct Server {
     /// Serialises primary logins so concurrent commands needing the same server share one login attempt.
     login: tokio::sync::Mutex<()>,
+
     /// Permits capping concurrent helper logins for `yonder exec` commands.
     helper_logins: Semaphore,
+
     /// Wakes a command waiting for a helper login slot once a ready connection becomes available.
     became_ready: Notify,
+
     state: Mutex<State>,
+
     /// Shared memory budget for replies from this server across connections, because retained indexes can
     /// outlast their connection.
     budget: Budget,
+
     /// Signals waiting automatic flushes once a command has reached or tried this server.
     reached: watch::Sender<()>,
 }
@@ -127,17 +134,23 @@ struct State {
     /// Configured `ssh` command for the server. A configuration change that alters this command invalidates
     /// the rest of the state. The helper command differs only in a fixed part.
     ssh: Option<SshCommand>,
+
     /// Whether a command has allowed automatic flushes to log in to this server. Automatic flushes must not
     /// start the first login, because logging in can require touching a security key.
     is_used: bool,
+
     outcome: Outcome,
     ready: Ready,
+
     /// Most recent failed helper login. The primary connection in `outcome` can remain open meanwhile.
     helper_failure: Option<Failure>,
+
     bulk_failure: LoginFailure,
+
     /// Syncs that still had unacknowledged file changes when an earlier connection ended. The server can keep
     /// applying those changes until a new connection opens and locks the data root.
     unfinished: BTreeSet<SyncKey>,
+
     /// Whether this daemon has opened the data root on this server. Until it has, changes from an earlier
     /// daemon can still be running on the server.
     has_connected: bool,
@@ -147,9 +160,11 @@ struct State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Caller {
     Command,
+
     /// Read-only command that does not mark the server as used, so automatic flushes do not start because of
     /// it.
     Viewer,
+
     /// Background work: an automatic flush or a refill login for a ready helper connection.
     Watcher,
 }
@@ -179,6 +194,7 @@ enum Failure {
     /// Authentication failed. No further login is attempted until the user clears it with a command, because
     /// an SSH server can block an address after repeated authentication failures.
     LoginRefused(CliError),
+
     Other {
         error: CliError,
         at: Instant,
@@ -198,6 +214,7 @@ impl Failure {
         if !matches!(error, ConnectError::LoginFailed(_)) {
             return Self::other(name, reported, caller);
         }
+
         let hint = reported.hint.unwrap_or_default();
         reported.hint = Some(format!(
             "{hint} Then run `yonder server check {name}` so Yonder can log in again."
@@ -210,6 +227,7 @@ impl Failure {
             "{} Then run `yonder server check {name}` so Yonder retries immediately.",
             error.hint.unwrap_or_default(),
         ));
+
         let at = Instant::now();
         Self::Other { error, at, caller }
     }
@@ -259,9 +277,11 @@ impl Servers {
     ) -> Result<Arc<Primary>, CliError> {
         let server = self.server(name);
         let _login = server.login.lock().await;
+
         let config = self.existing_config().await?;
         let configured = config.server(name)?;
         let ssh = config.serve_command(configured);
+
         let (is_first, bulk_failure) = {
             let mut state = server.state.lock().unwrap();
             if state.ssh.as_ref() != Some(&ssh) {
@@ -270,11 +290,14 @@ impl Servers {
                 }
                 state.reset(Some(ssh.clone()));
             }
+
             if caller.is_automatic() && !state.is_used {
                 return Err(not_used(name));
             }
+
             let is_first = caller == Caller::Command && !state.is_used;
             state.is_used |= caller == Caller::Command;
+
             match &state.outcome {
                 Outcome::Connected(primary) if primary.is_open() => {
                     let primary = Arc::clone(primary);
@@ -289,10 +312,12 @@ impl Servers {
                 }
                 Outcome::NotTried | Outcome::Connected(_) | Outcome::Failed(_) => {}
             }
+
             // If the server refused authentication to the helper, a primary login would be refused too.
             if let Some(Failure::LoginRefused(error)) = &state.helper_failure {
                 return Err(error.clone());
             }
+
             state.disconnect();
             (is_first, Arc::clone(&state.bulk_failure))
         };
@@ -302,6 +327,7 @@ impl Servers {
         let connected = self
             .log_in(configured, ssh.clone(), name, caller, budget, bulk)
             .await;
+
         let (outcome, result) = match connected {
             Ok(primary) => {
                 info!("connected to {name}");
@@ -313,6 +339,7 @@ impl Servers {
                 (Outcome::Failed(failure), Err(error))
             }
         };
+
         {
             let mut state = server.state.lock().unwrap();
             // The user can have removed the server meanwhile.
@@ -326,9 +353,11 @@ impl Servers {
                 state.outcome = outcome;
             }
         }
+
         if caller == Caller::Command && (is_first || result.is_ok()) {
             server.reached.send_replace(());
         }
+
         result
     }
 
@@ -346,6 +375,7 @@ impl Servers {
                 let mut primary = Primary::new(name.to_string(), connection, budget);
                 bulk.close_after(primary.ended());
                 primary.bulk = Some(bulk);
+
                 match primary.open_root(self.client.clone()).await {
                     Ok(()) => Ok(Arc::new(primary)),
                     Err(error) => Err(Failure::other(name, error, caller)),
@@ -367,6 +397,7 @@ impl Servers {
         let config = self.existing_config().await?;
         let configured = config.server(name)?;
         let ssh = config.serve_command(configured);
+
         {
             let mut state = server.state.lock().unwrap();
             if state.ssh.as_ref() != Some(&ssh) {
@@ -376,16 +407,20 @@ impl Servers {
                 state.reset(Some(ssh.clone()));
                 state.is_used = true;
             }
+
             let failure = state.helper_failure.as_ref();
             if let Some(error) = failure.and_then(Failure::forbids_retry) {
                 return Err(error.clone());
             }
+
             // The server can have refused another login while this one waited for its place.
             if let Outcome::Failed(Failure::LoginRefused(error)) = &state.outcome {
                 return Err(error.clone());
             }
         }
+
         let connected = (self.dial_helper)(config.helper_command(configured)).await;
+
         let failed = |error| {
             let failure = Failure::new(name, configured, &error, caller);
             let error = failure.error().clone();
@@ -393,22 +428,27 @@ impl Servers {
                 "could not connect to the helper on {name}: {}",
                 error.message
             );
+
             let mut state = server.state.lock().unwrap();
             if state.ssh.as_ref() != Some(&ssh) {
                 return error;
             }
+
             // Do not cache background failures other than refused logins, because a command that did not see
             // this attempt would receive a surprise error.
             if caller.is_automatic() && !matches!(failure, Failure::LoginRefused(_)) {
                 return error;
             }
+
             // Keep a concurrent `LoginRefused` error, because it blocks retries until the user clears it.
             if let Some(Failure::LoginRefused(refused)) = &state.helper_failure {
                 return refused.clone();
             }
+
             state.helper_failure = Some(failure);
             error
         };
+
         match connected {
             Ok(helper) => Ok((ssh, helper)),
             Err(error) => Err(failed(error)),
@@ -422,6 +462,7 @@ impl Servers {
         let server = self.server(name);
         let mut state = server.state.lock().unwrap();
         state.ready = Ready::default();
+
         if let Outcome::Connected(primary) = &state.outcome
             && std::ptr::eq(old.as_ptr(), Arc::as_ptr(primary))
         {
@@ -449,6 +490,7 @@ impl Servers {
     pub async fn wait_after_watcher(&self, name: &ServerName) {
         let server = self.server(name);
         let login = server.login.lock().await;
+
         let failed_at = match &server.state.lock().unwrap().outcome {
             Outcome::Failed(Failure::Other {
                 at,
@@ -480,6 +522,7 @@ impl Servers {
                 _ => None,
             }
         };
+
         let finished = async {
             let primary = match open {
                 Some(primary) => primary,
@@ -492,6 +535,7 @@ impl Servers {
             };
             primary.finish_changes(sync).await
         };
+
         timeout_at(deadline, finished).await.unwrap_or(false)
     }
 
@@ -513,11 +557,13 @@ impl Servers {
     pub async fn forget_failure(&self, name: &ServerName) -> Result<(), CliError> {
         let server = self.server(name);
         let _login = server.login.lock().await;
+
         let config = self.config().await?;
         // The user can have removed the server.
         let Ok(configured) = config.server(name) else {
             return Ok(());
         };
+
         let ssh = config.serve_command(configured);
         {
             let mut state = server.state.lock().unwrap();
@@ -531,6 +577,7 @@ impl Servers {
             state.ready = Ready::default();
             state.is_used = true;
         }
+
         server.reached.send_replace(());
         Ok(())
     }
@@ -556,6 +603,7 @@ impl Servers {
         let Some(config) = Config::find(&self.config)? else {
             return Ok(None);
         };
+
         for (name, server) in &*self.servers.lock().unwrap() {
             let mut state = server.state.lock().unwrap();
             match config.servers.get(name) {
@@ -563,6 +611,7 @@ impl Servers {
                 Some(configured) => state.ready.keep_at_most(configured.exec_ready),
             }
         }
+
         self.end_deletions(&config).await?;
         Ok(Some(config))
     }
@@ -582,9 +631,11 @@ impl Servers {
             }
             is_kept
         });
+
         if kept == registry.owed_deletions() {
             return Ok(());
         }
+
         let ended =
             blocking(move || registry.change(|content| content.owed_deletions = kept)).await;
         ended.map_err(|error| registry_unavailable(&error))

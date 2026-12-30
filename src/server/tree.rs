@@ -19,6 +19,7 @@ pub fn remove(parent: &Dir, name: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         metadata => metadata?,
     };
+
     if metadata.is_dir() {
         #[cfg(has_server)]
         walk::remove(parent, name)?;
@@ -28,5 +29,6 @@ pub fn remove(parent: &Dir, name: &Path) -> io::Result<bool> {
     } else {
         parent.remove_file(name)?;
     }
+
     Ok(true)
 }

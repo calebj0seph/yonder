@@ -53,6 +53,7 @@ fn age_text(seconds: u64) -> String {
 pub fn deletion_error<'a>(on: &'a ServerReport, reports: &Reports) -> Option<&'a CliError> {
     let mut unavailable = reports.unavailable_servers.iter();
     let is_told = unavailable.any(|unavailable| unavailable.server == on.server);
+
     let error = on.deletion_error.as_ref();
     error.filter(|error| !(error.exit_code == UNAVAILABLE && is_told))
 }
@@ -76,11 +77,13 @@ pub fn warnings(reports: &Reports) -> Vec<(String, CliError)> {
         .iter()
         .map(|unavailable| &unavailable.server)
         .collect();
+
     let mut warnings = Vec::new();
     for sync in &reports.syncs {
         if let Some(Watching::Failed { error }) = &sync.watching {
             warnings.push((format!("{} is not watched", sync.name), error.clone()));
         }
+
         for on in &sync.servers {
             let error = on.automatic_flushes.as_ref();
             if let Some(error) = error.and_then(|flushes| flushes.error.as_ref())
@@ -92,12 +95,14 @@ pub fn warnings(reports: &Reports) -> Vec<(String, CliError)> {
                 );
                 warnings.push((what, error.clone()));
             }
+
             if let Some(error) = deletion_error(on, reports) {
                 let what = format!("{} has not been deleted on {} yet", sync.name, on.server);
                 warnings.push((what, error.clone()));
             }
         }
     }
+
     warnings
 }
 
@@ -108,6 +113,7 @@ pub fn automatic_text(sync: &SyncReport) -> String {
         let Some(flushes) = &on.automatic_flushes else {
             continue;
         };
+
         let last = last_flush_text(Some(flushes));
         text += &format!(
             "\n\nAutomatic flushes to {} since watching started:\n  count  {} (last: {last})\n  sent   \
@@ -117,6 +123,7 @@ pub fn automatic_text(sync: &SyncReport) -> String {
             flushes.sent_files,
             size_text(flushes.sent_bytes),
         );
+
         if !flushes.most_sent.is_empty() {
             let lines = shorten(&flushes.most_sent, |sent| {
                 format!(
@@ -132,6 +139,7 @@ pub fn automatic_text(sync: &SyncReport) -> String {
             );
         }
     }
+
     text
 }
 
@@ -166,7 +174,9 @@ pub fn after_creation(Creation { sync, is_new, .. }: &Creation, is_watched: bool
             )
         };
     }
+
     let copied = after_start(name, sync.watching.as_ref().unwrap_or(&Watching::Off));
+
     if *is_new {
         format!("No files have been sent yet. {copied}")
     } else {

@@ -12,6 +12,7 @@ pub fn write(entries: &[RawEntry<'_>], is_compressed: bool, hash_length: usize) 
     let mut index = b"DIRC\0\0\0".to_vec();
     index.push(if is_compressed { 4 } else { 2 });
     index.extend((entries.len() as u32).to_be_bytes());
+
     let mut last = "";
     for (mode, stage, path) in entries {
         let start = index.len();
@@ -20,6 +21,7 @@ pub fn write(entries: &[RawEntry<'_>], is_compressed: bool, hash_length: usize) 
         index.resize(start + FIELDS_LENGTH + hash_length, 0x11);
         let length = path.len().min(0xfff) as u16;
         index.extend((stage << 12 | length).to_be_bytes());
+
         if is_compressed {
             let same = last.bytes().zip(path.bytes()).take_while(|(a, b)| a == b);
             let same = same.count();
@@ -33,6 +35,7 @@ pub fn write(entries: &[RawEntry<'_>], is_compressed: bool, hash_length: usize) 
             index.resize(start + (length + 1).next_multiple_of(8), 0);
         }
     }
+
     index.resize(index.len() + hash_length, 0x22);
     index
 }
@@ -44,6 +47,7 @@ fn write_number(mut number: usize, index: &mut Vec<u8>) {
         number = (number >> 7) - 1;
         bytes.push((number & 0x7f) as u8 | 0x80);
     }
+
     index.extend(bytes.iter().rev());
 }
 
@@ -66,10 +70,12 @@ const SCRIPT: u32 = 0o100_755;
 fn with_extension(name: &[u8; 4], length: u32) -> Vec<u8> {
     let mut index = write(&[(FILE, 0, "a")], false, 20);
     let hash = index.split_off(index.len() - 20);
+
     index.extend(name);
     index.extend(length.to_be_bytes());
     index.extend([7; 5]);
     index.extend(hash);
+
     index
 }
 
@@ -83,9 +89,12 @@ fn an_optional_extension_does_not_matter() {
 #[test]
 fn an_extension_that_changes_the_meaning_is_named() {
     let error = |name, length| parse(with_extension(name, length)).err();
+
     assert_eq!(error(b"link", 5), Some(Unusable::Split));
+
     let unknown = Unusable::Unknown("the extension `f\\x1bmn`".to_owned());
     assert_eq!(error(b"f\x1bmn", 5), Some(unknown));
+
     assert_eq!(error(b"TREE", 6), Some(Unusable::Damaged));
     assert_eq!(error(b"TREE", u32::MAX), Some(Unusable::Damaged));
 }
@@ -94,6 +103,7 @@ fn an_extension_that_changes_the_meaning_is_named() {
 fn an_unknown_version_is_named() {
     let mut index = write(&[], false, 20);
     index[7] = 5;
+
     let unknown = Unusable::Unknown("version 5".to_owned());
     assert_eq!(parse(index).err(), Some(unknown));
 }
@@ -122,6 +132,7 @@ fn a_file_in_a_merge_is_there_once() {
         (FILE, 1, "theirs"),
         (SCRIPT, 3, "theirs"),
     ];
+
     let expected = ["both", "theirs"].map(|path| (path.to_owned(), true));
     assert_eq!(files(&parse(write(&entries, false, 20)).unwrap()), expected);
 }
@@ -135,9 +146,11 @@ fn long_paths_in_few_bytes_take_little() {
         .collect();
     let entries: Vec<_> = paths.iter().map(|path| (FILE, 0, path.as_str())).collect();
     let index = write(&entries, true, 20);
+
     let started = Instant::now();
     let mut count = 0;
     parse(index).unwrap().for_each(|_, _| count += 1);
+
     assert_eq!(count, paths.len());
     assert!(started.elapsed() < Duration::from_secs(20));
 
@@ -163,6 +176,7 @@ proptest! {
         let entries = entries.map(|(path, is_script)| (if *is_script { SCRIPT } else { FILE }, 0, &**path));
         let hash_length = if is_sha256 { 32 } else { 20 };
         let index = write(&entries.collect::<Vec<_>>(), is_compressed, hash_length);
+
         prop_assert_eq!(files(&parse(index).unwrap()), expected);
     }
 
@@ -175,11 +189,14 @@ proptest! {
     ) {
         let entries: Vec<_> = files.iter().map(|(path, _)| (FILE, 0, &**path)).collect();
         let mut index = write(&entries, is_compressed, 20);
+
         for (place, byte) in damage {
             let place = place.index(index.len());
             index[place] = byte;
         }
+
         index.truncate(index.len() - end.index(4) * 7 % index.len());
+
         if let Ok(index) = parse(index) {
             index.for_each(|_, _| {});
         }

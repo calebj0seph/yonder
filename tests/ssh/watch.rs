@@ -28,6 +28,7 @@ fn copies_changes_until_the_sync_is_stopped() {
     write(".yonderignore", "ignored\n");
     write("ignored", "content");
     write("file", "first");
+
     let create = ["sync", "create", "my-project", "--server", "devbox"];
     let created = client.succeed(&create);
     assert_eq!(created["sync"]["watching"]["state"], "on", "{created:#}");
@@ -35,6 +36,7 @@ fn copies_changes_until_the_sync_is_stopped() {
 
     write("file", "second");
     expect_on_server(&client, "watched", "file", "second");
+
     fs::create_dir_all(directory.join("new/deep")).unwrap();
     write("new/deep/file", "content");
     expect_on_server(&client, "watched", "new/deep/file", "content");
@@ -55,6 +57,7 @@ fn copies_changes_until_the_sync_is_stopped() {
     fs::create_dir(&above).unwrap();
     fs::rename(&directory, above.join("my-project")).unwrap();
     fs::rename(&above, client.directory.path().join("renamed")).unwrap();
+
     let sync = client.succeed(&["sync", "list"])["syncs"][0].clone();
     assert_eq!(sync["watching"]["state"], "off", "{sync:#}");
 }
@@ -69,23 +72,29 @@ fn connects_again_after_a_cut_although_nothing_was_reported() {
     let unwatched = client.directory.path().join("file");
     fs::write(&file, "first").unwrap();
     fs::hard_link(&file, &unwatched).unwrap();
+
     client.succeed(&["sync", "create", "my-project", "--server", "devbox"]);
     expect_on_server(&client, "reconnected", "file", "first");
+
     fs::write(&unwatched, "second").unwrap();
     thread::sleep(Duration::from_secs(5));
+
     let name = format!("reconnected-{OS}");
     let on_server = format!("cat ~/{name}/my-project/file; pkill -f '[s]erve .*{name}'");
     let login_count = client.connection_count();
     assert_eq!(client.on_server(&on_server), "first", "it was reported");
+
     let started = Instant::now();
     while client.connection_count() == login_count {
         assert!(started.elapsed() < LIMIT, "it does not log in");
         thread::sleep(Duration::from_millis(100));
     }
+
     // Windows directory listings show the old size for a hard-linked file until it is opened by that path.
     if cfg!(unix) {
         expect_on_server(&client, "reconnected", "file", "second");
     }
+
     fs::write(&file, "third").unwrap();
     expect_on_server(&client, "reconnected", "file", "third");
     assert_eq!(client.connection_count(), login_count + 1);
@@ -98,8 +107,10 @@ fn goes_on_after_a_restart_of_the_daemon_when_a_command_has_reached_the_server()
     let client = Client::with_data_root("restarted");
     let file = client.directory.path().join("my-project/file");
     fs::write(&file, "first").unwrap();
+
     client.succeed(&["sync", "create", "my-project", "--server", "devbox"]);
     expect_on_server(&client, "restarted", "file", "first");
+
     client.succeed(&["daemon", "stop"]);
     fs::write(&file, "second").unwrap();
     client.succeed(&["sync", "list"]);
@@ -115,8 +126,10 @@ fn copies_a_new_executable_bit() {
     let client = Client::with_data_root("watched-bits");
     let file = client.directory.path().join("my-project/file");
     fs::write(&file, "content").unwrap();
+
     client.succeed(&["sync", "create", "my-project", "--server", "devbox"]);
     expect_on_server(&client, "watched-bits", "file", "content");
+
     fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
     client.on_server(&format!(
         "timeout 60 sh -c 'while [ ! -x ~/watched-bits-{OS}/my-project/file ]; do sleep 0.1; done'"
@@ -130,6 +143,7 @@ fn deletes_the_sync_with_its_directory() {
     let client = Client::with_data_root("deleted-here");
     let directory = client.directory.path().join("my-project");
     fs::write(directory.join("file"), "first").unwrap();
+
     let create = ["sync", "create", "my-project", "--server", "devbox"];
     client.succeed(&create);
     expect_on_server(&client, "deleted-here", "file", "first");
@@ -138,6 +152,7 @@ fn deletes_the_sync_with_its_directory() {
     fs::remove_dir_all(&directory).unwrap();
     fs::create_dir(&directory).unwrap();
     fs::write(directory.join("file"), "second").unwrap();
+
     let created = client.succeed(&create);
     assert_eq!(created["created"], true, "{created:#}");
     expect_on_server(&client, "deleted-here", "file", "second");
@@ -153,6 +168,7 @@ fn deletes_the_sync_with_its_directory() {
         assert!(started.elapsed() < LIMIT, "the server still has the sync");
         thread::sleep(Duration::from_millis(100));
     }
+
     let (_, document) = client.json(&["sync", "stop", "my-project"]);
     let message = document["error"]["message"].to_string();
     assert!(message.contains("was deleted"), "{document:#}");
@@ -165,6 +181,7 @@ fn deletes_the_sync_with_its_directory_although_the_daemon_stops_at_once() {
     let client = Client::with_data_root("deleted-stop");
     let directory = client.directory.path().join("my-project");
     fs::write(directory.join("file"), "first").unwrap();
+
     let create = ["sync", "create", "my-project", "--server", "devbox"];
     client.succeed(&create);
     expect_on_server(&client, "deleted-stop", "file", "first");
@@ -172,6 +189,7 @@ fn deletes_the_sync_with_its_directory_although_the_daemon_stops_at_once() {
     fs::remove_dir_all(&directory).unwrap();
     fs::create_dir(&directory).unwrap();
     client.succeed(&["daemon", "stop"]);
+
     let created = client.succeed(&create);
     assert_eq!(created["created"], true, "{created:#}");
     let left = client.on_server(&format!("ls ~/deleted-stop-{OS}/my-project"));
@@ -194,8 +212,10 @@ mod interruption {
         let client = Client::with_data_root(name);
         client.succeed(&["sync", "create", "my-project", "--server", "devbox"]);
         let copy = format!("/home/tester/{name}-{OS}/my-project");
+
         for round in 1..=5 {
             let directory = client.directory.path().join("my-project");
+
             // Move the populated directory in so all files appear at once.
             let staged = client.directory.path().join("staged");
             fs::create_dir(&staged).unwrap();
@@ -210,6 +230,7 @@ mod interruption {
             while !Path::new(&placed).exists() {
                 assert!(started.elapsed() < LIMIT, "{placed} has not arrived");
             }
+
             interrupt(&client);
 
             let expected = FILE_COUNT * round;
@@ -222,6 +243,7 @@ mod interruption {
                 if count == expected {
                     break;
                 }
+
                 let is_late = started.elapsed() > LIMIT;
                 assert!(!is_late, "{count} of {expected} files arrived, {list:#}");
                 thread::sleep(Duration::from_millis(200));

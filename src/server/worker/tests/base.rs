@@ -27,6 +27,7 @@ impl Place {
                 .unwrap()
                 .unwrap();
         }
+
         Self {
             worker: Worker::new(root),
             base,
@@ -56,6 +57,7 @@ impl Place {
             },
             source: ContentSource::Base(content.len() as u64),
         });
+
         let apply = Request::Apply {
             key: self.new.clone(),
             base: Some(self.base.clone()),
@@ -65,6 +67,7 @@ impl Place {
                 contents: Compressed::new(b""),
             },
         };
+
         self.worker.answer(apply, &|_| true)
     }
 
@@ -74,8 +77,10 @@ impl Place {
     fn expect(&mut self, content: &str, is_taken: bool) {
         let answer = self.take(&[("file", content)], Executable::No);
         assert_eq!(answer, nothing_failed());
+
         let taken = fs::read_to_string(self.path("new/file")).ok();
         assert_eq!(taken.as_deref(), is_taken.then_some(content));
+
         let open = self.worker.open.as_ref().unwrap();
         let path = "file".to_owned().try_into().unwrap();
         assert_eq!(open.index.get(&path).unwrap().is_some(), is_taken);
@@ -94,12 +99,15 @@ fn nothing_failed() -> Reply {
 #[tokio::test]
 async fn a_file_is_copied_with_its_time() {
     let mut place = Place::with_file("content").await;
+
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
     let file = fs::File::options()
         .write(true)
         .open(place.path("base/file"));
     file.unwrap().set_modified(old).unwrap();
+
     place.expect("content", true);
+
     let modified = |path| fs::metadata(place.path(path)).unwrap().modified().unwrap();
     assert_eq!(modified("new/file"), old);
     assert_eq!(modified("base/file"), old);
@@ -112,11 +120,13 @@ async fn a_file_is_copied_with_its_time() {
 async fn a_file_that_replaces_another_one_is_new() {
     let mut place = Place::with_file("before").await;
     place.expect("before", true);
+
     let base = place.path("base/file");
     fs::write(&base, "content").unwrap();
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
     let file = fs::File::options().write(true).open(base).unwrap();
     file.set_modified(old).unwrap();
+
     place.expect("content", true);
     let new = fs::metadata(place.path("new/file")).unwrap();
     assert!(new.modified().unwrap() > old);
@@ -127,6 +137,7 @@ async fn a_file_without_the_right_content_is_not_there_afterwards() {
     // Same size as expected, so only hashing detects the mismatch.
     let mut place = Place::with_file("CONTENT").await;
     place.expect("content", false);
+
     fs::remove_file(place.path("base/file")).unwrap();
     place.expect("content", false);
 }
@@ -134,6 +145,7 @@ async fn a_file_without_the_right_content_is_not_there_afterwards() {
 #[tokio::test]
 async fn a_base_that_is_gone_has_no_files() {
     let mut place = Place::with_file("content").await;
+
     let base = place.base.clone();
     place.base.id = Id::random();
     place.expect("content", false);
@@ -150,9 +162,11 @@ async fn a_base_that_is_gone_has_no_files() {
 async fn a_large_file_that_changes_during_the_copy_is_not_there_afterwards() {
     let content = "a".repeat(600_000);
     let mut place = Place::with_file(&content).await;
+
     let path = place.path("base/file");
     let changed = content[..599_999].to_owned() + "b";
     DURING_COPY.set(Some(Box::new(move || fs::write(path, changed).unwrap())));
+
     place.expect(&content, false);
 }
 
@@ -171,18 +185,22 @@ async fn a_file_without_space_fails_alone() {
     let mut place = Place::with_file("content").await;
     fs::write(place.path("base/other"), "fit").unwrap();
     fs::write(place.path(".yonder").join(ROOM), "3").unwrap();
+
     let answer = place.take(&[("file", "content"), ("other", "fit")], Executable::No);
     let Reply::Changed { failed, .. } = answer else {
         panic!("{answer:?}");
     };
+
     let [failed] = failed.try_into().unwrap();
     assert_eq!(failed.path.as_str(), "file");
     assert!(
         matches!(failed.reason, FailureReason::DiskFull(_)),
         "{failed:?}"
     );
+
     let other = fs::read_to_string(place.path("new/other"));
     assert_eq!(other.unwrap(), "fit");
+
     let index = &place.worker.open.as_ref().unwrap().index;
     let has_record = |path: &str| {
         let path = path.to_owned().try_into().unwrap();
@@ -210,6 +228,7 @@ mod on_a_server {
         place.expect("content", false);
 
         symlink(outside.path(), place.path("base/directory")).unwrap();
+
         let directory = Request::Apply {
             key: place.new.clone(),
             base: None,
@@ -224,6 +243,7 @@ mod on_a_server {
             },
         };
         assert_eq!(place.worker.answer(directory, &|_| true), nothing_failed());
+
         let answer = place.take(&[("directory/file", "content")], No);
         assert_eq!(answer, nothing_failed());
         assert!(!place.path("new/directory/file").exists());
@@ -249,6 +269,7 @@ mod on_a_server {
             let mut place = Place::with_file("content").await;
             let mode = fs::Permissions::from_mode(before);
             fs::set_permissions(place.path("base/file"), mode).unwrap();
+
             place.take(&[("file", "content")], executable);
             let taken = fs::metadata(place.path("new/file")).unwrap();
             assert_eq!(taken.mode() & 0o100, after, "{before:o} {executable:?}");
@@ -262,6 +283,7 @@ mod on_a_server {
             let mut place = Place::with_file("content").await;
             let source = fs::Permissions::from_mode(mode);
             fs::set_permissions(place.path("base/file"), source).unwrap();
+
             let from = "file".to_owned().try_into().unwrap();
             let copy = ContentSource::Copy { from, size: 7 };
             let puts = [("copy", copy), ("sent", ContentSource::Sent(7))];
@@ -270,6 +292,7 @@ mod on_a_server {
                 entry: Entry::file(ContentId::of(b"content")),
                 source,
             });
+
             let apply = Request::Apply {
                 key: place.base.clone(),
                 base: None,
@@ -280,6 +303,7 @@ mod on_a_server {
                 },
             };
             assert_eq!(place.worker.answer(apply, &|_| true), nothing_failed());
+
             let [copied, sent] = ["base/copy", "base/sent"]
                 .map(|path| fs::metadata(place.path(path)).unwrap().mode());
             assert_eq!(copied, sent, "{mode:o}");

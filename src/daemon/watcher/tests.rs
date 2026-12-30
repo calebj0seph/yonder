@@ -37,6 +37,7 @@ impl Place {
         fs::create_dir_all(root.join("directory")).unwrap();
         fs::write(root.join("file"), "old").unwrap();
         fs::write(root.join("directory/file"), "old").unwrap();
+
         let outside = directory.path().join("outside");
         fs::create_dir(&outside).unwrap();
         link_directory(&outside, &root.join("link"));
@@ -46,17 +47,20 @@ impl Place {
             let _ = report.send(notice);
         });
         let watcher = watch_with_notify()(&root, on_notice).unwrap();
+
         let place = Self {
             directory,
             notices,
             _watcher: watcher,
             last_count: Cell::default(),
         };
+
         if cfg!(target_os = "macos") {
             // macOS can still deliver events from creating the test directory.
             thread::sleep(Duration::from_secs(2));
             place.changes();
         }
+
         place
     }
 
@@ -73,17 +77,20 @@ impl Place {
         self.last_count.set(count + 1);
         let last = format!("last-{count}");
         fs::write(self.root().join(&last), "").unwrap();
+
         let mut changes = Vec::new();
         loop {
             let notice = self.notices.recv_timeout(LIMIT).unwrap();
             let Notice::Change(Change { path, kind }) = notice else {
                 panic!("{notice:?}");
             };
+
             let is_directory = self.root().join(&path).is_dir();
             let path = path.to_str().unwrap().replace('\\', "/");
             if path == last {
                 return changes;
             }
+
             // Ignore sentinel files from earlier calls whose events arrive late.
             if !path.starts_with("last-") && !(is_directory && kind == ChangeKind::Modified) {
                 changes.push(path);
@@ -97,6 +104,7 @@ impl Place {
         let started = Instant::now();
         let mut changes = self.changes();
         let has = |changes: &[String], path: &str| changes.iter().any(|one| one == path);
+
         // macOS events are not strictly ordered, so seeing the sentinel file does not mean earlier events
         // have arrived.
         while cfg!(target_os = "macos")
@@ -105,6 +113,7 @@ impl Place {
         {
             changes.extend(self.changes());
         }
+
         for path in paths {
             assert!(has(&changes, path), "{path}: {changes:?}");
         }
@@ -119,6 +128,7 @@ impl Place {
             thread::sleep(Duration::from_secs(2));
             changes.extend(self.changes());
         }
+
         assert_eq!(changes, [""; 0]);
     }
 
@@ -163,6 +173,7 @@ mod reports {
         let place = Place::new();
         fs::create_dir_all(place.root().join("new/deep")).unwrap();
         fs::write(place.root().join("new/deep/file"), "new").unwrap();
+
         // Files created immediately can precede Linux's new watch, and the next scan will pick them up.
         place.expect_changes(&["new"]);
         place.expect_watched("new/deep");
@@ -211,6 +222,7 @@ mod reports {
         let place = Place::new();
         fs::remove_file(place.root().join("file")).unwrap();
         fs::create_dir(place.root().join("file")).unwrap();
+
         let first = loop {
             match place.notices.recv_timeout(LIMIT).unwrap() {
                 Notice::Change(change) if change.path.as_os_str() == "file" => {
@@ -222,6 +234,7 @@ mod reports {
                 _ => {}
             }
         };
+
         assert_eq!(first, ChangeKind::Removed);
     }
 
@@ -252,6 +265,7 @@ mod reports {
             let stop = CancellationToken::new();
             scan_directory(&place.root(), &cache, Reads::All, threads, &stop).unwrap();
         }
+
         place.expect_no_changes();
     }
 
@@ -280,14 +294,18 @@ mod reports {
         if rustix::process::geteuid().is_root() {
             return;
         }
+
         let place = Place::new();
         let secret = place.directory.path().join("secret");
         fs::create_dir(&secret).unwrap();
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o300)).unwrap();
+
         let moved = place.root().join("secret");
         fs::rename(&secret, &moved).unwrap();
+
         let mut notices = place.notices.iter();
         assert!(notices.any(|notice| matches!(notice, Notice::Incomplete)));
+
         fs::set_permissions(&moved, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
@@ -299,13 +317,16 @@ fn the_directory_above_can_be_renamed_after_the_end() {
     let above = directory.path().join("above");
     let root = above.join("my-project");
     fs::create_dir_all(&root).unwrap();
+
     // Repeat because a single pass could succeed by timing luck.
     for _ in 0..20 {
         let watcher = watch_with_notify()(&root, Box::new(|_| {})).unwrap();
         let renamed = directory.path().join("renamed");
+
         if cfg!(windows) {
             fs::rename(&above, &renamed).unwrap_err();
         }
+
         drop(watcher);
         fs::rename(&above, &renamed).unwrap();
         fs::rename(&renamed, &above).unwrap();

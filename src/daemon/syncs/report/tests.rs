@@ -19,11 +19,13 @@ fn answers(id: &Id) -> Answers {
         name: name(),
         id: id.clone(),
     };
+
     let state = RecordState::Created;
     let holdings = Holdings {
         root: "/srv/yonder".to_owned(),
         syncs: vec![ServerSync { key, state }],
     };
+
     Answers::from([("devbox".to_owned().try_into().unwrap(), Ok(holdings))])
 }
 

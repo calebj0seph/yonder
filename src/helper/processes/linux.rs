@@ -43,6 +43,7 @@ pub fn in_session(leader: Pid) -> Vec<Process> {
     let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
     let ids = entries.filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?));
     let members = ids.filter(|id| *id != leader && session_of(*id) == Some(leader));
+
     let open = members.filter_map(|id| {
         let handle = pidfd_open(id, PidfdFlags::empty()).ok()?;
         // Another process could have reused `id` since we checked. Once opened, `handle` refers either to the

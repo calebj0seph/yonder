@@ -39,6 +39,7 @@ use crate::{
 use parts::{Reading, Recipe};
 
 mod parts;
+
 #[cfg(test)]
 use crate::test_moments::{self, Moment};
 
@@ -62,11 +63,15 @@ pub struct Outgoing {
 pub enum Step {
     /// Applies a batch of changes to the server's copy, if nothing fails.
     Change,
+
     /// Starts sending the large file with this number.
     StartFile(u64),
+
     FilePart,
+
     /// Moves the staged large file with this number into place, if nothing fails.
     EndFile(u64),
+
     /// Completes a large file's recipe. The [`Sender`] then waits for the server to report which chunks it
     /// needs.
     EndRecipe,
@@ -88,13 +93,18 @@ pub struct Sent {
     /// Entries sent with a different value from the plan, because the file or symlink changed after the
     /// scan.
     pub newer: Vec<(WirePath, Entry)>,
+
     /// Paths where the entry disappeared on the client before it could be sent.
     pub gone: Vec<WirePath>,
+
     pub unread: Vec<(WirePath, Unread)>,
+
     /// Paths in `unread` for which we already sent at least one part of a large file before giving up.
     pub given_up: Vec<WirePath>,
+
     /// Compressed byte count of file parts sent over bulk connections.
     pub bulk_bytes: u64,
+
     /// Whether sending stopped early because `.yonderignore` no longer matches the scan or could not be
     /// read.
     pub is_outdated: bool,
@@ -180,11 +190,13 @@ impl Sender {
             Err(Interrupted::Outdated) => self.sent.is_outdated = true,
             done => done?,
         }
+
         Ok(self.sent)
     }
 
     fn send_all(&mut self, plan: Plan) -> Result<(), Interrupted> {
         self.base = plan.base;
+
         // Send server-side copies (and their parent directories) before removals, because the server can
         // only copy a source file while it still exists.
         let copies = plan.puts.iter().filter(|put| put.copied_from.is_some());
@@ -193,9 +205,11 @@ impl Sender {
         let puts = plan.puts.into_iter();
         let (copies, puts) = puts.partition(|put| first.contains(put.path.as_str()));
         self.send_puts(copies)?;
+
         for removal in plan.removals {
             self.remove(removal)?;
         }
+
         // Flush removals in their own batch before sending new puts. The server stages all puts in a
         // message before deleting anything, so on a full disk removals must not wait for space that only
         // they can free.
@@ -210,19 +224,23 @@ impl Sender {
                 gone.push(put);
             }
         }
+
         // Check `unread` as well as `gone`, because Windows refuses access to a directory that was
         // deleted while open.
         let is_incomplete = !gone.is_empty() || !self.sent.unread.is_empty();
         if is_incomplete && !self.root.is_in_place() {
             return Err(Interrupted::RootMissing);
         }
+
         self.send_batch()?;
+
         for put in gone.into_iter().rev() {
             if put.replaces_file {
                 self.remove(Removal::Remove(put.path.clone()))?;
             }
             self.sent.gone.push(put.path);
         }
+
         self.send_batch()
     }
 
@@ -245,6 +263,7 @@ impl Sender {
         if !self.batch.has_room(removal.path(), 0) {
             self.send_batch()?;
         }
+
         self.batch.paths_length += removal.path().as_str().len();
         self.batch.removals.push(removal);
         Ok(())
@@ -271,6 +290,7 @@ impl Sender {
         if !self.batch.has_room(&path, content.len()) {
             self.send_batch()?;
         }
+
         self.batch.paths_length += path.as_str().len();
         self.batch.contents.extend_from_slice(content);
         self.batch.puts.push(Put {
@@ -291,6 +311,7 @@ impl Sender {
             Err(error) if is_gone(&error) => return Ok(false),
             Err(error) => self.report_unread(put, Unread::Unreadable(error.to_string())),
         }
+
         Ok(true)
     }
 
@@ -298,6 +319,7 @@ impl Sender {
     fn send_link(&mut self, put: &PlannedPut) -> Result<bool, Interrupted> {
         // Drop cached parent handles in case an open directory moved along with the symlink.
         self.opener.close();
+
         let target = match self.opener.read_link(&put.path) {
             Ok((target, _)) => target,
             Err(error) if is_gone(&error) => return Ok(false),
@@ -311,6 +333,7 @@ impl Sender {
                 return Ok(true);
             }
         };
+
         let entry = Entry::Symlink(ContentId::of(&target));
         self.put(put.path.clone(), entry, &target)?;
         self.report_newer(put, entry);
@@ -323,9 +346,11 @@ impl Sender {
     fn ask_copy(&mut self, put: &PlannedPut, source: &CopySource) -> Result<bool, Interrupted> {
         let from = source.path.clone();
         let is_there = self.ask(put, |size| ContentSource::Copy { from, size })?;
+
         if source.is_last_use {
             self.remove(Removal::Remove(source.path.clone()))?;
         }
+
         self.send_batch()?;
         Ok(is_there)
     }
@@ -343,6 +368,7 @@ impl Sender {
                 // Close the file before queueing: the connection can be slow, and Windows cannot
                 // rename a directory containing an open file.
                 drop(file);
+
                 // Use the scanned size for large files, because the local file can have grown since the
                 // scan while `put.entry` still holds the scanned content's hash.
                 let size = put.seen.unwrap_or(stat).size;
@@ -352,6 +378,7 @@ impl Sender {
             Ok(Opened::OtherKind) => self.report_unread(put, Unread::Changing),
             Err(error) => self.report_unread(put, Unread::Unreadable(error.to_string())),
         }
+
         Ok(true)
     }
 
@@ -359,6 +386,7 @@ impl Sender {
     fn send_file(&mut self, put: &PlannedPut) -> Result<bool, Interrupted> {
         #[cfg(test)]
         test_moments::reach(self.root.path(), Moment::Between);
+
         let mut unread = Unread::Changing;
         self.has_sent_data = false;
         for _ in 0..MAX_ATTEMPTS {
@@ -377,6 +405,7 @@ impl Sender {
                 Ok(Opened::File(file, stat)) => self.send_small_file(put, file, stat),
                 Err(error) => Err(Failure::Read(error)),
             };
+
             match read {
                 Ok(Some(entry)) => {
                     self.report_newer(put, entry);
@@ -391,8 +420,10 @@ impl Sender {
                 Err(Failure::Interrupted(interrupted)) => return Err(interrupted),
             }
         }
+
         // Drop cached parent handles in case an open directory moved along with the file.
         self.opener.close();
+
         if self.has_sent_data {
             self.sent.given_up.push(put.path.clone());
         }
@@ -410,8 +441,10 @@ impl Sender {
     ) -> Result<Option<Entry>, Failure> {
         let mut content = Vec::with_capacity(before.size as usize);
         file.by_ref().take(before.size).read_to_end(&mut content)?;
+
         #[cfg(test)]
         test_moments::reach(self.root.path(), Moment::FileRead);
+
         let metadata = file.metadata()?;
         let is_same_again = || {
             file.rewind()?;
@@ -423,12 +456,15 @@ impl Sender {
         if content.len() as u64 != before.size || !is_steady {
             return Ok(None);
         }
+
         if !source::leads_to(self.root.handle(), &put.path, &file)? {
             return Ok(None);
         }
+
         // Close the file before queueing: the connection can be slow, and Windows cannot rename a
         // directory containing an open file.
         drop(file);
+
         let entry = put.newer_entry(ContentId::of(&content), &metadata);
         self.put(put.path.clone(), entry, &content)?;
         Ok(Some(entry))
@@ -450,11 +486,14 @@ impl Sender {
         let Some(seen) = put.seen else {
             return Ok(None);
         };
+
         // Close cached parent handles because reading the whole file can take a long time.
         self.opener.close();
+
         // Call `Bulk::parts` before reading so bulk SSH logins can start while we hash the file.
         let bulk = self.bulk.as_ref().filter(|_| seen.size >= bulk::MIN_SIZE);
         let parts = bulk.and_then(Bulk::parts);
+
         if parts.is_some() || put.replaces_file && seen.size >= MIN_COMPARED_FILE {
             let is_wanted = || !self.queue.is_closed();
             match Recipe::read(put, &mut file, seen.size, is_wanted)? {
@@ -465,6 +504,7 @@ impl Sender {
                 Reading::TooMany => file.rewind()?,
             }
         }
+
         // Verify the hash locally when metadata changed, to avoid sending content that no longer matches.
         if now != seen {
             let mut hasher = blake3::Hasher::new();
@@ -475,9 +515,12 @@ impl Sender {
             if !put.has_hash(&hasher) {
                 return Ok(None);
             }
+
             file.rewind()?;
         }
+
         let number = self.start_file(put, seen.size, Transfer::Whole)?;
+
         let mut hasher = blake3::Hasher::new();
         let handle = file.try_clone()?;
         let is_complete = self.read_parts(&mut file, seen.size, |sender, part| {
@@ -485,12 +528,15 @@ impl Sender {
             // The reply to `StartFile` or an earlier `FileData` already carries the refusal reason.
             Ok(!sender.is_refused(number) && sender.send_data(put, &handle, part, None)?)
         })?;
+
         if self.is_refused(number) {
             return Ok(Some(put.entry));
         }
+
         if !is_complete || !put.has_hash(&hasher) {
             return Ok(None);
         }
+
         let entry = put.entry_with(&file.metadata()?);
         self.end_file(number, entry)?;
         Ok(Some(entry))
@@ -509,14 +555,17 @@ impl Sender {
             if self.queue.is_closed() {
                 return Err(Interrupted::Closed.into());
             }
+
             let limit = missing.min(MAX_CONTENT_LENGTH as u64);
             let mut part = Vec::with_capacity(limit as usize);
             file.by_ref().take(limit).read_to_end(&mut part)?;
             if (part.len() as u64) < limit || !use_part(self, &part)? {
                 return Ok(false);
             }
+
             missing -= limit;
         }
+
         Ok(true)
     }
 
@@ -529,6 +578,7 @@ impl Sender {
     ) -> Result<u64, Interrupted> {
         // Flush pending batches so parent directories exist on the server before starting the file.
         self.send_batch()?;
+
         let number = self.last_file.fetch_add(1, Ordering::Relaxed) + 1;
         let start = Request::StartFile {
             key: self.key.clone(),
@@ -558,15 +608,18 @@ impl Sender {
         if !source::leads_to(self.root.handle(), &put.path, file)? {
             return Ok(false);
         }
+
         let (key, content) = (self.key.clone(), Compressed::new(content));
         let Some((upload, offset)) = upload else {
             self.queue(Request::FileData { key, content }, Step::FilePart)?;
             self.has_sent_data = true;
             return Ok(true);
         };
+
         self.check_source()?;
         self.has_sent_data = true;
         self.sent.bulk_bytes += content.compressed_length() as u64;
+
         let name = upload.name.clone();
         Ok(upload.send(Request::StorePart(FilePart {
             key,
@@ -589,6 +642,7 @@ impl Sender {
         if batch.removals.is_empty() && batch.puts.is_empty() {
             return Ok(());
         }
+
         let request = Request::Apply {
             key: self.key.clone(),
             base: self.base.clone(),
@@ -609,6 +663,7 @@ impl Sender {
     /// any move, after which no later flush could correct what the server received.
     fn queue(&mut self, request: Request, step: Step) -> Result<(), Interrupted> {
         self.check_source()?;
+
         // Close cached parent handles because sending to the connection can block.
         self.opener.close();
         self.queue
@@ -621,18 +676,23 @@ impl Sender {
     fn check_source(&self) -> Result<(), Interrupted> {
         #[cfg(test)]
         test_moments::reach(self.root.path(), Moment::Between);
+
         let now = self.seen.read_ignore_file(&self.root);
         if !now.is_ok_and(|now| now == self.ignore_file) {
             return Err(Interrupted::Outdated);
         }
+
         if !self.root.is_in_place() {
             return Err(Interrupted::RootMissing);
         }
+
         #[cfg(test)]
         test_moments::reach(self.root.path(), Moment::Between);
+
         if self.queue.is_closed() {
             return Err(Interrupted::Closed);
         }
+
         Ok(())
     }
 
@@ -669,6 +729,7 @@ impl PlannedPut {
             Executable::NotSpecified => self.entry.executable(),
             known => known,
         };
+
         Entry::File {
             content,
             executable,

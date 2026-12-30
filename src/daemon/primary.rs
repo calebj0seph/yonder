@@ -81,11 +81,14 @@ pub struct Compared {
     /// Identifier of the server directory whose files were checked, or `None` if files on disk were not
     /// checked.
     pub directory: Option<DirectoryId>,
+
     /// Paths where the entries on disk differ from the server's index.
     pub drifted: Counted<BTreeSet<WirePath>>,
+
     /// Paths where only a file's executable bit differs from the server's index, populated only for
     /// [`FileCheck::All`].
     pub other_modes: Counted<BTreeSet<WirePath>>,
+
     /// The server's index, or `None` if its digest matched the client's.
     pub index: Option<ServerIndex>,
 }
@@ -100,6 +103,7 @@ impl Primary {
             ..
         } = connection;
         let requests = Arc::new(Requests::new(name.clone(), server.root.clone(), budget));
+
         let mut incoming = link.incoming;
         tokio::spawn({
             let requests = Arc::clone(&requests);
@@ -112,12 +116,14 @@ impl Primary {
                         return;
                     }
                 }
+
                 let reason = match ended.await {
                     Ok(Err(error)) => error.to_string(),
                     _ => "connection closed".to_owned(),
                 };
                 info!("the connection to {name} ended: {reason}");
                 requests.end(&reason);
+
                 if let Some(mut ssh) = ssh {
                     // Wait briefly for `ssh` to finish closing the session. Otherwise the login can linger
                     // on the server for hours, because the reset Windows sends for a killed process can
@@ -126,6 +132,7 @@ impl Primary {
                 }
             }
         });
+
         Self {
             root: server.root,
             boot_id: server.boot_id,
@@ -170,17 +177,20 @@ impl Primary {
     /// exhaust the shared unanswered-request budget.
     pub async fn place_for_flush(&self, is_automatic: bool) -> Result<FlushPlace<'_>, CliError> {
         const ENDLESS: &str = "nothing closes the semaphore";
+
         let place = async {
             let automatic = if is_automatic {
                 Some(self.automatic_places.acquire().await.expect(ENDLESS))
             } else {
                 None
             };
+
             FlushPlace {
                 _place: self.flush_places.acquire().await.expect(ENDLESS),
                 _automatic: automatic,
             }
         };
+
         tokio::select! {
             biased;
             error = self.ended() => Err(error),
@@ -193,6 +203,7 @@ impl Primary {
     pub async fn open_root(&self, client: Id) -> Result<(), CliError> {
         match self.request(Request::OpenRoot { client }).await? {
             Reply::RootOpened => Ok(()),
+
             Reply::RootLocked { process_id } => {
                 let process = process_id.map(|id| format!(" (process {id} on the server)"));
                 Err(CliError::new(
@@ -208,6 +219,7 @@ impl Primary {
                         .to_owned(),
                 ))
             }
+
             Reply::RootOfOtherClient => Err(CliError::new(
                 "server-root-of-other-client",
                 4,
@@ -221,6 +233,7 @@ impl Primary {
                  machine before its list of syncs was lost."
                     .to_owned(),
             )),
+
             reply => Err(unexpected(&reply)),
         }
     }
@@ -252,12 +265,14 @@ impl Primary {
                     Reply::IndexLost(reason) => return Err(index_lost(&base.name, &reason)),
                     reply => return Err(unexpected(&reply)),
                 }
+
                 // Copying many files can take an unbounded amount of time, so do not apply a response
                 // timeout.
                 let create = Request::CreateWithCopy { key, base, skipped };
                 self.send(create).await?.answer_without_limit().await?.0
             }
         };
+
         match reply {
             Reply::SyncCreated(left_out) => Ok(Ok(left_out)),
             Reply::CreationRefused(refusal) => Ok(Err(refusal)),
@@ -356,6 +371,7 @@ impl Comparison {
             Reply::IndexLost(reason) => return Err(index_lost(&self.name, &reason)),
             reply => return Err(unexpected(&reply)),
         };
+
         let budget = self.requests.budget.clone();
         // Building sorted collections from a large index can take a long time and must not stall the async
         // runtime's pings.
@@ -364,8 +380,10 @@ impl Comparison {
                 Some(parts) => Some(budget.sort::<_, Index>(parts)?.map(Arc::new)),
                 None => None,
             };
+
             let drifted = budget.sort(answer.drifted)?;
             let other_modes = budget.sort(answer.other_modes)?;
+
             Some(Compared {
                 directory: answer.directory,
                 drifted,
@@ -373,6 +391,7 @@ impl Comparison {
                 index,
             })
         });
+
         let compared = compared.await.expect("sorting does not panic");
         compared.ok_or_else(|| self.requests.no_room())
     }

@@ -45,6 +45,7 @@ struct Attempt {
     /// Outcome of the deletion once settled, shared with waiting callers. The lock is held throughout an
     /// attempt so two tasks do not ask the server to delete the same copy concurrently.
     settled: tokio::sync::Mutex<Option<Settled>>,
+
     last_error: Mutex<Option<CliError>>,
 }
 
@@ -101,12 +102,14 @@ impl Syncs {
     ) -> Vec<(ServerName, oneshot::Receiver<Result<Settled, CliError>>)> {
         let mut deletions = self.deletions.lock().unwrap();
         while deletions.try_join_next().is_some() {}
+
         let first_attempts = on_servers.into_iter().map(|task| {
             let (first, result) = oneshot::channel();
             let server = task.server.clone();
             deletions.spawn(task.run(Arc::downgrade(self), first));
             (server, result)
         });
+
         first_attempts.collect()
     }
 
@@ -120,6 +123,7 @@ impl Syncs {
         let older = owed
             .iter()
             .filter(|owed| owed.key.name == *name && servers.contains(&owed.server));
+
         let deletions = older.map(async |OwedDeletion { key, server, .. }| {
             let attempt = self.attempts.of(&key.id);
             let settled = self
@@ -127,6 +131,7 @@ impl Syncs {
                 .await;
             (server.clone(), settled)
         });
+
         join_all(deletions).await
     }
 
@@ -143,6 +148,7 @@ impl Syncs {
         if let Some(settled) = &*settled {
             return Ok(settled.clone());
         }
+
         let delete = async |primary: Arc<Primary>| {
             // The configuration may have changed during login, cancelling the deletion, or an earlier
             // attempt may have already finished it. Fail if the configuration file is missing, because we
@@ -151,9 +157,11 @@ impl Syncs {
             if !self.is_owed(key).await {
                 return Ok(Settled::NotOwed);
             }
+
             let path = delete_through(&primary, server, key).await?;
             Ok(Settled::Deleted(path))
         };
+
         let mut deleted = self.ask_one(server, caller, &delete).await;
         if self.is_owed(key).await {
             if deleted.is_ok()
@@ -161,6 +169,7 @@ impl Syncs {
             {
                 deleted = Err(error);
             }
+
             if let Err(error) = deleted {
                 if error.code != NOT_USED {
                     self.attempts.note(&key.id, Some(&error));
@@ -168,6 +177,7 @@ impl Syncs {
                 return Err(with_next_step(error));
             }
         }
+
         self.attempts.forget(&key.id);
         // Ignore any error if the deletion is no longer owed.
         let deleted = deleted.unwrap_or(Settled::NotOwed);
@@ -197,6 +207,7 @@ impl Syncs {
             .filter(|owed| owed.key.name == *name)
             .map(|owed| (&owed.server, &owed.key.id))
             .collect();
+
         let deleted_directories = self.deleted_directories.lock().unwrap();
         let mut error = match deleted_directories.get(name) {
             Some(directory) => deleted_with_directory(name, directory),
@@ -218,6 +229,7 @@ impl Syncs {
                     .to_owned(),
             ),
         };
+
         self.add_last_errors(&mut error, owed);
         error
     }
@@ -260,27 +272,32 @@ impl KeepDeleting {
             server,
             attempt,
         } = self;
+
         let Some(mut reached) = syncs
             .upgrade()
             .map(|syncs| syncs.servers.subscribe(&server))
         else {
             return;
         };
+
         let mut first = Some(first);
         let mut retry = None;
         loop {
             let Some(syncs) = syncs.upgrade() else { return };
+
             reached.borrow_and_update();
             let settled = syncs
                 .delete_owed(&attempt, &server, &key, Caller::Watcher)
                 .await;
             drop(syncs);
+
             let error = settled.as_ref().err().cloned();
             if let Some(first) = first.take() {
                 // A command may be waiting for the first attempt's result.
                 let _ = first.send(settled);
             }
             let Some(error) = error else { return };
+
             let is_away = error.exit_code == UNAVAILABLE;
             if !is_away {
                 warn!(
@@ -288,6 +305,7 @@ impl KeepDeleting {
                     key.name, error.message
                 );
             }
+
             let wait = next_retry(retry);
             retry = Some(wait);
             select! {
@@ -305,6 +323,7 @@ fn with_next_step(error: CliError) -> CliError {
     if error.code == LOGIN_REFUSED {
         return error;
     }
+
     let hint = format!(
         "Yonder retries the deletion automatically within {} minutes once the problem is resolved.",
         LAST_RETRY.as_secs() / 60

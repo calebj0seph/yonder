@@ -9,11 +9,14 @@ use crate::test_directory::TestDirectory;
 async fn takes_the_lock_after_a_command_has_looked_for_a_daemon() {
     let parent = TestDirectory::new();
     let directory = StateDirectory::at(parent.path().join("yonder")).unwrap();
+
     let command = directory.lock_file().unwrap();
     command.lock_shared().unwrap();
+
     let mut lock = pin!(directory.lock());
     let early = timeout(Duration::ZERO, &mut lock).await;
     assert!(early.is_err(), "{early:?}");
+
     drop(command);
     assert!(lock.await.unwrap().is_some());
 }
@@ -28,6 +31,7 @@ mod access {
     fn creates_a_directory_for_its_user_only() {
         let parent = TestDirectory::new();
         let directory = StateDirectory::at(parent.path().join("state/yonder")).unwrap();
+
         let mode = fs::metadata(directory.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o700);
     }
@@ -56,17 +60,21 @@ mod access {
             assert!(output.status.success(), "{output:?}");
             String::from_utf8(output.stdout).unwrap()
         };
+
         let parent = TestDirectory::new();
         let rule = "everyone allow list,search,file_inherit,directory_inherit";
         run("chmod", &["+a", rule], parent.path());
+
         for is_there in [false, true] {
             let path = parent.path().join(format!("yonder-{is_there}"));
             if is_there {
                 fs::create_dir(&path).unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             }
+
             let directory = StateDirectory::at(path).unwrap();
             fs::write(directory.endpoint(), "key").unwrap();
+
             for path in [directory.path(), &directory.endpoint()] {
                 // Each ACL entry adds a line to `ls -lde`, so one line means no ACL entries remain.
                 let shown = run("ls", &["-lde"], path);
@@ -104,11 +112,13 @@ mod access {
     fn open_to_others(name: &str) -> StateDirectory {
         let parent = TestDirectory::new();
         icacls(parent.path(), &["/grant", OTHERS]);
+
         let directory = StateDirectory::at(parent.path().join(name)).unwrap();
         icacls(
             &fs::canonicalize(directory.path()).unwrap(),
             &["/grant", OTHERS],
         );
+
         directory
     }
 
@@ -119,6 +129,7 @@ mod access {
         fs::write(&files[0], "").unwrap();
         directory.restrict().unwrap();
         fs::write(&files[1], "").unwrap();
+
         assert_private(directory.path());
         for file in files {
             assert_eq!(rules(&file), "D:AI(A;ID;RC;;;OW)(A;ID;FA;;;USER)");
@@ -130,6 +141,7 @@ mod access {
         let directory = open_to_others("yonder");
         let link = directory.path().with_file_name("link");
         link_directory(directory.path(), &link);
+
         StateDirectory::at(link).unwrap().restrict().unwrap();
         assert_private(directory.path());
     }
@@ -138,6 +150,7 @@ mod access {
     fn restricts_a_directory_with_a_long_path_in_unicode() {
         let name = "日本語".repeat(30);
         let directory = open_to_others(&[&*name; 4].join("/"));
+
         directory.restrict().unwrap();
         assert_private(directory.path());
     }

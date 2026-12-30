@@ -75,17 +75,22 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
     let Some(lock) = directory.lock().await? else {
         return Ok(Ending::AlreadyRunning);
     };
+
     // An endpoint file left by a crashed daemon can point to an address another program now uses.
     let _ = fs::remove_file(directory.endpoint());
+
     #[cfg(windows)]
     directory
         .restrict()
         .map_err(|source| directory.error(source))?;
+
     log::start(directory).map_err(|source| directory.error(source))?;
+
     let path = directory.registry();
     let registry = Registry::open(path.clone())
         .map_err(|source| DaemonError::Registry { path, source })
         .inspect_err(|error| tracing::error!("{error}"))?;
+
     let syncs = Arc::new(Syncs::new(
         registry,
         config::default_path()?,
@@ -106,16 +111,20 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
     // Starting watches for all syncs can take a while, so do not block the first command on it.
     let watching = Arc::clone(&syncs);
     tokio::spawn(async move { watching.watch_all().await });
+
     let stopping = serve(&mut listener, endpoint, Arc::clone(&syncs)).await;
+
     if let Err(error) = syncs.store_deletions().await {
         warn!(
             "could not record which synced directories were deleted: {}",
             error.message
         );
     }
+
     // Leaving the endpoint file behind only costs the next command one failed connection attempt.
     let _ = fs::remove_file(directory.endpoint());
     info!("stopped");
+
     // Dropping the stop connections tells waiting commands that the lock is free. On Windows, the pipe
     // handles stay open until the listener is dropped too.
     drop(lock);
@@ -138,6 +147,7 @@ async fn serve(listener: &mut Listener, endpoint: Endpoint, syncs: Arc<Syncs>) -
     let endpoint = Arc::new(endpoint);
     let started = Instant::now();
     let (stop, mut stopped) = mpsc::unbounded_channel();
+
     loop {
         select! {
             connection = ipc::accept(listener) => match connection {
@@ -169,6 +179,7 @@ async fn answer(
     stop: mpsc::UnboundedSender<Connection<ServerStream>>,
 ) -> io::Result<()> {
     endpoint.greet(&mut connection).await?;
+
     let mut flushed = None;
     while let Some(request) = connection.receive().await? {
         match request {
@@ -179,6 +190,7 @@ async fn answer(
                 };
                 connection.send(&status).await?;
             }
+
             Request::Sync(request) if request.ends_with_command() => {
                 let answer = tokio::select! {
                     answer = syncs.answer(request) => answer,
@@ -189,6 +201,7 @@ async fn answer(
                 flushed = answer.flushed;
                 connection.send_line(answer.text).await?;
             }
+
             // Let state-changing requests finish even if the command disconnects, so a sync is never left
             // half created or half deleted.
             Request::Sync(request) => {
@@ -212,5 +225,6 @@ async fn answer(
             }
         }
     }
+
     Ok(())
 }

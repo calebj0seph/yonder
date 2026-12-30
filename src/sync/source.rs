@@ -130,16 +130,19 @@ impl Opener {
             Err(error) if error.kind() == ErrorKind::NotADirectory => return Ok(Opened::OtherKind),
             parent => parent?,
         };
+
         let opened = open_entry(parent, path.name(), true).and_then(|file| {
             let metadata = file.metadata()?;
             if !metadata.is_file() {
                 return Ok(Opened::OtherKind);
             }
+
             #[cfg(windows)]
             refuse_replaced_content(&metadata)?;
             let stat = Stat::of(&metadata)?;
             Ok(Opened::File(file, stat))
         });
+
         match opened {
             // Operating systems return different errors when opening a non-file entry.
             Err(error) => match parent.symlink_metadata(path.name()) {
@@ -185,6 +188,7 @@ impl Opener {
             ErrorKind::NotADirectory => ErrorKind::InvalidInput.into(),
             _ => error,
         })?;
+
         let stat = || {
             let metadata = parent.symlink_metadata(path.name())?;
             io::Result::Ok(Stat {
@@ -192,11 +196,13 @@ impl Opener {
                 modified: nanoseconds(metadata.modified()?.into_std()),
             })
         };
+
         let before = stat()?;
         let target = parent.read_link_contents(path.name())?;
         if stat()? != before {
             return Err(ErrorKind::InvalidInput.into());
         }
+
         Ok((target.into_os_string().into_encoded_bytes(), before))
     }
 
@@ -222,23 +228,28 @@ impl Opener {
     fn open_parent(&mut self, path: &WirePath) -> io::Result<&Dir> {
         let mut names: Vec<_> = path.as_str().split('/').collect();
         names.pop();
+
         let shared = self.names.iter().zip(&names);
         let shared = shared.take_while(|(open, name)| open == *name).count();
         let left = self.names.len() - shared;
         self.names.truncate(shared);
         self.open.truncate(self.open.len().saturating_sub(left));
+
         if self.open.is_empty() {
             // No cached handles remain, so reopen from the root.
             self.names.clear();
         }
+
         for name in &names[self.names.len()..] {
             let directory = open_directory(self.open.back().unwrap_or(&self.root), name)?;
+
             if self.open.len() == MAX_OPEN {
                 self.open.pop_front();
             }
             self.names.push((*name).to_owned());
             self.open.push_back(directory);
         }
+
         Ok(self.open.back().unwrap_or(&self.root))
     }
 }
@@ -251,6 +262,7 @@ pub fn leads_to(root: &Arc<Dir>, path: &WirePath, file: &File) -> io::Result<boo
     // opened.
     let mut expected = winx::file::get_file_path(&root.try_clone()?.into_std_file())?;
     expected.extend(path.as_str().split('/'));
+
     // Comparing `Path` directly would treat different path spellings as equal.
     Ok(winx::file::get_file_path(file)?.as_os_str() == expected.as_os_str())
 }
@@ -294,6 +306,7 @@ pub fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
     if !directory.metadata()?.is_dir() {
         return Err(ErrorKind::NotADirectory.into());
     }
+
     Ok(Dir::from_std_file(directory))
 }
 
@@ -315,11 +328,13 @@ pub fn open_entry(directory: &Dir, name: &str, reads: bool) -> io::Result<File> 
 
     // Windows requires `BACKUP_SEMANTICS` to open a directory handle.
     let flags = FILE_FLAG::OPEN_REPARSE_POINT | FILE_FLAG::BACKUP_SEMANTICS;
+
     let mut options = OpenOptions::new();
     options.read(true).custom_flags(flags.raw());
     if !reads {
         options.access_mode(0);
     }
+
     let opened = match directory.open_with(name, &options) {
         // `cap-std` rejects legacy DOS device names such as `aux.c` as `NotFound`, even though Windows
         // allows files with those names. Appending `/_/..` bypasses that check and opens the same file.
@@ -328,6 +343,7 @@ pub fn open_entry(directory: &Dir, name: &str, reads: bool) -> io::Result<File> 
         }
         opened => opened,
     };
+
     Ok(opened?.into_std())
 }
 
@@ -351,6 +367,7 @@ fn refuse_replaced_content(metadata: &Metadata) -> io::Result<()> {
                        deduplication, so Yonder cannot read it. Exclude it with `.yonderignore`";
         return Err(io::Error::new(ErrorKind::Unsupported, message));
     }
+
     Ok(())
 }
 

@@ -39,6 +39,7 @@ pub enum Removal {
     /// Deletes the entry at the path. A directory that still holds other entries stays on disk and is no
     /// longer part of the sync.
     Remove(WirePath),
+
     /// Removes the path from the sync's index while leaving the entry on disk so Yonder no longer touches it.
     Forget(WirePath),
 }
@@ -66,12 +67,15 @@ pub enum ContentSource {
     /// Read from [`Changes::contents`]. The value is the byte length of the file's content or the symlink's
     /// target, or `0` for a directory.
     Sent(u32),
+
     /// Kept from the file already at `path`, so only its executable bit changes.
     InPlace,
+
     /// Copied from the file at the same path in the request's base sync, given its expected size in bytes.
     /// If that file has different content or cannot be read, the server leaves the path unchanged without
     /// reporting a failure, so the client discovers the gap in the next comparison and sends the content.
     Base(u64),
+
     /// Copied from the file at `from` in the same sync, as it exists before this request applies any
     /// changes. As with [`Base`](Self::Base), if the content is unavailable the server leaves the path
     /// unchanged without reporting a failure. The same applies when the disk is full during staging, because
@@ -101,15 +105,19 @@ pub enum FailureReason {
     /// Something Yonder may not touch (such as an unowned file, directory or mount point) is in the way and
     /// stays until someone moves it.
     Blocked(Failure),
+
     /// The server's disk is full.
     DiskFull(Failure),
+
     /// Other large files' recipes currently use the server's recipe budget. Space becomes available again
     /// once those transfers finish.
     NoRoom,
+
     /// Setting the executable bit requires replacing the file, because the existing file belongs to another
     /// user, has another hard link or cannot be read. A user-initiated flush sends the file's content after
     /// receiving this.
     NeedsNewFile,
+
     /// The change failed for another reason.
     Failed(Failure),
 }

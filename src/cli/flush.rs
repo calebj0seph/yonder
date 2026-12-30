@@ -132,17 +132,21 @@ pub struct FlushArguments {
     /// the current directory)
     #[arg(verbatim_doc_comment, value_name = "NAME", value_parser = parse::<SyncName>)]
     names: Vec<SyncName>,
+
     /// Flush all started syncs
     #[arg(long, conflicts_with = "names")]
     all: bool,
+
     /// Continue without a missing `.yonderignore` and
     /// copy what it excluded to every server of the
     /// sync, even with `--server` (requires one name)
     #[arg(long, verbatim_doc_comment)]
     without_ignore_file: bool,
+
     /// Flush only to this server (repeat for multiple)
     #[arg(long = "server", value_name = "SERVER", value_parser = parse::<ServerName>)]
     servers: Vec<ServerName>,
+
     /// Stop waiting after this duration (e.g. `100s`,
     /// `5m`). The flush continues in the background
     #[arg(long, verbatim_doc_comment, value_name = "TIME", value_parser = parse_time)]
@@ -187,16 +191,20 @@ pub async fn flush(arguments: FlushArguments) -> Result {
     } else {
         FlushedSyncs::Named(arguments.names.into_iter().collect())
     };
+
     let request = SyncRequest::Flush {
         syncs,
         servers: arguments.servers.into_iter().collect(),
         time_limit: arguments.timeout,
     };
+
     let mut daemon = connect().await?;
     let report: FlushReport = daemon.ask(request).await?;
     daemon.confirm().await;
+
     let copies = report.syncs.iter().flat_map(|sync| &sync.servers);
     let error = copies.filter_map(|copy| copy.error.clone()).next();
+
     let output = Output {
         text: flush_text(&report),
         json: json!({
@@ -216,6 +224,7 @@ pub async fn flush(arguments: FlushArguments) -> Result {
             "skipped": report.skipped,
         }),
     };
+
     Ok((output, error))
 }
 
@@ -226,6 +235,7 @@ pub async fn verify(arguments: VerifyArguments) -> Result {
         servers: servers.clone(),
     };
     let verification: Verification = ask(request).await?;
+
     let output = Output {
         text: verify_text(&verification),
         json: json!({
@@ -242,6 +252,7 @@ pub async fn verify(arguments: VerifyArguments) -> Result {
             })).collect::<Vec<_>>(),
         }),
     };
+
     Ok((output, verify_error(&verification, &servers)))
 }
 
@@ -249,6 +260,7 @@ pub async fn verify(arguments: VerifyArguments) -> Result {
 /// the `--server` filter passed by the user, or is empty when all servers were verified.
 fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) -> Option<CliError> {
     let name = &verification.name;
+
     let mut errors = verification
         .servers
         .iter()
@@ -256,6 +268,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
     if let Some(error) = errors.next() {
         return Some(error);
     }
+
     let mut left_out = verification.local_files.left_out.iter();
     if let Some(unread) = left_out.find(|one| one.reason.is_unread()) {
         return Some(CliError::new(
@@ -270,12 +283,14 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
                 .to_owned(),
         ));
     }
+
     let with = |result| {
         let servers = verification.servers.iter();
         let servers = servers.filter(|copy| copy.result == result);
         let servers: Vec<_> = servers.map(|copy| copy.server.as_str()).collect();
         (!servers.is_empty()).then(|| servers.join(", "))
     };
+
     let (code, message) = if let Some(servers) = with(VerificationResult::Different) {
         (
             "files-differ",
@@ -283,6 +298,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
         )
     } else {
         let servers = with(VerificationResult::Unclear)?;
+
         let problem = verification.local_files.executable_problem.as_ref();
         if let Some(problem) = problem.filter(|problem| problem.hides_bits) {
             return Some(CliError {
@@ -295,6 +311,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
                 exit_code: 6,
             });
         }
+
         (
             "files-unclear",
             format!(
@@ -303,6 +320,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
             ),
         )
     };
+
     let options = selected.iter().map(|server| format!(" --server {server}"));
     let flush = format!("yonder flush {name}{}", options.collect::<String>());
     let hint = if verification.is_stopped {
@@ -314,6 +332,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
     } else {
         format!("Run `{flush}` to bring the copies in line with this machine.")
     };
+
     let message = format!("{message}. No files were changed");
     Some(CliError::new(code, 6, message, hint))
 }
@@ -323,6 +342,7 @@ fn flush_text(report: &FlushReport) -> String {
     if report.syncs.is_empty() {
         parts.push("Nothing to flush, because no sync is started.".to_owned());
     }
+
     if !report.skipped.is_empty() {
         let names: Vec<_> = report.skipped.iter().map(SyncName::as_str).collect();
         parts.push(format!(
@@ -330,6 +350,7 @@ fn flush_text(report: &FlushReport) -> String {
             names.join(", ")
         ));
     }
+
     parts.join("\n\n")
 }
 
@@ -342,6 +363,7 @@ fn flushed_sync_text(sync: &FlushedSync) -> String {
                 let changes = copy.changes.as_ref();
                 changes.map_or("-".to_owned(), |changes| list(changes).count.to_string())
             };
+
             [
                 copy.server.to_string(),
                 if copy.up_to_date {
@@ -357,21 +379,25 @@ fn flushed_sync_text(sync: &FlushedSync) -> String {
             ]
         })
         .collect();
+
     let header = [
         "SERVER", "RESULT", "COPIED", "CHANGED", "REMOVED", "RESTORED",
     ];
     let mut text = format!("{}\n\n{}", sync.name, table(header, &rows));
+
     for copy in &sync.servers {
         let lines = copy_lines(copy);
         if !lines.is_empty() {
             text += &format!("\n\nOn {}:\n{}", copy.server, lines.join("\n"));
         }
     }
+
     let mut left_out = sync.servers.iter().map(|copy| &copy.left_out);
     // Every server gets the same files, so one list is enough.
     if let Some(left_out) = left_out.find(|left_out| !left_out.is_empty()) {
         text += &left_out_text("this machine", left_out);
     }
+
     text
 }
 
@@ -393,17 +419,20 @@ fn copy_lines(copy: &FlushedCopy) -> Vec<String> {
             ("restored", &[]),
         ])
     });
+
     if let Some(CopyChanges { restored, .. }) = &copy.changes {
         // Print every restored path we have instead of truncating with `shorten`, because re-running with
         // `--json` will not list them again.
         for path in files_first(&restored.paths) {
             lines.push(format!("  restored  {}", escape_controls(path)));
         }
+
         let more = restored.count - restored.paths.len();
         if more > 0 {
             lines.push(format!("  restored  ({more} more omitted)"));
         }
     }
+
     lines.extend(shorten(&copy.failed, |failed| {
         format!(
             "  failed    {}: {}",
@@ -411,9 +440,11 @@ fn copy_lines(copy: &FlushedCopy) -> Vec<String> {
             failed.text()
         )
     }));
+
     if let (Some(error), true) = (&copy.error, copy.failed.is_empty()) {
         lines.push(format!("  {}", error.message));
     }
+
     if let Some(error) = &copy.connections_error {
         let hint = error.hint.as_deref().unwrap_or_default();
         lines.push(format!(
@@ -422,6 +453,7 @@ fn copy_lines(copy: &FlushedCopy) -> Vec<String> {
             error.message, copy.server
         ));
     }
+
     lines
 }
 
@@ -439,6 +471,7 @@ fn verify_text(verification: &Verification) -> String {
             [copy.server.to_string(), result.to_owned()]
         })
         .collect();
+
     let files = &verification.local_files;
     let mut text = format!(
         "{}\n  directory  {}\n  files      {}\n\n{}",
@@ -447,6 +480,7 @@ fn verify_text(verification: &Verification) -> String {
         files.count,
         table(["SERVER", "RESULT"], &rows)
     );
+
     for copy in &verification.servers {
         let lines = match (&copy.differences, &copy.error) {
             (Some(differences), _) => {
@@ -472,6 +506,7 @@ fn verify_text(verification: &Verification) -> String {
             text += &format!("\n\nOn {}:\n{}", copy.server, lines.join("\n"));
         }
     }
+
     text + &left_out_text("this machine", &files.left_out) + &executable_problem_text(files)
 }
 
@@ -483,6 +518,7 @@ fn parse_time(text: &str) -> std::result::Result<Duration, String> {
         Some((end, 'h')) => (&text[..end], 60 * 60),
         _ => (text, 1),
     };
+
     let number: u32 = number.parse().map_err(
         |_| "expected a whole number with an optional `s`, `m` or `h` suffix, such as `90s`",
     )?;

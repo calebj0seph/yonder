@@ -217,6 +217,7 @@ pub(super) fn diagnose(ending: Ending, output: SshOutput) -> ConnectError {
         | Ending::TimedOut => {}
         Ending::Closed { exit_code: Some(_) } => return ConnectError::Closed(output),
     }
+
     // The opening parenthesis introduces the list of auth methods. A remote program that lacks file
     // permissions prints the same phrase without one.
     if output.contains(": Permission denied (")
@@ -230,6 +231,7 @@ pub(super) fn diagnose(ending: Ending, output: SshOutput) -> ConnectError {
     if output.contains("Host key verification failed") {
         return ConnectError::UnknownHostKey(output);
     }
+
     match ending {
         Ending::Closed { .. } => ConnectError::Closed(output),
         Ending::TimedOut => ConnectError::NoAnswer(output),

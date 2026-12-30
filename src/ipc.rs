@@ -102,12 +102,16 @@ enum Side {
 pub enum Request {
     /// Asks for the daemon's [`Status`].
     Status,
+
     /// Stops the daemon. The daemon closes the connection once the next daemon can start.
     Stop,
+
     Sync(sync::SyncRequest),
+
     /// Runs a program on a server. After this request, the connection switches from JSON lines to
     /// [frames](exec::Frames).
     Exec(exec::ExecRequest),
+
     /// Confirms that the command received the reply to its last request. The daemon replies with `null` so
     /// the command knows the confirmation arrived.
     Received,
@@ -143,6 +147,7 @@ impl Endpoint {
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
         options.open(path)?.write_all(&serde_json::to_vec(self)?)
     }
 
@@ -161,6 +166,7 @@ impl Endpoint {
     async fn exchange_proofs(&self, connection: &mut Connection<ServerStream>) -> io::Result<()> {
         let theirs = connection.receive().await?;
         let theirs: Challenge = theirs.ok_or(io::ErrorKind::UnexpectedEof)?;
+
         let ours = random_bytes()?;
         let greeting = Greeting {
             challenge: ours,
@@ -168,6 +174,7 @@ impl Endpoint {
             build: crate::BUILD.to_owned(),
         };
         connection.send(&greeting).await?;
+
         let proof = connection.receive().await?;
         let proof: [u8; 32] = proof.ok_or(io::ErrorKind::UnexpectedEof)?;
         if self.proof(Side::Command, &theirs, &ours) == proof {
@@ -188,18 +195,22 @@ impl Endpoint {
     /// This wait has no time limit, so the caller must apply one.
     pub async fn connect(&self) -> io::Result<(Connection<ClientStream>, String)> {
         let mut connection = self.open().await?;
+
         let ours = random_bytes()?;
         connection.send(&ours).await?;
+
         let greeting = connection.receive().await?;
         let greeting: Greeting = greeting.ok_or(io::ErrorKind::UnexpectedEof)?;
         let theirs = greeting.challenge;
         if self.proof(Side::Daemon, &ours, &theirs) != greeting.proof {
             return Err(wrong_proof());
         }
+
         let proof = self.proof(Side::Command, &ours, &theirs);
         connection.send(proof.as_bytes()).await?;
         let confirmed: Option<()> = connection.receive().await?;
         confirmed.ok_or(io::ErrorKind::UnexpectedEof)?;
+
         *connection.0.codec_mut() = LinesCodec::new();
         Ok((connection, greeting.build))
     }
@@ -247,6 +258,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         let Some(line) = self.0.next().await else {
             return Ok(None);
         };
+
         let line = line.map_err(io::Error::other)?;
         Ok(Some(serde_json::from_str(&line)?))
     }

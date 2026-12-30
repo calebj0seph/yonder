@@ -73,6 +73,7 @@ pub fn read(file: File) -> io::Result<Vec<u8>> {
         );
         return Err(io::Error::new(io::ErrorKind::FileTooLarge, message));
     }
+
     let mut content = Vec::with_capacity(size as usize);
     file.take(size).read_to_end(&mut content)?;
     Ok(content)
@@ -90,6 +91,7 @@ impl IndexFile {
                 other => other,
             })
         })?;
+
         Ok(Self {
             content,
             hash_length,
@@ -113,10 +115,12 @@ fn visit(
     if rest.take(4)? != b"DIRC" {
         return Err(Unusable::Damaged);
     }
+
     let version = rest.number()?;
     if !(2..=4).contains(&version) {
         return Err(Unusable::Unknown(format!("version {version}")));
     }
+
     let count = rest.number()?;
 
     // Path and merge stage of the previous entry.
@@ -130,6 +134,7 @@ fn visit(
         if version >= 3 && flags & EXTENDED != 0 {
             rest.take(2)?;
         }
+
         let kept = if version == 4 {
             let removed = rest.variable_number()?;
             path.len().checked_sub(removed).ok_or(Unusable::Damaged)?
@@ -143,6 +148,7 @@ fn visit(
         {
             return Err(Unusable::Damaged);
         }
+
         if version < 4 {
             // Entries are padded to an 8-byte boundary with 1 to 8 NUL bytes, and `until_nul` already
             // consumed one.
@@ -158,13 +164,16 @@ fn visit(
         if !is_in_order && length > 0 {
             return Err(Unusable::Damaged);
         }
+
         // During a merge, stage 1 is the common ancestor, stage 2 is our version and stage 3 is theirs. We
         // keep stage 2 when present, because the file keeps its pre-merge mode until the user resolves the
         // conflict.
         let is_other_side = stage == 1 || stage == 3 && order.is_eq() && last_stage == 2;
+
         path.truncate(kept);
         path.extend_from_slice(end);
         last_stage = stage;
+
         let tracked = match mode & 0o170_000 {
             _ if is_other_side => continue,
             0o100_000 if mode & 0o100 != 0 => Tracked::File(Executable::Yes),
@@ -174,6 +183,7 @@ fn visit(
             // Symlinks, which are ordinary files on systems without symlink support.
             _ => continue,
         };
+
         // Paths that are not valid UTF-8 cannot be synced to a server.
         if let Ok(path) = str::from_utf8(&path) {
             visit_one(path, tracked);
@@ -184,6 +194,7 @@ fn visit(
         let name = rest.take(4)?;
         let length = rest.number()?;
         rest.take(length as usize)?;
+
         match name {
             b"link" => return Err(Unusable::Split),
             // The `sdir` extension only indicates that sparse directory entries can appear in the index.
@@ -195,6 +206,7 @@ fn visit(
             }
         }
     }
+
     Ok(())
 }
 
@@ -229,10 +241,12 @@ impl<'a> Bytes<'a> {
             if byte & 0x80 == 0 {
                 return Ok(number);
             }
+
             // No valid path can be this long.
             if number > MAX_PATH_LENGTH {
                 return Err(Unusable::Damaged);
             }
+
             // Git adds 1 before shifting so every number has a unique encoding.
             number = (number + 1) << 7;
         }

@@ -28,6 +28,7 @@ fn leaves_out(patterns: &Patterns, path: &str, is_directory: bool) -> bool {
 #[track_caller]
 fn expect(content: &str, left_out: &str, synced: &str) {
     let patterns = parse(content).unwrap();
+
     assert!(leaves_out(&patterns, left_out, false), "{left_out}");
     assert!(!leaves_out(&patterns, synced, false), "{synced}");
 }
@@ -71,7 +72,9 @@ mod patterns {
             expect(&format!("{ours}/"), &format!("x/{theirs}/a"), theirs);
             expect(&format!("*\n!{ours}"), "a", theirs);
         }
+
         expect("\u{e9}", "e\u{301}", "E\u{301}");
+
         for pattern in ["e\\\u{301}", "\\\u{e9}"] {
             expect(pattern, "e\u{301}", "e");
             expect(pattern, "\u{e9}", "e");
@@ -93,6 +96,7 @@ mod patterns {
 
         let patterns = parse("*.log\na?b\nd/[!a]\n").unwrap();
         let leaves_out = |path| patterns.leaves_out_entry(OsStr::from_bytes(path).as_ref(), false);
+
         for path in [&b"x/\xff.log"[..], b"a\xffb", b"d/\xff"] {
             assert!(leaves_out(path), "{path:?}");
         }
@@ -116,7 +120,9 @@ mod file {
                 Ok::<_, IgnoreFileError>(())
             })
         };
+
         assert!(read(1024 * 1024).is_ok());
+
         let error = read(1024 * 1024 + 1).unwrap_err();
         assert!(matches!(error, IgnoreFileError::TooLarge), "{error}");
     }
@@ -128,6 +134,7 @@ mod file {
         let root = TestDirectory::new();
         fs::write(root.path().join("patterns"), "target\n").unwrap();
         std::os::unix::fs::symlink("patterns", root.path().join(IGNORE_FILE)).unwrap();
+
         let error = read(&open(root.path()), || Ok::<_, IgnoreFileError>(())).unwrap_err();
         assert!(matches!(error, IgnoreFileError::Link), "{error}");
     }
@@ -140,6 +147,7 @@ mod file {
         let path = root.path().join(IGNORE_FILE);
         let made = std::process::Command::new("mkfifo").arg(path).status();
         assert!(made.unwrap().success());
+
         let error = read(&open(root.path()), || Ok::<_, IgnoreFileError>(())).unwrap_err();
         assert!(matches!(error, IgnoreFileError::NotAFile), "{error}");
     }
@@ -173,6 +181,7 @@ mod file {
     #[test]
     fn cannot_have_very_many_wildcards() {
         assert!(parse("?".repeat(10_000)).is_ok());
+
         let error = parse("?".repeat(10_001)).err().unwrap();
         assert!(
             matches!(error, IgnoreFileError::TooManyWildcards),
@@ -213,8 +222,10 @@ mod file {
             let IgnoreFileError::Pattern { line: 2, error } = error else {
                 panic!("{error}");
             };
+
             assert_eq!(error, expected, "{pattern}");
         }
+
         for pattern in ["# [a", "\\[\u{e9}]", "[a]\u{e9}", "\u{e9}?"] {
             assert!(parse(pattern).is_ok(), "{pattern}");
         }

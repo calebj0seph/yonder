@@ -36,10 +36,12 @@ mod connection {
     #[tokio::test(start_paused = true)]
     async fn is_shared_by_commands_that_need_it_at_once() {
         let (network, servers) = devbox(Condition::Up);
+
         let commands = (0..5).map(|_| connect(&servers));
         for primary in futures_util::future::join_all(commands).await {
             assert!(primary.is_ok());
         }
+
         assert_eq!(network.login_count("devbox"), 1);
     }
 
@@ -47,6 +49,7 @@ mod connection {
     async fn opens_again_after_it_ended() {
         let (network, servers) = devbox(Condition::Up);
         let primary = open(&servers).await;
+
         network.cut("devbox").await;
         let lost = primary.list_syncs().await.unwrap_err();
         assert_eq!(lost.code, "server-connection-lost");
@@ -60,6 +63,7 @@ mod connection {
     async fn is_replaced_after_a_change_in_the_configuration() {
         let (network, servers) = devbox(Condition::Up);
         open(&servers).await;
+
         change_configuration(&network);
         open(&servers).await;
         assert_eq!(network.login_count("devbox"), 2);
@@ -70,6 +74,7 @@ mod connection {
 async fn leave_the_data_root_after_the_user_removed_them() {
     let (network, servers) = devbox(Condition::Up);
     open(&servers).await;
+
     network.configure(&[]);
     servers.config().await.unwrap();
     network.configure(&["devbox"]);
@@ -110,6 +115,7 @@ mod failure {
     async fn is_forgotten_when_the_user_has_reached_the_server() {
         let (network, servers) = devbox(Condition::RefusesLogins);
         connect(&servers).await.err().unwrap();
+
         network.set("devbox", Condition::Up);
         servers.forget_failure(&name()).await.unwrap();
         assert!(connect(&servers).await.is_ok());
@@ -119,6 +125,7 @@ mod failure {
     async fn is_forgotten_after_a_change_in_the_configuration() {
         let (network, servers) = devbox(Condition::RefusesLogins);
         connect(&servers).await.err().unwrap();
+
         network.set("devbox", Condition::Up);
         change_configuration(&network);
         assert!(connect(&servers).await.is_ok());

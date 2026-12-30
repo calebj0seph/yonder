@@ -25,6 +25,7 @@ pub fn report(state: State, watching: Watching, error: Option<CliError>) -> Sync
             most_sent: vec![most_sent],
         }),
     };
+
     SyncReport {
         name: "my-project".to_owned().try_into().unwrap(),
         id: Id::random(),
@@ -49,6 +50,7 @@ mod list {
             syncs: vec![report(State::Connected, Watching::On, None)],
             unavailable_servers: Vec::new(),
         };
+
         let expected = "\
 NAME        SERVER  STATE      WATCHED  LAST AUTOMATIC FLUSH  DIRECTORY
 my-project  devbox  connected  yes      1 min ago             /work/my-project";
@@ -65,6 +67,7 @@ my-project  devbox  connected  yes      1 min ago             /work/my-project";
             syncs: vec![report(State::Connected, watching, blocked)],
             unavailable_servers: Vec::new(),
         };
+
         let expected = "\
 NAME        SERVER  STATE      WATCHED  LAST AUTOMATIC FLUSH  DIRECTORY
 my-project  devbox  connected  failed   failed 1 min ago      /work/my-project
@@ -75,6 +78,7 @@ hint: mend watch-limit
 warning: the last automatic flush of my-project to devbox failed: path-blocked!
 hint: mend path-blocked";
         assert_eq!(list_text(&reports), expected);
+
         let document = reports_json(&reports);
         let sync = &document["syncs"][0];
         for (error, code) in [
@@ -102,6 +106,7 @@ hint: mend path-blocked";
             syncs: vec![sync],
             unavailable_servers: Vec::new(),
         };
+
         let expected = "\
 NAME        SERVER  STATE     WATCHED  LAST AUTOMATIC FLUSH  DIRECTORY
 my-project  devbox  deleting  -        -                     /work/my-project
@@ -123,8 +128,10 @@ Yonder will delete my-project on devbox automatically as soon as it can, so no a
             missing: Vec::new(),
             remaining: vec![server("buildbox")],
         };
+
         let name = "my-project".to_owned().try_into().unwrap();
         let removed = [server("devbox"), server("backup")].into();
+
         let text = deletion_text(&name, &removed, &deletion);
         for part in [
             "Removed backup, devbox from my-project, which continues on buildbox",
@@ -134,6 +141,7 @@ Yonder will delete my-project on devbox automatically as soon as it can, so no a
         ] {
             assert!(text.contains(part), "{text}");
         }
+
         deletion.owing.clear();
         assert!(!deletion_text(&name, &removed, &deletion).contains("is reachable again"));
 
@@ -153,6 +161,7 @@ Yonder will delete my-project on devbox automatically as soon as it can, so no a
             sync.watching = None;
             sync.servers[0].automatic_flushes = None;
             sync.servers[0].deletion_error = deletion_error;
+
             let reports = Reports {
                 syncs: vec![sync],
                 unavailable_servers: vec![UnavailableServer {
@@ -160,6 +169,7 @@ Yonder will delete my-project on devbox automatically as soon as it can, so no a
                     error: refused.clone(),
                 }],
             };
+
             let text = list_text(&reports);
             assert!(!text.contains("no action is needed"), "{text}");
             assert!(text.contains("until the SSH login works"), "{text}");
@@ -173,14 +183,17 @@ Yonder will delete my-project on devbox automatically as soon as it can, so no a
         sync.watching = None;
         sync.servers[0].automatic_flushes = None;
         sync.servers[0].deletion_error = Some(error("server-failed", 1));
+
         let reports = Reports {
             syncs: vec![sync],
             unavailable_servers: Vec::new(),
         };
+
         let text = list_text(&reports);
         let warning = "warning: my-project has not been deleted on devbox yet: server-failed!";
         assert!(text.contains(warning), "{text}");
         assert!(!text.contains("no action is needed"), "{text}");
+
         let document = reports_json(&reports);
         let error = &document["syncs"][0]["servers"][0]["deletion_error"];
         assert_eq!(error["code"], "server-failed");
@@ -198,6 +211,7 @@ Yonder will delete my-project on devbox automatically as soon as it can, so no a
                 error: unreachable,
             }],
         };
+
         assert_eq!(list_text(&reports).matches("warning").count(), 1);
     }
 }
@@ -238,6 +252,7 @@ mod creation {
             added: vec!["devbox".to_owned().try_into().unwrap()],
             left_out: Vec::new(),
         };
+
         let text = creation_text(&created, true, false);
         assert!(text.starts_with("Added devbox to this sync:"), "{text}");
     }
@@ -256,6 +271,7 @@ mod creation {
     fn says_why_a_sync_cannot_be_watched() {
         let error = error("watch-limit", 6);
         let text = text(State::Connected, Watching::Failed { error }, true);
+
         assert!(!text.contains("in the background"), "{text}");
         assert!(text.contains("warning: watch-limit!"), "{text}");
         assert!(text.contains("hint: mend watch-limit"), "{text}");
@@ -274,6 +290,7 @@ mod creation {
     fn says_how_to_start_a_sync_that_is_stopped() {
         let text = text(State::Stopped, Watching::Off, false);
         assert!(text.contains("`yonder sync start my-project`"), "{text}");
+
         // The user may have stopped a sync that was never watched.
         let without_watch = "`yonder sync start my-project --no-watch`";
         assert!(text.contains(without_watch), "{text}");
@@ -291,6 +308,7 @@ mod creation {
             added: Vec::new(),
             left_out: Vec::new(),
         };
+
         let text = creation_text(&created, false, true);
         assert!(
             text.contains("To copy again, delete the sync first"),
@@ -301,6 +319,7 @@ mod creation {
             "{text}"
         );
         assert!(!text.contains("`yonder sync start my-project`"), "{text}");
+
         // With `--no-watch`, changes are copied only by commands such as `yonder flush`.
         assert!(text.contains("`yonder flush my-project`"), "{text}");
     }
@@ -322,8 +341,10 @@ mod start {
                 unfinished_servers: Vec::new(),
             },
         );
+
         let warning = "\n\nwarning: devbox: server-unreachable!\nhint: mend server-unreachable";
         assert!(output.text.ends_with(warning), "{}", output.text);
+
         let unavailable = &output.json["unavailable_servers"][0];
         assert_eq!(unavailable["server"], "devbox");
         assert_eq!(unavailable["code"], "server-unreachable");
@@ -340,6 +361,7 @@ mod start {
                 unfinished_servers: vec!["devbox".to_owned().try_into().unwrap()],
             },
         );
+
         let warning = "devbox has not confirmed the last changes";
         assert!(output.text.contains(warning), "{}", output.text);
         assert_eq!(output.json["unfinished_servers"], json!(["devbox"]));

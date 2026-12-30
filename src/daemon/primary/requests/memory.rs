@@ -53,14 +53,17 @@ impl Budget {
         let count = parts.iter().map(|(items, _)| items.len()).sum();
         let nodes = self.reserve(count * NODE_SHARE)?;
         let copy = self.reserve(count * size_of::<T>())?;
+
         let mut items = Vec::with_capacity(count);
         let mut memory = vec![nodes];
         for (part, reserved) in parts {
             items.extend(part);
             memory.push(reserved);
         }
+
         let value = items.into_iter().collect();
         drop(copy);
+
         Some(Counted {
             value,
             _memory: memory.into(),
@@ -141,6 +144,7 @@ pub fn size_of_reply(reply: &Reply) -> usize {
             size_of_part(entries) + size_of_paths(entries.iter().map(|(path, _)| path))
         }
         Reply::Missing(chunks) => allocated(chunks.size()),
+
         Reply::Changed {
             failed,
             overwritten,
@@ -151,6 +155,7 @@ pub fn size_of_reply(reply: &Reply) -> usize {
                 | FailureReason::Failed(reason) => allocated(reason.0.len()),
                 FailureReason::NoRoom | FailureReason::NeedsNewFile => 0,
             });
+
             // A flush stores failed paths in a hash map, whose backing table can allocate room for more than
             // twice as many entries.
             4 * size_of_list(failed)
@@ -159,6 +164,7 @@ pub fn size_of_reply(reply: &Reply) -> usize {
                 + size_of_list(overwritten)
                 + size_of_paths(overwritten)
         }
+
         Reply::Syncs(syncs) => {
             let texts = syncs.iter().map(|sync| {
                 allocated(sync.key.name.as_str().len()) + allocated(sync.key.id.as_str().len())

@@ -60,9 +60,11 @@ mod exchange {
         let (client, server) = duplex(1024);
         let (client_reader, client_writer) = split(client);
         let (server_reader, server_writer) = split(server);
+
         // A buffered writer holds a hello back until it is flushed.
         let mut client_writer = BufWriter::new(client_writer);
         let mut server_writer = BufWriter::new(server_writer);
+
         let (from_server, from_client) = timeout(
             TIME_LIMIT,
             future::try_join(
@@ -73,6 +75,7 @@ mod exchange {
         .await
         .expect("each side waits for the other")
         .unwrap();
+
         assert_eq!(from_server.software_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(from_client.software_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(from_client.details, CLIENT);
@@ -113,6 +116,7 @@ mod exchange {
         let refusal = Refusal::SandboxUnavailable("reason".to_owned());
         let mut sent = Vec::new();
         refuse_client(&mut sent, &refusal).await.unwrap();
+
         let error = greet_server_that_sends(&sent).await.unwrap_err();
         assert!(matches!(error, HelloError::Refused(received) if received == refusal));
     }
@@ -166,6 +170,7 @@ mod versions {
     async fn reports_both_versions_when_the_details_are_unknown() {
         let newer = hello(OTHER, "9.0.0\x1b", b"details from a later version");
         let error = greet_server_that_sends(&newer).await.unwrap_err();
+
         assert_eq!(
             error.to_string(),
             format!(
@@ -181,6 +186,7 @@ mod versions {
         let mut sent = Vec::new();
         let newer = hello(OTHER, "9.0.0", &[]);
         let result = greet_client::<_, _, ()>(&newer[..], &mut sent, &server_details()).await;
+
         assert!(matches!(result, Err(HelloError::VersionMismatch { .. })));
         assert_eq!(sent, hello(OURS, env!("CARGO_PKG_VERSION"), &accepted()));
     }
@@ -194,12 +200,14 @@ mod other_output {
         let (client, mut server) = duplex(1024);
         server.write_all(b"hi\n").await.unwrap();
         let (reader, mut writer) = split(client);
+
         let result = timeout(
             TIME_LIMIT,
             greet_server::<_, _, ()>(reader, &mut writer, &CLIENT),
         )
         .await
         .expect("the client waits for more output");
+
         assert_eq!(
             result.unwrap_err().to_string(),
             r#"expected a hello, received "hi\n""#

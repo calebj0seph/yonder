@@ -31,11 +31,13 @@ impl Place {
     fn create(&self, repository: &str, files: &[&str]) {
         fs::create_dir_all(self.path(repository)).unwrap();
         self.git(repository, &["init", "--quiet"]);
+
         for file in files {
             self.write(&format!("{repository}/{file}"), file);
             let bit = if file.ends_with("script") { "+x" } else { "-x" };
             self.git(repository, &["add", &format!("--chmod={bit}"), file]);
         }
+
         self.git(repository, &["commit", "--quiet", "--message=first"]);
     }
 
@@ -77,6 +79,7 @@ impl Place {
             index.extend(directories);
             index.insert(file, FILE);
         }
+
         let findings = read(&self.path(directory), &mut index);
         let bits = files.iter().map(|file| index[&path(file)].executable());
         (findings, bits.collect())
@@ -105,6 +108,7 @@ mod finds {
     fn nothing_without_a_repository() {
         let place = Place::new();
         place.write("other/script", "");
+
         let (findings, bits) = place.read("other", &["script"]);
         assert_eq!(bits, [NotSpecified]);
         assert_eq!((findings.problem, findings.index_files), (None, Vec::new()));
@@ -115,6 +119,7 @@ mod finds {
         let place = Place::new();
         fs::create_dir(place.path("new")).unwrap();
         place.git("new", &["init", "--quiet"]);
+
         assert_eq!(place.bits("new", &["script"]), [NotSpecified]);
     }
 
@@ -122,6 +127,7 @@ mod finds {
     fn the_bits_below_a_directory_of_a_repository() {
         let place = Place::new();
         place.create("large", &["script", "tools/script", "tools/deep/file"]);
+
         let files = ["script", "deep/file", "tools/script"];
         assert_eq!(place.bits("large/tools", &files), [Yes, No, NotSpecified]);
     }
@@ -132,6 +138,7 @@ mod finds {
         let place = Place::new();
         place.create("large", &["tools/script"]);
         fs::create_dir(place.path("large/tools/.git")).unwrap();
+
         assert_eq!(place.bits("large/tools", &["script"]), [Yes]);
     }
 
@@ -140,6 +147,7 @@ mod finds {
         let place = Place::new();
         place.git("my-project", &["worktree", "add", "--quiet", "../linked"]);
         place.git("linked", &["update-index", "--chmod=+x", "file"]);
+
         let files = ["script", "file"];
         assert_eq!(place.bits("linked", &files), [Yes, Yes]);
         assert_eq!(place.bits("my-project", &files), [Yes, No]);
@@ -152,6 +160,7 @@ mod finds {
         place.create("middle", &["file"]);
         place.add_submodule("middle", "inner");
         place.git("middle", &["commit", "--quiet", "--message=inner"]);
+
         let middle = place.path("middle");
         let add = [
             "submodule",
@@ -161,6 +170,7 @@ mod finds {
             "libs/outer",
         ];
         place.git("my-project", &add);
+
         let files = ["script", "libs/outer/file", "libs/outer/inner/script"];
         // Git has not checked out the inner submodule yet.
         assert_eq!(place.bits("my-project", &files), [Yes, No, NotSpecified]);
@@ -171,6 +181,7 @@ mod finds {
         assert_eq!(bits, [Yes, No, Yes]);
         assert_eq!(findings.index_files.len(), 3);
         assert!(findings.index_files.iter().all(|index| index.is_file()));
+
         // A sync can also start below the top, or in the submodule itself.
         let below = ["outer/file", "outer/inner/script"];
         assert_eq!(place.bits("my-project/libs", &below), [No, Yes]);
@@ -196,13 +207,16 @@ mod finds {
         place.git("my-project", &["add", "--chmod=-x", "script"]);
         place.git("my-project", &["add", "--chmod=+x", "added"]);
         place.git("my-project", &["commit", "--quiet", "--message=theirs"]);
+
         place.git("my-project", &["checkout", "--quiet", "main"]);
         place.write("my-project/script", "ours");
         place.git("my-project", &["add", "--chmod=+x", "script"]);
         place.git("my-project", &["commit", "--quiet", "--message=ours"]);
+
         let mut merge = test_git::command(&place.path("my-project"), &["merge", "theirs"]);
         let merged = merge.output().unwrap();
         assert!(!merged.status.success(), "{merged:?}");
+
         let files = ["script", "added", "file"];
         assert_eq!(place.bits("my-project", &files), [Yes, Yes, No]);
     }
@@ -244,6 +258,7 @@ mod capitalisation {
             ];
             place.git("my-project", &[&arguments[..], &[&*entry]].concat());
         }
+
         assert_eq!(place.bits("my-project", &["both"]), [Yes]);
         assert_eq!(place.bits("my-project", &["Both"]), [No]);
         assert_eq!(place.bits("my-project", &["BOTH"]), [NotSpecified]);
@@ -256,6 +271,7 @@ mod capitalisation {
         place.create("large", &["Tools/script", "tools-old/file"]);
         // On Linux, this is another directory.
         fs::create_dir_all(place.path("large/tools")).unwrap();
+
         assert_eq!(
             place.bits("large/tools", &["script", "file"]),
             [Yes, NotSpecified]
@@ -268,6 +284,7 @@ mod capitalisation {
         let place = Place::new();
         place.create("library", &["script"]);
         place.add_submodule("my-project", "Library");
+
         assert_eq!(place.bits("my-project", &["library/script"]), [Yes]);
     }
 }
@@ -285,6 +302,7 @@ mod reading {
             "damaged",
         )
         .unwrap();
+
         let (findings, bits) = place.read("my-project", &["script", "library/script"]);
         assert_eq!(bits, [Yes, NotSpecified]);
         assert!(findings.problem.unwrap().hides_bits);
@@ -305,10 +323,12 @@ mod reading {
             );
             place.git("my-project", &["update-index", "--split-index"]);
             place.git("my-project", &["update-index", "--chmod=+x", "file"]);
+
             let (findings, _) = place.read("my-project", &["file"]);
             let hint = findings.problem.unwrap().hint.unwrap();
             assert!(hint.contains("git update-index --no-split-index"), "{hint}");
         }
+
         place.git("my-project", &["update-index", "--no-split-index"]);
         assert_eq!(place.bits("my-project", &["file"]), [Yes]);
     }
@@ -318,6 +338,7 @@ mod reading {
     fn says_that_a_repository_is_missing() {
         let place = Place::new();
         place.write("linked/.git", "gitdir: /no/such/directory\n");
+
         let (findings, _) = place.read("linked", &["file"]);
         let problem = findings.problem.unwrap();
         assert!(
@@ -333,8 +354,10 @@ mod reading {
         place.git("my-project", &["worktree", "add", "--quiet", "../linked"]);
         let index = place.path("my-project/.git/worktrees/linked/index");
         let open = File::open(&index).unwrap();
+
         place.git("linked", &["update-index", "--chmod=+x", "file"]);
         assert_eq!(place.bits("linked", &["file"]), [Yes]);
+
         let open_now = File::open(&index).unwrap();
         place.git("linked", &["commit", "--quiet", "--message=executable"]);
         place.git(
@@ -355,6 +378,7 @@ mod a_repository_of_someone_else {
     fn cannot_send_us_to_another_machine() {
         let place = Place::new();
         place.write("linked/.git", "gitdir: //no-such-server/share/repository\n");
+
         let started = Instant::now();
         let (findings, _) = place.read("linked", &["file"]);
         let problem = findings.problem.unwrap();
@@ -362,6 +386,7 @@ mod a_repository_of_someone_else {
             problem.message.contains("another machine") && problem.hides_bits,
             "{problem:?}"
         );
+
         // Looking for the server takes seconds.
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(findings.index_files, [""; 0].map(PathBuf::from));
@@ -378,6 +403,7 @@ mod as_git {
             let arguments = ["ls-files", "--stage", "-z", "--recurse-submodules"];
             let listed = test_git::run(&self.path(directory), &arguments);
             let listed = String::from_utf8(listed.stdout).unwrap();
+
             let mut expected = BTreeMap::new();
             for line in listed.split_terminator('\0') {
                 let (description, path) = line.split_once('\t').unwrap();
@@ -386,15 +412,18 @@ mod as_git {
                     "100644" => No,
                     _ => NotSpecified,
                 };
+
                 match description.chars().last().unwrap() {
                     '0' | '2' => drop(expected.insert(path.to_owned(), bit)),
                     '3' => drop(expected.entry(path.to_owned()).or_insert(bit)),
                     _ => {}
                 }
             }
+
             let files: Vec<_> = expected.keys().map(String::as_str).collect();
             let bits = self.bits(directory, &files);
             assert_eq!(bits, expected.values().copied().collect::<Vec<_>>());
+
             expected.len()
         }
     }
@@ -421,6 +450,7 @@ mod as_git {
                 .filter(|file| *file != "a")
                 .collect::<Vec<_>>(),
         );
+
         for version in ["2", "3", "4"] {
             place.git(
                 "large",
@@ -431,9 +461,11 @@ mod as_git {
                     version,
                 ],
             );
+
             assert_eq!(place.expect_as_git("large"), 8);
             assert_eq!(place.expect_as_git("large/tools"), 2);
         }
+
         // This needs version 3, whose entries can be longer.
         place.write("large/new", "");
         place.git("large", &["add", "--intent-to-add", "new"]);
@@ -447,8 +479,10 @@ mod as_git {
                 "--force-write-index",
             ],
         );
+
         let index = fs::read(place.path("large/.git/index")).unwrap();
         assert_eq!(index[4..8], [0, 0, 0, 3]);
+
         assert_eq!(place.expect_as_git("large"), 9);
     }
 
@@ -458,11 +492,13 @@ mod as_git {
         fs::create_dir(place.path("new")).unwrap();
         place.git("new", &["init", "--quiet", "--object-format=sha256"]);
         assert_eq!(place.expect_as_git("new"), 0);
+
         for file in ["script", "file", "a/b"] {
             place.write(&format!("new/{file}"), "");
         }
         place.git("new", &["add", "."]);
         place.git("new", &["update-index", "--chmod=+x", "script"]);
+
         for version in ["2", "4"] {
             place.git(
                 "new",
@@ -473,8 +509,10 @@ mod as_git {
                     version,
                 ],
             );
+
             assert_eq!(place.expect_as_git("new"), 3);
         }
+
         place.git("new", &["rm", "--quiet", "-r", "--cached", "."]);
         assert_eq!(place.expect_as_git("new"), 0);
     }
@@ -489,6 +527,7 @@ mod as_git {
             "--force-write-index",
         ];
         place.git("my-project", &write);
+
         let index = fs::read(place.path("my-project/.git/index")).unwrap();
         assert!(index.ends_with(&[0; 20]));
         assert_eq!(place.expect_as_git("my-project"), 2);
@@ -502,9 +541,11 @@ mod as_git {
         let sparse = ["sparse-checkout", "set", "--sparse-index", "kept"];
         place.git("large", &sparse);
         fs::create_dir_all(place.path("large/left/deep")).unwrap();
+
         for (directory, file) in [("large/left/deep", "script"), ("large", "Left/deep/script")] {
             let (findings, bits) = place.read(directory, &[file]);
             assert_eq!(bits, [NotSpecified]);
+
             let hint = findings.problem.unwrap().hint.unwrap();
             assert!(hint.contains("Add `left` to the sparse checkout"), "{hint}");
         }
@@ -519,8 +560,10 @@ mod as_git {
             "large",
             &["sparse-checkout", "set", "--sparse-index", "kept"],
         );
+
         let index = fs::read(place.path("large/.git/index")).unwrap();
         assert!(index.windows(4).any(|name| name == b"sdir"));
+
         assert_eq!(place.bits("large", &["file", "kept/script"]), [No, Yes]);
     }
 
@@ -536,8 +579,10 @@ mod as_git {
                 number % 50
             )
         });
+
         let threads = ["-c", "index.threads=4"];
         place.add_entries("my-project", &threads, &entries.collect::<String>());
+
         for version in ["2", "4"] {
             let write = [
                 "-c",
@@ -549,10 +594,12 @@ mod as_git {
                 version,
             ];
             place.git("my-project", &write);
+
             let index = fs::read(place.path("my-project/.git/index")).unwrap();
             for extension in [b"IEOT", b"EOIE", b"UNTR"] {
                 assert!(index.windows(4).any(|name| name == extension));
             }
+
             assert_eq!(place.expect_as_git("my-project"), 12_002);
         }
     }
@@ -565,9 +612,11 @@ mod as_git {
             place.add_submodule("my-project", path);
         }
         place.git("my-project", &["commit", "--quiet", "--message=libraries"]);
+
         // The two files, `.gitmodules`, and two files in each submodule.
         assert_eq!(place.expect_as_git("my-project"), 9);
         assert_eq!(place.expect_as_git("my-project/a"), 2);
+
         place.git("my-project", &["worktree", "add", "--quiet", "../linked"]);
         place.git("linked", &["submodule", "--quiet", "update", "--init"]);
         assert_eq!(place.expect_as_git("linked"), 9);
@@ -590,6 +639,7 @@ mod as_git {
         ];
         let entries = entries.map(|entry| entry.replacen(' ', &format!(" {object} "), 1) + "\n");
         place.add_entries("my-project", &[], &entries.concat());
+
         assert_eq!(place.expect_as_git("my-project"), 6);
     }
 }

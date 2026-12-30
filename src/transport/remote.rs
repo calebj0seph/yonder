@@ -35,6 +35,7 @@ impl DataRoot {
         fn components(path: &str) -> impl Iterator<Item = &str> {
             path.split('/').filter(|component| !component.is_empty())
         }
+
         self.expand(server.home.as_deref())
             .is_some_and(|path| components(&path).eq(components(&server.root)))
     }
@@ -199,6 +200,7 @@ impl SshCommand {
             arguments.extend(["-o".to_owned(), (*option).to_owned()]);
         }
         arguments.extend(["--".to_owned(), destination.as_str().to_owned(), remote]);
+
         Self {
             program: program.as_path().to_owned(),
             arguments,
@@ -215,6 +217,7 @@ fn quote(word: &str) -> String {
         Some(rest) => ("~/", rest),
         None => ("", word),
     };
+
     let mut quoted = home.to_owned();
     for character in rest.chars() {
         let is_plain = !character.is_ascii()
@@ -225,5 +228,6 @@ fn quote(word: &str) -> String {
         }
         quoted.push(character);
     }
+
     quoted
 }

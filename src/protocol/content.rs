@@ -34,6 +34,7 @@ impl Compressed {
             content.len() <= MAX_CONTENT_LENGTH,
             "too much for a message"
         );
+
         Self {
             length: content.len() as u32,
             data: zstd::bulk::compress(content, LEVEL).expect("compressing in memory works"),
@@ -47,11 +48,13 @@ impl Compressed {
         if length > MAX_CONTENT_LENGTH {
             return Err(ContentError::TooLong);
         }
+
         let content =
             zstd::bulk::decompress(&self.data, length).map_err(|_| ContentError::Damaged)?;
         if content.len() != length {
             return Err(ContentError::Damaged);
         }
+
         Ok(content)
     }
 

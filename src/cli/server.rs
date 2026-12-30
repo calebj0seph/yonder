@@ -86,6 +86,7 @@ pub enum ServerCommand {
     /// you to approve an unknown host key. If the check fails, the server is not added.
     #[command(verbatim_doc_comment, help_template = HELP_TEMPLATE, before_help = ADD_EXAMPLES)]
     Add(AddArguments),
+
     /// Connect to a server and report its version and data root
     ///
     /// This works even while another client is using the server. It creates the data
@@ -100,8 +101,10 @@ pub enum ServerCommand {
         after_long_help = CHECK_HELP
     )]
     Check(NameArgument),
+
     /// List configured servers without connecting to them
     List,
+
     /// Remove a server from the configuration
     ///
     /// Nothing changes on the server itself. A copy that Yonder was still waiting to
@@ -121,22 +124,27 @@ pub struct AddArguments {
     /// Server name using a-z, 0-9, `.`, `_` and `-`
     #[arg(value_parser = parse::<ServerName>)]
     name: ServerName,
+
     /// `user@host`, `ssh://user@host:port`, or an SSH
     /// host alias
     #[arg(verbatim_doc_comment, value_parser = parse::<Destination>)]
     destination: Destination,
+
     /// Data root directory on the server for syncs,
     /// starting with `/` or `~/`
     #[arg(long, verbatim_doc_comment, value_name = "PATH", default_value = "~/yonder",
         value_parser = parse::<DataRoot>)]
     root: DataRoot,
+
     /// Path or name of `yonder` on the server
     #[arg(long, value_name = "COMMAND", default_value = "yonder", value_parser = parse::<RemoteCommand>)]
     remote_command: RemoteCommand,
+
     /// Alternative `ssh` program (absolute path or
     /// command in PATH)
     #[arg(long, verbatim_doc_comment, value_name = "PROGRAM", value_parser = parse::<SshProgram>)]
     ssh: Option<SshProgram>,
+
     /// Connections for large files, up to 16 (see
     /// `yonder server --help`)
     #[arg(long, verbatim_doc_comment, value_name = "NUMBER", default_value = "1",
@@ -154,6 +162,7 @@ pub struct NameArgument {
 pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, CliError> {
     let path = config::default_path()?;
     let config = Config::load(&path)?;
+
     match command {
         ServerCommand::Add(AddArguments {
             name,
@@ -166,6 +175,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
             if config.servers.contains_key(&name) {
                 return Err(config::ConfigError::ServerExists(name).into());
             }
+
             let server = Server {
                 destination,
                 root,
@@ -174,6 +184,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
                 exec_ready: Default::default(),
                 connections,
             };
+
             let can_ask = !is_json && io::stdin().is_terminal();
             let check = match check(&config, &server).await {
                 Err(ConnectError::UnknownHostKey(_)) if can_ask => {
@@ -183,31 +194,39 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
                 result => result,
             }
             .map_err(|error| CliError::connect(&error, &server.destination))?;
+
             config::add_server(&path, &name, &server)?;
             // The server is already added to the configuration, even if notifying the daemon fails.
             let _ = server_changed(&name).await;
+
             Ok(Output {
                 text: format!("Added {name}\n{}", check.text(&server)),
                 json: check.json(&name, &server),
             })
         }
+
         ServerCommand::Check(NameArgument { name }) => {
             let server = config.server(&name)?;
             let check = check(&config, server)
                 .await
                 .map_err(|error| CliError::connect(&error, &server.destination))?;
             server_changed(&name).await?;
+
             Ok(Output {
                 text: format!("{name} responded\n{}", check.text(server)),
                 json: check.json(&name, server),
             })
         }
+
         ServerCommand::List => Ok(list(&config)),
+
         ServerCommand::Remove(NameArgument { name }) => {
             config::remove_server(&path, &name)?;
+
             // Notify the daemon (starting it if needed) so it cancels any pending deletions for this server.
             let server = name.clone();
             let syncs: Result<Vec<SyncName>, _> = ask(SyncRequest::ServerChanged { server }).await;
+
             let mut text = format!("Removed {name}. Nothing on the server was changed.");
             match &syncs {
                 Ok(syncs) if syncs.is_empty() => {}
@@ -226,6 +245,7 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
                     );
                 }
             }
+
             let warning = syncs.as_ref().err().map(CliError::json);
             Ok(Output {
                 text,
@@ -248,9 +268,11 @@ async fn check(config: &Config, server: &Server) -> Result<Check, ConnectError> 
         role: Role::Primary,
         session: SessionId::random(),
     };
+
     let start = Instant::now();
     let ssh = config.serve_command(server);
     let connection = transport::connect(&ssh, &server.root, &details).await?;
+
     Ok(Check {
         connect_time: start.elapsed(),
         round_trip: connection.round_trip,
@@ -266,6 +288,7 @@ impl Check {
         } else {
             ("none", NO_SANDBOX_WARNING)
         };
+
         format!(
             "  destination     {}\n  data root       {}\n  sandbox         {sandbox}\n  \
              server version  {}\n  client version  {OUR_VERSION}\n  connected in    {} ms\n  \
@@ -306,6 +329,7 @@ async fn server_changed(name: &ServerName) -> Result<(), CliError> {
         let request = SyncRequest::ServerChanged { server };
         let _: Vec<SyncName> = daemon.require_our_build()?.ask(request).await?;
     }
+
     Ok(())
 }
 
@@ -340,6 +364,7 @@ fn list_text(config: &Config) -> String {
         return "No servers configured. Add one with `yonder server add <NAME> <DESTINATION>`."
             .to_owned();
     }
+
     let rows: Vec<_> = config
         .servers
         .iter()

@@ -51,6 +51,7 @@ pub fn in_session(leader: Pid) -> Vec<Process> {
         let ids = process_ids().inspect_err(|_| thread::sleep(INTERVAL));
         ids.ok()
     });
+
     let others = ids.into_iter().flatten().filter(|id| *id != leader);
     let processes = others.map(|id| Process { id, leader });
     processes.filter(Process::is_in_session).collect()

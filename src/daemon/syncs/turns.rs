@@ -144,14 +144,17 @@ impl Turns {
             primary: Arc::downgrade(primary),
             index,
         });
+
         let mut all = self.known.lock().unwrap();
         all.retain(|other| {
             let other = other.upgrade();
             other.is_some_and(|other| !Arc::ptr_eq(&other, copy))
         });
+
         if is_watched {
             return;
         }
+
         all.push_back(Arc::downgrade(copy));
         if all.len() > MAX_KNOWN {
             // Skip copies whose `known` lock is held (including this one), leaving them in the queue.
@@ -178,6 +181,7 @@ impl SyncTurns {
         if root.is_none() {
             self.changes.report_missing_root();
         }
+
         Ok(root)
     }
 

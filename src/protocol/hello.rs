@@ -93,10 +93,13 @@ impl SessionId {
 pub struct ServerDetails {
     /// Absolute path of the data root the server uses, which an SSH forced command can fix.
     pub root: String,
+
     /// Home directory of the server's user, used by the client to expand a leading `~/`. `None` if the user
     /// has no home directory or its path is not valid Unicode.
     pub home: Option<String>,
+
     pub is_sandboxed: bool,
+
     /// Random ID of the server's current boot. `None` when the system hides it, as a service with its own
     /// `/proc` can.
     pub boot_id: Option<String>,
@@ -128,27 +131,33 @@ pub enum HelloError {
     /// Reading or writing failed, or the connection closed mid-hello.
     #[error("could not exchange hellos: {0}")]
     Io(#[from] io::Error),
+
     #[error("the connection closed before the other side sent a hello")]
     Closed,
+
     /// The peer sent unexpected bytes before the hello, such as output from a shell startup file.
     #[error("expected a hello, received \"{}\"", .sample.escape_ascii())]
     NotHello {
         /// The first bytes received, at most 256.
         sample: Vec<u8>,
     },
+
     #[error(
         "protocol version mismatch: this side uses version {} (yonder {}), and the other side \
          uses version {} (yonder {})",
         .ours.protocol, .ours.software, .theirs.protocol, .theirs.software.escape_debug()
     )]
     VersionMismatch { ours: Versions, theirs: Versions },
+
     /// The server matches our protocol version but refused to serve this client.
     #[error(transparent)]
     Refused(Refusal),
+
     /// The server's data root or home path contains a control character, which would let messages or logs
     /// carrying that path write escape sequences to the user's terminal.
     #[error("the server's data root or home directory path contains a control character")]
     ControlCharacter,
+
     #[error("could not encode or decode a hello: {0}")]
     Encoding(#[from] postcard::Error),
 }
@@ -174,10 +183,12 @@ where
 {
     let greeting: Greeting<Result<_, _>, _, _> = exchange(reader, writer, details).await?;
     let details: ServerDetails = greeting.details.map_err(HelloError::Refused)?;
+
     let is_unusable = |path: &String| path.contains(char::is_control);
     if is_unusable(&details.root) || details.home.as_ref().is_some_and(is_unusable) {
         return Err(HelloError::ControlCharacter);
     }
+
     Ok(Greeting {
         software_version: greeting.software_version,
         details,
@@ -254,6 +265,7 @@ where
     };
     let mut hellos = FramedRead::new(reader, decoder);
     let (software_version, details) = hellos.next().await.ok_or(HelloError::Closed)??;
+
     Ok(Greeting {
         software_version,
         details,
@@ -294,6 +306,7 @@ impl<D: DeserializeOwned> Decoder for HelloDecoder<D> {
             let sample = buffer[..buffer.len().min(MAX_SAMPLE_LENGTH)].to_vec();
             return Err(HelloError::NotHello { sample });
         }
+
         let Some((length, rest)) = rest.split_first_chunk() else {
             return Ok(None);
         };
@@ -307,6 +320,7 @@ impl<D: DeserializeOwned> Decoder for HelloDecoder<D> {
         if theirs.protocol != ours.protocol {
             return Err(HelloError::VersionMismatch { ours, theirs });
         }
+
         let details = decode_exact(details)?;
         buffer.advance(self.magic.len() + size_of::<u16>() + length);
         Ok(Some((theirs.software, details)))

@@ -44,6 +44,7 @@ impl OutputReader {
                 }
             }
         });
+
         Self { kept, task }
     }
 
@@ -81,10 +82,12 @@ impl fmt::Display for SshOutput {
         if lines.is_empty() {
             return formatter.write_str(". `ssh` printed nothing");
         }
+
         formatter.write_str(". `ssh` printed:")?;
         for line in &lines[lines.len().saturating_sub(MAX_SHOWN_LINES)..] {
             write!(formatter, "\n  {}", escape_controls(line))?;
         }
+
         Ok(())
     }
 }
@@ -114,9 +117,11 @@ pub fn escape_controls(text: &str) -> String {
             | '\u{fff9}'..='\u{fffb}'
             | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e007f}' => escaped.extend(character.escape_unicode()),
+
             _ if character.is_control() => escaped.extend(character.escape_default()),
             _ => escaped.push(character),
         }
     }
+
     escaped
 }

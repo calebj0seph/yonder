@@ -70,6 +70,7 @@ impl Entry {
 pub enum Executable {
     Yes,
     No,
+
     /// The client cannot determine executability. The server keeps the mode of an existing file or of a file
     /// copied from the sync's base, and creates any other new file as non-executable.
     NotSpecified,

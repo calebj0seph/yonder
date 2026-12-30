@@ -55,12 +55,14 @@ impl TryFrom<String> for Destination {
         if let Some(character) = destination.chars().find(|&c| !is_allowed(c)) {
             return Err(InvalidDestination::Character(character));
         }
+
         let address = uri.unwrap_or(&destination);
         // A username may contain `@`, so the host starts after the last `@`.
         let (user, host) = match address.rsplit_once('@') {
             Some((user, host)) => (Some(user), host),
             None => (None, address),
         };
+
         for part in user.into_iter().chain([host]) {
             if part.is_empty() {
                 return Err(InvalidDestination::Empty);
@@ -69,6 +71,7 @@ impl TryFrom<String> for Destination {
                 return Err(InvalidDestination::LeadingDash);
             }
         }
+
         Ok(Self(destination))
     }
 }

@@ -52,13 +52,16 @@ pub mod tests;
 /// Yonder may have created the blocking file itself, because macOS treats `file` and `File` as the same name.
 const FILE_IN_THE_WAY: &str = "something else is already at this path. Move it out of the way on \
                                the server, or delete it if it is not needed";
+
 const CHANGED_IN_THE_WAY: &str = "this path is no longer excluded by `.yonderignore`, but it was \
                                   modified on the server while it was. \
                                   Move it out of the way on the server, or delete it if it is not \
                                   needed";
+
 const DIRECTORY_IN_THE_WAY: &str = "a directory that Yonder did not create, or that still contains \
                                     something else, is in the way. Move it out of the way on the \
                                     server, or delete it if its contents are not needed";
+
 const MOUNT_IN_THE_WAY: &str = "something is mounted at this path, and Yonder never modifies what \
                                 is mounted. Unmount it on the server, or exclude the path with \
                                 `.yonderignore`";
@@ -85,9 +88,11 @@ impl New {
 #[derive(Default)]
 pub struct Applied {
     pub failed: Vec<FailedPath>,
+
     /// Index corrections for paths where moving the staged file failed. Until the index has these
     /// corrections, it marks those paths as Yonder's even when someone else's file is there.
     pub corrections: Vec<Correction>,
+
     /// Staged files for the paths in `corrections`. Their presence in the staging directory tells recovery
     /// that the moves failed, so these files must stay until the index has the corrections.
     pub unused: Vec<Staged>,
@@ -114,6 +119,7 @@ impl Planned {
         if let Placement::Keep { .. } | Placement::Adopt = placement {
             return None;
         }
+
         Some(Unplaced {
             staged: self.new.staged.as_ref()?.name.clone(),
             path: self.new.path.clone(),
@@ -141,12 +147,15 @@ enum Placement {
         /// Metadata from an earlier verified read of the file, if we have it.
         seen: Option<Seen>,
     },
+
     /// The destination already has a file with the expected content, so Yonder adopts that file. Setting
     /// its executable bit requires replacing the file, so the new record leaves the executable bit
     /// unspecified.
     Adopt,
+
     /// Nothing exists at the destination yet, and the path is not Yonder's until our entry is in place.
     Create,
+
     /// The path already belongs to Yonder. When both the existing entry and its replacement are files, the
     /// replacement starts from the existing file's mode.
     Replace { mode: Option<u32> },
@@ -169,6 +178,7 @@ pub fn apply(
     overwritten: &mut Vec<WirePath>,
 ) -> Result<Applied, IndexError> {
     let mut failures = Failures::default();
+
     let planned = index.change(|entries| {
         let mut deleted = Vec::new();
         // Each `Position` keeps the directories along its path open, so drop it before starting the next.
@@ -180,7 +190,6 @@ pub fn apply(
                 Err(failure) => failures.add(failure),
             }
         }
-
         drop(position);
 
         let mut planned: Vec<Planned> = Vec::new();
@@ -189,10 +198,12 @@ pub fn apply(
         for new in new {
             #[cfg(test)]
             reach(directory, Moment::Uncommitted);
+
             if failures.cover(&new.path) {
                 discard(staging, new.staged.as_ref());
                 continue;
             }
+
             let decided = plan(
                 &mut position,
                 entries,
@@ -209,6 +220,7 @@ pub fn apply(
                     continue;
                 }
             };
+
             let record = match (decision.placement, new.entry) {
                 (Placement::Keep { seen, .. }, entry) => Record { entry, seen },
                 (Placement::Adopt, Entry::File { content, .. }) => {
@@ -217,12 +229,14 @@ pub fn apply(
                 (_, entry) => Record::unread(entry),
             };
             entries.set(&new.path, Some(&record))?;
+
             let one = Planned { new, decision };
             if let Some(note) = one.unplaced() {
                 unplaced.push(note);
                 planned.push(one);
                 continue;
             }
+
             // Without a staged file, nothing would show after an index commit that this directory creation
             // or mode change did not happen. Applying it before the commit means an interruption leaves
             // only the directory or mode without its record, which the client then asks for again.
@@ -235,10 +249,12 @@ pub fn apply(
             }
         }
         drop(position);
+
         flush_deletions(directory, &deleted)?;
         if !unplaced.is_empty() {
             entries.set_unplaced(&unplaced)?;
         }
+
         #[cfg(test)]
         reach(directory, Moment::Uncommitted);
         Ok(planned)
@@ -250,6 +266,7 @@ pub fn apply(
     for one in planned {
         #[cfg(test)]
         reach(directory, Moment::Between);
+
         match place(&mut position, staging, &one) {
             Ok(()) => finish(one, &mut failures, overwritten),
             Err(failure) => {
@@ -259,8 +276,10 @@ pub fn apply(
             }
         }
     }
+
     #[cfg(test)]
     reach(directory, Moment::Between);
+
     Ok(Applied {
         failed: failures.failed,
         corrections,
@@ -279,6 +298,7 @@ fn finish(one: Planned, failures: &mut Failures, overwritten: &mut Vec<WirePath>
     if let Placement::Adopt = one.decision.placement {
         failures.add(needs_new_file(&one.new.path));
     }
+
     if one.decision.is_undoing {
         overwritten.push(one.new.path);
     }
@@ -322,10 +342,12 @@ fn remove(
         // Without a record, any file at this path belongs to someone else.
         return Ok(Ok(false));
     };
+
     if entries.has_any_in(path)? {
         let reason = "the directory still contains synced entries";
         return Ok(Err(failed(path, reason.to_owned())));
     }
+
     let deleted = match removal {
         Removal::Remove(_) => delete(position, path, &record, overwritten),
         Removal::Forget(_) => Ok(false),
@@ -335,6 +357,7 @@ fn remove(
         entries.set_forgotten(path, is_kept.then_some(&record))?;
         entries.set(path, None)?;
     }
+
     Ok(deleted)
 }
 
@@ -355,6 +378,7 @@ fn delete(
         }) => return Ok(false),
         Err(obstacle) => return Err(obstacle.into()),
     };
+
     match place.found {
         None => Ok(false),
         Some(found) if found.kind == Kind::Directory => {
@@ -404,10 +428,12 @@ fn delete_empty(parent: &Dir, path: &WirePath) -> Result<bool, FailedPath> {
 fn flush_deletions(directory: &SyncDirectory, deleted: &[WirePath]) -> io::Result<()> {
     let mut flushed = HashSet::new();
     let mut position = directory.position();
+
     for path in deleted {
         if !flushed.insert(path.parent()) {
             continue;
         }
+
         match position.find(path) {
             Ok(place) => flush_directory(place.parent)?,
             Err(Obstacle {
@@ -418,6 +444,7 @@ fn flush_deletions(directory: &SyncDirectory, deleted: &[WirePath]) -> io::Resul
             Err(_) => {}
         }
     }
+
     Ok(())
 }
 
@@ -432,12 +459,14 @@ fn plan(
     overwritten: &mut Vec<WirePath>,
 ) -> Result<Result<Decision, FailedPath>, IndexError> {
     let New { path, entry, .. } = new;
+
     if let Some(parent) = path.parent()
         && entries.get(&parent)?.map(|record| record.entry) != Some(Entry::Directory)
     {
         let reason = "the directory is not part of the sync";
         return Ok(Err(failed(&parent, reason.to_owned())));
     }
+
     let previous = entries.get(path)?;
     if previous.is_some_and(|record| record.entry == Entry::Directory) && *entry != Entry::Directory
     {
@@ -459,6 +488,7 @@ fn plan(
         previous,
         is_undoing: is_ours,
     };
+
     let place = match position.find(path) {
         Ok(place) => place,
         Err(Obstacle {
@@ -470,6 +500,7 @@ fn plan(
     let Some(found) = place.found else {
         return Ok(Ok(nothing_there));
     };
+
     let parent = place.parent;
     let is_directory = found.kind == Kind::Directory;
     if is_directory && *entry == Entry::Directory {
@@ -482,11 +513,14 @@ fn plan(
             is_undoing: false,
         }));
     }
+
     if place.is_mount_point {
         return Ok(Err(blocked(path, MOUNT_IN_THE_WAY)));
     }
+
     let executable = entry.executable();
     let are_files = found.kind == Kind::File && matches!(entry, Entry::File { .. });
+
     // Yonder needs read permission later to detect external changes to the file.
     let mode = found
         .mode
@@ -494,24 +528,29 @@ fn plan(
         .map(|mode| with_executable(mode | 0o400, executable));
     let changed_mode = found.changed_mode(executable);
     let can_keep = changed_mode.is_none() || found.has_own_mode;
+
     let Some(record) = previous else {
         // Someone else's empty directory can now sit at the path of a forgotten file.
         let forgotten = entries
             .get_forgotten(path)?
             .filter(|record| (record.entry == Entry::Directory) == is_directory);
+
         let is_same_size = |staged: &Staged| found.kind != Kind::File || staged.size == found.size;
         let there = if forgotten.is_some() || new.staged.as_ref().is_some_and(is_same_size) {
             read_unowned(&place, path, &found, forgotten.as_ref())
         } else {
             Ok(None)
         };
+
         let has_content = |there: Option<Entry>, entry: &Entry| {
             there.is_some_and(|there| there.has_content_of(entry))
         };
         let is_undoing = forgotten.is_some_and(|record| undoes_mode(&found, &record, executable));
+
         return Ok(match there {
             Ok(there) if has_content(there, entry) => {
                 discard(staging, new.staged.as_ref());
+
                 let placement = if can_keep {
                     Placement::Keep {
                         mode: changed_mode,
@@ -520,6 +559,7 @@ fn plan(
                 } else {
                     Placement::Adopt
                 };
+
                 Ok(Decision {
                     placement,
                     previous: None,
@@ -527,21 +567,25 @@ fn plan(
                     is_undoing: is_undoing && can_keep,
                 })
             }
+
             Ok(_) if is_directory && forgotten.is_none() => {
                 Err(blocked(path, DIRECTORY_IN_THE_WAY))
             }
+
             Ok(there) => match forgotten {
                 Some(record) if is_directory || has_content(there, &record.entry) => {
                     let placement = if is_directory || *entry == Entry::Directory {
                         if let Err(failure) = clear(parent, path, is_directory) {
                             return Ok(Err(failure));
                         }
+
                         deleted.push(path.clone());
                         entries.set_forgotten(path, None)?;
                         Placement::Create
                     } else {
                         Placement::Replace { mode }
                     };
+
                     Ok(Decision {
                         placement,
                         previous: None,
@@ -551,9 +595,11 @@ fn plan(
                 Some(_) => Err(blocked(path, CHANGED_IN_THE_WAY)),
                 None => Err(blocked(path, FILE_IN_THE_WAY)),
             },
+
             Err(failure) => Err(failure),
         });
     };
+
     let has_content = record.entry.has_content_of(entry);
     let known = if has_content && !can_keep {
         // We are replacing the file only to change its mode, so force a content check to report any edit
@@ -562,6 +608,7 @@ fn plan(
     } else {
         record
     };
+
     let has_other_content = has_changed(&place, path, &found, &known);
     let is_undoing_mode = undoes_mode(&found, &record, executable);
     if are_files && can_keep && !has_other_content && has_content {
@@ -576,6 +623,7 @@ fn plan(
             is_undoing: is_undoing_mode,
         }));
     }
+
     let is_undoing = has_other_content || is_undoing_mode;
     if !is_directory && *entry != Entry::Directory {
         return Ok(Ok(Decision {
@@ -590,6 +638,7 @@ fn plan(
         if is_undoing {
             overwritten.push(path.clone());
         }
+
         // The old entry is gone, so there is no previous record to restore if creation fails.
         Decision {
             placement: Placement::Create,
@@ -605,6 +654,7 @@ fn clear(parent: &Dir, path: &WirePath, is_directory: bool) -> Result<(), Failed
     if !is_directory {
         return delete_file(parent, path);
     }
+
     if delete_empty(parent, path)? {
         Ok(())
     } else {
@@ -622,6 +672,7 @@ fn plan_mode(
     previous: Option<Record>,
 ) -> Result<Decision, FailedPath> {
     let New { path, entry, .. } = new;
+
     let record = previous.filter(|record| record.entry.has_content_of(entry));
     let record = record.ok_or_else(|| {
         failed(
@@ -629,6 +680,7 @@ fn plan_mode(
             "the server does not have the file's content".to_owned(),
         )
     })?;
+
     let place = match position.find(path) {
         Ok(place) => Some(place).filter(|place| !place.is_mount_point),
         Err(Obstacle {
@@ -639,10 +691,12 @@ fn plan_mode(
     };
     let found = place.and_then(|place| place.found);
     let found = found.filter(|found| found.kind == Kind::File);
+
     let mode = found.and_then(|found| found.changed_mode(entry.executable()));
     if mode.is_some() && found.is_some_and(|found| !found.has_own_mode) {
         return Err(needs_new_file(path));
     }
+
     Ok(Decision {
         placement: Placement::Keep {
             mode,
@@ -663,6 +717,7 @@ fn undoes_mode(found: &Status, record: &Record, wanted: Executable) -> bool {
         Executable::NotSpecified => Executable::No,
         known => known,
     };
+
     found.kind == Kind::File
         && found.changed_mode(wanted).is_some()
         && !found.is_executable_as(expected)
@@ -680,6 +735,7 @@ fn has_changed(place: &Place<'_>, path: &WirePath, found: &Status, record: &Reco
     if is_kind && record.seen == Some(found.into()) {
         return false;
     }
+
     let read = place.read(path.name(), found.kind);
     !read.is_ok_and(|read| read.is_some_and(|(entry, _)| entry.has_content_of(&record.entry)))
 }
@@ -718,11 +774,14 @@ fn place(
         decision: Decision { placement, .. },
     } = planned;
     let New { path, staged, .. } = new;
+
     if let Placement::Keep { mode: None, .. } | Placement::Adopt = placement {
         return Ok(());
     }
+
     let Place { parent, .. } = position.find(path)?;
     let name = path.name();
+
     if let Placement::Keep {
         mode: Some(mode), ..
     } = placement
@@ -734,6 +793,7 @@ fn place(
             })
         });
     }
+
     let placed = match (staged, placement) {
         (None, _) => match parent.create_dir(name) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -742,11 +802,13 @@ fn place(
             }
             created => created,
         },
+
         (Some(staged), _) => {
             let old_mode = match placement {
                 Placement::Replace { mode } => *mode,
                 Placement::Adopt | Placement::Create | Placement::Keep { .. } => None,
             };
+
             let (from, staged) = (&staging.directory, &staged.name);
             set_staged_mode(from, staged, old_mode, new.entry.executable()).and_then(|()| {
                 match placement {
@@ -756,6 +818,7 @@ fn place(
             })
         }
     };
+
     placed.map_err(|error| match error.kind() {
         ErrorKind::AlreadyExists | ErrorKind::NotADirectory => blocked(path, FILE_IN_THE_WAY),
         ErrorKind::IsADirectory => blocked(path, DIRECTORY_IN_THE_WAY),
@@ -780,6 +843,7 @@ fn set_staged_mode(
         }
         mode => mode,
     };
+
     mode.map_or(Ok(()), |mode| system::set_mode(staging, name, mode))
 }
 
@@ -793,16 +857,19 @@ pub fn find_blocked(
 ) -> Result<Option<FailedPath>, IndexError> {
     let is_ours = index.get(path)?.is_some();
     let forgotten = index.get_forgotten(path)?;
+
     let is_empty = |parent| {
         let directory = system::open_directory(parent, path.name());
         let names = directory.and_then(|directory| directory.entries());
         names.is_ok_and(|mut names| names.next().is_none())
     };
+
     Ok(match directory.position().find(path) {
         Ok(Place {
             is_mount_point: true,
             ..
         }) => Some(blocked(path, MOUNT_IN_THE_WAY)),
+
         Ok(Place {
             found: Some(found),
             parent,
@@ -811,6 +878,7 @@ pub fn find_blocked(
             let was_ours = forgotten.is_some_and(|record| record.entry == Entry::Directory);
             (!was_ours || !is_empty(parent)).then(|| blocked(path, DIRECTORY_IN_THE_WAY))
         }
+
         Ok(
             place @ Place {
                 found: Some(found), ..
@@ -823,6 +891,7 @@ pub fn find_blocked(
             },
             None => Some(blocked(path, FILE_IN_THE_WAY)),
         },
+
         Ok(_) => None,
         Err(obstacle) => Some(obstacle.into()),
     })

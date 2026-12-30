@@ -20,9 +20,11 @@ use crate::{
 pub struct ExecRequest {
     pub sync: SyncName,
     pub server: ServerName,
+
     /// Command to run, with the same meaning as in [`Start`](crate::protocol::exec::Start) (as for
     /// `has_input`).
     pub command: ShellCommand,
+
     pub has_input: bool,
 }
 
@@ -31,10 +33,13 @@ pub struct ExecRequest {
 pub enum Answer {
     /// Non-fatal warning to show the user before the program runs.
     Warning(CliError),
+
     /// Sent before the daemon asks the server to start the program. If no further message arrives, the
     /// program may have run.
     Starting,
+
     FromProgram(FromProgram),
+
     /// Final message, sent instead of [`FromProgram::Ended`].
     Failed(CliError),
 }

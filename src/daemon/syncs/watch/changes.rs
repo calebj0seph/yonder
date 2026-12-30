@@ -30,9 +30,11 @@ pub struct Changes {
 #[derive(Default)]
 struct State {
     watched: Option<Watched>,
+
     /// Ignore patterns from the last scan, or `None` before a scan finishes or when the patterns may have
     /// changed.
     patterns: Option<Arc<Patterns>>,
+
     /// Incremented whenever the ignore patterns may have changed, so a scan started earlier does not install
     /// stale patterns.
     patterns_version: u64,
@@ -114,18 +116,22 @@ impl Changes {
             Notice::Incomplete => Need::Incomplete,
             Notice::Ended(error) => Need::Ended(error),
         };
+
         self.state.lock().unwrap().need(need);
     }
 
     /// Counts a reported change unless it can be ruled out as irrelevant to the servers.
     fn report_change(&self, change: &Change) {
         let mut state = self.state.lock().unwrap();
+
         // The old ignore patterns may have filtered out a recent `NewDirectory` report, leaving its watch
         // pending.
         let can_add_watches =
             change.kind == ChangeKind::NewDirectory || can_be_ignore_file(&change.path);
+
         if can_be_ignore_file(&change.path) {
             state.forget_patterns();
+
             // `.yonderignore` may already be deleted, so the change report itself counts as a sighting. A
             // removal report does not, because it can arrive after the user ran `--without-ignore-file`.
             if change.kind != ChangeKind::Removed
@@ -137,16 +143,20 @@ impl Changes {
             }
         } else if let Some(watched) = &state.watched {
             let (root, patterns) = (watched.root.clone(), state.patterns.clone());
+
             // Release the lock before checking the disk so an incoming scan is not blocked.
             drop(state);
             if !matters(&root, patterns.as_deref(), change) {
                 return;
             }
+
             state = self.state.lock().unwrap();
         }
+
         // Hold `state` while incrementing `count` so no scan can start between updating `state`, counting
         // the change, and queueing `Need::Watches`.
         self.add();
+
         if can_add_watches
             && let Some(watched) = &mut state.watched
             && !std::mem::replace(&mut watched.needs_watches, true)
@@ -242,6 +252,7 @@ fn matters(root: &Path, patterns: Option<&Patterns>, change: &Change) -> bool {
         let found = root.join(path).symlink_metadata();
         found.ok().map(|found| found.is_dir())
     };
+
     if let Some(patterns) = patterns {
         let mut part = PathBuf::new();
         let mut names = path.components().peekable();
@@ -249,6 +260,7 @@ fn matters(root: &Path, patterns: Option<&Patterns>, change: &Change) -> bool {
             if can_be_short(name) {
                 return true;
             }
+
             part.push(name);
             let as_directory = patterns.leaves_out_entry(&part, true);
             let is_left_out = if names.peek().is_some() {
@@ -274,6 +286,7 @@ fn matters(root: &Path, patterns: Option<&Patterns>, change: &Change) -> bool {
             }
         }
     }
+
     // Windows also reports a directory as modified whenever anything inside it changes, and servers do not
     // track directory attributes.
     change.kind != ChangeKind::Modified || is_directory_now() != Some(true)

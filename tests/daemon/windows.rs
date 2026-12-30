@@ -22,6 +22,7 @@ fn accounts(path: &Path) -> Vec<String> {
     let directory = tempfile::tempdir().unwrap();
     let saved = directory.path().join("rules");
     icacls(path, &["/save", saved.to_str().unwrap()]);
+
     let bytes = fs::read(saved).unwrap();
     let units: Vec<_> = bytes
         .as_chunks()
@@ -30,6 +31,7 @@ fn accounts(path: &Path) -> Vec<String> {
         .map(|unit| u16::from_le_bytes(*unit))
         .collect();
     let rules = String::from_utf16(&units).unwrap();
+
     let mut accounts: Vec<_> = rules
         .split(')')
         .filter_map(|rule| rule.rsplit_once(";;;"))
@@ -45,14 +47,17 @@ fn accounts(path: &Path) -> Vec<String> {
 fn takes_access_from_another_account_that_had_it() {
     let user = User::new();
     icacls(user.0.path(), &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
+
     let directory = user.state_directory();
     let files = ["daemon.json", "daemon.log"].map(|file| directory.join(file));
     fs::create_dir(&directory).unwrap();
     icacls(&directory, &["/grant", "*S-1-5-32-545:(OI)(CI)F"]);
+
     for file in &files {
         fs::write(file, "").unwrap();
         icacls(file, &["/grant", "*S-1-5-32-545:F"]);
     }
+
     user.start("start");
 
     // `PATH` may contain a different `whoami`, such as the one shipped with Git for Windows.
@@ -63,6 +68,7 @@ fn takes_access_from_another_account_that_had_it() {
         .unwrap();
     let output = String::from_utf8_lossy(&output.stdout).into_owned();
     let us = output.trim().trim_matches('"').rsplit('"').next().unwrap();
+
     for path in files.iter().chain([&directory]) {
         assert_eq!(accounts(path), ["OW", us], "{}", path.display());
     }
@@ -76,6 +82,7 @@ fn starts_from_a_path_that_is_not_valid_unicode() {
     fs::create_dir(&directory).unwrap();
     let program = directory.join("yonder.exe");
     fs::copy(env!("CARGO_BIN_EXE_yonder"), &program).unwrap();
+
     let mut start = user.command_of(&program);
     let output = start.args(["daemon", "start", "--json"]).output().unwrap();
     assert_eq!(process_id(&result(&output)), user.start("status"));
@@ -90,6 +97,7 @@ mod job {
     /// command's standard error output.
     fn start_in_job(user: &User, limits: &mut ExtendedLimitInfo) -> String {
         let job = Job::create_with_limit_info(limits.limit_kill_on_job_close()).unwrap();
+
         // `cmd` waits for a line, so that it is in the job before it starts `yonder`.
         let mut shell = user
             .command_of("cmd".as_ref())
@@ -101,9 +109,11 @@ mod job {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+
         job.assign_process(shell.as_raw_handle() as isize).unwrap();
         shell.stdin.take().unwrap().write_all(b"\r\n").unwrap();
         let output = shell.wait_with_output().unwrap();
+
         process_id(&result(&output));
         String::from_utf8(output.stderr).unwrap()
     }
@@ -122,6 +132,7 @@ mod job {
         let errors = start_in_job(&user, &mut ExtendedLimitInfo::new());
         let warning: Value = serde_json::from_str(&errors).unwrap();
         assert_eq!(warning["warning"]["code"], "daemon-can-end");
+
         // Closing the job terminated the daemon too, so the next command starts a new one.
         assert_eq!(user.run("status").1["running"], false);
         assert_eq!(user.run("start").1["running"], true);

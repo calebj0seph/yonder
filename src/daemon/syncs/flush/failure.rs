@@ -75,6 +75,7 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
             ),
         ),
     };
+
     FailedPath {
         server_message: reason.map(Failure::text).filter(|text| !text.is_empty()),
         ..new(failed.path.as_str(), code, message.to_owned(), &hint)
@@ -92,6 +93,7 @@ pub fn unread(left_out: &[LeftOut], after_scan: Vec<(WirePath, Unread)>) -> Vec<
             Reason::Mounted | Reason::TooDeep | Reason::TooMany => None,
         }
     });
+
     let after_scan = after_scan.into_iter().map(|(path, reason)| match reason {
         Unread::Unreadable(message) => unreadable(path.as_str(), message),
         Unread::Changing => {
@@ -99,6 +101,7 @@ pub fn unread(left_out: &[LeftOut], after_scan: Vec<(WirePath, Unread)>) -> Vec<
             changing(path.as_str(), message.to_owned())
         }
     });
+
     in_scan.chain(after_scan).collect()
 }
 
@@ -151,6 +154,7 @@ pub fn executable_bits(
     problem: Option<&git::Problem>,
 ) -> Option<CliError> {
     let problem = problem.filter(|problem| problem.hides_bits)?;
+
     Some(CliError {
         code: EXECUTABLE_BITS_UNCLEAR.into(),
         message: format!(
@@ -175,11 +179,13 @@ pub fn error(
     let mut others = failed.iter();
     let first = others.find(|one| one.code != EXECUTABLE_BIT_NOT_SET);
     let first = first.or(failed.first())?;
+
     let more = match failed.len() - 1 + more_failed {
         0 => String::new(),
         1 => ", and 1 more path failed".to_owned(),
         count => format!(", and {count} more paths failed"),
     };
+
     Some(CliError {
         code: first.code.clone(),
         message: format!(

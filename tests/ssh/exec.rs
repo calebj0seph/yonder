@@ -32,9 +32,11 @@ impl Client {
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
+
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(script.as_bytes()).unwrap();
         drop(stdin);
+
         child.wait_with_output().unwrap()
     }
 
@@ -53,11 +55,13 @@ impl Client {
         let mut command = self.command(&arguments);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
+
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut ids = String::new();
         output.read_line(&mut ids).unwrap();
         // Without a program, the output ends at once.
         assert_eq!(ids.split_whitespace().count(), id_count, "{ids}");
+
         Running {
             child,
             output,
@@ -94,10 +98,12 @@ impl Running {
 #[track_caller]
 fn exec_error(output: &Output) -> Value {
     assert_eq!(output.status.code(), Some(255), "{output:?}");
+
     let errors = String::from_utf8(output.stderr.clone()).unwrap();
     let last = errors.lines().last().unwrap();
     let document: Value = serde_json::from_str(last).unwrap();
     assert_eq!(document["schema"], 1);
+
     document["error"].clone()
 }
 
@@ -120,6 +126,7 @@ mod run {
             assert_eq!(output.stderr, b"errors\n");
             assert_eq!(output.status.code(), Some(42));
         }
+
         let output = client.exec(&["pwd"]);
         let directory = format!("/home/tester/exec-files-{OS}/my-project\n");
         assert_eq!(String::from_utf8(output.stdout).unwrap(), directory);
@@ -134,6 +141,7 @@ mod run {
                 printf '%s\n' "$name" | sed 's/$/ $/'
             done
             cat; ps -o args= -p $$ | head -1 | sed 's/ .*//; s/.*\///' >&2; (exit 7)"#;
+
         // A login shell would have a minus sign before its name.
         for (name, shell) in [
             ("yonder", "bash\n"),
@@ -145,9 +153,11 @@ mod run {
                 name,
             ));
             fs::create_dir(client.directory.path().join("my-project/web")).unwrap();
+
             let directory = format!("/home/tester/exec-in-{name}-{OS}/my-project/web");
             let home = "/home/tester";
             let expected = format!("it's {directory}\na b $\n{home} $\n* $\n\\ $\n");
+
             for script in [script.to_owned(), script.replace('\n', "\r\n")] {
                 let output = client.exec_script(&script);
                 let printed = String::from_utf8(output.stdout).unwrap();
@@ -155,6 +165,7 @@ mod run {
                 assert_eq!(String::from_utf8(output.stderr).unwrap(), shell, "{name}");
                 assert_eq!(output.status.code(), Some(7), "{name}");
             }
+
             expect_exact_arguments(&client);
         }
     }
@@ -165,8 +176,10 @@ mod run {
             "", " ", "a b", "'", "\"", "a\\", "\\\"", "*", "$HOME", "`id`", "%PATH%", "a\nb",
             "--json", "--", "é😀", ";",
         ];
+
         let show = client.directory.path().join("my-project/show");
         fs::write(show, r#"printf '%s\0' "$@""#).unwrap();
+
         // No shell has a builtin with the name of this one.
         let output = client.exec(&[&["sh", "show"], &arguments[..]].concat());
         let expected = arguments.map(|argument| format!("{argument}\0")).concat();
@@ -201,6 +214,7 @@ mod run {
         let client = client("exec-large");
         let mut sent = vec![0; 8 * 1024 * 1024];
         getrandom::fill(&mut sent).unwrap();
+
         let mut child = client
             .command(&[&EXEC[..], &["--stdin", "--", "tee", "/dev/stderr"]].concat())
             .stdin(Stdio::piped())
@@ -208,6 +222,7 @@ mod run {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+
         let mut stdin = child.stdin.take().unwrap();
         let output = thread::scope(|scope| {
             scope.spawn(|| {
@@ -216,6 +231,7 @@ mod run {
             });
             child.wait_with_output().unwrap()
         });
+
         assert_eq!(output.status.code(), Some(0));
         assert!(output.stdout == sent, "the output differs");
         assert!(output.stderr == sent, "the errors differ");
@@ -228,11 +244,13 @@ mod run {
         let client = client("exec-loop");
         let directory = client.directory.path();
         fs::write(directory.join("list"), "a\nb\nc\n").unwrap();
+
         let script =
             r#"while read x; do "$0" exec my-project --server devbox "cat; echo $x"; done"#;
         let mut command = Command::new("sh");
         command.args(["-c", script, env!("CARGO_BIN_EXE_yonder")]);
         command.stdin(fs::File::open(directory.join("list")).unwrap());
+
         let output = command.envs(client.environment()).output().unwrap();
         assert_eq!(output.stdout, b"a\nb\nc\n", "{output:?}");
     }
@@ -243,6 +261,7 @@ mod run {
         let client = client("exec-background");
         let output = client.exec(&["sh", "-c", "sleep 1000 >log 2>&1 & echo $!"]);
         assert_eq!(output.status.code(), Some(0));
+
         let id = String::from_utf8(output.stdout).unwrap();
         // This fails if the process has gone.
         client.on_server(&format!("kill {id}"));
@@ -256,16 +275,19 @@ mod run {
         client.succeed(&["sync", "start", "my-project"]);
         let file = client.directory.path().join("my-project/file");
         fs::write(&file, "first").unwrap();
+
         let script = r#"echo theirs >output; mkdir made; echo theirs >made/output; echo $$
             for i in $(seq 600); do
                 [ "$(cat file)" = second ] && break; echo more >>output; sleep 0.05
             done; cat file; echo
             head -1 output; cat made/output"#;
         let running = client.start(1, script);
+
         fs::write(&file, "second").unwrap();
         let (rest, output) = running.wait();
         assert_eq!(rest, "second\ntheirs\ntheirs\n");
         assert_eq!(output.status.code(), Some(0));
+
         client.succeed(&["flush", "my-project"]);
         let left = client.on_server(&format!("ls ~/exec-watched-{OS}/my-project"));
         assert_eq!(left, "file\nmade\noutput\n");
@@ -289,13 +311,16 @@ mod failure {
     fn says_that_nothing_has_run_when_the_daemon_stops_during_the_login() {
         let client = Client::with_remote_command("exec-login", "yonder-silent-helper");
         let client = with_sync(client);
+
         let program = ["--json", "--", "touch", "started"];
         let mut command = client.command(&[&EXEC[..], &program].concat());
         let child = command.stderr(Stdio::piped()).spawn().unwrap();
+
         client.on_server(&format!(
             "timeout 10 sh -c 'while [ ! -e ~/exec-login-{OS}/login ]; do sleep 0.05; done'"
         ));
         client.succeed(&["daemon", "stop"]);
+
         let error = exec_error(&child.wait_with_output().unwrap());
         assert_eq!(error["code"], "daemon-stopped", "{error:#}");
         let hint = error["hint"].as_str().unwrap();
@@ -313,16 +338,19 @@ mod failure {
             let client = with_sync(Client::with_remote_command(name, "yonder-late-helper"));
             let file = client.directory.path().join("my-project/file");
             fs::write(file, "content").unwrap();
+
             let program = ["--json", "--", "ls", "-a"];
             let mut command = client.command(&[&EXEC[..], &program].concat());
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let child = command.spawn().unwrap();
+
             // The flush ends a moment after the file is there.
             client.on_server(&format!(
                 "cd ~/{name}-{OS} && timeout 10 sh -c \
                  'until [ -e my-project/file ] && ls login-*; do sleep 0.05; done' && sleep 1 && \
                  {replace} && touch go"
             ));
+
             let output = child.wait_with_output().unwrap();
             assert_eq!(output.stdout, b"", "{name}");
             let error = exec_error(&output);
@@ -339,6 +367,7 @@ mod failure {
         let client = Client::with_remote_command("exec-killed", "yonder-late-helper");
         let client = with_sync(client);
         let root = format!("~/exec-killed-{OS}");
+
         let programs = ["1", "2", "3", "4"].map(|number| {
             let program = ["--", "touch", number];
             let mut command = client.command(&[&EXEC[..], &program].concat());
@@ -347,21 +376,25 @@ mod failure {
         client.on_server(&format!(
             "timeout 10 sh -c 'while [ $(ls {root}/login-* | wc -l) != 4 ]; do sleep 0.05; done'"
         ));
+
         let id = client.succeed(&["daemon", "status"])["process_id"].to_string();
         let signal = |signal| {
             let sent = Command::new("kill").args(["-s", signal, &id]).status();
             assert!(sent.unwrap().success());
         };
+
         signal("STOP");
         client.on_server(&format!("touch {root}/go; sleep 1"));
         for mut program in programs {
             program.kill().unwrap();
             program.wait().unwrap();
         }
+
         signal("CONT");
         client.on_server(
             "timeout 10 sh -c 'while pgrep -f \"[e]xec-helper.*exec-killed\"; do sleep 0.05; done'",
         );
+
         // The helper creates `.yonder/programs` right before starting a command, even if the command would
         // exit before creating a file.
         let programs =
@@ -376,9 +409,11 @@ mod failure {
         let login = format!("keyed-{OS}@devbox");
         let (exit_code, document) = client.add(&login, &["--root", "~/forced"]);
         assert_eq!(exit_code, 0, "{document:#}");
+
         fs::create_dir(client.directory.path().join("my-project")).unwrap();
         let client = with_sync(client);
         client.succeed(&["flush", "my-project"]);
+
         let error = client.expect_exec_failure(&["touch", "started"]);
         assert_eq!(error["code"], "exec-unavailable", "{error:#}");
         let hint = error["hint"].as_str().unwrap();
@@ -399,6 +434,7 @@ mod failure {
         let root = format!("~/exec-moved-{OS}");
         let (exit_code, document) = client.add("devbox", &["--root", &root]);
         assert_eq!(exit_code, 0, "{document:#}");
+
         let directory = client.directory.path().join("my-project");
         fs::create_dir(&directory).unwrap();
         fs::write(directory.join("file"), "old").unwrap();
@@ -414,6 +450,7 @@ mod failure {
         client.succeed(&["daemon", "stop"]);
         fs::write(directory.join("file"), "new").unwrap();
         client.succeed(&["flush", "my-project"]);
+
         lead_to(&mut client, "twin");
         let error = client.expect_exec_failure(&["cat", "file"]);
         assert_eq!(error["code"], "server-changed", "{error:#}");
@@ -431,9 +468,11 @@ mod failure {
         client.on_server(&format!(
             "mkdir --mode 0700 {root}-real && ln -s {root}-real {root}"
         ));
+
         let options = ["--root", &root, "--remote-command", "yonder-moving-root"];
         let (exit_code, document) = client.add("tester@devbox", &options);
         assert_eq!(exit_code, 0, "{document:#}");
+
         let directory = client.directory.path().join("my-project");
         fs::create_dir(&directory).unwrap();
         fs::write(directory.join("file"), "old").unwrap();
@@ -456,13 +495,16 @@ mod unknown_outcome {
     fn start_unnoticed(name: &str) -> (Client, Child) {
         let client = Client::with_remote_command(name, "yonder-mute-helper");
         let client = with_sync(client);
+
         let program = ["--json", "--", "sh", "-c", "echo >started; exec sleep 1000"];
         let mut command = client.command(&[&EXEC[..], &program].concat());
         let child = command.stderr(Stdio::piped()).spawn().unwrap();
+
         let file = format!("~/{name}-{OS}/my-project/started");
         client.on_server(&format!(
             "timeout 10 sh -c 'while [ ! -e {file} ]; do sleep 0.05; done'"
         ));
+
         (client, child)
     }
 
@@ -499,8 +541,10 @@ mod early_end {
         let client = client("exec-line");
         let script = "printf partial >&2; echo $PPID; sleep 1000";
         let mut running = client.start(1, script);
+
         let mut errors = running.child.stderr.take().unwrap();
         errors.read_exact(&mut [0; "partial".len()]).unwrap();
+
         client.on_server(&format!("kill -9 {}", running.ids));
         let mut rest = String::new();
         errors.read_to_string(&mut rest).unwrap();
@@ -520,6 +564,7 @@ mod early_end {
              flock --shared {root}/.yonder/programs/* sh -c 'echo $PPID >{root}/holder; exec sleep 1000' \
              >/dev/null 2>&1 & timeout 60 sh -c 'until [ -s {root}/holder ]; do sleep 0.05; done'"
         ));
+
         let delete = ["sync", "delete", "my-project", "--yes"];
         let (exit_code, document) = client.json(&delete);
         assert_eq!(document["error"]["code"], "program-running", "{document:#}");
@@ -539,6 +584,7 @@ mod early_end {
     fn is_over_before_a_new_daemon_has_deleted_the_sync() {
         let client = client("exec-crash");
         let running = client.start(3, STUBBORN);
+
         let id = client.succeed(&["daemon", "status"])["process_id"].to_string();
         let (program, arguments) = if cfg!(windows) {
             ("taskkill", ["/F", "/PID", &id])
@@ -547,6 +593,7 @@ mod early_end {
         };
         let killed = Command::new(program).args(arguments).output().unwrap();
         assert!(killed.status.success(), "{killed:?}");
+
         client.succeed(&["sync", "delete", "my-project", "--yes"]);
         client.expect_gone(&running.ids, 1);
         running.wait();
@@ -557,6 +604,7 @@ mod early_end {
     fn ends_the_program_when_something_kills_the_command() {
         let client = client("exec-caller");
         let mut running = client.start(3, STUBBORN);
+
         running.child.kill().unwrap();
         client.expect_gone(&running.ids, 8);
         running.child.wait().unwrap();
@@ -571,11 +619,13 @@ mod early_end {
                 &format!("exec-next-{name}"),
                 name,
             ));
+
             let script = "echo $$\nsleep 1000\ntouch next\nsleep 1000";
             let mut running = client.start(1, script);
             running.child.kill().unwrap();
             client.expect_gone(&running.ids, 4);
             running.child.wait().unwrap();
+
             let left = client.on_server(&format!("ls ~/exec-next-{name}-{OS}/my-project"));
             assert_eq!(left, "", "{name}");
         }
@@ -586,8 +636,10 @@ mod early_end {
     fn ends_the_program_when_something_kills_ssh() {
         let client = client("exec-ssh");
         let running = client.start(3, STUBBORN);
+
         signal_ssh(&client, "KILL");
         client.expect_gone(&running.ids, 8);
+
         let (_, output) = running.wait();
         assert_eq!(exec_error(&output)["code"], "exec-outcome-unknown");
     }
@@ -621,8 +673,10 @@ mod early_end {
     fn ends_the_program_when_the_connection_falls_silent() {
         let client = client("exec-silent");
         let running = client.start(3, STUBBORN);
+
         signal_ssh(&client, "STOP");
         client.expect_gone(&running.ids, 21);
+
         let (_, output) = running.wait();
         assert_eq!(exec_error(&output)["code"], "exec-outcome-unknown");
     }
@@ -632,9 +686,11 @@ mod early_end {
     fn ends_the_program_when_something_kills_the_helper() {
         let client = client("exec-helper");
         let running = client.start(4, &STUBBORN.replace("echo", "echo $PPID"));
+
         let (helper, _) = running.ids.split_once(' ').unwrap();
         client.on_server(&format!("kill -9 {helper}"));
         client.expect_gone(&running.ids, 8);
+
         let (_, output) = running.wait();
         assert_eq!(exec_error(&output)["code"], "exec-outcome-unknown");
     }
@@ -644,8 +700,10 @@ mod early_end {
     fn ends_the_program_when_the_daemon_stops() {
         let client = client("exec-daemon");
         let running = client.start(3, STUBBORN);
+
         client.succeed(&["daemon", "stop"]);
         client.expect_gone(&running.ids, 8);
+
         let (_, output) = running.wait();
         assert_eq!(exec_error(&output)["code"], "exec-outcome-unknown");
     }
@@ -655,9 +713,11 @@ mod early_end {
     fn ends_the_program_before_it_deletes_the_sync() {
         let client = client("exec-delete");
         let running = client.start(3, STUBBORN);
+
         client.succeed(&["sync", "delete", "my-project", "--yes"]);
         client.expect_gone(&running.ids, 1);
         assert_eq!(client.on_server(&format!("ls ~/exec-delete-{OS}")), "");
+
         let (_, output) = running.wait();
         assert_eq!(exec_error(&output)["code"], "sync-deleted");
     }
@@ -669,10 +729,12 @@ mod ready_connections {
     /// Returns a client that keeps connections ready.
     fn client_with(name: &str, exec_ready: usize) -> Client {
         let client = client(name);
+
         let path = client.directory.path().join("yonder/config.toml");
         let mut config = fs::read_to_string(&path).unwrap();
         config += &format!("exec_ready = {exec_ready}\n");
         fs::write(path, config).unwrap();
+
         client
     }
 
@@ -683,6 +745,7 @@ mod ready_connections {
             "for process in /proc/[0-9]*; do tr '\\0' ' ' < $process/cmdline 2>/dev/null | \
              grep -q '^[^ ]*yonder [e]xec-helper .*/{name}-{OS} ' && echo ${{process#/proc/}}; done; true"
         );
+
         for _ in 0..200 {
             let found = client.on_server(&script);
             let ids: Vec<_> = found.lines().map(str::to_owned).collect();
@@ -691,6 +754,7 @@ mod ready_connections {
             }
             thread::sleep(Duration::from_millis(50));
         }
+
         panic!("there are not {count} ready connections");
     }
 
@@ -722,11 +786,13 @@ mod ready_connections {
         let client = client_with("exec-ready-ended", 2);
         assert_eq!(client.exec(&["true"]).status.code(), Some(0));
         let ready = waiting(&client, "exec-ready-ended", 2);
+
         let config = client.ssh_config();
         let is_ours = |id: &String| {
             let command = fs::read(format!("/proc/{id}/cmdline")).unwrap_or_default();
             String::from_utf8_lossy(&command).contains(config.to_str().unwrap())
         };
+
         let processes = fs::read_dir("/proc").unwrap().flatten();
         let processes = processes.map(|process| process.file_name().into_string().unwrap());
         // One for the sync, and the two that wait.
@@ -741,6 +807,7 @@ mod ready_connections {
             }
             thread::sleep(Duration::from_millis(50));
         }
+
         panic!("an `ssh` is left");
     }
 
@@ -750,10 +817,12 @@ mod ready_connections {
         let client = client_with("exec-ready-end", 2);
         assert_eq!(client.exec(&["true"]).status.code(), Some(0));
         let ready = waiting(&client, "exec-ready-end", 2);
+
         let started = std::time::Instant::now();
         client.succeed(&["daemon", "stop"]);
         assert!(started.elapsed() < Duration::from_secs(5));
         client.expect_gone(&ready.join(" "), 2);
+
         // The path of the configuration belongs to this test alone.
         #[cfg(unix)]
         {
@@ -762,6 +831,7 @@ mod ready_connections {
                 let config = client.ssh_config();
                 String::from_utf8_lossy(&command).contains(config.to_str().unwrap())
             };
+
             let processes = fs::read_dir("/proc").unwrap();
             assert!(!processes.flatten().any(is_ours), "an `ssh` is left");
         }
@@ -787,6 +857,7 @@ mod interrupt {
         let client = client("exec-interrupt");
         let script = "trap 'echo last; exit 42' INT; echo $$; while :; do sleep 0.05; done";
         let running = client.start(1, script);
+
         running.interrupt();
         let (rest, output) = running.wait();
         assert_eq!(rest, "last\n");
@@ -799,6 +870,7 @@ mod interrupt {
     fn ends_a_script_with_its_program() {
         let client = client("exec-interrupt-script");
         let running = client.start(1, "echo $$\nsleep 1000\necho next");
+
         running.interrupt();
         let (rest, output) = running.wait();
         assert_eq!(rest, "");
@@ -811,12 +883,15 @@ mod interrupt {
         let client = client("exec-interrupts");
         let script = "trap 'echo ignored' INT; echo $$; while :; do sleep 0.05; done";
         let mut running = client.start(1, script);
+
         running.interrupt();
         let mut line = String::new();
         running.output.read_line(&mut line).unwrap();
         assert_eq!(line, "ignored\n");
+
         running.interrupt();
         client.expect_gone(&running.ids, 2);
+
         let (_, output) = running.wait();
         assert_eq!(output.status.code(), Some(130));
     }

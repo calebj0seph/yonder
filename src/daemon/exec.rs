@@ -101,27 +101,34 @@ pub async fn run<S: AsyncRead + AsyncWrite>(
     // Returns `Err(None)` when the command disconnects, and `Err(Some(error))` for a failure to report.
     let started = async {
         let (key, mut end) = syncs.add_exec(&request).await.map_err(Some)?;
+
         let start = async {
             let prepared = syncs.prepare_exec(&key, &request.server).await;
             let mut prepared = prepared.map_err(Some)?;
+
             // Ignore send errors here because sending `Answer::Starting` immediately below will fail as well.
             if let Some(warning) = prepared.warning.take() {
                 let _ = command.outgoing.send(frame(Answer::Warning(warning))).await;
             }
+
             // Tell the command that startup is beginning before sending the start request to the helper.
             let sent = command.outgoing.send(frame(Answer::Starting)).await;
             sent.map_err(|_| None)?;
+
             let started = syncs.start_program(&request, &key, prepared).await;
             started.map_err(Some)
         };
+
         let started = select! {
             // When both are ready, a program must not start for a sync that was stopped.
             biased;
             () = end.stopped() => return Err(Some(syncs.not_started(&key, &request.server).await)),
             started = start => started,
         };
+
         Ok((started?, end))
     };
+
     let last = select! {
         // When both are ready, do not start a program for a command that has already disconnected.
         biased;
@@ -135,6 +142,7 @@ pub async fn run<S: AsyncRead + AsyncWrite>(
             Err(error) => error.map(Answer::Failed),
         },
     };
+
     if let Some(last) = last {
         // Wait for the command to close the connection after reading the final message, or disconnect early.
         select! {
@@ -183,11 +191,13 @@ async fn relay<S: AsyncRead + AsyncWrite>(
             let _ = outgoing.send(frame(ToHelper::ToProgram(message))).await;
         }
     };
+
     let to_command = async {
         while let Some(received) = incoming.recv().await {
             // Once the helper replies, the program has either started or failed to start, so release the sync
             // turn.
             drop(turn.take());
+
             let message = match received.message {
                 FromHelper::NotStarted(reason) => {
                     if matches!(
@@ -206,18 +216,22 @@ async fn relay<S: AsyncRead + AsyncWrite>(
                 }
                 FromHelper::FromProgram(message) => message,
             };
+
             let answer = frame(Answer::FromProgram(message));
             if command.outgoing.send(answer).await.is_err() {
                 return Ending::CommandGone;
             }
         }
+
         Ending::ConnectionLost
     };
+
     let ending = select! {
         () = from_command => Ending::CommandGone,
         ending = to_command => ending,
         () = end.deleted() => Ending::SyncDeleted,
     };
+
     let last = match ending {
         Ending::Ended(last) => return Some(last),
         Ending::ConnectionLost => {
@@ -231,14 +245,17 @@ async fn relay<S: AsyncRead + AsyncWrite>(
         Ending::CommandGone => None,
         Ending::SyncDeleted => Some(Answer::Failed(deleted(&request.sync))),
     };
+
     let ended = async {
         let _ = outgoing.send(frame(ToHelper::End)).await;
         // Drain remaining output so the helper is not blocked writing while trying to end the program.
         while incoming.recv().await.is_some() {}
     };
+
     // If the server stops responding, the helper ends the program on its own.
     let _ = timeout(END_TIME_LIMIT, ended).await;
     drop(ssh);
+
     last
 }
 

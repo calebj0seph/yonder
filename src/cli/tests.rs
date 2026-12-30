@@ -17,9 +17,11 @@ fn arguments(line: &str) -> Vec<String> {
             arguments.push(part.to_owned());
             continue;
         }
+
         let words = part.split_whitespace();
         arguments.extend(words.take_while(|word| *word != "<").map(str::to_owned));
     }
+
     arguments
 }
 
@@ -31,6 +33,7 @@ mod documentation {
         let lines = PAGES.into_iter().flat_map(str::lines).map(str::trim);
         let commands: Vec<_> = lines.filter(|line| line.starts_with("yonder ")).collect();
         assert!(commands.len() > 20, "{commands:?}");
+
         for command in commands {
             if let Err(error) = Cli::try_parse_from(arguments(command)) {
                 panic!("{command}\n{error}");

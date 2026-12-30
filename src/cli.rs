@@ -165,9 +165,11 @@ enum Command {
     /// Add, check, list and remove servers
     #[command(subcommand, after_help = CONFIGURATION_HELP)]
     Server(ServerCommand),
+
     /// Create, compare, list, stop, start and delete syncs
     #[command(subcommand, after_long_help = IGNORE_FILE_HELP)]
     Sync(SyncCommand),
+
     /// Copy all changes to the servers and wait for them to arrive
     ///
     /// Run this before working with the files directly on a server (`yonder exec`
@@ -175,6 +177,7 @@ enum Command {
     /// it started is on the servers.
     #[command(verbatim_doc_comment)]
     Flush(FlushArguments),
+
     /// Read every file of a sync on both sides and compare them
     ///
     /// A flush only reads a file when its size or modification time has changed. This
@@ -182,13 +185,17 @@ enum Command {
     /// modifies no files.
     #[command(verbatim_doc_comment)]
     Verify(VerifyArguments),
+
     /// Copy every change to a server, and run a command there
     Exec(ExecArguments),
+
     /// Print a sync's directory on a server
     Path(PathArguments),
+
     /// Manage the daemon, Yonder's background process
     #[command(subcommand, after_long_help = DAEMON_HELP)]
     Daemon(DaemonCommand),
+
     #[command(hide = true, after_long_help = RESTRICTED_LOGIN_HELP)]
     Serve(ServeArguments),
     #[command(hide = true)]
@@ -223,6 +230,7 @@ struct ServeArguments {
     /// Serve the client over standard input and output (only mode)
     #[arg(long, required = true)]
     stdio: bool,
+
     /// Directory for all syncs (absolute path or `~/...`)
     ///
     /// If the directory does not exist, Yonder creates it with mode 0700. Yonder
@@ -236,6 +244,7 @@ struct ServeArguments {
     /// unless the sticky bit is set (as on `/tmp`).
     #[arg(long, value_parser = parse::<DataRoot>)]
     root: DataRoot,
+
     /// Run without the sandbox, for servers that cannot provide it
     ///
     /// Without the sandbox, a bug in Yonder could access everything the user account
@@ -267,6 +276,7 @@ pub fn run() -> ExitCode {
         Err(error) => return report_usage(&error),
     };
     IS_JSON.get_or_init(|| cli.json);
+
     let result = match cli.command {
         Command::Server(command) => block_on(server::execute(command, cli.json)).map(succeeded),
         Command::Sync(command) => block_on(sync::execute(command)).map(succeeded),
@@ -284,10 +294,12 @@ pub fn run() -> ExitCode {
             Err(error) => Err(error),
         },
     };
+
     let (Output { text, mut json }, error) = match result {
         Ok(result) => result,
         Err(error) => return report(&error, cli.json),
     };
+
     let printed = if cli.json {
         if let Some(error) = &error {
             json["error"] = error.json();
@@ -296,6 +308,7 @@ pub fn run() -> ExitCode {
     } else {
         writeln!(io::stdout(), "{text}")
     };
+
     match (printed, error) {
         (Ok(()), None) => ExitCode::SUCCESS,
         (_, Some(error)) => report(&error, false),
@@ -332,6 +345,7 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
         .enable_all()
         .build()
         .expect("the operating system can start an event loop");
+
     let result = runtime.block_on(future);
     // A read from standard input that is still waiting would keep the process alive.
     runtime.shutdown_background();
@@ -361,12 +375,15 @@ fn report_usage(error: &clap::Error) -> ExitCode {
     let arguments = std::env::args_os().skip(1);
     let ours: Vec<_> = arguments.take_while(|argument| argument != "--").collect();
     let is_json = error.use_stderr() && ours.iter().any(|argument| argument == "--json");
+
     // `--json` is the only global option that can appear before the subcommand.
     let command = ours.iter().find(|argument| *argument != "--json");
     let is_exec = command.is_some_and(|command| command == "exec");
+
     if !(is_json && is_exec) {
         let _ = error.print();
     }
+
     if is_json {
         let text = error.to_string();
         let message = text
@@ -381,6 +398,7 @@ fn report_usage(error: &clap::Error) -> ExitCode {
             let _ = print_json(json!({ "error": error.json() }));
         }
     }
+
     error
         .exit_code()
         .try_into()

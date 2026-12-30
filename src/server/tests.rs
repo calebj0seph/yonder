@@ -71,6 +71,7 @@ impl Client {
         let reader = Box::pin(TimeoutReader::new(reader));
         let greeting = greet_server(reader, &mut writer, &details).await.unwrap();
         let (link, carry) = link(greeting.frames, writer, QUEUE_LENGTH);
+
         let freeze = Arc::new(Notify::new());
         let frozen = Arc::clone(&freeze);
         tokio::spawn(async move {
@@ -80,6 +81,7 @@ impl Client {
                 () = frozen.notified() => pending().await,
             }
         });
+
         Self {
             client,
             link,
@@ -132,6 +134,7 @@ mod connection {
     async fn serves_an_idle_client_until_it_leaves() {
         let root = data_root();
         let mut client = Client::connect(&root).await;
+
         let early = timeout(10 * SILENCE_LIMIT, &mut client.served).await;
         assert!(early.is_err(), "the server left before the client");
 
@@ -144,6 +147,7 @@ mod connection {
         let (mut client, server) = duplex(1024);
         let (reader, writer) = split(server);
         let root = data_root();
+
         let error = serve(
             reader,
             writer,
@@ -153,6 +157,7 @@ mod connection {
         .await
         .unwrap_err();
         assert!(matches!(error, ServeError::NoHello));
+
         // The server still sent its hello before waiting for the client's.
         assert_eq!(client.read_u8().await.unwrap(), 0);
     }
@@ -163,10 +168,12 @@ mod connection {
         client.write_all(b"from the client").await.unwrap();
         let (mut reader, writer) = split(server);
         let refusal = Refusal::RootUnusable("reason".to_owned());
+
         let error = serve(&mut reader, writer, Err(refusal), pending())
             .await
             .unwrap_err();
         assert!(matches!(error, ServeError::Refused(_)));
+
         let mut unread = [0; 15];
         reader.read_exact(&mut unread).await.unwrap();
         assert_eq!(&unread, b"from the client");
@@ -242,6 +249,7 @@ mod end {
             let root = data_root();
             let mut client = Client::connect(&root).await;
             client.open_root().await;
+
             let id = Id::random();
             // `test_moments` hooks are keyed by sync name or ID, so each test uses a unique name.
             let name = format!("sync-{}", id.as_str()).try_into().unwrap();
@@ -258,8 +266,10 @@ mod end {
                 let _ = reaches.send(());
                 drop(gate.blocking_lock());
             };
+
             let place = place(&key);
             test_moments::set(&place, Some(Arc::new(wait)));
+
             Self {
                 root,
                 client,
@@ -307,6 +317,7 @@ mod end {
             entry,
             source: ContentSource::Sent(1),
         });
+
         Request::Apply {
             key: key.clone(),
             base: None,
@@ -321,6 +332,7 @@ mod end {
     #[tokio::test]
     async fn puts_every_file_into_place_after_the_client_has_gone() {
         let mut server = Halted::before_placing().await;
+
         // Drop the client's sender so the connection closes.
         server.client.link.outgoing = mpsc::channel(1).0;
         sleep(Duration::from_millis(50)).await;
@@ -333,6 +345,7 @@ mod end {
     #[tokio::test]
     async fn puts_every_file_into_place_after_a_signal() {
         let mut server = Halted::before_placing().await;
+
         server.client.stop.notify_one();
         sleep(Duration::from_millis(50)).await;
         server.expect_running();
@@ -340,6 +353,7 @@ mod end {
         let error = server.end().await.unwrap_err();
         assert!(matches!(error, ServeError::Signal), "{error}");
         assert_eq!(server.file_count("first"), 10);
+
         let client = server.client.client.clone();
         let mut next = Client::connect_as(&server.root, client).await;
         assert_eq!(next.open_root().await, Reply::RootOpened);
@@ -348,6 +362,7 @@ mod end {
     #[tokio::test]
     async fn starts_no_request_that_waits() {
         let mut server = Halted::before_placing().await;
+
         server.client.send(put_files(&server.key, "second")).await;
         sleep(Duration::from_millis(50)).await;
         server.client.stop.notify_one();
@@ -364,12 +379,14 @@ mod end {
     #[tokio::test]
     async fn keeps_the_lock_until_an_idle_index_is_closed() {
         let mut server = Halted::before_closing().await;
+
         server.client.stop.notify_one();
         server.wait().await;
         sleep(Duration::from_millis(50)).await;
         server.expect_running();
 
         server.end().await.unwrap_err();
+
         let client = server.client.client.clone();
         let mut next = Client::connect_as(&server.root, client).await;
         assert_eq!(next.open_root().await, Reply::RootOpened);
@@ -383,17 +400,21 @@ mod end {
                 yield_now().await;
             }
         };
+
         // Pause the clock so virtual time advances only via `advance`, while the halted blocking task waits
         // on another thread.
         pause();
         client.stop.notify_one();
         settle().await;
+
         advance(Duration::from_millis(2_998)).await;
         settle().await;
         assert!(!client.served.is_finished(), "the server has ended");
+
         advance(Duration::from_millis(4)).await;
         settle().await;
         assert!(client.served.is_finished(), "the server goes on");
+
         let error = (&mut client.served).await.unwrap().unwrap_err();
         assert!(matches!(error, ServeError::Signal), "{error}");
     }
@@ -413,17 +434,21 @@ mod end {
         // ahead of time.
         let new_id = |key: &SyncKey| key.id.as_str().chars().rev().collect::<String>();
         let mut server = Halted::at(|key| new_id(key).into()).await;
+
         let base = server.root.path().join(server.key.name.as_str());
         std::fs::write(base.join("cache"), "content").unwrap();
+
         let new = SyncKey {
             name: format!("new-{}", server.key.name).try_into().unwrap(),
             id: new_id(&server.key).try_into().unwrap(),
         };
+
         let list = Request::ListPaths {
             key: server.key.clone(),
             new: new.id.clone(),
         };
         assert_eq!(server.client.request(list).await, Reply::PathsListed);
+
         let create = Request::CreateWithCopy {
             key: new.clone(),
             base: server.key.clone(),
@@ -436,6 +461,7 @@ mod end {
         let private = server.root.path().join(".yonder");
         let copy = private.join("staging").join(new.id.as_str()).join("copy");
         assert!(copy.join("cache").exists());
+
         let lock = std::fs::File::open(private.join("lock")).unwrap();
         assert!(lock.try_lock().is_err(), "the lock is free during the copy");
     }
@@ -456,6 +482,7 @@ mod end {
         let pipe = private.join("client");
         let made = std::process::Command::new("mkfifo").arg(&pipe).status();
         assert!(made.unwrap().success());
+
         let (finish, finished) = std::sync::mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
             // Open the FIFO after a timeout anyway so a regression that blocks the event loop cannot hang
@@ -466,11 +493,13 @@ mod end {
 
         let mut client = Client::connect(&root).await;
         client.ask_for_root().await;
+
         let lock = private.join("lock");
         let is_locked = || {
             let lock = std::fs::File::open(&lock);
             lock.is_ok_and(|lock| lock.try_lock().is_err())
         };
+
         let wait = async {
             while !is_locked() {
                 sleep(Duration::from_millis(1)).await;
@@ -478,9 +507,11 @@ mod end {
         };
         let locked = timeout(Duration::from_secs(10), wait).await;
         locked.expect("the server blocks its event loop, or takes no lock");
+
         sleep(Duration::from_millis(50)).await;
         expect_end_at_limit(&mut client).await;
         assert!(is_locked(), "the lock is free, and the server still works");
+
         drop(finish);
         writer.join().unwrap();
     }
@@ -490,6 +521,7 @@ mod end {
         let root = data_root();
         let mut client = Client::connect(&root).await;
         client.open_root().await;
+
         let started = Instant::now();
         client.stop.notify_one();
         client.end().await.unwrap_err();
@@ -504,6 +536,7 @@ mod end {
         let stop = Notify::new();
         stop.notify_one();
         let details = server_details(root.path(), None);
+
         let served = serve(reader, writer, Ok(details), stopped(&stop)).await;
         assert!(matches!(served, Err(ServeError::Signal)));
     }
@@ -523,6 +556,7 @@ mod root_lock {
         let started = Instant::now();
         assert_eq!(next.open_root().await, Reply::RootOpened);
         assert_eq!(started.elapsed().as_secs(), SILENCE_LIMIT.as_secs());
+
         let error = frozen.served.await.unwrap().unwrap_err();
         assert!(matches!(error, ServeError::Link(LinkError::Silent)));
     }
@@ -532,6 +566,7 @@ mod root_lock {
         let root = data_root();
         let mut frozen = Client::connect(&root).await;
         assert_eq!(frozen.open_root().await, Reply::RootOpened);
+
         // Never read replies so requests back up and fill every intermediate queue.
         let fill = async {
             loop {
@@ -543,6 +578,7 @@ mod root_lock {
 
         let mut next = Client::connect(&root).await;
         assert_eq!(next.open_root().await, Reply::RootOpened);
+
         let error = frozen.served.await.unwrap().unwrap_err();
         assert!(matches!(error, ServeError::Link(LinkError::Silent)));
     }
@@ -552,10 +588,12 @@ mod root_lock {
         let root = data_root();
         std::fs::write(root.path().join(".yonder"), "a file").unwrap();
         let mut client = Client::connect(&root).await;
+
         let Reply::Failed(failure) = client.open_root().await else {
             panic!("the server took the lock");
         };
         assert!(failure.to_string().contains(".yonder"), "{failure}");
+
         let error = client.served.await.unwrap().unwrap_err();
         assert!(matches!(error, ServeError::Lock(LockError::Io { .. })));
     }
@@ -571,12 +609,14 @@ mod root_lock {
         let reply = next.open_root().await;
         assert!(matches!(reply, Reply::RootLocked { .. }), "{reply:?}");
         assert_eq!(started.elapsed().as_secs(), 20);
+
         // Windows does not let another handle read a locked file.
         #[cfg(unix)]
         {
             let process_id = Some(std::process::id());
             assert_eq!(reply, Reply::RootLocked { process_id });
         }
+
         let error = next.served.await.unwrap().unwrap_err();
         assert!(matches!(error, ServeError::Lock(LockError::Held { .. })));
     }
@@ -590,6 +630,7 @@ mod root_lock {
         let mut waiting = Client::connect(&root).await;
         waiting.ask_for_root().await;
         sleep(Duration::from_secs(1)).await;
+
         waiting.link.round_trip.mark_unchanged();
         waiting.link.round_trip.changed().await.unwrap();
         assert!(waiting.link.incoming.is_empty());
@@ -603,11 +644,13 @@ async fn a_new_connection_deletes_the_files_that_an_earlier_one_left() {
     let root = data_root();
     let mut first = Client::connect(&root).await;
     first.open_root().await;
+
     let key = SyncKey {
         name: "my-project".to_owned().try_into().unwrap(),
         id: Id::random(),
     };
     first.request(Request::CreateSync(key.clone())).await;
+
     let start = Request::StartFile {
         key: key.clone(),
         number: 1,
@@ -616,10 +659,12 @@ async fn a_new_connection_deletes_the_files_that_an_earlier_one_left() {
         transfer: Transfer::Whole,
     };
     first.request(start).await;
+
     let staged = || {
         let directory = root.path().join(".yonder/staging").join(key.id.as_str());
         std::fs::read_dir(directory).map_or(0, Iterator::count)
     };
+
     drop(first.link);
     first.served.await.unwrap().unwrap();
     assert_eq!(staged(), 1);
@@ -628,6 +673,7 @@ async fn a_new_connection_deletes_the_files_that_an_earlier_one_left() {
     assert_eq!(other.open_root().await, Reply::RootOfOtherClient);
     other.served.await.unwrap().unwrap_err();
     assert_eq!(staged(), 1);
+
     let mut next = Client::connect_as(&root, first.client).await;
     assert_eq!(next.open_root().await, Reply::RootOpened);
     assert_eq!(staged(), 0);
@@ -649,6 +695,7 @@ mod syncs {
         let root = data_root();
         let mut client = Client::connect(&root).await;
         client.open_root().await;
+
         let key = key("my-project");
         let create = Request::CreateSync(key.clone());
         assert_eq!(client.request(create).await, Reply::SyncCreated(Vec::new()));
@@ -658,6 +705,7 @@ mod syncs {
             key: key.clone(),
             state: RecordState::Created,
         };
+
         let list = client.request(Request::ListSyncs).await;
         assert_eq!(list, Reply::Syncs(vec![created]));
 
@@ -667,6 +715,7 @@ mod syncs {
         assert!(!root.path().join("my-project").exists());
         let list = client.request(Request::ListSyncs).await;
         assert_eq!(list, Reply::Syncs(Vec::new()));
+
         assert_eq!(client.request(delete).await, deleted(false));
     }
 
@@ -675,6 +724,7 @@ mod syncs {
         let root = data_root();
         let mut client = Client::connect(&root).await;
         client.open_root().await;
+
         for number in 0..10 {
             let key = key(&format!("sync-{number}"));
             client.send(Request::CreateSync(key)).await;
@@ -688,6 +738,7 @@ mod syncs {
     async fn need_an_open_data_root() {
         let root = data_root();
         let mut client = Client::connect(&root).await;
+
         let reply = client.request(Request::CreateSync(key("my-project"))).await;
         assert!(matches!(reply, Reply::Failed(_)), "{reply:?}");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
@@ -738,10 +789,13 @@ async fn a_part_changes_only_a_file_that_is_on_its_way() {
         offset: 2,
         content: Compressed::new(b"new"),
     };
+
     let all = root.path().join(".yonder/staging");
     std::fs::create_dir_all(&all).unwrap();
+
     let mut client = Client::connect(&root).await;
     let store = Request::StorePart(part.clone());
+
     // No staging directory exists for this sync ID yet.
     assert_eq!(client.request(store.clone()).await, Reply::Stored(false));
     assert_eq!(std::fs::read_dir(&all).unwrap().count(), 0);
@@ -750,6 +804,7 @@ async fn a_part_changes_only_a_file_that_is_on_its_way() {
     std::fs::create_dir(&staging).unwrap();
     assert_eq!(client.request(store.clone()).await, Reply::Stored(false));
     assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+
     let file = staging.join(part.name.as_str());
     std::fs::write(&file, "0123456").unwrap();
     assert_eq!(client.request(store.clone()).await, Reply::Stored(true));
@@ -762,6 +817,7 @@ async fn a_part_changes_only_a_file_that_is_on_its_way() {
         std::os::unix::fs::symlink(&other, &file).unwrap();
         assert_eq!(client.request(store.clone()).await, Reply::Stored(false));
     }
+
     client.open_root().await;
     std::fs::create_dir_all(&staging).unwrap();
     std::fs::write(&file, "0123456").unwrap();

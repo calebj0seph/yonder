@@ -77,6 +77,7 @@ fn removes_first_what_changes_between_a_file_and_a_directory() {
         ("d", "new"),
     ]));
     let server = index(&[("a/", ""), ("a/x", ""), ("b", ""), ("d", "old")]);
+
     let plan = Plan::new(&client, &server, &BTreeSet::new(), &Now::default());
     assert_eq!(removed(&plan), ["b", "a/x", "a"]);
     let expected = [("a", false), ("b", true), ("b/c", false), ("d", true)];
@@ -93,11 +94,13 @@ fn keeps_a_directory_whose_new_file_cannot_be_read() {
         unreadable: vec!["a"],
         ..Now::default()
     };
+
     let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
     assert_eq!(plan.unread.len(), 1);
     assert_eq!(plan.unread[0].0, path("a"));
     assert_eq!(removed(&plan), ["b"]);
     assert_eq!(put(&plan), [("ab", false)]);
+
     let kept: BTreeSet<_> = plan.kept.into_iter().collect();
     assert_eq!(kept, BTreeSet::from(["a", "a/x"].map(path)));
 }
@@ -107,6 +110,7 @@ fn sends_a_drifted_file_again_if_the_client_has_it() {
     let client = scan(index(&[("a", "")]));
     let server = index(&[("a", ""), ("gone", "")]);
     let drifted = BTreeSet::from(["a", "gone", "never-there"].map(path));
+
     let plan = Plan::new(&client, &server, &drifted, &Now::default());
     assert_eq!(put(&plan), [("a", true)]);
     assert_eq!(removed(&plan), ["gone"]);
@@ -120,9 +124,11 @@ fn sends_no_content_for_a_new_executable_bit() {
             *executable = Executable::Yes;
         }
     }
+
     let server = index(&[("a", ""), ("b", ""), ("c", "old")]);
     // The server's file `b` can have any content.
     let drifted = BTreeSet::from([path("b")]);
+
     let plan = Plan::new(&scan(executable), &server, &drifted, &Now::default());
     let has_content: Vec<_> = plan.puts.iter().map(|put| put.has_content).collect();
     assert_eq!(has_content, [true, false, false, false]);
@@ -139,17 +145,21 @@ fn copies_a_large_file_unless_something_that_goes_is_in_its_way() {
         ("caf\u{e9}/", ""),
         ("caf\u{e9}/a", "1"),
     ];
+
     let mut client = scan(index(&files));
     let seen = Stat::of(&std::fs::metadata("Cargo.toml").unwrap()).unwrap();
     let large = client.index.keys().map(|path| (path.clone(), seen));
     client.large = Arc::new(large.collect());
+
     let server = index(&[
         ("CAFE\u{301}/", ""),
         ("CAFE\u{301}/a", "1"),
         ("drifted", "2"),
     ]);
     let drifted = BTreeSet::from([path("drifted")]);
+
     let plan = Plan::new(&client, &server, &drifted, &Now::default());
+
     let puts = plan.puts.iter();
     let copies = puts.filter_map(|put| Some((put.path.as_str(), put.copied_from.as_ref()?)));
     let copies = copies.map(|(path, source)| (path, source.is_last_use));
@@ -165,6 +175,7 @@ fn removes_nothing_that_is_there_after_all() {
         existing: vec!["a", "a/x"],
         ..Now::default()
     };
+
     let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
     assert_eq!(removed(&plan), ["gone"]);
     assert_eq!(plan.unread, [(path("a"), Unread::Changing)]);
@@ -181,6 +192,7 @@ fn removes_a_file_whose_place_an_ignored_directory_took() {
         existing: vec!["a"],
         ..Now::default()
     };
+
     let plan = Plan::new(&client, &index(&[("a", "")]), &BTreeSet::new(), &now);
     assert_eq!(removed(&plan), ["a"]);
     assert_eq!(plan.unread, []);
@@ -199,11 +211,13 @@ mod another_capitalisation {
             reason: Reason::Unreadable,
             message: "locked".to_owned(),
         });
+
         let server = index(&[("file", ""), ("gone", ""), ("other", "")]);
         let mut now = Now {
             ignores_case: true,
             ..Now::default()
         };
+
         let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
         assert_eq!(removed(&plan), ["gone"]);
         assert_eq!(plan.kept, [path("file")]);
@@ -226,6 +240,7 @@ mod another_capitalisation {
             ignores_case: true,
             ..Now::default()
         };
+
         let plan = Plan::new(&client, &server, &BTreeSet::new(), &now);
         assert_eq!(removed(&plan), ["docs/b"]);
         let kept: BTreeSet<_> = plan.kept.into_iter().collect();

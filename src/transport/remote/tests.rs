@@ -15,6 +15,7 @@ mod arguments {
             &RemoteCommand::default(),
             &root("~/my projects").unwrap(),
         );
+
         let expected = "-T -o LogLevel=INFO -o ForwardAgent=no -o ForwardX11=no \
              -o ClearAllForwardings=yes -o RemoteCommand=none -o PermitLocalCommand=no \
              -o BatchMode=yes -o Compression=no -- user@devbox";
@@ -31,6 +32,7 @@ mod arguments {
             &RemoteCommand::default(),
             &root("~/$(id); x").unwrap(),
         );
+
         let remote = ssh.arguments.last().unwrap();
         assert_eq!(remote, r"yonder exec-helper --root ~/\$\(id\)\;\ x");
     }
@@ -78,6 +80,7 @@ mod validation {
     #[test]
     fn rejects_a_control_character() {
         assert_eq!(root("/srv/a\nb"), Err(InvalidRemotePath::ControlCharacter));
+
         let command = RemoteCommand::try_from("yonder\n".to_owned());
         assert_eq!(command, Err(InvalidRemotePath::ControlCharacter));
     }

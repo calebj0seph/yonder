@@ -17,6 +17,7 @@ async fn only_the_copies_that_were_flushed_last_keep_their_index() {
     let copies: Vec<_> = (0..=MAX_KNOWN)
         .map(|_| turns.of(&Id::random()).copy(&server))
         .collect();
+
     // Touch `copies[0]` again so `copies[1]` becomes the least recently flushed and gets evicted.
     for copy in copies[..MAX_KNOWN]
         .iter()
@@ -25,6 +26,7 @@ async fn only_the_copies_that_were_flushed_last_keep_their_index() {
         let mut known = copy.known.lock().await;
         turns.keep(copy, &mut known, &primary, Default::default(), false);
     }
+
     let is_known: Vec<_> = copies
         .iter()
         .map(|copy| copy.known.try_lock().unwrap().is_some())
@@ -41,21 +43,25 @@ async fn a_copy_that_is_in_use_does_not_raise_the_limit() {
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
     let primary = servers.primary(&server, Caller::Command).await;
     let primary = primary.ok().unwrap();
+
     let turns = Turns::default();
     let copies: Vec<_> = (0..MAX_KNOWN + 5)
         .map(|_| turns.of(&Id::random()).copy(&server))
         .collect();
+
     let keep = async |copy| {
         let copy: &Arc<ServerCopy> = copy;
         let mut known = copy.known.lock().await;
         turns.keep(copy, &mut known, &primary, Default::default(), false);
     };
+
     keep(&copies[0]).await;
     let verification = copies[0].known.lock().await;
     for copy in &copies[1..] {
         keep(copy).await;
     }
     drop(verification);
+
     let known = copies
         .iter()
         .filter(|copy| copy.known.try_lock().unwrap().is_some());
@@ -70,6 +76,7 @@ async fn every_copy_of_a_watched_sync_keeps_its_index() {
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
     let primary = servers.primary(&server, Caller::Command).await;
     let primary = primary.ok().unwrap();
+
     let turns = Turns::default();
     let syncs: Vec<_> = (0..=MAX_KNOWN).map(|_| turns.of(&Id::random())).collect();
     for sync in &syncs {
@@ -77,6 +84,7 @@ async fn every_copy_of_a_watched_sync_keeps_its_index() {
         let mut known = copy.known.lock().await;
         turns.keep(&copy, &mut known, &primary, Default::default(), true);
     }
+
     let is_known = |sync: &Arc<SyncTurns>| sync.copy(&server).known.try_lock().unwrap().is_some();
     assert!(syncs.iter().all(is_known));
 
@@ -92,9 +100,11 @@ async fn nothing_is_left_of_a_copy_after_the_deletion_of_its_sync() {
     let server: ServerName = "devbox".to_owned().try_into().unwrap();
     let primary = network.servers().primary(&server, Caller::Command).await;
     let primary = primary.ok().unwrap();
+
     let turns = Turns::default();
     let sync = Id::random();
     let copy = turns.of(&sync).copy(&server);
+
     let mut known = copy.known.lock().await;
     turns.keep(&copy, &mut known, &primary, Default::default(), false);
     drop(known);
@@ -120,6 +130,7 @@ async fn an_index_is_known_only_from_the_same_connection() {
                 .unwrap(),
         );
     }
+
     for (primary, is_known) in primaries.iter().zip([true, false]) {
         let known = KnownIndex {
             primary: Arc::downgrade(&primaries[0]),

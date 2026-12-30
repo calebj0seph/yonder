@@ -22,8 +22,10 @@ async fn waits_for_a_pause_in_the_changes() {
     let mut schedule = Schedule::default();
     assert_eq!(wait(&mut schedule, 1, 1), None);
     assert_eq!(wait(&mut schedule, 2, 1), Some(PAUSE));
+
     advance(NO_CHANGE).await;
     assert_eq!(wait(&mut schedule, 2, 1), Some(PAUSE - NO_CHANGE));
+
     assert_eq!(wait(&mut schedule, 3, 1), Some(PAUSE));
 }
 
@@ -37,8 +39,10 @@ async fn waits_at_most_5_seconds_for_a_pause() {
             assert_eq!(started.elapsed(), LONGEST_WAIT);
             return;
         }
+
         advance(NO_CHANGE).await;
     }
+
     panic!("the changes hold up the flush");
 }
 
@@ -86,6 +90,7 @@ mod failure {
             flush(&mut schedule, count, Duration::ZERO, Ending::Failed).await;
             assert_eq!(wait(&mut schedule, count + 1, 0), Some(SHORTEST_REST));
         }
+
         flush(&mut schedule, 3, Duration::ZERO, Ending::Failed).await;
         assert_eq!(wait(&mut schedule, 3, 0), Some(FIRST_RETRY));
     }
@@ -102,9 +107,11 @@ mod failure {
     async fn of_a_connection_ends_when_a_command_reaches_the_server() {
         let mut schedule = Schedule::default();
         flush(&mut schedule, 1, Duration::ZERO, Ending::Unreachable).await;
+
         schedule.retry_now();
         assert_eq!(wait(&mut schedule, 1, 0), Some(Duration::ZERO));
         assert!(!schedule.waits_for_server());
+
         // Another unreachable failure still waits `FIRST_RETRY` instead of retrying immediately.
         flush(&mut schedule, 1, Duration::ZERO, Ending::Unreachable).await;
         assert_eq!(wait(&mut schedule, 1, 0), Some(FIRST_RETRY));

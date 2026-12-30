@@ -35,21 +35,25 @@ static PROGRAM: LazyLock<PathBuf> = LazyLock::new(|| {
     if cfg!(not(target_feature = "crt-static")) {
         return env!("CARGO_BIN_EXE_yonder").into();
     }
+
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("static");
     let probe = directory.join("probe.o");
     fs::create_dir_all(&directory).unwrap();
+
     let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sandbox/probe.c");
     let compiler = Command::new(env::var_os("CC").unwrap_or_else(|| "musl-gcc".into()))
         .args(["-DSTATIC", "-Wall", "-Werror", "-c", source, "-o"])
         .arg(&probe)
         .status();
     assert!(compiler.unwrap().success());
+
     let target = format!("{}-unknown-linux-musl", env::consts::ARCH);
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {
         "release"
     };
+
     let cargo = Command::new(env!("CARGO"))
         .args(["rustc", "--locked", "--bin", "yonder", "--target", &target])
         .args((profile == "release").then_some("--release"))
@@ -61,6 +65,7 @@ static PROGRAM: LazyLock<PathBuf> = LazyLock::new(|| {
         .args(["-C", "link-arg=-lc"])
         .status();
     assert!(cargo.unwrap().success());
+
     directory.join(target).join(profile).join("yonder")
 });
 
@@ -72,11 +77,13 @@ fn serve(options: &[&str], environment: &[(&str, &str)]) -> Output {
     for file in ["read", "write", "truncate", "delete", "metadata"] {
         fs::write(outside.join(file), "content").unwrap();
     }
+
     let root = directory.path().join("root");
     let mut command = Command::new(&*PROGRAM);
     if cfg!(not(target_feature = "crt-static")) {
         command.env("LD_PRELOAD", &*PROBE);
     }
+
     command
         .args(["serve", "--stdio", "--root"])
         .arg(&root)

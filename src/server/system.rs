@@ -28,21 +28,28 @@ pub use unix::*;
 pub struct Status {
     pub kind: Kind,
     pub size: u64,
+
     /// Modification time in nanoseconds since the Unix epoch.
     pub modified: i128,
+
     /// Time the entry's content, permissions or names last changed, in nanoseconds since the Unix epoch. No
     /// program can set it directly. Falls back to `modified` on platforms that do not report it.
     pub changed: i128,
+
     pub inode: u64,
+
     /// Whether the server user can change the mode through an open descriptor, affecting only this name (a
     /// file can have other hard links outside the sync).
     pub has_own_mode: bool,
+
     /// Permission bits (`0o777`), excluding special bits such as setuid and setgid. `None` on platforms
     /// without Unix permissions.
     pub mode: Option<u32>,
+
     /// Whether the server user can execute a file. For a file owned by this user, only `0o100` decides.
     /// `None` on platforms without Unix permissions.
     pub is_executable: Option<bool>,
+
     /// ID of the mount holding the entry. Two mounts of the same file system have different IDs.
     pub mount: u64,
 }
@@ -56,6 +63,7 @@ impl Status {
     /// Returns the mode needed to make the file match `wanted`, or `None` if it already does.
     pub fn changed_mode(&self, wanted: Executable) -> Option<u32> {
         let mode = self.mode.filter(|_| !self.is_executable_as(wanted))?;
+
         // Keep owner read permission so Yonder can read the file later to detect external changes.
         Some(with_executable(mode | 0o400, wanted))
     }

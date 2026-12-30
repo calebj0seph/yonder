@@ -36,11 +36,14 @@ fn replace_open_directory() -> (TestDirectory, Opener) {
     let directory = place.path().join("a");
     fs::create_dir(&directory).unwrap();
     fs::write(directory.join("old"), "").unwrap();
+
     let mut opener = Opener::new(&open(place.path()));
     opener.open(&path("a/old")).unwrap();
+
     fs::rename(&directory, place.path().join("moved")).unwrap();
     fs::create_dir_all(directory.join("directory")).unwrap();
     fs::write(directory.join("file"), "").unwrap();
+
     (place, opener)
 }
 
@@ -50,8 +53,10 @@ fn opens_a_file_below_a_link_to_the_root() {
     let root = place.path().join("my-project");
     fs::create_dir_all(root.join("a/b")).unwrap();
     fs::write(root.join("a/b/file"), "content").unwrap();
+
     let link = place.path().join("link");
     link_directory(&root, &link);
+
     assert_eq!(
         content(&mut Opener::new(&open(&link)), "a/b/file").unwrap(),
         "content"
@@ -65,6 +70,7 @@ fn does_not_follow_a_link_far_above_a_file() {
     fs::create_dir_all(root.join("a/b/c")).unwrap();
     fs::write(root.join("a/b/c/file"), "content").unwrap();
     link_directory(&root.join("a"), &root.join("link"));
+
     let opened = Opener::new(&open(root))
         .open(&path("link/b/c/file"))
         .unwrap();
@@ -87,6 +93,7 @@ fn opens_the_right_one_of_two_files_with_the_same_name() {
     for directory in ["a", "b"] {
         fs::create_dir(place.path().join(directory)).unwrap();
         fs::write(place.path().join(directory).join("file"), directory).unwrap();
+
         let content = content(&mut opener, &format!("{directory}/file"));
         assert_eq!(content.unwrap(), directory);
     }
@@ -113,6 +120,7 @@ fn keeps_few_directories_open_in_a_deep_tree() {
     let place = TestDirectory::new();
     // Windows allows paths longer than `MAX_PATH` only in canonical (`\\?\`) form.
     let root = fs::canonicalize(place.path()).unwrap();
+
     let deep = ["d"; 200].join("/");
     let paths = [
         format!("{deep}/file"),
@@ -127,6 +135,7 @@ fn keeps_few_directories_open_in_a_deep_tree() {
         fs::create_dir_all(place.parent().unwrap()).unwrap();
         fs::write(place, file).unwrap();
     }
+
     let mut opener = Opener::new(&open(&root));
     for file in paths.iter().chain(&paths) {
         assert_eq!(content(&mut opener, file).unwrap(), *file);
@@ -145,11 +154,14 @@ fn opens_a_name_that_was_a_device_once() {
     for file in ["nul", r"aux\con.txt"] {
         fs::write(root.join(file), file).unwrap();
     }
+
     let mut opener = Opener::new(&open(&root));
     assert_eq!(content(&mut opener, "nul").unwrap(), "nul");
     assert_eq!(content(&mut opener, "aux/con.txt").unwrap(), r"aux\con.txt");
+
     link_directory(&root.join("aux"), &root.join("com1"));
     assert_eq!(content(&mut opener, "com1/con.txt"), None);
+
     opener.close();
     // Deleting DOS device names requires the canonicalised `\\?\` path.
     fs::remove_dir(root.join("com1")).unwrap();
@@ -170,8 +182,10 @@ fn finds_a_directory_whose_name_was_a_device_once() {
                 .unwrap(),
             "{directory}"
         );
+
         let opened = Opener::new(&open(&root)).open(&path(directory)).unwrap();
         assert!(matches!(opened, Opened::OtherKind), "{directory}");
+
         fs::remove_dir(root.join(directory)).unwrap();
     }
 }
@@ -186,19 +200,23 @@ fn notices_a_file_that_moved_into_a_directory_with_the_same_names() {
             fs::create_dir_all(real.join(name)).unwrap();
         }
         fs::write(real.join("d/file"), "content").unwrap();
+
         let link = directory.path().join("link");
         link_directory(&directory.path().join("real"), &link);
+
         let place = if is_behind_link {
             link.join("my-project")
         } else {
             real.clone()
         };
+
         let root = open(&place);
         let mut opener = Opener::new(&root);
         let Opened::File(file, _) = opener.open(&path("d/file")).unwrap() else {
             panic!("it is a file");
         };
         assert!(leads_to(&root, &path("d/file"), &file).unwrap());
+
         fs::rename(real.join("d/file"), real.join("hidden/d/file")).unwrap();
         assert!(!leads_to(&root, &path("d/file"), &file).unwrap());
     }

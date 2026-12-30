@@ -16,12 +16,15 @@ async fn flushed() -> (Network, Arc<Syncs>) {
     for file in ["a", "b"] {
         fs::write(network.path("my-project").join(file), "old").unwrap();
     }
+
     let syncs = network.syncs();
     create(&network, &syncs, "my-project", &["devbox"])
         .await
         .unwrap();
+
     let names = FlushedSyncs::Named([name("my-project")].into());
     syncs.flush(names, BTreeSet::new(), None).await.unwrap();
+
     (network, syncs)
 }
 
@@ -41,6 +44,7 @@ async fn names_the_side_on_which_a_file_changed() {
     let (network, syncs) = flushed().await;
     fs::write(network.path("my-project/a"), "new").unwrap();
     fs::write(network.path("devbox/my-project/b"), "new").unwrap();
+
     let copy = verify(&syncs).await;
     assert_eq!(copy.result, VerificationResult::Different);
     assert_eq!(copy.differences.unwrap().change, ["a"]);
@@ -60,8 +64,10 @@ fn ignores_a_changed_bit_only_where_the_client_does_not_specify_it() {
         };
         Index::from([(path.clone(), entry)])
     };
+
     let server = index(Executable::Yes);
     let drifted = BTreeSet::from([path.clone()]);
+
     let judge = |ours, drifted: &_, other_modes: &_| {
         let scan = Scan {
             index: index(ours).into(),
@@ -71,12 +77,15 @@ fn ignores_a_changed_bit_only_where_the_client_does_not_specify_it() {
             patterns: None,
             ignore_file: None,
         };
+
         let judgement = Judgement::new(&scan, &server, drifted, other_modes);
         (judgement.result.unwrap(), judgement.changed_on_server)
     };
+
     let none = BTreeSet::new();
     let different = (VerificationResult::Different, vec!["script".to_owned()]);
     let equal = (VerificationResult::Equal, Vec::new());
+
     assert_eq!(judge(Executable::NotSpecified, &none, &drifted), equal);
     assert_eq!(judge(Executable::Yes, &none, &drifted), different);
     assert_eq!(judge(Executable::NotSpecified, &drifted, &none), different);
@@ -91,6 +100,7 @@ async fn does_not_judge_what_changed_on_both_sides() {
         fs::write(network.path(side).join("a"), "new").unwrap();
         fs::remove_file(network.path(side).join("b")).unwrap();
     }
+
     let copy = verify(&syncs).await;
     assert_eq!(copy.result, VerificationResult::Unclear);
     assert_eq!(copy.differences, Some(DifferentPaths::default()));
@@ -104,6 +114,7 @@ async fn does_not_say_that_an_ignored_file_changed_here() {
     let (network, syncs) = flushed().await;
     fs::write(network.path("my-project/.yonderignore"), "a\n").unwrap();
     fs::write(network.path("devbox/my-project/a"), "new").unwrap();
+
     let copy = verify(&syncs).await;
     assert_eq!(copy.changed_on_both, [""; 0]);
     assert_eq!(copy.changed_on_server, ["a"]);
@@ -119,14 +130,17 @@ async fn does_not_hold_up_a_flush_to_a_server_that_has_answered() {
         .await
         .unwrap();
     drop(syncs);
+
     // This server never answers a comparison.
     network.set("devbox", Condition::Answers(|_| Vec::new()));
     let syncs = network.syncs();
+
     let verified = tokio::spawn({
         let syncs = Arc::clone(&syncs);
         async move { syncs.verify(&name("my-project"), BTreeSet::new()).await }
     });
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
     let names = FlushedSyncs::Named([name("my-project")].into());
     let buildbox = BTreeSet::from(["buildbox".to_owned().try_into().unwrap()]);
     let flushed = syncs.flush(names, buildbox, None).await.unwrap();

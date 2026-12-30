@@ -21,7 +21,9 @@ enum State {
     /// reliably report deletion.
     #[default]
     Closed,
+
     Open(OpenDirectory),
+
     /// The directory was deleted during the watch.
     Deleted,
 }
@@ -63,6 +65,7 @@ impl State {
         {
             *self = Self::Deleted;
         }
+
         matches!(self, Self::Deleted)
     }
 }

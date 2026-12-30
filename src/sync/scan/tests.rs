@@ -113,6 +113,7 @@ mod index {
     fn has_every_file_and_directory() {
         let place = Place::new(&["file", "nested/directory/file"]);
         let scan = place.scan();
+
         let file = |file: &str| (path(file), plain_file(file.as_bytes()));
         let expected = [
             file("file"),
@@ -120,6 +121,7 @@ mod index {
             (path("nested/directory"), Entry::Directory),
             file("nested/directory/file"),
         ];
+
         assert_eq!(*scan.index, Index::from(expected));
         assert_eq!(scan.size, 25);
         assert_eq!(scan.left_out, []);
@@ -129,6 +131,7 @@ mod index {
     fn has_only_what_the_patterns_leave() {
         let place = Place::new(&[".git/config", "main.rs", "target/debug/program"]);
         place.write(".yonderignore", ".git\ntarget/\n");
+
         let scan = place.scan();
         assert_eq!(files(&scan), [".yonderignore", "main.rs"]);
         assert_eq!(scan.left_out, []);
@@ -139,6 +142,7 @@ mod index {
         let place = Place::new(&["cache/ignored", "target/ignored"]);
         place.write(".yonderignore", "ignored\ntarget/\n");
         fs::create_dir(place.root().join("empty")).unwrap();
+
         let scan = place.scan();
         assert_eq!(directories(&scan), ["cache", "empty"]);
         assert_eq!(scan.left_out, []);
@@ -157,6 +161,7 @@ mod index {
         ] {
             place.write(file, "ignored\n");
         }
+
         let scan = place.scan();
         for file in files {
             assert!(scan.index.contains_key(&path(file)), "{file}");
@@ -168,8 +173,10 @@ mod index {
     fn has_a_symlink_as_a_symlink() {
         let place = Place::new(&["directory/file"]);
         std::os::unix::fs::symlink("directory", place.root().join("link")).unwrap();
+
         let scan = place.scan();
         assert_eq!(files(&scan), ["directory/file", "link"]);
+
         let target = ContentId(blake3::hash(b"directory").into());
         assert_eq!(scan.index[&path("link")], Entry::Symlink(target));
     }
@@ -194,6 +201,7 @@ mod repeated {
         let place = Place::new(&[]);
         write_old(&place, "old");
         let first = place.scan();
+
         write_old(&place, "new");
         assert_eq!(place.scan().index, first.index);
     }
@@ -203,6 +211,7 @@ mod repeated {
         let place = Place::new(&[]);
         write_old(&place, "old");
         let first = place.scan();
+
         write_old(&place, "newer");
         assert_ne!(place.scan().index, first.index);
     }
@@ -214,6 +223,7 @@ mod repeated {
         let file = place.root().join("file");
         let modified = fs::metadata(&file).unwrap().modified().unwrap();
         let first = place.scan();
+
         place.write("file", "elif");
         let file = fs::OpenOptions::new().write(true).open(file).unwrap();
         file.set_modified(modified).unwrap();
@@ -230,12 +240,14 @@ mod repeated {
 
         let place = Place::new(&[]);
         write_old(&place, "old");
+
         for (mode, expected) in [(0o644, Executable::No), (0o755, Executable::Yes)] {
             // Include a non-readable mode (`mode & 0o311`) so the scan cannot re-read the file to get its
             // bit.
             for mode in [mode, mode & 0o311] {
                 let permissions = fs::Permissions::from_mode(mode);
                 fs::set_permissions(place.root().join("file"), permissions).unwrap();
+
                 let scan = place.scan();
                 assert_eq!(scan.left_out, []);
                 assert_eq!(scan.index[&path("file")].executable(), expected);
@@ -248,8 +260,10 @@ mod repeated {
         let place = Place::new(&["kept"]);
         write_old(&place, "old");
         let first = place.scan();
+
         fs::remove_file(place.root().join("file")).unwrap();
         assert_eq!(files(&place.scan()), ["kept"]);
+
         write_old(&place, "new");
         assert_ne!(place.scan().index, first.index);
     }
@@ -259,16 +273,19 @@ mod repeated {
     fn reads_a_file_that_came_back_after_another_was_read_in_its_place() {
         let place = Place::new(&[]);
         write_old(&place, "old");
+
         let mut walk = WalkBuilder::new(place.root()).build();
         let listed = walk.find(|entry| entry.as_ref().unwrap().depth() == 1);
         let listed = listed.unwrap().unwrap();
         listed.metadata().unwrap();
+
         place.write("file", "other");
         let file = fs::OpenOptions::new()
             .write(true)
             .open(place.root().join("file"));
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000);
         file.unwrap().set_modified(time).unwrap();
+
         let cache = Cache::open(&place.cache());
         let scan = Walk {
             threads: Threads::Many,
@@ -281,11 +298,13 @@ mod repeated {
             reads: Reads::Changed,
             stop: &CancellationToken::new(),
         };
+
         let Some(Found::File { path, known }) =
             scan.visit(&listed, &cache, &mut Opener::new(&open(&place.root())))
         else {
             panic!("the file was not found");
         };
+
         cache.save([(path, known)].iter());
 
         write_old(&place, "old");
@@ -306,14 +325,17 @@ mod a_file_that_changes_while_it_is_read {
         let place = Place::new(&[]);
         place.write("log", "old");
         let log = place.root().join("log");
+
         let change = move |moment| {
             if moment == Moment::FileRead {
                 change(&log);
             }
         };
+
         test_moments::set(&place.root(), Some(Arc::new(change)));
         let scan = place.scan();
         test_moments::set(&place.root(), None);
+
         (place, scan)
     }
 
@@ -329,6 +351,7 @@ mod a_file_that_changes_while_it_is_read {
         let content = |scan: &Scan| scan.index[&path("log")];
         assert!(content(&scan).has_content_of(&Entry::file(ContentId::of(b"old"))));
         assert_eq!(left_out(&scan), []);
+
         // The next scan does not mistake it for the same file.
         let now = fs::read(place.root().join("log")).unwrap();
         assert!(content(&place.scan()).has_content_of(&Entry::file(ContentId::of(&now))));
@@ -337,11 +360,13 @@ mod a_file_that_changes_while_it_is_read {
     #[test]
     fn is_left_out_when_its_start_changes() {
         let rewrite = |content: &'static str| move |file: &Path| fs::write(file, content).unwrap();
+
         let count = std::sync::atomic::AtomicU8::new(0);
         let rewrite_and_grow = move |file: &Path| {
             let number = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             fs::write(file, format!("{number}ld and more")).unwrap();
         };
+
         for (_, scan) in [
             scan_while_changing(rewrite("ol")),
             scan_while_changing(rewrite("other")),
@@ -359,9 +384,11 @@ mod left_out {
     fn covers_what_the_patterns_leave_out() {
         let place = Place::new(&["file"]);
         place.write(".yonderignore", "target/\n");
+
         let scan = place.scan();
         assert_eq!(absence(&scan, "target/file"), Absence::LeftOut);
         assert_eq!(absence(&scan, "gone"), Absence::Gone);
+
         // The pattern is about directories only.
         let directory = scan.absence(&path("target"), &Entry::Directory);
         assert_eq!(directory, Absence::LeftOut);
@@ -372,10 +399,12 @@ mod left_out {
     #[test]
     fn has_a_junction() {
         let place = Place::new(&["directory/file"]);
+
         let mut command = std::process::Command::new("cmd");
         command.args(["/c", "mklink", "/J", "link", "directory"]);
         let output = command.current_dir(place.root()).output().unwrap();
         assert!(output.status.success(), "{output:?}");
+
         let scan = place.scan();
         assert_eq!(files(&scan), ["directory/file"]);
         assert_eq!(left_out(&scan), [("link", Reason::Symlink)]);
@@ -393,6 +422,7 @@ mod left_out {
         let locked = options.open(place.root().join("locked"));
         let scan = place.scan();
         drop(locked.unwrap());
+
         assert_eq!(files(&scan), ["file"]);
         assert_eq!(left_out(&scan), [("locked", Reason::Unreadable)]);
         assert_eq!(absence(&scan, "locked"), Absence::Unread);
@@ -402,6 +432,7 @@ mod left_out {
         let locked = options.open(place.root().join("locked"));
         let scan = place.scan();
         drop(locked.unwrap());
+
         let directory = scan.absence(&path("locked"), &Entry::Directory);
         assert_eq!(directory, Absence::Unread);
         assert_eq!(absence(&scan, "locked/file"), Absence::Unread);
@@ -415,6 +446,7 @@ mod left_out {
 
         let place = Place::new(&["file"]);
         fs::create_dir(place.root().join(OsStr::from_bytes(b"\xff"))).unwrap();
+
         let scan = place.scan();
         assert_eq!(files(&scan), ["file"]);
         let expected = [("\u{fffd}", Reason::UnsupportedName)];
@@ -426,6 +458,7 @@ mod left_out {
     fn has_files_that_cannot_be_synced() {
         let place = Place::new(&["file"]);
         let _socket = std::os::unix::net::UnixListener::bind(place.root().join("socket")).unwrap();
+
         let scan = place.scan();
         assert_eq!(files(&scan), ["file"]);
         assert_eq!(left_out(&scan), [("socket", Reason::SpecialFile)]);
@@ -441,12 +474,15 @@ mod left_out {
         if rustix::process::geteuid().is_root() {
             return;
         }
+
         let place = Place::new(&["file", "closed/file"]);
         let closed = place.root().join("closed");
         let set_mode = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode));
+
         set_mode(0).unwrap();
         let scan = place.scan();
         set_mode(0o700).unwrap();
+
         assert_eq!(files(&scan), ["file"]);
         assert_eq!(directories(&scan), ["closed"]);
         assert_eq!(left_out(&scan), [("closed", Reason::Unreadable)]);
@@ -462,12 +498,14 @@ mod a_directory_that_a_link_replaces {
     fn expect_changing(place: &Place, target: &Path) {
         let root = place.root();
         let directory = root.join("directory");
+
         let mut entries = WalkBuilder::new(&root).standard_filters(false).build();
         let listed = entries.find_map(|entry| {
             let entry = entry.unwrap();
             (entry.path() == directory.join("a")).then_some(entry)
         });
         drop(entries);
+
         fs::rename(&directory, root.join("old")).unwrap();
         link_directory(target, &directory);
 
@@ -482,6 +520,7 @@ mod a_directory_that_a_link_replaces {
             threads: Threads::One,
             stop: &CancellationToken::new(),
         };
+
         let found = walk.visit(
             &listed.unwrap(),
             &Cache::open(&place.cache()),
@@ -490,6 +529,7 @@ mod a_directory_that_a_link_replaces {
         let Some(Found::LeftOut(left_out)) = found else {
             panic!("the scan read `directory/a` through the link");
         };
+
         assert_eq!(left_out.path, "directory/a");
         assert_eq!(left_out.reason, Reason::Changing);
     }
@@ -515,6 +555,7 @@ mod a_directory_that_a_link_replaces {
             let link = place.root().join(directory).join("a");
             std::os::unix::fs::symlink("b", link).unwrap();
         }
+
         expect_changing(&place, &place.0.path().join("secret"));
     }
 }
@@ -531,6 +572,7 @@ mod changing_patterns {
             handle: &handle,
             path: &path,
         };
+
         Scan::with_stable_patterns(
             || read_ignore_file(&handle),
             |ignore_file| {
@@ -538,9 +580,11 @@ mod changing_patterns {
                 let (cache, reads) = (place.cache(), Reads::Changed);
                 let scan =
                     Scan::with_patterns(root, &cache, ignore_file, reads, Threads::Many, &stop);
+
                 if let Some(content) = contents.next() {
                     place.write(".yonderignore", content);
                 }
+
                 scan
             },
         )
@@ -572,6 +616,7 @@ mod failure {
     fn comes_from_a_wrong_pattern() {
         let place = Place::new(&["file"]);
         place.write(".yonderignore", "[b-a]\n");
+
         let error = place.try_scan().err().unwrap();
         assert!(matches!(error, ScanError::IgnoreFile(_)));
     }
@@ -588,6 +633,7 @@ mod incomplete_listing {
     fn is_complete(directory: &str, patterns: Option<&Patterns>) -> bool {
         let place = Place::new(&["nested/other"]);
         std::thread::sleep(Duration::from_millis(30));
+
         let walk = Walk {
             threads: Threads::Many,
             directory: Root {
@@ -599,10 +645,12 @@ mod incomplete_listing {
             reads: Reads::Changed,
             stop: &CancellationToken::new(),
         };
+
         let started = SystemTime::now();
         let files = walk.find_all(&place.cache()).unwrap();
         place.write(&format!("{directory}file"), "");
         std::thread::sleep(Duration::from_millis(30));
+
         let directories = vec![directory.to_owned()];
         walk.find_incomplete(directories, started, &files)
             .is_empty()
@@ -624,6 +672,7 @@ mod incomplete_listing {
     fn while_changing(names: fn(usize) -> String, check: impl FnOnce(&Place)) {
         let place = Place::new(&["file", "nested/file"]);
         place.write(".yonderignore", "*.tmp\n");
+
         let stop = CancellationToken::new();
         std::thread::scope(|scope| {
             let _stops = stop.clone().drop_guard();
@@ -633,6 +682,7 @@ mod incomplete_listing {
                     if stop.is_cancelled() {
                         return;
                     }
+
                     for directory in [&root, &root.join("nested")] {
                         fs::write(directory.join(names(number)), "").unwrap();
                         if let Some(old) = number.checked_sub(3) {
@@ -641,6 +691,7 @@ mod incomplete_listing {
                     }
                 }
             });
+
             check(&place);
         });
     }
@@ -686,13 +737,17 @@ fn reads_a_file_that_shows_no_change_only_when_it_reads_all() {
         let file = File::options().write(true).open(place.root().join("file"));
         file.unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
     };
+
     write("old");
     let old = place.scan();
+
     write("new");
     assert_eq!(place.scan().index, old.index);
+
     let stop = CancellationToken::new();
     let all = place.scan_with(Reads::All, &stop).unwrap();
     assert_ne!(all.index, old.index);
+
     // The `Reads::All` scan updates the cache so later scans see the new content.
     assert_eq!(place.scan().index, all.index);
 }
@@ -702,6 +757,7 @@ fn ends_when_nobody_waits_for_it() {
     let place = Place::new(&["file"]);
     let stop = CancellationToken::new();
     stop.cancel();
+
     let scan = place.scan_with(Reads::Changed, &stop);
     assert!(matches!(scan, Err(ScanError::Stopped)));
 }
@@ -716,18 +772,22 @@ fn closes_only_the_directories_of_idle_threads() {
         opener.open(&path(file)).unwrap();
         Arc::new(Mutex::new(opener))
     });
+
     let rename = |name: &str| fs::rename(place.root().join(name), place.root().join("renamed"));
     rename("idle").unwrap_err();
+
     let started = Instant::now();
     thread::scope(|scope| {
         let _busy = openers[0].lock().unwrap();
         let all = Mutex::new(openers.to_vec());
         let (_ends, end) = mpsc::channel();
         scope.spawn(move || close_idle(&all, end));
+
         while let Err(error) = rename("idle") {
             assert!(started.elapsed() < Duration::from_secs(30), "{error}");
             thread::yield_now();
         }
+
         // `busy` is earlier in the list than `idle`, so `close_idle` has already passed over `busy`.
         fs::rename(place.root().join("renamed"), place.root().join("idle")).unwrap();
         rename("busy").unwrap_err();

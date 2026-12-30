@@ -19,6 +19,7 @@ fn index() -> impl Strategy<Value = Index> {
         Entry::Symlink(ContentId([0; 32])),
         Entry::Directory,
     ]);
+
     btree_map(paths.prop_map(path), entries, 0..8).prop_map(|mut index| {
         let paths: Vec<_> = index.keys().cloned().collect();
         for path in paths {
@@ -28,6 +29,7 @@ fn index() -> impl Strategy<Value = Index> {
                 index.insert(self::path(parent), Entry::Directory);
             }
         }
+
         index
     })
 }
@@ -49,6 +51,7 @@ fn expect(client: &[(&str, Entry)], server: &[(&str, Entry)], expected: [&[&str]
         entries.collect::<Index>()
     };
     let differences = compare(&index(client), &index(server), absence);
+
     let [create, change, remove, forget, keep] =
         expected.map(|paths| paths.iter().map(|text| path(text)).collect());
     let expected = Differences {
@@ -58,6 +61,7 @@ fn expect(client: &[(&str, Entry)], server: &[(&str, Entry)], expected: [&[&str]
         forget,
         keep,
     };
+
     assert_eq!(differences, expected);
 }
 
@@ -70,20 +74,24 @@ proptest! {
         for path in create {
             prop_assert_eq!(server.insert(path.clone(), client[path]), None);
         }
+
         for path in change {
             let old = server.insert(path.clone(), client[path]);
             prop_assert!(old.is_some_and(|old| old != client[path]));
         }
+
         for (list, reason) in [(remove, Absence::Gone), (forget, Absence::LeftOut)] {
             for path in list {
                 prop_assert_eq!(absence(path, &FILE), reason);
                 prop_assert!(server.remove(path).is_some());
             }
         }
+
         for path in keep {
             prop_assert_eq!(absence(path, &FILE), Absence::Unread);
             prop_assert_eq!(client.insert(path.clone(), server[path]), None);
         }
+
         prop_assert_eq!(server, client);
         for list in [create, change, remove, forget, keep] {
             prop_assert!(list.is_sorted());

@@ -77,6 +77,7 @@ pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
         path: path.to_owned(),
         source,
     };
+
     let real_path = resolve(path)?;
 
     if let Some(home) = home {
@@ -92,13 +93,16 @@ pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
             _ => {}
         }
     }
+
     // Use `rustix::fs::open` because `std` ignores `O_PATH` on musl builds.
     let root = open(&real_path, OPEN_FLAGS | OFlags::CLOEXEC, Mode::empty());
     let root = File::from(root.map_err(|error| io_error(error.into()))?);
     let metadata = root.metadata().map_err(io_error)?;
+
     if metadata.uid() != our_user() {
         return Err(RootError::OtherOwner(real_path));
     }
+
     let mode = metadata.mode() & 0o7777;
     if mode & 0o077 != 0 {
         return Err(RootError::OpenToOthers {
@@ -112,6 +116,7 @@ pub fn prepare(path: &Path, home: Option<&Path>) -> Result<File, RootError> {
             mode,
         });
     }
+
     Ok(root)
 }
 
@@ -126,14 +131,17 @@ fn resolve(path: &Path) -> Result<PathBuf, RootError> {
         path: path.to_owned(),
         source,
     };
+
     let mut current = PathBuf::from("/");
     let mut names = names_in_reverse(path);
     let mut link_count = 0;
+
     while let Some(name) = names.pop() {
         if name == ".." {
             current.pop();
             continue;
         }
+
         let mode = fs::metadata(&current).map_err(io_error)?.mode() & 0o7777;
         // The sticky bit keeps users from replacing each other's entries in a shared directory.
         if mode & 0o022 != 0 && mode & 0o1000 == 0 {
@@ -150,9 +158,11 @@ fn resolve(path: &Path) -> Result<PathBuf, RootError> {
             result => result,
         }
         .map_err(io_error)?;
+
         if ![0, our_user()].contains(&metadata.uid()) {
             return Err(RootError::OtherOwner(next));
         }
+
         if metadata.is_symlink() {
             link_count += 1;
             if link_count > MAX_LINKS {
@@ -166,6 +176,7 @@ fn resolve(path: &Path) -> Result<PathBuf, RootError> {
             return Err(io_error(io::ErrorKind::NotADirectory.into()));
         }
     }
+
     Ok(current)
 }
 

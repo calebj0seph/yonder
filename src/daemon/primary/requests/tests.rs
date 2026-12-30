@@ -83,6 +83,7 @@ fn part(name: &str) -> Request {
         getrandom::fill(&mut content).unwrap();
         Compressed::new(&content)
     });
+
     Request::FileData {
         key: key(name),
         content: CONTENT.clone(),
@@ -102,13 +103,16 @@ mod answer {
         let mut request = line.send(compare("a")).await.unwrap();
         let files: Vec<_> = many_files(3).into_iter().collect();
         let path = files[0].0.clone();
+
         line.reply(&request, Reply::Drifted(vec![path.clone()]));
         line.reply(&request, Reply::Working);
         line.reply(&request, Reply::IndexPart(files[..2].to_vec()));
         line.reply(&request, Reply::IndexPart(files[2..].to_vec()));
         line.reply(&request, Reply::IndexEnd);
+
         let (last, answer) = request.answer().await.unwrap();
         assert_eq!(last, Reply::IndexEnd);
+
         let drifted = answer.drifted.into_iter().flat_map(|(paths, _)| paths);
         assert!(drifted.eq([path]));
         let index = answer.index.into_iter().flat_map(|(entries, _)| entries);
@@ -120,11 +124,13 @@ mod answer {
     async fn with_an_index_that_never_ends_is_refused() {
         let line = Line::new();
         let mut request = line.send(compare("a")).await.unwrap();
+
         let part: Vec<_> = many_files(1000).into_iter().collect();
         for _ in 0..200 {
             line.reply(&request, Reply::IndexPart(part.clone()));
         }
         assert_eq!(code(request.answer().await), "server-answer-too-large");
+
         let State::Open(open) = &*line.requests.lock() else {
             panic!("the connection has ended");
         };
@@ -155,15 +161,18 @@ mod answer {
             digest: Digest::of(&Default::default()),
             check: FileCheck::None,
         };
+
         let recipe = Request::AddToRecipe {
             key: key("a"),
             chunks: Vec::new(),
         };
+
         let mut chunks = ChunkSet::default();
         chunks.insert(0);
         let drifted = Reply::Drifted(paths());
         let index = Reply::IndexPart(many_files(1).into_iter().collect());
         let missing = Reply::Missing(chunks);
+
         for (request, parts) in [
             (without_check, vec![drifted.clone()]),
             (compare("a"), vec![missing.clone()]),
@@ -174,10 +183,12 @@ mod answer {
         ] {
             let line = Line::new();
             let mut pending = line.send(request.clone()).await.unwrap();
+
             for part in parts {
                 assert!(line.requests.is_open(), "{request:?}");
                 line.reply(&pending, part);
             }
+
             assert!(!line.requests.is_open(), "{request:?}");
             assert_eq!(code(pending.answer().await), "server-failed");
         }
@@ -187,10 +198,12 @@ mod answer {
     async fn to_nothing_is_ignored() {
         let line = Line::new();
         let mut request = line.send(compare("a")).await.unwrap();
+
         line.receive(Frame {
             request_id: request.id + 1,
             message: Reply::IndexEqual,
         });
+
         line.reply(&request, Reply::IndexEqual);
         assert_eq!(request.answer().await.unwrap().0, Reply::IndexEqual);
     }
@@ -200,6 +213,7 @@ mod answer {
         let line = Line::new();
         let mut request = line.send(compare("a")).await.unwrap();
         line.requests.end("the reason");
+
         for error in [
             request.answer().await.err().unwrap(),
             line.send(compare("a")).await.err().unwrap(),
@@ -213,6 +227,7 @@ mod answer {
     async fn that_the_root_was_replaced_ends_the_connection() {
         let line = Line::new();
         let mut request = line.send(compare("a")).await.unwrap();
+
         line.reply(&request, Reply::RootReplaced);
         assert_eq!(code(request.answer().await), ROOT_REPLACED);
         assert!(!line.requests.is_open());
@@ -233,11 +248,13 @@ mod memory {
         for _ in 0..REQUEST_COUNT {
             requests.push(line.send(compare("a")).await.unwrap());
         }
+
         for request in &requests {
             for _ in 0..PARTS_EACH {
                 line.reply(request, Reply::Drifted(paths()));
             }
         }
+
         let error = requests.last_mut().unwrap().answer().await.unwrap_err();
         assert_eq!(error.code, "server-answer-too-large");
         assert!(error.message.contains("devbox"), "{error:?}");
@@ -257,6 +274,7 @@ mod memory {
             line.reply(&request, last);
             requests.push(request);
         }
+
         let last = requests.last_mut().unwrap();
         assert_eq!(code(last.answer().await), "server-answer-too-large");
     }
@@ -266,6 +284,7 @@ mod memory {
         let line = Line::new();
         let mut small = line.send(compare("small")).await.unwrap();
         let mut large = line.send(compare("large")).await.unwrap();
+
         line.reply(&small, Reply::Drifted(paths()));
         for _ in 0..REQUEST_COUNT * PARTS_EACH {
             line.reply(&large, Reply::Drifted(paths()));
@@ -278,6 +297,7 @@ mod memory {
             line.reply(&small, Reply::Drifted(paths()));
         }
         line.reply(&small, Reply::IndexEqual);
+
         let (_, answer) = small.answer().await.unwrap();
         assert_eq!(answer.drifted.len(), 1 + REQUEST_COUNT);
     }
@@ -298,8 +318,10 @@ mod memory {
     async fn is_free_again_when_nobody_waits_for_the_rest() {
         let line = Line::new();
         let request = line.send(compare("a")).await.unwrap();
+
         line.reply(&request, Reply::Drifted(paths()));
         assert!(line.requests.budget.used() > 0);
+
         drop(request);
         assert_eq!(line.requests.budget.used(), 0);
     }
@@ -320,6 +342,7 @@ mod memory {
                 message: Reply::Drifted(paths()),
             });
         }
+
         let mut other = line.send(compare("a")).await.unwrap();
         for _ in 0..PART_COUNT {
             line.reply(&other, Reply::Drifted(paths()));
@@ -354,6 +377,7 @@ mod room {
     async fn is_limited_for_each_sync() {
         let mut line = Line::new();
         let requests = fill(&line, "a").await;
+
         let sent = weight(&mut line.sent);
         assert!(sent <= MAX_UNANSWERED);
         assert!(sent + part("a").weight() > MAX_UNANSWERED);
@@ -376,9 +400,11 @@ mod room {
         for number in 0..10 {
             fill(&line, &format!("sync-{number}")).await;
         }
+
         let sent = weight(&mut line.sent);
         assert!(sent <= MAX_ALL_UNANSWERED);
         assert!(sent + part("a").weight() > MAX_ALL_UNANSWERED);
+
         // The server does not count `ListSyncs` against the unanswered-request limit.
         line.send(Request::ListSyncs).await.unwrap();
     }
@@ -392,12 +418,14 @@ mod room {
         for number in 0..10 {
             let sync = format!("sync-{number}");
             waiting.extend(fill(&line, &sync).await);
+
             // Fill any remaining capacity with smaller requests.
             let compare = compare(&sync);
             while let Ok(sent) = timeout_at(Instant::now(), line.send(compare.clone())).await {
                 waiting.push(sent.unwrap());
             }
         }
+
         for sync in ["sync-0", "other"] {
             let give_up = Request::GiveUpFile {
                 key: key(sync),
@@ -415,8 +443,10 @@ mod room {
         let requests = fill(&line, "a").await;
         let id = requests[0].id;
         drop(requests);
+
         let send = timeout_at(Instant::now(), line.send(part("a"))).await;
         assert!(send.is_err(), "the server would end the connection");
+
         let message = Reply::Changed {
             failed: Vec::new(),
             overwritten: Vec::new(),
@@ -439,6 +469,7 @@ mod time_limit {
     async fn ends_a_request_that_gets_no_further() {
         let line = Line::new();
         let mut request = line.send(compare("a")).await.unwrap();
+
         let started = Instant::now();
         assert_eq!(code(request.answer().await), "server-not-responding");
         assert_eq!(started.elapsed().as_secs(), RESPONSE_LIMIT.as_secs());
@@ -448,6 +479,7 @@ mod time_limit {
     async fn starts_again_with_each_sign_of_work() {
         let line = Line::new();
         let mut request = line.send(compare("a")).await.unwrap();
+
         let work = async {
             for _ in 0..10 {
                 sleep(ALMOST).await;
@@ -456,12 +488,14 @@ mod time_limit {
                     message: Reply::Working,
                 });
             }
+
             sleep(ALMOST).await;
             line.receive(Frame {
                 request_id: 1,
                 message: Reply::IndexEqual,
             });
         };
+
         let (answered, ()) = tokio::join!(request.answer(), work);
         assert_eq!(answered.unwrap().0, Reply::IndexEqual);
     }
@@ -475,8 +509,10 @@ mod time_limit {
         for _ in 0..5 {
             earlier.push(line.send(part("slow")).await.unwrap());
         }
+
         let mut last = line.send(compare("a")).await.unwrap();
         let id = last.id;
+
         let server = async {
             for request in &earlier {
                 sleep(ALMOST).await;
@@ -488,12 +524,14 @@ mod time_limit {
                     },
                 );
             }
+
             sleep(ALMOST).await;
             line.receive(Frame {
                 request_id: id,
                 message: Reply::IndexEqual,
             });
         };
+
         let (answered, ()) = tokio::join!(last.answer(), server);
         assert_eq!(answered.unwrap().0, Reply::IndexEqual);
     }
@@ -504,6 +542,7 @@ mod time_limit {
         let line = Line::new();
         let mut stuck = line.send(compare("stuck")).await.unwrap();
         let started = Instant::now();
+
         let others = async {
             loop {
                 let request = line.send(compare("other")).await.unwrap();
@@ -511,10 +550,12 @@ mod time_limit {
                 line.reply(&request, Reply::IndexEqual);
             }
         };
+
         let answered = tokio::select! {
             answered = stuck.answer() => answered,
             () = others => unreachable!(),
         };
+
         assert_eq!(code(answered), "server-not-responding");
         assert!(started.elapsed() < 2 * RESPONSE_LIMIT);
     }
@@ -528,17 +569,20 @@ mod time_limit {
         let mut stuck = line.send(compare("stuck")).await.unwrap();
         line.reply(&stuck, Reply::Working);
         let started = Instant::now();
+
         let work = async {
             loop {
                 sleep(Duration::from_secs(10)).await;
                 line.reply(&busy, Reply::Working);
             }
         };
+
         let answered = tokio::select! {
             answered = stuck.answer() => answered,
             () = work => unreachable!(),
             () = sleep(5 * RESPONSE_LIMIT) => panic!("the wait has no end"),
         };
+
         assert_eq!(code(answered), "server-not-responding");
         assert_eq!(started.elapsed().as_secs(), RESPONSE_LIMIT.as_secs());
     }
@@ -553,6 +597,7 @@ mod time_limit {
                 Err(error) => break error,
             }
         };
+
         assert_eq!(error.code, "server-not-responding");
     }
 
@@ -562,6 +607,7 @@ mod time_limit {
     async fn does_not_exist_for_a_file_that_is_given_up() {
         let mut line = Line::with_capacity(1);
         let _before = line.send(compare("a")).await.unwrap();
+
         let give_up = Request::GiveUpFile {
             key: key("a"),
             number: 1,
@@ -574,8 +620,10 @@ mod time_limit {
                 sent.await.map(drop)
             }
         });
+
         sleep(3 * RESPONSE_LIMIT).await;
         line.sent.try_recv().unwrap();
+
         sending.await.unwrap().unwrap();
         assert_eq!(line.sent.try_recv().unwrap().message, give_up);
     }
@@ -585,6 +633,7 @@ mod time_limit {
         let line = Line::new();
         let request = line.send(Request::DeleteSync(key("a"))).await.unwrap();
         let id = request.id;
+
         let server = async {
             advance(100 * RESPONSE_LIMIT).await;
             line.receive(Frame {
@@ -592,6 +641,7 @@ mod time_limit {
                 message: Reply::Failed(Failure(String::new())),
             });
         };
+
         let (answered, ()) = tokio::join!(request.answer_without_limit(), server);
         assert!(answered.is_ok());
     }
@@ -603,6 +653,7 @@ async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
     let line = Line::new();
     let sync = key("my-project");
     let entry = Entry::file(crate::sync::index::ContentId::of(b""));
+
     let start = Request::StartFile {
         key: sync.clone(),
         number: 1,
@@ -610,23 +661,28 @@ async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
         size: 1,
         transfer: crate::protocol::message::Transfer::Whole,
     };
+
     let recipe = Request::AddToRecipe {
         key: sync.clone(),
         chunks: Vec::new(),
     };
+
     let give_up = Request::GiveUpFile {
         key: sync.clone(),
         number: 1,
     };
+
     for request in [start, recipe, part("my-project"), give_up] {
         line.send(request).await.unwrap();
     }
     assert!(line.requests.finish_changes(&sync).await);
+
     let end = Request::EndFile {
         key: sync.clone(),
         entry,
     };
     line.send(end).await.unwrap();
     line.requests.end("reason");
+
     assert_eq!(line.requests.unfinished_changes(), [sync].into());
 }

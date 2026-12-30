@@ -37,6 +37,7 @@ impl ProgramLock {
     #[cfg(has_server)]
     pub fn share(private: &Dir, id: &Id) -> io::Result<Self> {
         private.create_dir_all(DIRECTORY)?;
+
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
         let file = private.open_with(path(id), &options)?.into_std();
@@ -52,6 +53,7 @@ impl ProgramLock {
             }
             file => file?.into_std(),
         };
+
         let deadline = Instant::now() + limit;
         loop {
             match file.try_lock() {

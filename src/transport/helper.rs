@@ -40,6 +40,7 @@ pub async fn connect(ssh: &SshCommand) -> Result<HelperConnection, ConnectError>
         Err(error) if error.could_be_caused_by_pipes() => {}
         result => return result,
     }
+
     attempt(ssh, Pipes::Ordinary).await
 }
 
@@ -50,9 +51,11 @@ async fn attempt(ssh: &SshCommand, pipes: Pipes) -> Result<HelperConnection, Con
         stdout,
         stderr,
     } = start(ssh, pipes).await?;
+
     let deadline = Instant::now() + CONNECT_TIME_LIMIT;
     let banner = receive_banner(limited(stdout));
     let (greeting, ssh, _) = greeted(child, stderr, deadline, banner).await?;
+
     let (link, carry) = link(greeting.frames, stdin, QUEUE_LENGTH);
     Ok(HelperConnection {
         link,

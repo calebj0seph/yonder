@@ -24,6 +24,7 @@ pub fn confine(root: &File) -> io::Result<()> {
     let root = getpath(root)?;
     let root = root.to_str().map_err(io::Error::other)?;
     let root = root.replace('\\', r"\\").replace('"', r#"\""#);
+
     // `(deny default)` still allows what the last two denials block. Those system calls create objects that
     // outlast the process, and the system has only a few IDs for them.
     let profile = format!(
@@ -36,6 +37,7 @@ pub fn confine(root: &File) -> io::Result<()> {
         (deny syscall-unix (syscall-number SYS_shmget SYS_semget SYS_msgget SYS_shmsys SYS_semsys SYS_msgsys))"#
     );
     confine_to_profile(&CString::new(profile)?)?;
+
     // Apple does not document passing a profile as text, so verify that the sandbox is actually enforced.
     match fs::read_dir("/") {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),

@@ -129,6 +129,7 @@ pub fn prepare(root: &DataRoot, is_sandboxed: bool) -> Result<ServerDetails, Ref
         sandbox::confine(&handle)
             .map_err(|error| Refusal::SandboxUnavailable(error.to_string()))?;
     }
+
     Ok(ServerDetails {
         is_sandboxed,
         ..details
@@ -142,14 +143,18 @@ fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
         .as_deref()
         .and_then(Path::to_str)
         .map(str::to_owned);
+
     let path = root.expand(home.as_deref()).ok_or_else(|| {
         let reason = "the server user has no home directory, or its path is not valid Unicode";
         Refusal::RootUnusable(reason.to_owned())
     })?;
+
     let handle = root::prepare(Path::new(&path), native_home.as_deref())
         .map_err(|error| Refusal::RootUnusable(error.to_string()))?;
+
     // Every request that changes files needs mount IDs, so refuse a server that cannot report them.
     system::mount_id(&handle, "").map_err(|error| without_mount_id(&path, error))?;
+
     let details = ServerDetails {
         root: path,
         home,
@@ -157,6 +162,7 @@ fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
         // Read the boot ID before sandboxing, because the sandbox hides it.
         boot_id: system::boot_id(),
     };
+
     Ok((details, handle))
 }
 
@@ -167,6 +173,7 @@ fn without_mount_id(root: &str, source: io::Error) -> Refusal {
     if source.kind() == io::ErrorKind::Unsupported && source.raw_os_error().is_none() {
         return Refusal::KernelTooOld(source.to_string());
     }
+
     let path = root.into();
     Refusal::RootUnusable(root::RootError::Io { path, source }.to_string())
 }
@@ -195,15 +202,18 @@ pub fn open_for_program(
             system::BOOT_ID
         ))
     })?;
+
     // Check the boot ID before opening the sync, because another machine may not have the sync at all.
     if boot_id != flushed.boot_id {
         return Ok(None);
     }
+
     let root = Path::new(&details.root);
     let (sync, lock) = Records::open(root)?.open_for_program(client, key)?;
     if system::directory_id(&sync.directory)? != flushed.id {
         return Ok(None);
     }
+
     Ok(Some(ProgramDirectory {
         directory: sync.directory,
         lock,
@@ -242,10 +252,12 @@ where
         served = serve_client(reader, writer, prepared, working) => served,
         error = stop => Err(error),
     };
+
     // `serve_client` has been dropped, so no new work can start. Any in-flight request runs on its own
     // thread and open indexes close on background threads. Wait for them because an index records new files
     // before they are moved into place, so exiting immediately could leave records without their files.
     let _ = timeout(END_TIME_LIMIT, finished.recv()).await;
+
     served
 }
 
@@ -258,13 +270,16 @@ pub async fn signalled() -> ServeError {
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut hangup = signal(SignalKind::hangup())?;
+
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
             _ = hangup.recv() => {}
         }
+
         Ok(())
     };
+
     match wait.await {
         Ok(()) => ServeError::Signal,
         Err(error) => ServeError::Signals(error),
@@ -290,19 +305,23 @@ where
             return Err(refusal.into());
         }
     };
+
     let greeting = tokio::time::timeout(
         CONNECT_TIME_LIMIT,
         greet_client(Box::pin(TimeoutReader::new(reader)), &mut writer, &details),
     )
     .await
     .map_err(|_| ServeError::NoHello)??;
+
     let (link, carry) = link(greeting.frames, writer, QUEUE_LENGTH);
     tokio::pin!(carry);
+
     let answered = tokio::select! {
         // Once the connection closes, stop answering because no client is left to read the replies.
         ended = &mut carry => return Ok(ended?),
         answered = answer(link, Path::new(&details.root), &working) => answered,
     };
+
     // Flush any replies still queued for the client.
     carry.await?;
     answered
@@ -320,6 +339,7 @@ async fn answer(
     loop {
         let worker_count = opened.as_ref().map_or(0, |(_, workers)| workers.count());
         let can_start = running.len() < MAX_RUNNING && worker_count < MAX_WORKERS;
+
         let ended = async { opened.as_mut()?.1.ended().await };
         let frame = tokio::select! {
             frame = link.incoming.recv(), if can_start => frame,
@@ -332,6 +352,7 @@ async fn answer(
                 continue;
             }
         };
+
         let Some(Frame {
             request_id,
             message,
@@ -339,6 +360,7 @@ async fn answer(
         else {
             return Ok(());
         };
+
         let outgoing = link.outgoing.clone();
         // Sending fails only after the connection closes, which `serve_client` handles.
         let reply = async move |message| {
@@ -349,6 +371,7 @@ async fn answer(
                 })
                 .await;
         };
+
         match (message, &mut opened) {
             (Request::OpenRoot { client }, None) => match open_root(root, client, working).await {
                 Ok(root) => {
@@ -357,6 +380,7 @@ async fn answer(
                     opened = Some((root, workers));
                     reply(Reply::RootOpened).await;
                 }
+
                 Err(error) => {
                     reply(match &error {
                         ServeError::Lock(LockError::Held { process_id }) => Reply::RootLocked {
@@ -372,9 +396,11 @@ async fn answer(
                         _ => Reply::Failed(Failure(error.to_string())),
                     })
                     .await;
+
                     return Err(error);
                 }
             },
+
             (request, Some((root, workers))) => match request.key() {
                 Some(key) => {
                     let name = key.name.clone();
@@ -382,25 +408,30 @@ async fn answer(
                         request_id,
                         message: request,
                     };
+
                     if let Err(error) = workers.send(&name, request) {
                         reply(Reply::Failed(Failure(error.to_string()))).await;
                         return Err(error);
                     }
                 }
+
                 None => {
                     let root = Arc::clone(root);
                     running.spawn(async move {
                         let answered = spawn_blocking(move || root.answer(&request)).await;
                         let answer = answered.expect("a request does not panic");
+
                         let is_replaced = answer == Reply::RootReplaced;
                         reply(answer).await;
                         if is_replaced {
                             return Err(ServeError::RootReplaced);
                         }
+
                         Ok(())
                     });
                 }
             },
+
             (Request::StorePart(part), None) => {
                 let root = root.to_owned();
                 running.spawn(async move {
@@ -410,6 +441,7 @@ async fn answer(
                     Ok(())
                 });
             }
+
             (_, None) => {
                 let message = "the client has not opened the data root";
                 reply(Reply::Failed(Failure(message.to_owned()))).await;
@@ -421,6 +453,7 @@ async fn answer(
 async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoot, ServeError> {
     let lock = RootLock::take(root).await?;
     let (root, working) = (root.to_owned(), working.clone());
+
     // Disk work here can be slow, so run it off the async runtime to keep answering pings. The task holds
     // `_lock` until it finishes so that if the connection ends in the meantime, clearing staging cannot
     // delete files from the next connection.
@@ -432,13 +465,16 @@ async fn open_root(root: &Path, client: Id, working: &Working) -> Result<OpenRoo
             _lock: lock,
             _working: working,
         };
+
         let owner = opened.records.client()?;
         if owner.is_some_and(|owner| owner != opened.client) {
             return Err(ServeError::OtherClient);
         }
+
         opened.records.empty_all_staging()?;
         Ok(opened)
     });
+
     opened.await.expect("opening the data root does not panic")
 }
 
@@ -448,11 +484,13 @@ impl OpenRoot {
         if !self.records.is_in_place() {
             return Reply::RootReplaced;
         }
+
         match request {
             Request::ListSyncs => match self.records.list() {
                 Ok(syncs) => Reply::Syncs(syncs),
                 Err(error) => Reply::Failed(Failure(format!("could not list the syncs: {error}"))),
             },
+
             // `OpenRoot` is idempotent once opened, and the other variants target a sync so `answer`
             // routes them to workers.
             Request::OpenRoot { .. }

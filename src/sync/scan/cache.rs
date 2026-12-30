@@ -61,6 +61,7 @@ impl Cache {
             fs::remove_file(path)?;
             load(path)
         });
+
         let (database, files) = match opened {
             Ok((database, files)) => (Some(database), files),
             Err(error) => {
@@ -68,6 +69,7 @@ impl Cache {
                 (None, HashMap::new())
             }
         };
+
         Self {
             path: path.to_owned(),
             database,
@@ -88,13 +90,16 @@ impl Cache {
         let changed: Vec<_> = files
             .filter(|(path, known)| self.files.remove(path).as_ref() != Some(known))
             .collect();
+
         // Entries still remaining in `self.files` were absent from `files` and must be removed.
         let Some(database) = &self.database else {
             return;
         };
+
         if changed.is_empty() && self.files.is_empty() {
             return;
         }
+
         if let Err(error) = write(database, self.files.keys(), &changed) {
             warn!(
                 "could not write scan cache `{}`: {error}",
@@ -131,12 +136,14 @@ fn load(path: &Path) -> Result<(Database, HashMap<WirePath, Known>), redb::Error
             files
         }
     };
+
     Ok((database, files))
 }
 
 fn open_database(path: &Path) -> Result<Database, redb::Error> {
     let directory = path.parent().expect("the cache is in a directory");
     fs::create_dir_all(directory)?;
+
     // Without an integrity check on open, a corrupted database file can cause `redb` to panic.
     let database = Database::builder()
         .set_check_integrity_on_open(true)
@@ -155,11 +162,13 @@ fn write<'a>(
         for path in removed {
             table.remove(path.as_str())?;
         }
+
         for (path, known) in changed {
             let known = postcard::to_stdvec(known).expect("the value has a fixed shape");
             table.insert(path.as_str(), known.as_slice())?;
         }
     }
+
     transaction.commit()?;
     Ok(())
 }

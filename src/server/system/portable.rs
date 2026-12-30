@@ -37,6 +37,7 @@ pub fn status_of_open(file: &File) -> io::Result<Status> {
     } else {
         Kind::Special
     };
+
     Ok(new_status(kind, metadata.len(), metadata.modified()?))
 }
 
@@ -110,6 +111,7 @@ pub fn rename_new(from: &Dir, old: &str, to: &Dir, new: &str) -> io::Result<()> 
     if status(to, new)?.is_some() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
+
     from.rename(old, to, new)
 }
 

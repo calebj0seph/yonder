@@ -50,6 +50,7 @@ pub fn read_raw(directory: impl AsFd, name: impl Arg) -> io::Result<Raw> {
         }
         Err(error) => return Err(error.into()),
     };
+
     let nanoseconds =
         |time: StatxTimestamp| i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec);
     Ok(Raw {

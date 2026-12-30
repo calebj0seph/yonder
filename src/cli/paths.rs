@@ -14,6 +14,7 @@ pub fn is_directory(path: &str) -> bool {
 pub fn path_lines<const N: usize>(kinds: [(&str, &[String]); N]) -> Vec<String> {
     let widths = kinds.iter().map(|(kind, _)| kind.len());
     let width = widths.max().unwrap_or(0);
+
     let lines = kinds.into_iter().flat_map(|(kind, paths)| {
         let lines = shorten(&files_first(paths), |path| escape_controls(path));
         lines
@@ -35,6 +36,7 @@ pub fn left_out_text(place: &str, left_out: &[LeftOut]) -> String {
     if left_out.is_empty() {
         return String::new();
     }
+
     let lines = shorten(left_out, |one| {
         let path = escape_controls(&one.path);
         format!("{path}: {}", escape_controls(&one.message))
@@ -48,6 +50,7 @@ pub fn executable_problem_text(files: &LocalFiles) -> String {
     let Some(problem) = &files.executable_problem else {
         return String::new();
     };
+
     let hint = problem.hint.iter().map(|hint| format!("\n  {hint}"));
     format!(
         "\n\nYonder cannot determine which files are executable, so it keeps the executable bits \

@@ -36,16 +36,20 @@ pub async fn start(mut command: Command, program: &Path) -> io::Result<SshProces
     if needs_handle_types(&version(program).await?) {
         command.env(HANDLE_TYPES, THREE_OVERLAPPED_HANDLES);
     }
+
     let (stdin, child_stdin) = pipe(Direction::ToChild).await?;
     let (stdout, child_stdout) = pipe(Direction::FromChild).await?;
     let (stderr, child_stderr) = pipe(Direction::FromChild).await?;
+
     let child = command
         .stdin(child_stdin)
         .stdout(child_stdout)
         .stderr(child_stderr)
         .spawn()?;
+
     // Drop `command` to close our copies of the child pipe ends, or stdout and stderr would never reach EOF.
     drop(command);
+
     Ok(SshProcess {
         child,
         stdin: Box::new(stdin),
@@ -67,6 +71,7 @@ fn needs_handle_types(version: &str) -> bool {
     let Some(version) = version.strip_prefix("OpenSSH_for_Windows_") else {
         return false;
     };
+
     let mut numbers = version
         .split(|c: char| !c.is_ascii_digit())
         .map_while(|number| number.parse::<u32>().ok());
@@ -86,6 +91,7 @@ enum Direction {
 async fn pipe(direction: Direction) -> io::Result<(NamedPipeServer, Stdio)> {
     let name = format!(r"\\.\pipe\yonder-{}", random_hex()?);
     let is_to_child = matches!(direction, Direction::ToChild);
+
     let ours = ServerOptions::new()
         .access_outbound(is_to_child)
         .access_inbound(!is_to_child)
@@ -93,11 +99,13 @@ async fn pipe(direction: Direction) -> io::Result<(NamedPipeServer, Stdio)> {
         .max_instances(1)
         .reject_remote_clients(true)
         .create(&name)?;
+
     let childs = OpenOptions::new()
         .read(is_to_child)
         .write(!is_to_child)
         .custom_flags(FILE_FLAG::OVERLAPPED.raw())
         .open(&name)?;
+
     // The child end is already open, so `connect` completes immediately. Tokio requires it before reads.
     ours.connect().await?;
     Ok((ours, childs.into()))

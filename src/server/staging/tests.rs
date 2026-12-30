@@ -24,9 +24,11 @@ mod incoming {
         let mut staging = Staging::open(&private, &Id::random()).unwrap();
         let path = "file".to_owned().try_into().unwrap();
         let mut incoming = staging.receive(path, size as u64).unwrap();
+
         for part in parts {
             incoming.add(part, &staging).unwrap();
         }
+
         incoming.check(&entry())
     }
 
@@ -53,6 +55,7 @@ mod incoming {
         let mut staging = Staging::open(&private, &Id::random()).unwrap();
         let path = "file".to_owned().try_into().unwrap();
         let mut incoming = staging.receive(path, 1).unwrap();
+
         incoming.add(CONTENT, &staging).unwrap_err();
     }
 
@@ -63,8 +66,10 @@ mod incoming {
         let mut staging = Staging::open(&private, &Id::random()).unwrap();
         let path = "file".to_owned().try_into().unwrap();
         let mut incoming = staging.receive(path, CONTENT.len() as u64).unwrap();
+
         let (first, rest) = CONTENT.split_at(5);
         incoming.add(first, &staging).unwrap();
+
         private.write(ROOM, "0").unwrap();
         let error = incoming.add(rest, &staging).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);

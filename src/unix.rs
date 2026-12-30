@@ -23,6 +23,7 @@ pub fn keep_open_files() -> io::Result<()> {
         let Some(number @ 3_i32..) = number else {
             continue;
         };
+
         // SAFETY: `F_SETFD` takes a file descriptor and a flag, and neither reads nor writes our memory, so
         // no descriptor number is invalid here. For a closed descriptor, the call only fails. If another
         // thread closed the descriptor since we listed `/dev/fd` and opened a new one with the same number,
@@ -62,9 +63,11 @@ pub fn is_gone(file: &fs::File) -> io::Result<bool> {
 
     let object = file.metadata()?.ino();
     let mut volume = rustix::fs::fstatfs(file)?.f_fsid;
+
     // We never use the path. If it does not fit, the call fails with another error than `NotFound`, so the file
     // is not reported as gone.
     let mut path = [0; 1024];
+
     // SAFETY: The declaration matches Apple's `sys/fsgetpath.h`. `path` is valid for writes of `path.len()`
     // bytes, which is all `fsgetpath` writes, and `volume` is valid for reads. Any `u64` is a valid object
     // ID.
@@ -73,6 +76,7 @@ pub fn is_gone(file: &fs::File) -> io::Result<bool> {
     if length >= 0 {
         return Ok(false);
     }
+
     let error = io::Error::last_os_error();
     match error.kind() {
         io::ErrorKind::NotFound => Ok(true),
@@ -102,9 +106,11 @@ pub fn remove_access_list(file: &fs::File) -> io::Result<()> {
         if empty.is_null() {
             return Err(io::Error::last_os_error());
         }
+
         let is_set = acl_set_fd(file.as_raw_fd(), empty) == 0;
         let error = io::Error::last_os_error();
         acl_free(empty);
+
         if is_set { Ok(()) } else { Err(error) }
     }
 }
@@ -130,6 +136,7 @@ pub fn process_ids() -> io::Result<Vec<Pid>> {
     let mut ids = vec![0; 4096];
     loop {
         let size = i32::try_from(size_of_val(ids.as_slice())).expect("a system has few processes");
+
         // SAFETY: `proc_listallpids` writes whole PIDs totalling at most `size` bytes into `ids`. The buffer
         // is valid for writes of `size` bytes and aligned for `pid_t`, and nothing else accesses it during
         // the call.
@@ -140,10 +147,12 @@ pub fn process_ids() -> io::Result<Vec<Pid>> {
             // This process always exists, so a count of 0 means the call failed.
             return Err(io::Error::last_os_error());
         }
+
         if count < ids.len() {
             ids.truncate(count);
             return Ok(ids.into_iter().filter_map(Pid::from_raw).collect());
         }
+
         // The buffer was full, so some PIDs may not have fit.
         ids.resize(2 * ids.len(), 0);
     }
@@ -153,10 +162,12 @@ pub fn process_ids() -> io::Result<Vec<Pid>> {
 #[cfg(all(has_server, target_os = "macos"))]
 pub fn boot_session() -> io::Result<String> {
     let name = c"kern.bootsessionuuid";
+
     // A UUID has 36 characters followed by a NUL byte. A longer value makes the call fail, and a shorter one
     // leaves an extra NUL byte that `from_bytes_with_nul` rejects.
     let mut id = [0_u8; 37];
     let mut length = id.len();
+
     // SAFETY: `name` is NUL-terminated. `id` is valid for writes of `length` bytes, which is all
     // `sysctlbyname` writes, and `length` is valid for reading and writing. The new-value pointer may be
     // null when its length is 0, in which case nothing is written to the sysctl.
@@ -173,6 +184,7 @@ pub fn boot_session() -> io::Result<String> {
     if result == -1 {
         return Err(io::Error::last_os_error());
     }
+
     let id = CStr::from_bytes_with_nul(&id).map_err(io::Error::other)?;
     id.to_str().map(str::to_owned).map_err(io::Error::other)
 }
@@ -188,6 +200,7 @@ unsafe extern "C" {
 #[cfg(all(has_server, target_os = "macos"))]
 pub fn confine_to_profile(profile: &CStr) -> io::Result<()> {
     let mut error = ptr::null_mut();
+
     // SAFETY: The declarations match Apple's `sandbox.h`. `profile` is NUL-terminated and only read, and
     // `error` is valid for writes. The header reserves all flags except `SANDBOX_NAMED` (which treats
     // `profile` as a name). We rely on the form Chromium uses, with flags 0 and `profile` as profile text.
@@ -196,11 +209,13 @@ pub fn confine_to_profile(profile: &CStr) -> io::Result<()> {
     if result == 0 {
         return Ok(());
     }
+
     if error.is_null() {
         return Err(io::Error::other(
             "macOS refused to apply the sandbox profile without giving a reason",
         ));
     }
+
     // SAFETY: After a failure, `error` points to a NUL-terminated string owned by us until
     // `sandbox_free_error`. We copy it before freeing and do not use it afterwards.
     #[expect(unsafe_code)]
@@ -209,5 +224,6 @@ pub fn confine_to_profile(profile: &CStr) -> io::Result<()> {
         sandbox_free_error(error);
         reason
     };
+
     Err(io::Error::other(reason))
 }

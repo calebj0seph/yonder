@@ -23,6 +23,7 @@ impl Copy {
         let client = Client::with_remote_command(name, command);
         let (exit_code, document) = client.create();
         assert_eq!(exit_code, 0, "{document:#}");
+
         Self {
             client,
             root: format!("/home/tester/{name}-{OS}"),
@@ -48,6 +49,7 @@ impl Copy {
     fn expect_success(&self) -> Value {
         let (exit_code, document) = self.flush();
         assert_eq!(exit_code, 0, "{document:#}");
+
         let copy = document["syncs"][0]["servers"][0].clone();
         assert_eq!(copy["up_to_date"], true, "{document:#}");
         copy
@@ -61,9 +63,11 @@ impl Copy {
         let error = &document["error"];
         assert_eq!(error["code"], code, "{document:#}");
         assert_eq!(exit_code, expected_exit_code);
+
         let actual = error["hint"].as_str().unwrap();
         assert!(actual.contains(hint), "{actual}");
         self.client.run_commands_in(actual);
+
         document
     }
 
@@ -75,6 +79,7 @@ impl Copy {
             let content = copy.remove(*path).flatten();
             assert_eq!(content.as_deref(), Some(&b"someone's"[..]), "{path}");
         }
+
         let ours = read_tree(&self.path(""));
         assert!(
             ours.keys().eq(copy.keys()),
@@ -82,6 +87,7 @@ impl Copy {
             ours.keys(),
             copy.keys()
         );
+
         for (path, content) in &ours {
             assert!(copy[path] == *content, "{path} differs");
         }
@@ -97,6 +103,7 @@ impl Copy {
             self.root
         );
         let output = self.client.read_on_server(&script);
+
         let mut rest = output.as_slice();
         let mut tree = Tree::new();
         while !rest.is_empty() {
@@ -110,8 +117,10 @@ impl Copy {
                     Some(rest.split_off(..size).unwrap().to_vec())
                 }
             };
+
             tree.insert(path.to_owned(), content);
         }
+
         tree
     }
 }
@@ -131,6 +140,7 @@ fn read_tree(root: &Path) -> Tree {
         for entry in fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
             let kind = fs::symlink_metadata(&path).unwrap().file_type();
+
             let content = if kind.is_dir() {
                 directories.push(path.clone());
                 None
@@ -140,10 +150,12 @@ fn read_tree(root: &Path) -> Tree {
             } else {
                 Some(fs::read(&path).unwrap())
             };
+
             let name = path.strip_prefix(root).unwrap().to_str().unwrap();
             tree.insert(name.replace('\\', "/"), content);
         }
     }
+
     tree
 }
 
@@ -152,6 +164,7 @@ fn expect_copy(name: &str, command: &str) {
     let copy = Copy::with_remote_command(name, command);
     let mut noise = vec![0; 3 * 1024 * 1024];
     getrandom::fill(&mut noise).unwrap();
+
     copy.write("source/main.rs", b"old\r\n");
     copy.write("source/a name with an umlaut ä.txt", b"text");
     copy.write(".hidden/empty", b"");
@@ -165,10 +178,12 @@ fn expect_copy(name: &str, command: &str) {
         copy.write(&format!("many/{number}"), content.as_bytes());
     }
     fs::create_dir(copy.path("empty-directory")).unwrap();
+
     let first = copy.expect_success();
     let count = read_tree(&copy.path("")).len();
     assert_eq!(first["changes"]["copied"]["count"], count);
     copy.expect_equal(&[]);
+
     // A file with the same content on both sides needs no message at all.
     assert_eq!(copy.expect_success()["changes"]["copied"]["count"], 0);
 
@@ -176,16 +191,19 @@ fn expect_copy(name: &str, command: &str) {
     copy.client.on_server(&format!(
         "cd {place} && printf \"someone's\" > build && echo changed > many/7 && rm many/8"
     ));
+
     noise.reverse();
     copy.write("large", &noise);
     noise.reverse();
     noise.splice(1_000_000..1_000_010, *b"an insertion");
     copy.write("changed-in-parts", &noise);
     copy.write("source/main.rs", b"new");
+
     fs::remove_dir_all(copy.path("removed")).unwrap();
     copy.write("removed", b"a file now");
     #[cfg(unix)]
     std::os::unix::fs::symlink("source", copy.path("link")).unwrap();
+
     let changes = copy.expect_success()["changes"].clone();
     let restored = serde_json::json!(["many/7", "many/8"]);
     assert_eq!(changes["restored"]["paths"], restored, "{changes:#}");
@@ -222,12 +240,15 @@ fn finds_a_change_that_does_not_show_only_in_a_verification() {
         let file = fs::File::options().write(true).open(copy.path(path));
         file.unwrap().set_modified(old).unwrap();
     };
+
     write("here", b"old");
     write("there", b"old");
+
     // The second flush lets the server see the files a while after it wrote them.
     copy.expect_success();
     copy.client.on_server("sleep 3");
     copy.expect_success();
+
     write("here", b"new");
     copy.client.on_server(&format!(
         "cd {}/my-project && cp -p there /tmp/there-{OS} && printf new > there && \
@@ -241,6 +262,7 @@ fn finds_a_change_that_does_not_show_only_in_a_verification() {
     assert_eq!(exit_code, 6);
     let hint = document["error"]["hint"].as_str().unwrap();
     assert!(hint.contains("`yonder flush my-project`"), "{hint}");
+
     let one = ["verify", "my-project", "--server", "devbox"];
     let (_, document_of_one) = copy.client.json(&one);
     let hint = document_of_one["error"]["hint"].as_str().unwrap();
@@ -248,6 +270,7 @@ fn finds_a_change_that_does_not_show_only_in_a_verification() {
         hint.contains("`yonder flush my-project --server devbox`"),
         "{hint}"
     );
+
     let found = &document["servers"][0];
     let here = serde_json::json!(["here"]);
     let there = serde_json::json!(["there"]);
@@ -269,21 +292,26 @@ fn replaces_a_file_that_belongs_to_another_user() {
 
     let copy = Copy::new("not-ours");
     let place = format!("{}/my-project", copy.root);
+
     // On the server, the other user can execute both files, while `tester` can execute only `script`.
     for name in ["script", "closed"] {
         copy.write(name, b"#!/bin/sh\necho it runs\n");
     }
+
     let closed = copy.path("closed");
     fs::set_permissions(closed, fs::Permissions::from_mode(0o755)).unwrap();
     copy.expect_success();
+
     copy.client
         .on_server(&format!("mv /srv/of-another-user/* {place}"));
     let (_, document) = copy.client.json(&["verify", "my-project"]);
     let both = serde_json::json!(["closed", "script"]);
     let changed = &document["servers"][0]["changed_on_server"];
     assert_eq!(*changed, both, "{document:#}");
+
     let changes = copy.expect_success()["changes"].clone();
     assert_eq!(changes["restored"]["paths"], both, "{changes:#}");
+
     let run = format!("{place}/closed && [ ! -x {place}/script ]");
     assert_eq!(copy.client.on_server(&run), "it runs\n");
     copy.client.succeed(&["verify", "my-project"]);
@@ -300,15 +328,18 @@ fn makes_a_sync_from_another_one_in_the_sandbox() {
     copy.expect_success();
     copy.client
         .on_server(&format!("touch -d @1000 {}/my-project/shared", copy.root));
+
     let feature = copy.client.directory.path().join("my-feature");
     fs::create_dir(&feature).unwrap();
     fs::write(feature.join("shared"), b"content").unwrap();
     fs::write(feature.join("other"), b"new").unwrap();
+
     let create = ["sync", "create", "my-feature", "--server", "devbox"];
     let from_base = ["--base", "my-project"];
     let created = copy.client.succeed(&[&create[..], &from_base].concat());
     assert_eq!(created["base"], "my-project", "{created:#}");
     copy.client.succeed(&["flush", "my-feature"]);
+
     let script = format!(
         "cd {}/my-feature && stat -c %Y shared && cat shared other",
         copy.root
@@ -321,6 +352,7 @@ fn makes_a_sync_from_another_one_in_the_sandbox() {
 /// document.
 fn copy_to_feature(copy: &Copy) -> (i32, Value) {
     let _ = fs::create_dir(copy.client.directory.path().join("my-feature"));
+
     let create = ["sync", "create", "my-feature", "--server", "devbox"];
     let from_base = [
         "--base",
@@ -343,6 +375,7 @@ fn copies_results_that_make_can_go_on_with() {
                  changed: input; cat input > changed; echo changed >> made\n\
                  same: other; cat other > same; echo same >> made\n\
                  listing: data; ls data > listing; echo listing >> made\n";
+
     let feature = copy.client.directory.path().join("my-feature");
     fs::create_dir(&feature).unwrap();
     for (path, content) in [("Makefile", rules), ("input", "old"), ("other", "same")] {
@@ -351,15 +384,18 @@ fn copies_results_that_make_can_go_on_with() {
     }
     fs::write(feature.join("input"), "new").unwrap();
     copy.expect_success();
+
     let root = &copy.root;
     // After the build finishes, remove a file from `data` so its mtime becomes newer than `listing`.
     copy.client.on_server(&format!(
         "cd {root}/my-project && mkdir data skipped && touch data/a data/b && make -s && rm made && sleep 0.1 && \
          rm data/b"
     ));
+
     let (exit_code, created) = copy_to_feature(&copy);
     assert_eq!(exit_code, 0, "{created:#}");
     copy.client.succeed(&["flush", "my-feature"]);
+
     let script = format!(
         "cd {root}/my-feature && make -s && cat changed same listing made && ls -d skipped || true"
     );
@@ -377,11 +413,13 @@ fn copies_again_after_something_has_killed_the_server() {
     copy.client.on_server(&format!(
         "mkdir {root}/my-project/cache && cd {root}/my-project/cache && seq 20000 | xargs touch"
     ));
+
     let is_ready = format!("{root}.killer-is-ready");
     let kill = format!(
         "touch {is_ready}; timeout 60 sh -c 'until [ -e {root}/.yonder/staging/*/copy/cache/1000 ]; do sleep 0.005; done' && \
          pkill -9 -f '[s]erve --stdio.*killed-copy-{OS}'; ls -d {root}/.yonder/staging/*/copy/cache | wc -l"
     );
+
     let (exit_code, failed) = thread::scope(|scope| {
         let killed = scope.spawn(|| copy.client.on_server(&kill));
         // The other thread has to be there before the copy.
@@ -393,9 +431,11 @@ fn copies_again_after_something_has_killed_the_server() {
         created
     });
     assert_eq!(exit_code, 4, "{failed:#}");
+
     copy.client.succeed(&["sync", "list"]);
     let left = format!("ls {root}; ls -d {root}/.yonder/staging/*/copy 2>/dev/null | wc -l");
     assert_eq!(copy.client.on_server(&left), "my-feature\nmy-project\n0\n");
+
     let (exit_code, created) = copy_to_feature(&copy);
     assert_eq!(exit_code, 0, "{created:#}");
     let count = format!("ls {root}/my-feature/cache | wc -l");
@@ -408,6 +448,7 @@ fn copies_again_after_something_has_killed_the_server() {
 fn makes_a_script_executable_on_the_server() {
     let copy = Copy::new("executable");
     let script = format!("{}/my-project/script", copy.root);
+
     #[cfg(unix)]
     let set_executable = |is_executable| {
         use std::os::unix::fs::PermissionsExt;
@@ -415,6 +456,7 @@ fn makes_a_script_executable_on_the_server() {
         let mode = if is_executable { 0o755 } else { 0o644 };
         fs::set_permissions(copy.path("script"), fs::Permissions::from_mode(mode)).unwrap();
     };
+
     #[cfg(windows)]
     let git = |arguments: &[&str]| test_git::run(&copy.path(""), arguments);
     #[cfg(windows)]
@@ -422,12 +464,14 @@ fn makes_a_script_executable_on_the_server() {
         let bit = if is_executable { "+x" } else { "-x" };
         git(&["update-index", "--add", &format!("--chmod={bit}"), "script"]);
     };
+
     copy.write("script", b"#!/bin/sh\necho it runs\n");
     #[cfg(windows)]
     {
         copy.write(".yonderignore", b".git\n");
         git(&["init", "--quiet"]);
     }
+
     set_executable(true);
     copy.expect_success();
     assert_eq!(copy.client.on_server(&script), "it runs\n");
@@ -464,9 +508,11 @@ mod failure {
         let copy = Copy::new("blocked");
         copy.write("a/file", b"ours");
         copy.write("b", b"ours");
+
         let place = format!("{}/my-project", copy.root);
         copy.client
             .on_server(&format!("printf \"someone's\" > {place}/a"));
+
         let document = copy.expect_failure(
             "path-blocked",
             6,
@@ -478,6 +524,7 @@ mod failure {
             copied["changes"]["copied"]["paths"],
             serde_json::json!(["b"])
         );
+
         copy.client.on_server(&format!("rm {place}/a"));
         copy.expect_success();
         copy.expect_equal(&[]);
@@ -489,6 +536,7 @@ mod failure {
         let copy = Copy::new("gone");
         copy.write("file", b"content");
         copy.expect_success();
+
         let place = format!("{}/my-project", copy.root);
         copy.client.on_server(&format!("rm -r {place}"));
         copy.expect_failure("sync-not-created", 6, "`yonder sync create");
@@ -510,6 +558,7 @@ mod failure {
         let copy = Copy::new("lost");
         copy.write("file", b"content");
         copy.expect_success();
+
         let index = format!("rm {}/.yonder/indexes/*.redb", copy.root);
         copy.client.on_server(&index);
         copy.expect_failure("index-lost", 6, "copy any files you need");
@@ -523,15 +572,19 @@ mod failure {
         let copy = Copy::new("silent");
         copy.write("file", b"content");
         copy.expect_success();
+
         // The server writes the ID of its process into the lock.
         let process = format!("cat {}/.yonder/lock", copy.root);
         let process = copy.client.on_server(&process);
         copy.client.on_server(&format!("kill -STOP {process}"));
+
         let (exit_code, document) = copy.flush();
         copy.client.on_server(&format!("kill -KILL {process}"));
+
         assert_eq!(exit_code, 4, "{document:#}");
         let hint = document["error"]["hint"].as_str().unwrap();
         assert!(hint.contains("yonder server check devbox"), "{hint}");
+
         copy.client.succeed(&["server", "check", "devbox"]);
         copy.expect_success();
     }
@@ -544,6 +597,7 @@ mod failure {
         let mut noise = vec![0; 40 * 1024 * 1024];
         getrandom::fill(&mut noise).unwrap();
         copy.write("large", &noise);
+
         let (exit_code, document) = copy
             .client
             .json(&["flush", "my-project", "--timeout", "0s"]);
@@ -560,6 +614,7 @@ mod failure {
         thread::sleep(Duration::from_millis(100));
         killed.kill().unwrap();
         killed.wait().unwrap();
+
         copy.expect_success();
         copy.expect_equal(&[]);
         assert_eq!(copy.client.state(), "connected");
@@ -611,6 +666,7 @@ mod mounts {
         // The name of a file that is ours, below the mount.
         fs::write(format!("{outside}/file"), "someone's").unwrap();
         run("chown", &["-R", "tester", &outside]);
+
         copy.write("a/file", b"old");
         copy.write("b", b"old");
         copy.expect_success();
@@ -672,6 +728,7 @@ mod mounts {
         let copy = Copy::new("mounts-in-a-base");
         fs::create_dir(copy.path("mounted")).unwrap();
         copy.expect_success();
+
         let outside = "/home/tester/mounts-in-a-base-outside";
         let mounted = format!("{}/my-project/mounted", copy.root);
         fs::create_dir(outside).unwrap();
@@ -679,13 +736,16 @@ mod mounts {
         run("touch", &["-d", "@1000", &format!("{outside}/file")]);
         run("chown", &["-R", "tester", outside]);
         let _mount = Mount::new(&["--bind", outside], &mounted);
+
         let feature = copy.client.directory.path().join("my-feature");
         fs::create_dir_all(feature.join("mounted")).unwrap();
         fs::write(feature.join("mounted/file"), "content").unwrap();
+
         let create = ["sync", "create", "my-feature", "--server", "devbox"];
         let from_base = ["--base", "my-project"];
         copy.client.succeed(&[&create[..], &from_base].concat());
         copy.client.succeed(&["flush", "my-feature"]);
+
         // A file copied from the base would have preserved mtime 1000.
         let script = format!("stat -c %Y {}/my-feature/mounted/file", copy.root);
         assert_ne!(copy.client.on_server(&script), "1000\n");
@@ -701,11 +761,13 @@ mod mounts {
             copy.root
         ));
         let _mount = Mount::new(&["-t", "tmpfs", "tmpfs"], &mounted);
+
         let (exit_code, created) = copy_to_feature(&copy);
         assert_eq!(exit_code, 0, "{created:#}");
         let left_out = &created["servers"][0]["left_out"][0];
         assert_eq!(left_out["path"], "cache");
         assert_eq!(left_out["reason"], "mounted");
+
         let listed = format!("ls {}/my-feature", copy.root);
         assert_eq!(copy.client.on_server(&listed), "file\n");
     }
@@ -717,10 +779,12 @@ mod mounts {
         let place = format!("{}/my-project", copy.root);
         let _mount = Mount::new(&["-t", "tmpfs", "tmpfs"], &place);
         fs::write(format!("{place}/file"), "mounted").unwrap();
+
         let (exit_code, created) = copy_to_feature(&copy);
         assert_eq!(exit_code, 1, "{created:#}");
         let message = created["error"]["message"].as_str().unwrap();
         assert!(message.contains("something is mounted on"), "{message}");
+
         let listed = format!("ls {}/my-feature", copy.root);
         assert_eq!(copy.client.on_server(&listed), "");
     }
@@ -729,9 +793,11 @@ mod mounts {
     fn small_disk(name: &str, limit: &str) -> (Mount, String) {
         let root = format!("/home/tester/{name}-{OS}");
         run("mkdir", &[&root]);
+
         let options = format!("{limit},mode=0700");
         let mount = Mount::new(&["-t", "tmpfs", "-o", &options, "tmpfs"], &root);
         run("chown", &["tester", &root]);
+
         (mount, root)
     }
 
@@ -741,8 +807,10 @@ mod mounts {
         let mut file = fs::File::create(&path).unwrap();
         let block = [7; 4096];
         while file.write_all(&block).is_ok() {}
+
         let size = file.metadata().unwrap().len();
         file.set_len(size - left).unwrap();
+
         path
     }
 
@@ -766,12 +834,15 @@ mod mounts {
         let copy = Copy::new(name);
         let someones = Path::new(&root).join("my-project/build");
         fs::write(&someones, "someone's").unwrap();
+
         let mut errors = String::new();
         for round in 0..100 {
             change(&copy, round);
+
             let filler = fill(&root, left + round * 4096);
             let (exit_code, document) = copy.flush();
             fs::remove_file(filler).unwrap();
+
             if exit_code != 0 {
                 let error = &document["error"];
                 assert_eq!(error["code"], "server-disk-full", "{round}: {document:#}");
@@ -781,8 +852,10 @@ mod mounts {
                 errors += error["message"].as_str().unwrap();
                 copy.expect_success();
             }
+
             assert_eq!(fs::read_to_string(&someones).unwrap(), "someone's");
         }
+
         copy.expect_equal(&["build"]);
         errors
     }
@@ -795,10 +868,12 @@ mod mounts {
                 let content = format!("{round} {file}").repeat(100);
                 copy.write(&format!("{}/{file}", round % 3), content.as_bytes());
             }
+
             copy.write("large", round.to_string().repeat(100_000).as_bytes());
             let old = ((round + 1) % 3).to_string();
             let _ = fs::remove_dir_all(copy.path(&old));
         });
+
         assert!(errors.contains("could not write the entry"), "{errors}");
         assert!(!errors.contains(".yonder/indexes/"), "{errors}");
     }
@@ -811,22 +886,26 @@ mod mounts {
         let copy = Copy::new("almost-full");
         copy.write("old", b"content");
         copy.expect_success();
+
         fs::remove_file(copy.path("old")).unwrap();
         copy.write("a", b"tiny");
         for number in 10..27 {
             copy.write(&format!("b{number}"), &[7; 4096]);
         }
+
         let theirs = Path::new(&root).join("my-project");
         for (left, arrived) in [(0, 0), (RESERVE, 16)] {
             let filler = fill(&root, left + 64 * 1024);
             let document = copy.expect_failure("server-disk-full", 6, DISK_FULL_HINT);
             fs::remove_file(filler).unwrap();
+
             let failed = &document["syncs"][0]["servers"][0]["failed"];
             let failed = failed.as_array().unwrap().len();
             assert!(failed.abs_diff(18 - arrived) <= 3, "{left}: {document:#}");
             assert_eq!(theirs.join("a").exists(), left > 0);
             assert!(!theirs.join("old").exists());
         }
+
         copy.expect_success();
         copy.expect_equal(&[]);
     }
@@ -837,6 +916,7 @@ mod mounts {
     fn of_a_disk_that_two_uploads_fill_leave_space_to_the_index() {
         let (_mount, root) = small_disk("two-uploads", "size=80m");
         let copy = Copy::new("two-uploads");
+
         let other = copy.client.directory.path().join("other");
         fs::create_dir(&other).unwrap();
         let create = [
@@ -849,11 +929,13 @@ mod mounts {
         ];
         copy.client.succeed(&create);
         copy.client.succeed(&["flush", "--all"]);
+
         let mut content = vec![0; 24 * 1024 * 1024];
         for file in [copy.path("large"), other.join("large")] {
             getrandom::fill(&mut content).unwrap();
             fs::write(file, &content).unwrap();
         }
+
         let filler = fill(&root, 48 * 1024 * 1024);
         let mut least = u64::MAX;
         let (exit_code, document) = thread::scope(|scope| {
@@ -863,6 +945,7 @@ mod mounts {
             }
             flush.join().unwrap()
         });
+
         assert_eq!(
             document["error"]["code"], "server-disk-full",
             "{document:#}"
@@ -870,6 +953,7 @@ mod mounts {
         assert_eq!(exit_code, 6);
         // Concurrent writes from both uploads can briefly dip into the reserve.
         assert!(least > RESERVE - 2 * 1024 * 1024, "{least}");
+
         fs::remove_file(filler).unwrap();
         copy.client.succeed(&["flush", "--all"]);
     }
@@ -880,28 +964,35 @@ mod mounts {
     fn of_a_full_disk_keep_the_old_version_of_a_large_file() {
         let (_mount, root) = small_disk("full-large", "size=32m");
         let copy = Copy::new("full-large");
+
         let mut content = vec![0; 1_500_000];
         getrandom::fill(&mut content).unwrap();
         copy.write("large", &content);
         copy.expect_success();
+
         let mut failure_count = 0;
         for round in 0.. {
             let old = content.clone();
             content[700_000 + round] ^= 1;
             copy.write("large", &content);
+
             let filler = fill(&root, RESERVE + round as u64 * 100_000);
             let (exit_code, document) = copy.flush();
             fs::remove_file(filler).unwrap();
+
             if exit_code == 0 {
                 break;
             }
+
             let code = &document["error"]["code"];
             assert_eq!(code, "server-disk-full", "{round}: {document:#}");
             let theirs = fs::read(Path::new(&root).join("my-project/large")).unwrap();
             assert!(theirs == old, "{round}");
+
             failure_count += 1;
             copy.expect_success();
         }
+
         assert!(failure_count > 10, "{failure_count}");
         copy.expect_equal(&[]);
     }
@@ -920,6 +1011,7 @@ mod mounts {
                 }
             }
         });
+
         assert!(errors.contains(".yonder/indexes/"), "{errors}");
     }
 
@@ -929,22 +1021,27 @@ mod mounts {
     fn of_a_full_disk_say_how_to_create_a_sync() {
         let (_mount, root) = small_disk("full-created", "size=8m");
         let client = Client::with_data_root("full-created");
+
         let filler = fill(&root, 0);
         let (exit_code, document) = client.create();
         fs::remove_file(filler).unwrap();
+
         // The server could not even lock the data root.
         assert_eq!(
             document["error"]["code"], "server-disk-full",
             "{document:#}"
         );
         assert_eq!(exit_code, 6);
+
         client.succeed(&["server", "check", "devbox"]);
         client.succeed(&["sync", "list"]);
+
         let mut errors = String::new();
         for left in 0..40 {
             let filler = fill(&root, left * 4096);
             let (exit_code, document) = client.create();
             fs::remove_file(filler).unwrap();
+
             if exit_code != 0 {
                 let error = &document["error"];
                 assert_eq!(error["code"], "server-disk-full", "{left}: {document:#}");
@@ -952,8 +1049,10 @@ mod mounts {
                 assert!(hint.contains(DISK_FULL_HINT), "{left}: {hint}");
                 errors += error["message"].as_str().unwrap();
             }
+
             client.succeed(&["sync", "delete", "my-project", "--yes"]);
         }
+
         assert!(errors.contains(".yonder/indexes/"), "{errors}");
     }
 
@@ -965,23 +1064,29 @@ mod mounts {
         let copy = Copy::new("few-files");
         copy.write("z/file", b"content");
         copy.expect_success();
+
         // Replace `z` with a file on the server. After Yonder deletes it, the `a-*` directories consume
         // the freed inode first.
         let place = Path::new(&root).join("my-project/z");
         fs::remove_dir_all(&place).unwrap();
         fs::write(&place, "someone's").unwrap();
+
         for number in 0..100 {
             fs::create_dir(copy.path(&format!("a-{number}"))).unwrap();
         }
+
         let document = copy.expect_failure("server-disk-full", 6, DISK_FULL_HINT);
         let failed = &document["syncs"][0]["servers"][0]["failed"];
         for one in failed.as_array().unwrap() {
             assert_eq!(one["code"], "server-disk-full", "{one:#}");
         }
+
         assert!(!place.join("file").exists());
+
         for number in 0..100 {
             fs::remove_dir(copy.path(&format!("a-{number}"))).unwrap();
         }
+
         copy.expect_success();
         copy.expect_equal(&[]);
     }
@@ -994,10 +1099,12 @@ mod mounts {
         let copy = Copy::new("full-connected");
         copy.write("file", b"content");
         copy.expect_success();
+
         copy.client.succeed(&["daemon", "stop"]);
         // Some file systems do not free the block of the old ID right away.
         fs::write(Path::new(&root).join(".yonder/lock"), "").unwrap();
         fill(&root, 0);
+
         copy.client
             .succeed(&["sync", "delete", "my-project", "--yes"]);
         assert!(!Path::new(&root).join("my-project").exists());
@@ -1010,14 +1117,17 @@ mod mounts {
         let copy = Copy::new("full-deleted");
         copy.write("file", b"content");
         copy.expect_success();
+
         fill(&root, 0);
         copy.client
             .succeed(&["sync", "delete", "my-project", "--yes"]);
         assert!(!Path::new(&root).join("my-project").exists());
+
         assert_eq!(
             copy.client.succeed(&["sync", "list"])["syncs"],
             serde_json::json!([])
         );
+
         for left in ["indexes", "staging", "syncs"] {
             let directory = Path::new(&root).join(".yonder").join(left);
             assert_eq!(fs::read_dir(directory).unwrap().count(), 0, "{left}");

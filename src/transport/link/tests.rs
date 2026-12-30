@@ -17,6 +17,7 @@ fn start(
 ) {
     let (reader, writer) = split(stream);
     let reader = Box::pin(TimeoutReader::new(reader));
+
     link(
         FramedRead::new(reader, FrameCodec::new()),
         writer,
@@ -58,6 +59,7 @@ mod heartbeat {
     async fn keeps_an_idle_connection_open() {
         let (near, far) = duplex(1024);
         let ((_near, carry_near), (_far, carry_far)) = (start(near), start(far));
+
         tokio::select! {
             result = carry_near => panic!("the near side ended: {result:?}"),
             result = carry_far => panic!("the far side ended: {result:?}"),
@@ -69,9 +71,11 @@ mod heartbeat {
     async fn ends_a_connection_after_15_seconds_of_silence() {
         let (near, _far) = duplex(1024);
         let (_link, carry) = start(near);
+
         let started = Instant::now();
         let result = timeout(2 * SILENCE_LIMIT, carry).await;
         let result = result.expect("the connection stays open");
+
         assert!(matches!(result, Err(LinkError::Silent)));
         assert_eq!(started.elapsed().as_secs(), 15);
     }
@@ -80,10 +84,12 @@ mod heartbeat {
     async fn waits_for_a_large_frame_that_arrives_slowly() {
         let (near, mut far) = duplex(1024);
         let (mut link, carry) = start(near);
+
         let mut bytes = FramedWrite::new(Vec::new(), Codec::new());
         let message = "a long message".to_owned();
         let sent = frame(1, Message::Content(message.clone()));
         bytes.send(sent).await.unwrap();
+
         let trickle = async {
             for byte in bytes.into_inner() {
                 sleep(SILENCE_LIMIT - PING_INTERVAL).await;
@@ -91,6 +97,7 @@ mod heartbeat {
             }
             link.incoming.recv().await
         };
+
         tokio::select! {
             result = carry => panic!("the connection ended: {result:?}"),
             received = trickle => assert_eq!(received, Some(frame(1, message))),
@@ -102,18 +109,21 @@ mod heartbeat {
         // Keep the duplex buffer small enough to exert backpressure on the sender as well.
         let (near, far) = duplex(64);
         let ((near, carry_near), (mut far, carry_far)) = (start(near), start(far));
+
         let count = 4 * QUEUE_LENGTH as u64;
         let send = async {
             for id in 0..count {
                 near.outgoing.send(frame(id, String::new())).await.unwrap();
             }
         };
+
         let receive = async {
             sleep(4 * SILENCE_LIMIT).await;
             for id in 0..count {
                 assert_eq!(far.incoming.recv().await.unwrap().request_id, id);
             }
         };
+
         tokio::select! {
             result = carry_near => panic!("the sending side ended: {result:?}"),
             result = carry_far => panic!("the receiving side ended: {result:?}"),
@@ -126,6 +136,7 @@ mod heartbeat {
         let (near, far) = duplex(1024);
         let (_link, carry) = start(near);
         let mut peer = Peer::new(far);
+
         let exchange = async {
             // Nobody takes this message from the queue.
             let request = frame(1, Message::Content("request".to_owned()));
@@ -133,6 +144,7 @@ mod heartbeat {
             peer.writer.send(frame(2, Message::Ping)).await.unwrap();
             while peer.receive().await != frame(2, Message::Pong) {}
         };
+
         tokio::select! {
             result = carry => panic!("no answer came: {result:?}"),
             () = exchange => {}
@@ -144,17 +156,21 @@ mod heartbeat {
         let (near, far) = duplex(1024);
         let ((mut link, carry), mut peer) = (start(near), Peer::new(far));
         tokio::spawn(carry);
+
         // The first ping is sent automatically. Its late pong does not prove the peer is still alive now.
         let first = peer.receive().await;
         sleep(Duration::from_secs(1)).await;
+
         let asked = Instant::now();
         let answer = tokio::spawn(async move { link.probe.is_answered().await });
         let second = peer.receive().await;
         assert_eq!(asked.elapsed(), Duration::ZERO);
+
         let pong = |ping: &Frame<_>| frame(ping.request_id, Message::Pong);
         peer.writer.send(pong(&first)).await.unwrap();
         sleep(Duration::from_secs(1)).await;
         assert!(!answer.is_finished());
+
         peer.writer.send(pong(&second)).await.unwrap();
         assert!(answer.await.unwrap());
     }
@@ -165,9 +181,11 @@ mod heartbeat {
         let (near, far) = duplex(1024);
         let ((mut link, carry), mut peer) = (start(near), Peer::new(far));
         tokio::spawn(carry);
+
         let early = frame(u64::MAX, Message::Pong);
         peer.writer.send(early).await.unwrap();
         sleep(Duration::from_secs(1)).await;
+
         let answer = timeout(Duration::from_secs(2), link.probe.is_answered()).await;
         assert!(answer.is_err(), "it counts");
         assert_eq!(*link.round_trip.borrow(), None);
@@ -178,6 +196,7 @@ mod heartbeat {
         let (near, far) = duplex(1024);
         let (mut link, carry) = start(near);
         tokio::spawn(carry);
+
         drop(far);
         assert!(!link.probe.is_answered().await);
     }
@@ -185,23 +204,28 @@ mod heartbeat {
     #[tokio::test(start_paused = true)]
     async fn measures_the_round_trip() {
         const DELAY: Duration = Duration::from_millis(200);
+
         let (near, far) = duplex(1024);
         let (mut link, carry) = start(near);
         let mut peer = Peer::new(far);
+
         let answer = async {
             // A second ping checks that round-trip time is measured from each ping rather than connection
             // start.
             for _ in 0..2 {
                 let ping = peer.receive().await;
                 assert_eq!(ping.message, Message::Ping);
+
                 sleep(DELAY).await;
                 let pong = frame(ping.request_id, Message::Pong);
                 peer.writer.send(pong).await.unwrap();
+
                 link.round_trip.changed().await.unwrap();
                 let measured = link.round_trip.borrow_and_update().unwrap();
                 assert_eq!(measured.as_millis(), DELAY.as_millis());
             }
         };
+
         tokio::select! {
             result = carry => panic!("the connection ended: {result:?}"),
             () = answer => {}
@@ -216,9 +240,11 @@ mod full_queues {
     /// Sends messages from both ends of a connection for as long as there is space.
     async fn fill(outgoing: mpsc::Sender<Frame<String>>, far: WriteHalf<DuplexStream>) {
         let near = async { while outgoing.send(frame(1, "to far".to_owned())).await.is_ok() {} };
+
         let mut writer = FramedWrite::new(far, Codec::new());
         let message = frame(1, Message::Content("to near".to_owned()));
         let far = async { while writer.send(message.clone()).await.is_ok() {} };
+
         future::join(near, far).await;
     }
 
@@ -228,11 +254,14 @@ mod full_queues {
         let (link, carry) = start(near);
         let (_far_reader, far_writer) = split(far);
         tokio::spawn(fill(link.outgoing, far_writer));
+
         let started = Instant::now();
         let result = timeout(4 * SILENCE_LIMIT, carry).await;
         let result = result.expect("the connection stays open");
+
         assert!(matches!(result, Err(LinkError::Silent)));
         assert_eq!(started.elapsed().as_secs(), 15);
+
         drop(link.incoming);
     }
 
@@ -242,16 +271,19 @@ mod full_queues {
         let (link, carry) = start(near);
         let (mut far_reader, far_writer) = split(far);
         tokio::spawn(fill(link.outgoing, far_writer));
+
         let read = async {
             for _ in 0..10 {
                 sleep(SILENCE_LIMIT - PING_INTERVAL).await;
                 far_reader.read_u8().await.unwrap();
             }
         };
+
         tokio::select! {
             result = carry => panic!("the connection ended: {result:?}"),
             () = read => {}
         }
+
         drop(link.incoming);
     }
 
@@ -263,12 +295,14 @@ mod full_queues {
         let (link, carry) = start(near);
         let (mut far_reader, far_writer) = split(far);
         let outgoing = link.outgoing.clone();
+
         let exchange = async {
             sleep(SILENCE_LIMIT - Duration::from_secs(1)).await;
             tokio::spawn(fill(outgoing, far_writer));
             sleep(Duration::from_secs(2)).await;
             far_reader.read_u8().await.unwrap();
         };
+
         let block = async {
             while link
                 .outgoing
@@ -277,11 +311,13 @@ mod full_queues {
                 .is_ok()
             {}
         };
+
         tokio::select! {
             result = carry => panic!("the connection ended: {result:?}"),
             () = block => unreachable!("the other side takes nothing"),
             () = exchange => {}
         }
+
         drop(link.incoming);
     }
 }
@@ -293,10 +329,12 @@ mod ending {
     async fn sends_the_messages_that_wait_before_it_ends() {
         let (near, far) = duplex(1024);
         let (link, carry) = start(near);
+
         for id in 0..3 {
             let message = frame(id, "last words".to_owned());
             link.outgoing.send(message).await.unwrap();
         }
+
         drop(link);
         carry.await.unwrap();
 
@@ -308,6 +346,7 @@ mod ending {
                 ids.push(frame.request_id);
             }
         }
+
         assert_eq!(ids, [0, 1, 2]);
     }
 
@@ -321,6 +360,7 @@ mod ending {
             let message = frame(1, Message::Content("last words".to_owned()));
             peer.writer.send(message).await.unwrap();
             drop(peer);
+
             let (mut link, carry) = start(near);
             carry.await.unwrap();
             let received = link.incoming.recv().await;
@@ -332,9 +372,11 @@ mod ending {
     async fn reports_a_connection_that_is_cut_inside_a_message() {
         let (near, mut far) = duplex(1024);
         let (_link, carry) = start(near);
+
         // A 4-byte frame header announcing a 9-byte payload, with no payload following it.
         far.write_all(&[0, 0, 0, 9]).await.unwrap();
         far.shutdown().await.unwrap();
+
         let error = carry.await.unwrap_err();
         assert!(
             matches!(&error, LinkError::Frame(FrameError::Io(e))

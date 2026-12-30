@@ -86,6 +86,7 @@ impl TryFrom<String> for WirePath {
         if path.len() > MAX_LENGTH {
             return Err(InvalidPath::TooLong);
         }
+
         for component in path.split('/') {
             match component {
                 "" => return Err(InvalidPath::EmptyComponent),
@@ -94,6 +95,7 @@ impl TryFrom<String> for WirePath {
                 _ => {}
             }
         }
+
         Ok(Self(path))
     }
 }

@@ -31,6 +31,7 @@ const TRUNCATED: u64 = LARGE / 2;
 
 pub fn disturbance() -> impl Strategy<Value = Disturbance> {
     use Disturbance::{Append, Delete, Patch, Replace, Truncate};
+
     select(vec![Patch, Append, Truncate, Replace, Delete])
 }
 
@@ -41,6 +42,7 @@ impl Disturbance {
         if !fs::symlink_metadata(path).is_ok_and(|found| found.is_file()) {
             return false;
         }
+
         let done = match self {
             Self::Patch => patch(path, PATCH),
             Self::Append => open(path).and_then(|mut file| {
@@ -55,6 +57,7 @@ impl Disturbance {
             }
             Self::Delete => fs::remove_file(path),
         };
+
         done.is_ok()
     }
 
@@ -72,6 +75,7 @@ impl Disturbance {
             Self::Replace => content = replacement().clone(),
             Self::Delete => return None,
         }
+
         Some(content)
     }
 }
@@ -85,12 +89,14 @@ fn replacement() -> &'static Vec<u8> {
 pub fn open(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::File::options();
     options.write(true);
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
 
         options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
     }
+
     options.open(path)
 }
 
@@ -125,10 +131,12 @@ impl Disturbed {
         if found == client && !is_forgotten {
             return true;
         }
+
         if is_up_to_date && client == Some(&Node::Directory) {
             // None of the disturbances can replace a directory.
             return false;
         }
+
         let leaves = |content: Option<&Vec<u8>>, done: &[Disturbance]| {
             content
                 .and_then(|content| result(content.clone(), done))
@@ -137,9 +145,11 @@ impl Disturbed {
                     left.as_ref() == found
                 })
         };
+
         // The flush could have placed its file right before any one of the disturbances.
         let after_flush =
             || (0..self.done.len()).any(|start| leaves(self.wanted.as_ref(), &self.done[start..]));
+
         // The other program can mistake a file the flush just placed for the original one and replace it.
         let replaced = || {
             (0..self.done.len()).any(|start| {
@@ -147,16 +157,19 @@ impl Disturbed {
                     && leaves(Some(replacement()), &self.done[start + 1..])
             })
         };
+
         let deleted_link = || {
             matches!(client, Some(Node::Link(_)))
                 && found.is_none()
                 && self.done.last() == Some(&Disturbance::Delete)
         };
+
         // The flush either has not touched the file, or deleted it and stopped before replacing it.
         let is_unfinished = || {
             leaves(Some(&self.before), &self.done)
                 || !is_forgotten && self.is_removed && found.is_none()
         };
+
         let can_be_unfinished = is_forgotten || !is_up_to_date;
         can_be_unfinished && is_unfinished()
             || !is_forgotten && (after_flush() || replaced() || deleted_link())

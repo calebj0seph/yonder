@@ -23,6 +23,7 @@ async fn change(world: &World, what: &str) -> Result<(), CliError> {
         "delete" => BTreeSet::new(),
         on => BTreeSet::from([server(on)]),
     };
+
     let deleted = world
         .syncs
         .delete_on(name("my-project"), servers, false, true);
@@ -45,18 +46,22 @@ async fn expect_settled(world: &World) -> Vec<&'static str> {
     // Trigger a command so the daemon connects to any servers with pending work.
     world.syncs.list().await.unwrap();
     sleep(HOUR).await;
+
     let registry = world.syncs.registry.lock().await.syncs().clone();
     let sync = registry.get(&name("my-project"));
     let is_on = |on: &&str| sync.is_some_and(|sync| sync.servers.contains_key(&server(on)));
+
     for on in BOTH {
         assert_eq!(world.on(on, "file").is_some(), is_on(&on), "{on}");
     }
+
     let servers: Vec<_> = BOTH.into_iter().filter(is_on).collect();
     let connected = servers
         .iter()
         .map(|on| ("my-project", *on, State::Connected));
     let reports = world.syncs.list().await.unwrap();
     assert_eq!(states(&reports), connected.collect::<Vec<_>>());
+
     servers
 }
 
@@ -93,8 +98,10 @@ async fn two_changes_at_once_end_like_one_after_the_other() {
             if !wait_times(command.as_mut(), count).await {
                 break;
             }
+
             let results = tokio::join!(command, change(&world, second));
             let settled = expect_settled(&world).await;
+
             let expected = match results {
                 (Ok(()), Ok(())) => vec![
                     after(&after(servers, first), second),
@@ -104,6 +111,7 @@ async fn two_changes_at_once_end_like_one_after_the_other() {
                 (Err(_), Ok(())) => vec![after(servers, second)],
                 errors => panic!("{errors:?}"),
             };
+
             assert!(
                 expected.contains(&settled),
                 "{first}, {second}: {settled:?}"
@@ -118,16 +126,19 @@ async fn a_change_is_finished_after_the_daemon_was_killed() {
         for count in 1.. {
             let mut world = watched_on(servers).await;
             let is_killed = wait_times(pin!(change(&world, what)), count).await;
+
             world.restart().await;
             if what == "add" {
                 // The user retries the interrupted `add` command.
                 change(&world, what).await.unwrap();
             }
+
             let settled = expect_settled(&world).await;
             if !is_killed {
                 assert_eq!(settled, after(servers, what));
                 break;
             }
+
             assert!([after(servers, what), servers.to_vec()].contains(&settled));
         }
     }
@@ -139,15 +150,18 @@ mod removal {
     #[tokio::test(start_paused = true)]
     async fn deletes_only_the_copy_on_that_server() {
         let world = watched_on(&BOTH).await;
+
         let servers = BTreeSet::from([server("devbox")]);
         let deleted = world
             .syncs
             .delete_on(name("my-project"), servers, false, false);
         let error = expect_error(deleted.await, "confirmation-required");
         assert!(error.message.contains("devbox") && !error.message.contains("buildbox"));
+
         change(&world, "devbox").await.unwrap();
         assert_eq!(world.on("devbox", "file"), None);
         assert!(world.syncs.cache(&world.registered().await).exists());
+
         sleep(SOON).await;
         world.edit("file", "new");
         sleep(SOON).await;
@@ -164,6 +178,7 @@ mod removal {
     async fn refuses_a_flush_to_that_server_that_waited() {
         let world = watched_on(&BOTH).await;
         let turn = world.syncs.lone_turn(&name("my-project")).await;
+
         let flush = async {
             sleep(SOON).await;
             world.flush().await.error.unwrap().code
@@ -172,6 +187,7 @@ mod removal {
             sleep(2 * SOON).await;
             drop(turn);
         };
+
         let (deleted, code, ()) = tokio::join!(change(&world, "devbox"), flush, end_turn);
         deleted.unwrap();
         assert_eq!(code, "usage");
@@ -183,13 +199,16 @@ mod removal {
             let mut world = watched_on(&BOTH).await;
             world.network.set("devbox", Condition::Down);
             world.network.cut("devbox").await;
+
             expect_error(change(&world, "devbox").await, "server-unreachable");
             assert_eq!(world.registered().await.servers.len(), 2);
+
             let delete = |is_confirmed| {
                 let servers = BTreeSet::from([server("devbox")]);
                 let name = name("my-project");
                 world.syncs.delete_on(name, servers, true, is_confirmed)
             };
+
             let error = expect_error(delete(false).await, "confirmation-required");
             assert!(
                 error
@@ -197,6 +216,7 @@ mod removal {
                     .unwrap()
                     .contains("as soon as it is reachable again")
             );
+
             let deletion = delete(true).await.unwrap();
             assert_eq!(deletion.skipped, [server("devbox")]);
             assert_eq!(deletion.owing, [server("devbox")]);
@@ -204,12 +224,14 @@ mod removal {
 
             world.restart().await;
             expect_deleting(&world).await;
+
             if is_gone_for_good {
                 world.network.configure(&["buildbox"]);
                 world.syncs.server_changed(&server("devbox")).await.unwrap();
                 assert_eq!(states(&world.syncs.list().await.unwrap()).len(), 1);
                 world.network.configure(&BOTH);
             }
+
             world.network.set("devbox", Condition::Up);
             world.syncs.list().await.unwrap();
             sleep(HOUR).await;
@@ -221,6 +243,7 @@ mod removal {
     async fn promises_nothing_for_a_server_that_left_the_configuration_before() {
         let world = watched_on(&BOTH).await;
         world.network.configure(&["buildbox"]);
+
         let servers = BTreeSet::from([server("devbox")]);
         let deleted = world
             .syncs
@@ -234,10 +257,12 @@ mod removal {
         world.network.configure(&BOTH);
         let reports = world.syncs.list().await.unwrap();
         assert!(states(&reports).contains(&("my-project", "devbox", State::Orphan)));
+
         let orphan = world
             .syncs
             .delete_orphan(name("my-project"), server("devbox"), true);
         orphan.await.unwrap();
+
         change(&world, "add").await.unwrap();
         assert_eq!(expect_settled(&world).await, BOTH);
     }
@@ -246,6 +271,7 @@ mod removal {
     #[tokio::test(start_paused = true)]
     async fn forgets_what_belonged_to_the_copy() {
         let world = watched_on(&BOTH).await;
+
         let (key, on) = (
             key(&world.syncs, "my-project").await.unwrap(),
             server("devbox"),
@@ -257,6 +283,7 @@ mod removal {
         });
         change.await.unwrap();
         assert!(world.automatic().await.is_some());
+
         super::change(&world, "devbox").await.unwrap();
         assert!(world.automatic().await.is_none());
         let sync = world.registered().await;
@@ -268,11 +295,13 @@ mod removal {
     #[tokio::test(start_paused = true)]
     async fn leaves_the_copy_of_another_server_alone_that_got_the_name() {
         let mut world = watched_on(&BOTH).await;
+
         let config = fs::read_to_string(world.network.config_path()).unwrap();
         let config = config.replace("\"devbox\"", "\"buildbox\"");
         fs::write(world.network.config_path(), config).unwrap();
         world.restart().await;
         world.network.cut_if_connected("buildbox").await;
+
         change(&world, "devbox").await.unwrap();
         assert!(world.on("buildbox", "file").is_some());
         assert_eq!(world.registered().await.servers.len(), 1);
@@ -284,8 +313,10 @@ mod removal {
     async fn goes_on_with_a_server_that_no_command_has_tried() {
         let mut world = watched_on(&BOTH).await;
         world.restart().await;
+
         change(&world, "devbox").await.unwrap();
         sleep(SOON).await;
+
         world.edit("file", "new");
         sleep(SOON).await;
         assert_eq!(world.on("buildbox", "file").as_deref(), Some("new"));
@@ -295,6 +326,7 @@ mod removal {
     #[tokio::test(start_paused = true)]
     async fn names_the_servers_that_did_not_have_the_copy() {
         let mut world = watched_on(&BOTH).await;
+
         let config = fs::read_to_string(world.network.config_path()).unwrap();
         let config = config.replace("\"devbox\"", "\"other\"");
         let config = config.replace("\"buildbox\"", "\"devbox\"");
@@ -303,17 +335,21 @@ mod removal {
             config.replace("\"other\"", "\"buildbox\""),
         )
         .unwrap();
+
         for on in BOTH {
             world.network.cut_if_connected(on).await;
         }
         world.restart().await;
+
         let reports = world.syncs.list().await.unwrap();
         let expected = BOTH.map(|on| ("my-project", on, State::InUse));
         assert_eq!(states(&reports), expected);
+
         let deletion = world.syncs.delete(name("my-project"), false, true).await;
         let deletion = deletion.unwrap();
         assert_eq!(deletion.missing, BOTH.map(server));
         assert!(deletion.deleted.is_empty());
+
         for on in BOTH {
             assert!(world.on(on, "file").is_some());
         }
@@ -323,11 +359,13 @@ mod removal {
     async fn leaves_a_copy_alone_that_was_added_meanwhile() {
         let world = watched_on(&["buildbox"]).await;
         change(&world, "add").await.unwrap();
+
         // Pause the first removal once it has checked the sync's servers and is probing `devbox`.
         let is_check = |request: &Request| matches!(request, Request::OpenRoot { .. });
         let (ask, asked) = tokio::sync::oneshot::channel();
         let ask = move || ask.send(()).unwrap();
         world.network.before("devbox", is_check, ask);
+
         let mut command = pin!(change(&world, "devbox"));
         tokio::select! {
             // Stop polling `command` as soon as the probe fires.
@@ -335,10 +373,12 @@ mod removal {
             asked = asked => asked.unwrap(),
             result = &mut command => panic!("{result:?}"),
         }
+
         change(&world, "devbox").await.unwrap();
         change(&world, "add").await.unwrap();
         let output = world.network.path("devbox/my-project/output");
         fs::write(&output, "").unwrap();
+
         expect_error(command.await, "usage");
         assert_eq!(expect_settled(&world).await, BOTH);
         assert!(output.exists());
@@ -349,9 +389,11 @@ mod removal {
         let mut world = watched_on(&BOTH).await;
         fs::write(world.network.path("devbox/my-project/output"), "").unwrap();
         world.network.hold_deletions("devbox", true);
+
         let removed = tokio::time::timeout(SOON, change(&world, "devbox"));
         assert!(removed.await.is_err());
         expect_deleting(&world).await;
+
         world.restart().await;
         world.network.hold_deletions("devbox", false);
         change(&world, "add").await.unwrap();
@@ -368,6 +410,7 @@ mod addition {
         let world = watched_on(&["buildbox"]).await;
         world.network.set("buildbox", Condition::Hangs);
         world.network.cut("buildbox").await;
+
         let mut added = pin!(change(&world, "add"));
         assert!(tokio::time::timeout(2 * SOON, &mut added).await.is_err());
         assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
@@ -377,8 +420,10 @@ mod addition {
     #[tokio::test(start_paused = true)]
     async fn is_reported() {
         let world = watched_on(&["buildbox"]).await;
+
         let created = world.create(&BOTH, true).await.unwrap();
         assert_eq!(created.added, [server("devbox")]);
+
         let repeated = world.create(&BOTH, true).await.unwrap();
         assert_eq!(repeated.added, []);
     }
@@ -399,6 +444,7 @@ mod addition {
         let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
         fs::rename(old, &renamed).unwrap();
         fs::write(renamed.join("file"), "new").unwrap();
+
         let added = add_from(&world, "renamed", None).await;
         let hint = expect_error(added, "local-root-missing").hint.unwrap();
         assert!(
@@ -422,6 +468,7 @@ mod addition {
         let world = watched_on(&["buildbox"]).await;
         let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
         fs::rename(old, &renamed).unwrap();
+
         let created = world.syncs.create(
             name("my-project"),
             renamed,
@@ -438,6 +485,7 @@ mod addition {
     #[tokio::test(start_paused = true)]
     async fn takes_no_base() {
         let world = watched_on(&["buildbox"]).await;
+
         let added = add_from(&world, "my-project", Some("base")).await;
         let error = expect_error(added, "usage");
         assert!(error.message.contains("--base"), "{error:?}");
@@ -449,6 +497,7 @@ mod addition {
         for (servers, has_server) in [(&BOTH[..], true), (&["buildbox"], false)] {
             let world = watched_on(servers).await;
             world.network.configure(&["buildbox"]);
+
             let error = expect_error(change(&world, "add").await, "server-not-found");
             let hint = error.hint.unwrap();
             assert_eq!(hint.contains("--skip-unreachable"), has_server, "{hint}");
@@ -461,6 +510,7 @@ mod addition {
     async fn copies_to_the_new_server_when_the_watch_was_just_starting() {
         let network = network(&BOTH);
         fs::write(network.path("my-project/file"), "content").unwrap();
+
         let (start, held) = std::sync::mpsc::channel();
         let held = std::sync::Mutex::new(held);
         let start_watcher = network.watchers.start();
@@ -469,15 +519,18 @@ mod addition {
             start_watcher(root, on_notice)
         }));
         let world = World { network, syncs };
+
         start.send(()).unwrap();
         world.create(&BOTH, true).await.unwrap();
         change(&world, "devbox").await.unwrap();
+
         let is_meant = |request: &Request| matches!(request, Request::CreateSync(_));
         world.network.before("devbox", is_meant, move || {
             drop(start);
             // Give the blocking watch-startup thread time to finish while `CreateSync` is in progress.
             std::thread::sleep(Duration::from_millis(200));
         });
+
         change(&world, "add").await.unwrap();
         assert_eq!(expect_settled(&world).await, BOTH);
     }
@@ -490,8 +543,10 @@ mod addition {
             if state == SyncState::Stopped {
                 world.stop().await;
             }
+
             world.create(&BOTH, false).await.unwrap();
             sleep(HOUR).await;
+
             assert_eq!(world.registered().await.state, state);
             assert!(world.network.path("devbox/my-project").is_dir());
             assert_eq!(world.on("devbox", "file"), None);
@@ -503,6 +558,7 @@ mod addition {
     #[tokio::test(start_paused = true)]
     async fn is_refused_when_the_server_has_the_name_already() {
         let mut world = watched_on(&["buildbox"]).await;
+
         let foreign = world.network.path("devbox/my-project");
         fs::create_dir(&foreign).unwrap();
         expect_error(change(&world, "add").await, "server-directory-exists");
@@ -513,6 +569,7 @@ mod addition {
         let config = config.replace("\"devbox\"", "\"buildbox\"");
         fs::write(world.network.config_path(), config).unwrap();
         world.restart().await;
+
         expect_error(change(&world, "add").await, "server-name-taken");
         assert_eq!(world.registered().await.servers.len(), 1);
     }
@@ -527,10 +584,12 @@ mod rename {
         let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
         fs::rename(old, &renamed).unwrap();
         fs::write(renamed.join("file"), "new").unwrap();
+
         // Renaming a local directory does not need to contact any server.
         world.network.set("buildbox", Condition::Down);
         world.network.cut("buildbox").await;
         rename_to(&world, "renamed", false).await.unwrap();
+
         world.network.set("buildbox", Condition::Up);
         world.syncs.list().await.unwrap();
         sleep(HOUR).await;
@@ -547,10 +606,12 @@ mod rename {
             let world = watched_on(&["buildbox"]).await;
             let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
             fs::rename(old, &renamed).unwrap();
+
             let mut command = pin!(rename_to(&world, "renamed", true));
             if !wait_times(command.as_mut(), count).await {
                 return;
             }
+
             let servers = BTreeSet::from([server("buildbox")]);
             let other = world
                 .syncs
@@ -568,6 +629,7 @@ mod rename {
         let [old, renamed] = ["my-project", "renamed"].map(|name| world.network.path(name));
         fs::rename(&old, renamed).unwrap();
         fs::create_dir(old).unwrap();
+
         let renamed = rename_to(&world, "renamed", true).await;
         let hint = expect_error(renamed, "local-root-missing").hint.unwrap();
         assert!(hint.contains("something else is at"), "{hint}");

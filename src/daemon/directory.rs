@@ -48,12 +48,14 @@ impl StateDirectory {
 
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700).create(&self.0)?;
+
         let metadata = fs::metadata(&self.0)?;
         let user = rustix::process::geteuid().as_raw();
         if metadata.uid() != user || metadata.mode() & 0o077 != 0 {
             let message = "the directory belongs to another user, or other users can access it";
             return Err(io::Error::other(message));
         }
+
         // File modes do not override an ACL inherited from a parent directory. Removing any ACL on this
         // directory also prevents other users from reaching older files inside it that still carry their own
         // ACL.

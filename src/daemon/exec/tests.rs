@@ -58,12 +58,14 @@ impl Daemon {
         let network = Network::new(&["buildbox", "devbox"]);
         fs::create_dir(network.path("my-project")).unwrap();
         fs::write(network.path("my-project/file"), "content").unwrap();
+
         let syncs = network.syncs_with_helper(dial);
         let daemon = Self {
             network,
             syncs,
             helpers,
         };
+
         daemon.create().await;
         daemon
     }
@@ -111,6 +113,7 @@ impl Daemon {
             command: ShellCommand::Text(b"make".to_vec()),
             has_input: true,
         };
+
         let syncs = Arc::clone(&self.syncs);
         let run = tokio::spawn(async move { run(request, frames(far), &syncs).await });
         (frames(near), run)
@@ -119,19 +122,24 @@ impl Daemon {
     /// Starts a command and advances it until the remote program has started.
     async fn exec_started(&mut self) -> (Command, JoinHandle<()>, Helper) {
         let (mut command, run) = self.exec();
+
         // The daemon can wait 15 seconds after an automatic login that failed.
         let helper = timeout(3 * TIME_LIMIT, self.helpers.recv()).await;
         let mut helper = helper.expect("no login to the helper").unwrap();
+
         let message = helper.incoming.recv().await.unwrap().message;
         let ToHelper::Start(start) = message else {
             panic!("{message:?}");
         };
+
         let record = self.network.path("devbox/.yonder/syncs/my-project.json");
         let record = fs::read_to_string(record).unwrap();
         assert!(record.contains(start.sync.id.as_str()), "{start:?}");
+
         send(&helper, FromProgram::Started).await;
         assert_eq!(next(&mut command.incoming).await, Some(Answer::Starting));
         assert_eq!(receive(&mut command).await, FromProgram::Started);
+
         (command, run, helper)
     }
 }
@@ -245,11 +253,13 @@ mod before_the_start {
     async fn flushes_the_sync() {
         let mut daemon = Daemon::new().await;
         let (_command, _run) = daemon.exec();
+
         let mut helper = daemon.helpers.recv().await.unwrap();
         let message = helper.incoming.recv().await.unwrap().message;
         let ToHelper::Start(start) = message else {
             panic!("{message:?}");
         };
+
         let copy = daemon.network.path("devbox/my-project/file");
         assert_eq!(fs::read(copy).unwrap(), b"content");
         assert_eq!(start.sync.name, name());
@@ -262,20 +272,25 @@ mod before_the_start {
     async fn sends_a_large_file_again_that_the_user_saves_during_its_upload() {
         let mut daemon = Daemon::new().await;
         let file = daemon.network.path("my-project/large");
+
         // Larger than the outgoing queue to the server, so the client is still reading the file when it
         // changes.
         let mut content = noise(1, 4_000_000);
         fs::write(&file, &content).unwrap();
+
         *content.last_mut().unwrap() ^= 1;
         let is_meant = |request: &Request| matches!(request, Request::StartFile { .. });
         let saved = content.clone();
         daemon.network.before("devbox", is_meant, move || {
             fs::write(file, saved).unwrap();
         });
+
         let before = daemon.network.change_count("devbox");
         daemon.exec_started().await;
+
         let copy = daemon.network.path("devbox/my-project/large");
         assert!(fs::read(copy).unwrap() == content);
+
         // The small file comes in a message of its own.
         assert_eq!(daemon.network.change_count("devbox"), before + 3);
     }
@@ -285,8 +300,10 @@ mod before_the_start {
         let mut daemon = Daemon::new().await;
         let in_the_way = daemon.network.path("devbox/my-project/file");
         fs::write(in_the_way, "someone's").unwrap();
+
         let (mut command, _run) = daemon.exec();
         assert_eq!(error(&mut command).await.code, "path-blocked");
+
         let mut helper = daemon.helpers.recv().await.unwrap();
         assert!(helper.incoming.recv().await.is_none());
     }
@@ -295,6 +312,7 @@ mod before_the_start {
     async fn does_not_connect_for_a_stopped_sync() {
         let mut daemon = Daemon::new().await;
         daemon.ask(SyncRequest::Stop { name: name() }).await;
+
         let (mut command, _run) = daemon.exec();
         assert_eq!(error(&mut command).await.code, "sync-stopped");
         assert!(daemon.helpers.try_recv().is_err());
@@ -316,6 +334,7 @@ mod before_the_start {
         let mut daemon = Daemon::new().await;
         daemon.network.set("devbox", Condition::RefusesLogins);
         daemon.network.cut("devbox").await;
+
         for _ in 0..2 {
             let (mut command, _run) = daemon.exec();
             assert_eq!(error(&mut command).await.code, "server-auth-failed");
@@ -329,6 +348,7 @@ mod before_the_start {
         let (connected, helpers) = mpsc::unbounded_channel();
         let (dialled, dials) = mpsc::unbounded_channel();
         let login = Arc::new(Notify::new());
+
         let dial: DialHelper = Box::new({
             let login = Arc::clone(&login);
             move |_| {
@@ -340,6 +360,7 @@ mod before_the_start {
                 })
             }
         });
+
         (Daemon::with_dial(dial, helpers).await, dials, login)
     }
 
@@ -352,20 +373,24 @@ mod before_the_start {
     #[tokio::test(start_paused = true)]
     async fn starts_nothing_after_the_command_has_gone_during_the_login() {
         let (mut daemon, mut dials, login) = with_slow_login().await;
+
         // The daemon could notice the login first by chance.
         for _ in 0..20 {
             let (command, run) = daemon.exec();
             dials.recv().await.unwrap();
             // Wait for the flush to finish so only the helper login is still pending.
             tokio::time::sleep(Duration::from_secs(1)).await;
+
             // No tasks run between these two lines, simulating the daemon being suspended.
             drop(command);
             login.notify_waiters();
             tokio::time::sleep(Duration::from_secs(1)).await;
+
             if let Ok(mut helper) = daemon.helpers.try_recv() {
                 let request = helper.incoming.recv().await;
                 assert!(request.is_none(), "{request:?}");
             }
+
             run.await.unwrap();
         }
     }
@@ -373,10 +398,12 @@ mod before_the_start {
     #[tokio::test]
     async fn starts_nothing_after_the_command_has_gone_right_before_the_request() {
         let mut daemon = Daemon::new().await;
+
         // Repeat because the daemon could notice the closed command first by chance.
         for _ in 0..20 {
             let (mut command, run) = daemon.exec();
             assert_eq!(next(&mut command.incoming).await, Some(Answer::Starting));
+
             drop(command);
             run.await.unwrap();
             expect_no_request(&mut daemon).await;
@@ -387,15 +414,18 @@ mod before_the_start {
     #[tokio::test(start_paused = true)]
     async fn gives_way_to_a_stop_when_the_command_has_gone() {
         let daemon = Daemon::new().await;
+
         let is_working = |request: &Request| match request {
             Request::CompareIndex { .. } => vec![Reply::Working],
             _ => Vec::new(),
         };
         daemon.network.set("devbox", Condition::Answers(is_working));
         daemon.network.cut("devbox").await;
+
         let (command, _run) = daemon.exec();
         tokio::time::sleep(Duration::from_secs(20)).await;
         drop(command);
+
         let stopped = daemon.ask(SyncRequest::Stop { name: name() });
         let stopped = timeout(Duration::from_secs(180), stopped).await;
         stopped.expect("the flush did not give way");
@@ -405,13 +435,16 @@ mod before_the_start {
     #[tokio::test(start_paused = true)]
     async fn gives_up_the_login_when_the_sync_is_stopped() {
         let (daemon, commands, mut dials) = with_full_logins().await;
+
         // Waits for a free login slot.
         let (mut last, _run) = daemon.exec();
         tokio::time::sleep(Duration::from_secs(1)).await;
+
         daemon.ask(SyncRequest::Stop { name: name() }).await;
         for (mut command, _run) in commands {
             assert_eq!(error(&mut command).await.code, "sync-stopped");
         }
+
         let error = error(&mut last).await;
         assert_eq!(error.code, "sync-stopped");
         // The flush has ended by then.
@@ -434,12 +467,15 @@ mod before_the_start {
         // Give the daemon time to notice the closed connection.
         tokio::time::sleep(Duration::from_secs(1)).await;
         daemon.network.set_delay("devbox", Duration::from_secs(5));
+
         let (mut command, _run) = daemon.exec();
         tokio::time::sleep(Duration::from_secs(1)).await;
+
         daemon.ask(SyncRequest::Stop { name: name() }).await;
         fs::write(daemon.network.path("my-project/file"), "newer").unwrap();
         daemon.start().await;
         assert_eq!(error(&mut command).await.code, "sync-stopped");
+
         tokio::time::sleep(Duration::from_secs(600)).await;
         assert_eq!(daemon.on_server("file"), None);
     }
@@ -449,12 +485,14 @@ mod before_the_start {
     async fn copies_nothing_after_the_sync_was_stopped_and_started_before_the_turn_of_the_flush() {
         let daemon = Daemon::new().await;
         let turn = daemon.syncs.lone_turn(&name()).await;
+
         let others = async {
             tokio::join!(
                 daemon.ask(SyncRequest::Stop { name: name() }),
                 daemon.start()
             )
         };
+
         let command = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let (mut command, _run) = daemon.exec();
@@ -462,6 +500,7 @@ mod before_the_start {
             drop(turn);
             assert_eq!(error(&mut command).await.code, "sync-stopped");
         };
+
         tokio::join!(others, command);
         tokio::time::sleep(Duration::from_secs(600)).await;
         assert_eq!(daemon.on_server("file"), None);
@@ -470,11 +509,13 @@ mod before_the_start {
     #[tokio::test]
     async fn starts_nothing_in_another_sync_that_got_the_name_during_the_login() {
         let (daemon, mut dials, _login) = with_slow_login().await;
+
         let (mut command, _run) = daemon.exec();
         dials.recv().await.unwrap();
         while !daemon.network.path("devbox/my-project/file").exists() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+
         daemon.ask(delete()).await;
         daemon.create().await;
         assert_eq!(error(&mut command).await.code, "sync-not-found");
@@ -485,10 +526,12 @@ mod before_the_start {
     async fn starts_nothing_in_another_directory_than_that_of_the_flush() {
         let mut daemon = Daemon::new().await;
         let (mut command, _run) = daemon.exec();
+
         let mut helper = daemon.helpers.recv().await.unwrap();
         let ToHelper::Start(start) = helper.incoming.recv().await.unwrap().message else {
             panic!("it asks for something else");
         };
+
         assert_eq!(start.directory.boot_id, "devbox");
         #[cfg(has_server)]
         {
@@ -502,6 +545,7 @@ mod before_the_start {
         let answer = FromHelper::NotStarted(NotStarted::OtherDirectory);
         helper.outgoing.send(frame(answer)).await.unwrap();
         assert_eq!(error(&mut command).await.code, "server-changed");
+
         daemon.exec_started().await;
         assert_eq!(daemon.network.login_count("devbox"), login_count + 1);
     }
@@ -512,6 +556,7 @@ mod before_the_start {
         let (mut command, _run) = daemon.exec();
         let mut helper = daemon.helpers.recv().await.unwrap();
         helper.incoming.recv().await.unwrap();
+
         daemon.network.set_boot_id("devbox", Some("another"));
         daemon.network.cut("devbox").await;
         daemon.exec_started().await;
@@ -520,6 +565,7 @@ mod before_the_start {
         let answer = FromHelper::NotStarted(NotStarted::OtherDirectory);
         helper.outgoing.send(frame(answer)).await.unwrap();
         assert_eq!(error(&mut command).await.code, "server-changed");
+
         daemon.exec_started().await;
         assert_eq!(daemon.network.login_count("devbox"), login_count);
     }
@@ -530,6 +576,7 @@ mod before_the_start {
         let mut daemon = Daemon::new().await;
         daemon.network.set_boot_id("devbox", None);
         daemon.network.cut("devbox").await;
+
         let (mut command, _run) = daemon.exec();
         assert_eq!(error(&mut command).await.code, "exec-unavailable");
         assert!(daemon.network.path("devbox/my-project/file").exists());
@@ -541,16 +588,20 @@ mod before_the_start {
     async fn says_that_nothing_has_run_when_the_connection_is_already_lost() {
         let (daemon, mut dials, login) = with_slow_login().await;
         let mut daemon = daemon;
+
         let (mut command, _run) = daemon.exec();
         dials.recv().await.unwrap();
+
         // Wait for the flush to finish so only the helper login is still pending.
         tokio::time::sleep(Duration::from_secs(1)).await;
         let turn = daemon.syncs.lone_turn(&name()).await;
         login.notify_one();
+
         assert_eq!(next(&mut command.incoming).await, Some(Answer::Starting));
         drop(daemon.helpers.recv().await.unwrap());
         tokio::time::sleep(Duration::from_secs(1)).await;
         drop(turn);
+
         let error = error(&mut command).await;
         assert_eq!(error.code, "server-connection-lost");
         assert!(error.hint.unwrap().contains("Nothing has run"));
@@ -569,11 +620,13 @@ mod before_the_start {
             dialled.send(()).unwrap();
             Box::pin(pending())
         });
+
         let daemon = Daemon::with_dial(dial, helpers).await;
         let commands = (0..MAX_HELPER_LOGINS).map(|_| daemon.exec()).collect();
         for _ in 0..MAX_HELPER_LOGINS {
             dials.recv().await.unwrap();
         }
+
         (daemon, commands, dials)
     }
 
@@ -584,6 +637,7 @@ mod before_the_start {
         let (mut last, _run) = daemon.exec();
         // Wait for the flush to finish so this command is waiting only for a login slot.
         tokio::time::sleep(Duration::from_secs(1)).await;
+
         daemon.network.set("devbox", Condition::RefusesLogins);
         daemon.network.cut("devbox").await;
         let refused = daemon
@@ -592,6 +646,7 @@ mod before_the_start {
             .primary(&server(), Caller::Command)
             .await;
         assert_eq!(refused.err().unwrap().code, "server-auth-failed");
+
         // Dropping these commands cancels their pending logins and frees the slots.
         drop(commands);
         assert_eq!(error(&mut last).await.code, "server-auth-failed");
@@ -626,6 +681,7 @@ mod failed_login {
             dialled.send(()).unwrap();
             Box::pin(async move { Err(fail()) })
         });
+
         (Daemon::with_dial(dial, helpers).await, dials)
     }
 
@@ -662,19 +718,23 @@ mod failed_login {
             dialled.send(fail).unwrap();
             Box::pin(async { Err(failed.await.unwrap()) })
         });
+
         let daemon = Daemon::with_dial(dial, helpers).await;
         let (mut first, _run) = daemon.exec();
         let (mut second, _run) = daemon.exec();
+
         let logins = [dials.recv().await.unwrap(), dials.recv().await.unwrap()];
         let [refused, lost] = logins;
         let refusal = ConnectError::LoginFailed(Default::default());
         refused.send(refusal).ok().unwrap();
+
         // Either command can have the login that was refused.
         let error_code = select! {
             error = error(&mut first) => error.code,
             error = error(&mut second) => error.code,
         };
         assert_eq!(error_code, "server-auth-failed");
+
         lost.send(ConnectError::Closed(Default::default()))
             .ok()
             .unwrap();
@@ -686,6 +746,7 @@ mod failed_login {
     async fn keeps_the_sync_from_logging_in_as_well() {
         let (daemon, _dials) = failing(|| ConnectError::LoginFailed(Default::default())).await;
         expect_error(&daemon, "server-auth-failed").await;
+
         daemon.network.cut("devbox").await;
         expect_error(&daemon, "server-auth-failed").await;
         assert_eq!(daemon.network.login_count("devbox"), 1);
@@ -698,6 +759,7 @@ mod failed_login {
             expect_error(&daemon, "server-unreachable").await;
         }
         assert_eq!(dials.len(), 1);
+
         advance(Duration::from_secs(15)).await;
         expect_error(&daemon, "server-unreachable").await;
         assert_eq!(dials.len(), 2);
@@ -711,6 +773,7 @@ mod while_it_runs {
     async fn passes_on_the_output_until_the_program_ends() {
         let mut daemon = Daemon::new().await;
         let (mut command, run, helper) = daemon.exec_started().await;
+
         let messages = || {
             [
                 FromProgram::Output(b"\0out".to_vec()),
@@ -721,10 +784,12 @@ mod while_it_runs {
         for message in messages() {
             send(&helper, message).await;
         }
+
         for message in messages() {
             let answer = receive(&mut command).await;
             assert_eq!(answer, message);
         }
+
         drop(command);
         run.await.unwrap();
     }
@@ -733,6 +798,7 @@ mod while_it_runs {
     async fn passes_on_what_the_command_sends() {
         let mut daemon = Daemon::new().await;
         let (mut command, _run, mut helper) = daemon.exec_started().await;
+
         let messages = || {
             [
                 ToProgram::Input(b"\0in".to_vec()),
@@ -743,6 +809,7 @@ mod while_it_runs {
         for message in messages() {
             command.outgoing.send(frame(message)).await.unwrap();
         }
+
         for message in messages() {
             let received = helper.incoming.recv().await.unwrap().message;
             assert_eq!(received, ToHelper::ToProgram(message));
@@ -753,6 +820,7 @@ mod while_it_runs {
     async fn keeps_only_a_little_output_for_a_slow_command() {
         let mut daemon = Daemon::new().await;
         let (mut command, _run, helper) = daemon.exec_started().await;
+
         let mut sent = 0;
         let chunk = || FromHelper::FromProgram(FromProgram::Output(vec![7; CHUNK_LENGTH]));
         // Long enough for either side to give up a connection that it thinks is dead.
@@ -761,6 +829,7 @@ mod while_it_runs {
             result.unwrap();
             sent += 1;
         }
+
         // Messages already in flight between the two queues can also fit on top of the queue capacity.
         let queued = 2 * QUEUE_LENGTH;
         assert!((queued..queued + 8).contains(&sent), "{sent}");
@@ -778,10 +847,12 @@ mod while_it_runs {
         let (_command, _run) = daemon.exec();
         let mut helper = daemon.helpers.recv().await.unwrap();
         helper.incoming.recv().await.unwrap();
+
         let stop = daemon.ask(SyncRequest::Stop { name: name() });
         tokio::pin!(stop);
         let early = timeout(Duration::from_secs(1), &mut stop).await;
         assert!(early.is_err(), "the server has not answered");
+
         send(&helper, FromProgram::Started).await;
         timeout(TIME_LIMIT, stop)
             .await
@@ -792,6 +863,7 @@ mod while_it_runs {
     async fn goes_on_when_the_sync_is_stopped() {
         let mut daemon = Daemon::new().await;
         let (mut command, _run, helper) = daemon.exec_started().await;
+
         daemon.ask(SyncRequest::Stop { name: name() }).await;
         send(&helper, FromProgram::Ended { status: 0 }).await;
         let answer = receive(&mut command).await;
@@ -806,13 +878,16 @@ mod early_end {
     async fn ends_the_program_when_the_command_has_gone() {
         let mut daemon = Daemon::new().await;
         let (command, run, mut helper) = daemon.exec_started().await;
+
         drop(command);
         expect_end(&mut helper).await;
         assert!(!run.is_finished());
+
         // The program can print more than all queues hold while it ends.
         for _ in 0..100 {
             send(&helper, FromProgram::Output(vec![7; CHUNK_LENGTH])).await;
         }
+
         drop(helper);
         run.await.unwrap();
     }
@@ -833,6 +908,7 @@ mod early_end {
     async fn ends_the_program_when_the_sync_is_deleted() {
         let mut daemon = Daemon::new().await;
         let (mut command, _run, mut helper) = daemon.exec_started().await;
+
         daemon.ask(delete()).await;
         expect_end(&mut helper).await;
         drop(helper);
@@ -845,9 +921,11 @@ mod early_end {
         let other: ServerName = "buildbox".to_owned().try_into().unwrap();
         daemon.create_on([server(), other.clone()].into()).await;
         let (mut command, _run, mut helper) = daemon.exec_started().await;
+
         daemon.ask(delete_on([other.clone()].into())).await;
         send(&helper, FromProgram::Started).await;
         assert_eq!(receive(&mut command).await, FromProgram::Started);
+
         daemon.create_on([server(), other].into()).await;
         daemon.ask(delete_on([server()].into())).await;
         expect_end(&mut helper).await;
@@ -866,9 +944,11 @@ mod early_end {
         let mut daemon = Daemon::new().await;
         let (mut command, _run) = daemon.exec();
         let helper = daemon.helpers.recv().await.unwrap();
+
         let reason = NotStarted::Shell(Failure("no\x1b such file".to_owned()));
         let message = frame(FromHelper::NotStarted(reason));
         helper.outgoing.send(message).await.unwrap();
+
         let error = error(&mut command).await;
         assert_eq!(error.code, "program-not-started");
         let expected =
@@ -921,10 +1001,12 @@ mod watched_sync {
     #[tokio::test(start_paused = true)]
     async fn is_copied_again_after_a_program_has_used_the_server() {
         let mut daemon = Daemon::watched().await;
+
         let (dial, helpers) = dial();
         daemon.syncs = daemon.network.syncs_with_helper(dial);
         daemon.helpers = helpers;
         daemon.syncs.watch_all().await;
+
         daemon.edit("file", "first");
         sleep(HOUR).await;
         assert_eq!(daemon.on_server("file").as_deref(), Some("content"));
@@ -943,15 +1025,18 @@ mod watched_sync {
         let daemon = Daemon::watched().await;
         daemon.lose_connection(Condition::Up).await;
         daemon.network.set_delay("devbox", Duration::from_secs(8));
+
         let (mut command, _run) = daemon.exec();
         // Wait until `exec` is blocked on the login, so the directory replacement and re-creation happen
         // before the flush.
         sleep(Duration::from_secs(1)).await;
+
         let directory = daemon.network.path("my-project");
         fs::remove_dir_all(&directory).unwrap();
         fs::create_dir(&directory).unwrap();
         fs::write(directory.join("new"), "content").unwrap();
         daemon.create().await;
+
         daemon.network.set_delay("devbox", Duration::ZERO);
         assert_eq!(error(&mut command).await.code, "sync-not-found");
         assert!(daemon.network.path("devbox/my-project").exists());
@@ -963,10 +1048,12 @@ mod watched_sync {
     async fn starts_nothing_after_its_directory_was_deleted_during_the_login() {
         let (daemon, mut dials, login) = super::before_the_start::with_slow_login().await;
         let mut daemon = daemon.watch().await;
+
         let (mut command, _run) = daemon.exec();
         dials.recv().await.unwrap();
         // The flush has ended by then.
         sleep(SOON).await;
+
         fs::remove_dir_all(daemon.network.path("my-project")).unwrap();
         login.notify_one();
         assert_eq!(error(&mut command).await.code, "sync-not-found");
@@ -979,6 +1066,7 @@ mod watched_sync {
     async fn ends_the_program_with_its_directory() {
         let mut daemon = Daemon::watched().await;
         let (mut command, _run, mut helper) = daemon.exec_started().await;
+
         fs::remove_dir_all(daemon.network.path("my-project")).unwrap();
         let (mut late, _late_run) = daemon.exec();
         let late = error(&mut late).await;
@@ -996,10 +1084,12 @@ mod watched_sync {
     #[tokio::test(start_paused = true)]
     async fn does_not_show_the_failure_of_an_automatic_login() {
         let mut daemon = Daemon::watched().await;
+
         daemon.lose_connection(Condition::Down).await;
         daemon.edit("file", "new");
         sleep(SOON).await;
         assert_eq!(daemon.network.login_count("devbox"), 2);
+
         daemon.network.set("devbox", Condition::Up);
         let _running = daemon.exec_started().await;
         assert_eq!(daemon.on_server("file").as_deref(), Some("new"));
@@ -1011,8 +1101,10 @@ mod watched_sync {
         let dial: DialHelper =
             Box::new(|_| Box::pin(async { Err(ConnectError::LoginFailed(Default::default())) }));
         let daemon = Daemon::with_dial(dial, helpers).await.watch().await;
+
         let (mut command, _run) = daemon.exec();
         assert_eq!(error(&mut command).await.code, "server-auth-failed");
+
         daemon.lose_connection(Condition::Up).await;
         daemon.edit("file", "new");
         sleep(HOUR).await;
@@ -1038,6 +1130,7 @@ mod watched_sync {
         let hint = error.hint.unwrap();
         assert!(hint.contains("--without-ignore-file"), "{hint}");
         assert_eq!(daemon.on_server("secret"), None);
+
         let mut helper = daemon.helpers.recv().await.unwrap();
         assert!(helper.incoming.recv().await.is_none());
 
@@ -1059,12 +1152,14 @@ mod watched_sync {
         let mut daemon = Daemon::watched().await;
         crate::test_git::run(&daemon.network.path(""), &["init"]);
         fs::write(daemon.network.path(".git/index"), "broken").unwrap();
+
         let (mut command, _run) = daemon.exec();
         let warning = match next(&mut command.incoming).await {
             Some(Answer::Warning(warning)) => warning,
             other => panic!("{other:?}"),
         };
         assert_eq!(warning.code, "executable-bits-unclear");
+
         assert_eq!(next(&mut command.incoming).await, Some(Answer::Starting));
         let mut helper = daemon.helpers.recv().await.unwrap();
         let message = helper.incoming.recv().await.unwrap().message;
@@ -1078,15 +1173,18 @@ mod watched_sync {
         for is_deleted in [false, true] {
             let mut daemon = Daemon::watched().await;
             let (mut command, _run, mut helper) = daemon.exec_started().await;
+
             daemon.network.set_delay("devbox", Duration::from_secs(5));
             daemon.edit("file", "new");
             sleep(Duration::from_secs(1)).await;
+
             let started = Instant::now();
             let request = if is_deleted {
                 delete()
             } else {
                 SyncRequest::Stop { name: name() }
             };
+
             // Start another `exec` concurrently while the stop or delete is in progress.
             let (mut late, _late_run) = daemon.exec();
             daemon.ask(request).await;

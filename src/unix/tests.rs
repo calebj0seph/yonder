@@ -24,6 +24,7 @@ fn the_list_of_processes_has_this_one_and_its_child() {
     let ids = process_ids().unwrap();
     program.kill().unwrap();
     program.wait().unwrap();
+
     assert!(ids.contains(&rustix::process::getpid()));
     assert!(ids.contains(&Pid::from_child(&program)));
 }

@@ -11,6 +11,7 @@ fn failed() -> PostponedFiles {
         path: "large".to_owned().try_into().unwrap(),
         reason: FailureReason::NoRoom,
     };
+
     PostponedFiles {
         refused: vec![(failed, Entry::Directory)],
         ..PostponedFiles::default()
@@ -25,9 +26,11 @@ async fn waits_longer_after_each_attempt() {
         postponed.update(failed(), true);
         waits.push(postponed.until().unwrap() - Instant::now());
         assert_eq!(postponed.files(), failed());
+
         sleep(waits[waits.len() - 1]).await;
         assert!(postponed.files().is_empty());
     }
+
     assert_eq!(waits[..2], [FIRST_RETRY, 2 * FIRST_RETRY]);
     assert_eq!(waits[7], LAST_RETRY);
 }
@@ -38,6 +41,7 @@ async fn does_not_wait_longer_after_a_flush_without_the_files() {
     let mut postponed = Postponed::default();
     postponed.update(failed(), true);
     let until = postponed.until();
+
     sleep(FIRST_RETRY / 2).await;
     postponed.update(failed(), false);
     assert_eq!(postponed.until(), until);

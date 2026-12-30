@@ -22,13 +22,17 @@ mod tests;
 pub struct Plan {
     /// In descending order of the paths.
     pub removals: Vec<Removal>,
+
     /// In ascending order of the paths.
     pub puts: Vec<PlannedPut>,
+
     /// Paths whose entries the server keeps unchanged, because the client's state at or beneath them is
     /// unknown.
     pub kept: Vec<WirePath>,
+
     /// Unread paths found while planning and their reasons, in addition to those recorded by the scan.
     pub unread: Vec<(WirePath, Unread)>,
+
     /// Base sync on the server to copy files from, avoiding sending file content.
     pub base: Option<SyncKey>,
 }
@@ -37,13 +41,17 @@ pub struct Plan {
 pub struct PlannedPut {
     pub path: WirePath,
     pub entry: Entry,
+
     /// Whether the server already has a file or symlink at `path`. Any directory at `path` is removed
     /// first.
     pub replaces_file: bool,
+
     /// Whether the server already has the file's content at `path`, so only its executable bit differs.
     pub has_content: bool,
+
     /// File metadata recorded by the scan for a large file that is sent individually.
     pub seen: Option<Stat>,
+
     /// Another path on the server that already holds this large file's content, avoiding sending it again.
     pub copied_from: Option<CopySource>,
 }
@@ -61,9 +69,11 @@ pub trait Client {
     /// Returns `Some(true)` if `path` is a directory, `Some(false)` if something else has this exact name,
     /// or `None` if nothing does. The parent directory of `path` exists.
     fn find(&self, path: &WirePath) -> Option<bool>;
+
     /// Returns whether `path` resolves to an existing entry under a differently spelled path, such as on a
     /// case-insensitive file system.
     fn has_other_name(&self, path: &WirePath) -> bool;
+
     /// Returns why a file cannot be read, or `None` when it can.
     fn read_error(&self, path: &WirePath) -> Option<String>;
 }
@@ -79,6 +89,7 @@ impl Plan {
         let differences = compare(&scan.index, server, |path, entry| scan.absence(path, entry));
         let is_directory =
             |index: &Index, path: &WirePath| index.get(path) == Some(&Entry::Directory);
+
         let mut unread = find_unread_renames(scan, &differences, client);
 
         // An entry can appear after the scan, or the scan can have missed it, so leave it for another scan
@@ -95,11 +106,13 @@ impl Plan {
                 unread.push((path.clone(), Unread::Changing));
             }
         }
+
         let mut other_kind = Vec::new();
         for path in &differences.change {
             if is_directory(&scan.index, path) == is_directory(server, path) {
                 continue;
             }
+
             // Skip replacing the server's directory if the new file is unreadable, because otherwise the
             // server would remove the directory and receive nothing in its place.
             if matches!(scan.index[path], Entry::File { .. })
@@ -110,6 +123,7 @@ impl Plan {
                 other_kind.push(path);
             }
         }
+
         let unread_paths: HashSet<_> = unread.iter().map(|(path, _)| path.as_str()).collect();
         let is_unread = |path: &WirePath| {
             !unread_paths.is_empty() && path.with_parents().any(|part| unread_paths.contains(part))
@@ -122,6 +136,7 @@ impl Plan {
         for path in &differences.forget {
             removals.insert(path, Removal::Forget(path.clone()));
         }
+
         // A directory cannot be removed while anything inside it stays.
         let parents = unread.iter().filter_map(|(path, _)| path.parent());
         let holds_unread: HashSet<_> = parents
@@ -130,9 +145,11 @@ impl Plan {
                 parts.collect::<Vec<_>>()
             })
             .collect();
+
         let stays = |path: &WirePath| {
             is_unread(path) || removals.contains_key(path) && holds_unread.contains(path.as_str())
         };
+
         let mut kept = differences.keep;
         kept.extend(server.keys().filter(|path| stays(path)).cloned());
         removals.retain(|path, _| !is_unread(path) && !holds_unread.contains(path.as_str()));
@@ -154,8 +171,10 @@ impl Plan {
             seen: scan.large.get(path).copied(),
             copied_from: None,
         });
+
         let mut puts: Vec<_> = puts.collect();
         find_copies(&mut puts, &removals, server, drifted);
+
         Self {
             puts,
             removals: removals.into_values().rev().collect(),
@@ -187,6 +206,7 @@ fn find_copies(
     if wanted.is_empty() {
         return;
     }
+
     let mut sources = HashMap::new();
     for (path, entry) in server {
         if let Entry::File { content, .. } = entry
@@ -195,8 +215,10 @@ fn find_copies(
             sources.insert(*content, path);
         }
     }
+
     let folded = |path: &str| compose(path).to_lowercase();
     let removed: HashSet<_> = removals.keys().map(|path| folded(path.as_str())).collect();
+
     let mut used = HashSet::new();
     // Iterate in reverse so the first time we see a source is its last use in forward order.
     for put in wanted.into_iter().rev() {
@@ -224,27 +246,32 @@ fn find_unread_renames(
     if differences.remove.is_empty() {
         return Vec::new();
     }
+
     let removed: HashMap<_, _> = differences
         .remove
         .iter()
         .map(|path| (path.as_str().to_lowercase(), path))
         .collect();
+
     let in_scan = scan.left_out.iter().filter(|one| one.reason.is_unread());
     let in_scan = in_scan.map(|one| (one.path.as_str(), Some(one.message.clone())));
     let created = differences.create.iter();
     let after_scan = created
         .filter(|path| matches!(scan.index[*path], Entry::File { .. }))
         .map(|path| (path.as_str(), None));
+
     let mut unread = Vec::new();
     for (new, error) in in_scan.chain(after_scan) {
         let old = removed.get(&new.to_lowercase());
         let Some(old) = old.filter(|old| client.has_other_name(old)) else {
             continue;
         };
+
         let error = error.or_else(|| client.read_error(&new.to_owned().try_into().ok()?));
         if let Some(error) = error {
             unread.push(((*old).clone(), Unread::Unreadable(error)));
         }
     }
+
     unread
 }

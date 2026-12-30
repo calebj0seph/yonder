@@ -18,6 +18,7 @@ fn place() -> (Dir, TestDirectory) {
 #[test]
 fn a_new_name_does_not_replace_a_file() {
     let (handle, directory) = place();
+
     let error = rename_new(&handle, "one", &handle, "two").unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     for name in ["one", "two"] {
@@ -26,6 +27,7 @@ fn a_new_name_does_not_replace_a_file() {
             name.as_bytes()
         );
     }
+
     rename_new(&handle, "one", &handle, "three").unwrap();
     assert_eq!(fs::read(directory.path().join("three")).unwrap(), b"one");
 }
@@ -62,10 +64,13 @@ mod on_a_server {
         fs::create_dir(directory.path().join("directory")).unwrap();
         symlink("directory", directory.path().join("to-directory")).unwrap();
         symlink("one", directory.path().join("to-file")).unwrap();
+
         let error = open_directory(&handle, "to-directory").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+
         let error = open_file(&handle, "to-file").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+
         let found = status(&handle, "to-file").unwrap().unwrap();
         assert_eq!(found.kind, Kind::Symlink);
     }
@@ -74,6 +79,7 @@ mod on_a_server {
     fn a_new_name_does_not_replace_a_broken_link() {
         let (handle, directory) = place();
         symlink("missing", directory.path().join("link")).unwrap();
+
         let error = rename_new(&handle, "one", &handle, "link").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     }
@@ -83,6 +89,7 @@ mod on_a_server {
     fn a_new_name_from_a_link_replaces_nothing() {
         let (handle, directory) = place();
         symlink("missing", directory.path().join("link")).unwrap();
+
         for taken in ["two", "link"] {
             let error = unix::link_new(&handle, "one", &handle, taken).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
@@ -104,6 +111,7 @@ mod on_a_server {
         let (handle, directory) = place();
         let pipe = directory.path().join("pipe");
         mknodat(CWD, &pipe, FileType::Fifo, Mode::RWXU, 0).unwrap();
+
         let file = open_file(&handle, "pipe").unwrap();
         assert_eq!(status_of_open(&file).unwrap().kind, Kind::Special);
     }
@@ -115,6 +123,7 @@ mod on_a_server {
         let (handle, directory) = place();
         let permissions = fs::Permissions::from_mode(0o6755);
         fs::set_permissions(directory.path().join("one"), permissions).unwrap();
+
         assert_eq!(status(&handle, "one").unwrap().unwrap().mode, Some(0o755));
     }
 

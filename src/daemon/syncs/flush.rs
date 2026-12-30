@@ -71,6 +71,7 @@ pub struct Flushed {
     /// Directory identity confirmed by the flush, or `None` after an automatic flush (which does not check
     /// files on disk) or when the server hides its boot ID.
     pub directory: Option<FlushedDirectory>,
+
     /// Primary connection on which the flush finished.
     pub primary: Weak<Primary>,
 }
@@ -112,6 +113,7 @@ impl Syncs {
                     Err(limit) => failed(server.clone(), timed_out(&name, &server, limit)),
                 });
             }
+
             flushed.push(FlushedSync {
                 name,
                 id: sync.id,
@@ -119,6 +121,7 @@ impl Syncs {
                 servers: copies,
             });
         }
+
         Ok(FlushReport {
             syncs: flushed,
             skipped,
@@ -134,6 +137,7 @@ impl Syncs {
     ) -> impl Future<Output = CopyResult> + use<> {
         let abandoned = CancellationToken::new();
         let caller_waits = abandoned.clone().drop_guard();
+
         let flush = tokio::spawn({
             let (syncs, key, server) = (Arc::clone(self), key.clone(), server.clone());
             async move {
@@ -141,6 +145,7 @@ impl Syncs {
                 flush.await
             }
         });
+
         async move {
             let _caller_waits = caller_waits;
             flush.await.expect("a flush does not panic")
@@ -158,6 +163,7 @@ impl Syncs {
                 if restored.count == 0 {
                     continue;
                 }
+
                 let (id, server, restored) =
                     (sync.id.clone(), shown.server.clone(), restored.clone());
                 let forget = self.change(move |content| {
@@ -179,6 +185,7 @@ impl Syncs {
         servers: &BTreeSet<ServerName>,
     ) -> Result<(Vec<(LocalKey, Sync)>, Vec<SyncName>), CliError> {
         let goes_without_ignore_file = matches!(wanted, FlushedSyncs::WithoutIgnoreFile(_));
+
         let mut keys = Vec::new();
         match wanted {
             FlushedSyncs::WithoutIgnoreFile(name) => keys.push(self.find(&name).await?),
@@ -187,9 +194,11 @@ impl Syncs {
                     keys.push(self.find(&name).await?);
                 }
             }
+
             FlushedSyncs::Around(directory) => {
                 let known = self.registry.lock().await.syncs().clone();
                 let shown = escape_controls(&directory.display().to_string());
+
                 let found = blocking(move || {
                     let mut known = known.into_iter();
                     known.find(|(_, sync)| sync.directory.holds(&directory))
@@ -204,10 +213,13 @@ impl Syncs {
                             .to_owned(),
                     )
                 })?;
+
                 keys.push(sync.key(&name));
             }
+
             FlushedSyncs::All => {
                 self.check_configured(servers).await?;
+
                 let known = self.registry.lock().await.syncs().clone();
                 let (started, others): (Vec<_>, Vec<_>) = known
                     .into_iter()
@@ -215,6 +227,7 @@ impl Syncs {
                         servers.is_empty() || sync.servers.keys().any(|on| servers.contains(on))
                     })
                     .partition(|(_, sync)| sync.state.is_started());
+
                 let started = started
                     .into_iter()
                     .map(|(name, sync)| (sync.key(&name), sync));
@@ -222,13 +235,16 @@ impl Syncs {
                 return Ok((started.collect(), others.collect()));
             }
         }
+
         self.check_configured(servers).await?;
+
         let mut selected = Vec::new();
         for key in keys {
             let sync = self.sync(&key).await?;
             for server in servers {
                 refuse_other_server(&key.name, &sync, server)?;
             }
+
             if goes_without_ignore_file {
                 // Reject stopped syncs before clearing `has_seen_ignore_file`, or `--without-ignore-file`
                 // would still take effect when the sync is started later.
@@ -237,8 +253,10 @@ impl Syncs {
                 }
                 self.accept_missing_ignore_file(&key, &sync).await?;
             }
+
             selected.push((key, sync));
         }
+
         Ok((selected, Vec::new()))
     }
 
@@ -267,6 +285,7 @@ impl Syncs {
             let is_there = seen.look(&root)?;
             Ok(Some((root, is_there)))
         });
+
         let opened = opened
             .await
             .map_err(|error| scan_failed(name, sync, &error))?;
@@ -297,6 +316,7 @@ impl Syncs {
                 ),
             ));
         }
+
         let accepted = key.clone();
         let accept = self.change(move |content| {
             if let Some(sync) = content.sync_mut(&accepted) {
@@ -304,6 +324,7 @@ impl Syncs {
             }
         });
         accept.await?;
+
         // Wake automatic flushes, because this command may target only some servers or fail before flushing.
         self.turns.of(&key.id).changes.add();
         Ok(())
@@ -324,6 +345,7 @@ impl Syncs {
         let name = &key.name;
         let turns = self.turns.of(&key.id);
         let server_copy = turns.copy(server);
+
         let _flushing = server_copy.start_flush();
         let _claim = (caller == Caller::Command).then(|| server_copy.commands.claim());
         let end = self.commands.add(&key.id, server);
@@ -336,17 +358,21 @@ impl Syncs {
             progress.postponed = server_copy.postponed.lock().unwrap().files();
         }
         let has_tried_all = progress.postponed.is_empty();
+
         let flush = async {
             // Another command may have changed the sync while this flush waited for its turn.
             let sync = self.sync(key).await?;
             refuse_other_server(name, &sync, server)?;
+
             // Check `end.is_stopped()` too, because the user may have stopped, edited files and restarted
             // the sync while this flush waited.
             if sync.state == SyncState::Stopped || end.is_stopped() {
                 return Err(stopped(name));
             }
+
             let (root, _) = self.open_root(name, &sync).await?;
             let root = Arc::new(root);
+
             progress.base = sync.base.get(server).cloned();
             let source = Source {
                 syncs: self,
@@ -359,15 +385,18 @@ impl Syncs {
                 lone_commands: &turns.lone_commands,
                 abandoned,
             };
+
             if caller == Caller::Command {
                 self.servers.wait_after_watcher(server).await;
             }
+
             let mut reconnections = 0;
             loop {
                 let primary = select! {
                     primary = self.primary(server, caller) => primary?,
                     () = source.gives_way() => return Err(interruption()),
                 };
+
                 let index = known.take().and_then(|known| known.from(&primary));
                 let change_count = progress.change_count;
                 let result = {
@@ -382,12 +411,14 @@ impl Syncs {
                         Err(error) => Err(error),
                     }
                 };
+
                 if let Some(index) = &progress.last {
                     let index = index.clone();
                     let is_watched = sync.state == SyncState::Started;
                     self.turns
                         .keep(&server_copy, &mut known, &primary, index, is_watched);
                 }
+
                 let error = match result {
                     Ok(()) => {
                         let root = Arc::clone(&root);
@@ -397,26 +428,32 @@ impl Syncs {
                             turns.changes.report_missing_root();
                             return Err(self.root_missing(name, &sync));
                         }
+
                         // Programs can run from now on. If they build output from a file, a later flush
                         // must not copy a replacement from the base with the base's older modification time.
                         if progress.failed.is_empty() && sync.base.contains_key(server) {
                             self.finish_base(key, server).await?;
                         }
+
                         return Ok(primary);
                     }
                     Err(error) => error,
                 };
+
                 if progress.change_count > change_count {
                     reconnections = 0;
                 }
+
                 if error.code == SERVER_FAILED {
                     return Err(self.explain(server, &source, error).await);
                 }
+
                 if ![CONNECTION_LOST, ROOT_REPLACED].contains(&&*error.code)
                     || reconnections == MAX_RECONNECTIONS
                 {
                     return Err(error);
                 }
+
                 info!(
                     "reconnecting to {server} to flush {name}: {}",
                     error.message
@@ -424,10 +461,12 @@ impl Syncs {
                 reconnections += 1;
             }
         };
+
         let interrupted = async {
             rounds::gives_way(caller, abandoned, &turns.lone_commands).await;
             sleep(INTERRUPTION_LIMIT).await;
         };
+
         let result = select! {
             result = flush => result,
             () = interrupted => Err(interruption()),
@@ -438,6 +477,7 @@ impl Syncs {
             let mut postponed = server_copy.postponed.lock().unwrap();
             postponed.update(to_postpone, has_tried_all);
         }
+
         let flushed = result.and_then(|primary| {
             let error = failure::error(name, server, &progress.failed, progress.more_failed);
             // Record progress even when `EXECUTABLE_BIT_NOT_SET` remains, because another automatic flush
@@ -448,9 +488,11 @@ impl Syncs {
             {
                 server_copy.has_copied(progress.scanned_changes, &primary);
             }
+
             if let Some(error) = error {
                 return Err(error);
             }
+
             let boot_id = primary.boot_id.clone();
             let directory = boot_id.zip(progress.directory);
             Ok(Flushed {
@@ -458,16 +500,19 @@ impl Syncs {
                 primary: Arc::downgrade(&primary),
             })
         });
+
         let error = flushed.as_ref().err().cloned();
         if error.is_none() && caller == Caller::Command {
             server_copy.automatic.lock().unwrap().forget_failure();
         }
+
         // Only report unclear executable bits to a command. The server already has every file, and another
         // automatic flush could not do more until something changes.
         let error = error.or_else(|| {
             let problem = progress.executable_problem.as_ref();
             failure::executable_bits(name, server, problem.filter(|_| !caller.is_automatic()))
         });
+
         match &error {
             // A build can trigger many no-op automatic flushes, which would otherwise fill the log.
             None if caller.is_automatic() && progress.change_count == 0 => {
@@ -477,6 +522,7 @@ impl Syncs {
             Some(error) if [INTERRUPTED, NOT_USED].contains(&&*error.code) => {}
             Some(error) => info!("could not flush {name} to {server}: {}", error.message),
         }
+
         let copy = FlushedCopy {
             server: server.clone(),
             up_to_date: error.is_none(),
@@ -486,6 +532,7 @@ impl Syncs {
             error,
             connections_error: self.servers.bulk_failure(server),
         };
+
         let sent = std::mem::take(&mut progress.sent);
         let (registry, key) = (Arc::clone(&self.registry), key.clone());
         let copy = blocking(move || finish(copy, progress, &key, &registry)).await;
@@ -511,6 +558,7 @@ impl Syncs {
         let Ok(primary) = primary else {
             return error;
         };
+
         let created = ServerSync {
             key: source.key(),
             state: RecordState::Created,
@@ -532,13 +580,16 @@ fn finish(
     let empty = Arc::default();
     let index = progress.last.as_ref().or(progress.first.as_ref());
     let index = index.unwrap_or(&empty);
+
     let failed = progress.failed.iter().map(|one| one.path.as_str());
     let failed: HashSet<_> = failed.collect();
+
     let sent_again = progress.sent_again.iter();
     let sent_again = sent_again.filter(|path| {
         !progress.failed_again.contains(path)
             && !path.with_parents().any(|part| failed.contains(part))
     });
+
     let restored: BTreeSet<_> = progress
         .restored
         .iter()
@@ -549,9 +600,11 @@ fn finish(
     let restored = registry
         .blocking_lock()
         .add_unseen(key, &copy.server, restored);
+
     let changes = progress.first.as_ref().zip(progress.last.as_ref());
     let left_out = progress.left_out.iter();
     progress.failed.truncate(failure::MAX_FAILED);
+
     FlushedCopy {
         changes: changes
             .map(|(first, last)| changes_between(first, last, &progress.forgotten, restored)),
@@ -578,12 +631,14 @@ fn changes_between(
             Absence::Gone
         }
     });
+
     // A file created with an unspecified executable bit starts non-executable on the server, so recording
     // `Executable::No` does not change it unless someone set the bit on the server (in which case it is in
     // `restored`).
     differences.change.retain(|path| {
         !first[path].looks_like(&last[path]) || last[path].executable() == Executable::Yes
     });
+
     CopyChanges {
         copied: texts(differences.create, last).into(),
         changed: texts(differences.change, last).into(),

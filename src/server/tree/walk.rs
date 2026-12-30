@@ -50,6 +50,7 @@ impl Walk {
                 self.visit(&directory, name, &path, pass)?;
                 continue;
             }
+
             match pass {
                 Pass::Check => self.refuse_mount(&directory, name, &path)?,
                 Pass::Delete => directory
@@ -57,6 +58,7 @@ impl Walk {
                     .map_err(|error| explain_removal(&path, &error))?,
             }
         }
+
         match pass {
             Pass::Check => Ok(()),
             Pass::Delete => parent
@@ -80,6 +82,7 @@ impl Walk {
             let changed = directory.set_permissions(permissions);
             changed.map_err(|error| explain(path, &error))?;
         }
+
         Ok(Dir::from_std_file(directory))
     }
 
@@ -88,6 +91,7 @@ impl Walk {
         if mount == self.mount {
             return Ok(());
         }
+
         Err(io::Error::other(format!(
             "`{}` is a mount point, and Yonder never deletes what is mounted. Unmount it on the \
              server",
@@ -101,6 +105,7 @@ fn entries(directory: &Dir) -> io::Result<Vec<(OsString, bool)>> {
     let entries = directory.entries()?.map(|entry| {
         let entry = entry?;
         let kind = entry.file_type()?;
+
         // Some file systems, such as those mounted with `sshfs`, do not report the type of an entry in a
         // listing.
         let is_directory = if kind == FileType::unknown() {
@@ -108,6 +113,7 @@ fn entries(directory: &Dir) -> io::Result<Vec<(OsString, bool)>> {
         } else {
             kind.is_dir()
         };
+
         Ok((entry.file_name(), is_directory))
     });
     entries.collect()
@@ -139,6 +145,7 @@ fn explain(path: &Path, error: &io::Error) -> io::Error {
         }
         _ => "",
     };
+
     let message = format!("`{}`: {error}{advice}", path.display());
     io::Error::new(error.kind(), message)
 }

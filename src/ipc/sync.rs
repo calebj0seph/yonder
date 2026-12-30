@@ -22,23 +22,31 @@ pub enum SyncRequest {
     /// Returns a [`Creation`].
     Create {
         name: SyncName,
+
         /// Absolute path, because the daemon has a different working directory.
         directory: PathBuf,
+
         servers: BTreeSet<ServerName>,
+
         /// Whether the daemon watches the directory and copies changes automatically. For an existing
         /// watched sync at the same path, passing `false` is rejected. It is accepted if the sync is
         /// stopped, unwatched or renamed, or if `is_watched` is `true`.
         is_watched: bool,
+
         /// Existing sync whose server copies can supply files that both syncs share.
         base: Option<SyncName>,
+
         /// Paths to skip when copying entries that Yonder did not put into the base, or `None` not to copy
         /// those entries.
         skipped: Option<Vec<WirePath>>,
     },
+
     /// Returns [`Reports`] for every sync, including orphans that only a server knows about.
     List,
+
     /// Compares one sync's local files with its copies on the servers. Returns [`Reports`] for that sync.
     Status { name: SyncName },
+
     /// Brings the server copies up to date with the local directories. Returns a
     /// [`FlushReport`](super::flush::FlushReport), even when a server is not up to date.
     Flush {
@@ -48,36 +56,46 @@ pub enum SyncRequest {
         /// Maximum time to wait for the result. The flush continues in the background after this limit.
         time_limit: Option<Duration>,
     },
+
     /// Reads every file on both sides. Returns a [`Verification`](super::flush::Verification).
     Verify {
         name: SyncName,
         servers: BTreeSet<ServerName>,
     },
+
     /// Returns [`Stopped`].
     Stop { name: SyncName },
+
     /// Returns [`Started`], even when a server cannot be reached.
     Start { name: SyncName, is_watched: bool },
+
     /// Returns a [`Deletion`].
     Delete {
         name: SyncName,
+
         /// Servers to delete the sync from, or empty to delete it from all servers and remove the sync
         /// itself.
         servers: BTreeSet<ServerName>,
+
         /// Whether to continue when a server cannot be reached.
         skips_unreachable: bool,
+
         is_confirmed: bool,
     },
+
     /// Deletes an orphan sync that only a server knows about. Returns a [`Deletion`].
     DeleteOrphan {
         name: SyncName,
         server: ServerName,
         is_confirmed: bool,
     },
+
     /// Returns the sync's directory path on a server. `server` can be omitted when the sync has only one.
     Path {
         name: SyncName,
         server: Option<ServerName>,
     },
+
     /// Notifies the daemon that a command has just reached a server or removed it from the configuration.
     /// The daemon forgets any earlier connection failure and closes its connection to a removed server.
     /// Returns the names of the syncs that use the server.
@@ -104,9 +122,11 @@ pub struct Stopped {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Started {
     pub watching: Watching,
+
     /// Servers that failed the check when watching started, so nothing is copied to them until they can be
     /// used.
     pub unavailable_servers: Vec<UnavailableServer>,
+
     /// Same as [`Stopped::unfinished_servers`], for a sync that is no longer watched.
     pub unfinished_servers: Vec<ServerName>,
 }
@@ -118,9 +138,12 @@ pub enum FlushedSyncs {
     /// Named sync, accepting that its `.yonderignore` file is gone and continuing without it on all its
     /// servers.
     WithoutIgnoreFile(SyncName),
+
     Named(BTreeSet<SyncName>),
+
     /// Sync whose local directory contains this absolute path.
     Around(PathBuf),
+
     /// All started syncs.
     All,
 }
@@ -195,12 +218,16 @@ pub enum Watching {
 pub struct LocalFiles {
     /// Number of files and symlinks, excluding directories.
     pub count: usize,
+
     /// Total size in bytes.
     pub size: u64,
+
     /// Whether the local directory has a `.yonderignore` file.
     pub has_ignore_file: bool,
+
     /// Paths Yonder does not sync, excluding those ignored by `.yonderignore`.
     pub left_out: Vec<LeftOut>,
+
     /// Reason Yonder cannot determine whether some files are executable. Yonder keeps the executable bits
     /// it last copied.
     pub executable_problem: Option<git::Problem>,
@@ -211,12 +238,16 @@ pub struct LocalFiles {
 pub struct ServerReport {
     pub server: ServerName,
     pub state: State,
+
     /// Sync directory path on the server, when the server answered and has the directory.
     pub path: Option<String>,
+
     /// `None` unless the files were compared.
     pub differences: Option<DifferentPaths>,
+
     /// `None` until at least one automatic flush has finished.
     pub automatic_flushes: Option<AutomaticFlushes>,
+
     /// Error from the last failed attempt to delete the sync on this server. Always `None` unless `state`
     /// is [`State::Deleting`].
     pub deletion_error: Option<CliError>,
@@ -229,12 +260,16 @@ pub struct AutomaticFlushes {
     /// Seconds since the last automatic flush finished, or `None` if a command flushed the sync after the
     /// last automatic flush failed.
     pub last_seconds_ago: Option<u64>,
+
     /// Error from the last automatic flush, if it failed.
     pub error: Option<CliError>,
+
     pub flush_count: u64,
     pub sent_files: u64,
+
     /// Total compressed size of the sent file contents, in bytes.
     pub sent_bytes: u64,
+
     /// Most frequently sent paths, including only those sent at least twice.
     pub most_sent: Vec<SentPath>,
 }
@@ -242,6 +277,7 @@ pub struct AutomaticFlushes {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentPath {
     pub path: String,
+
     /// Lower bound on how many times this path was sent. The count can under-report after many other paths
     /// have been sent.
     pub count: u64,
@@ -263,24 +299,34 @@ pub struct DifferentPaths {
 pub enum State {
     /// The server has the sync.
     Connected,
+
     /// Like [`Connected`](Self::Connected), with a flush running or waiting for its turn.
     Flushing,
+
     Disconnected,
+
     /// The server answered, and does not have a completed copy of the sync.
     NotCreated,
+
     Stopped,
+
     /// This client has deleted the sync and keeps retrying until the server deletes its copy too.
     Deleting,
+
     /// The server has the sync, but its index of copied files is missing or damaged. Only
     /// [`SyncRequest::Status`] detects this state.
     IndexLost,
+
     /// The local directory on the client is missing, or a different directory is at its path.
     LocalRootMissing,
+
     /// The server has a sync that this client does not know about.
     Orphan,
+
     /// The server holds a copy of this sync, but the sync knows that server under another name or not at
     /// all.
     InUse,
+
     /// The server has the sync, but the daemon does not copy changes automatically until a command has
     /// tried to reach the server. Only `yonder sync status` shows this, because `yonder sync list`
     /// contacts every server.
@@ -291,13 +337,17 @@ pub enum State {
 pub struct Deletion {
     /// Remote directories deleted by this request. An earlier request can have deleted others.
     pub deleted: Vec<RemoteDirectory>,
+
     /// Servers that could not be reached and may still hold the sync.
     pub skipped: Vec<ServerName>,
+
     /// Unreachable servers from `skipped` whose copies the daemon will delete as soon as they can be
     /// reached again.
     pub owing: Vec<ServerName>,
+
     /// Servers that replied they do not have the copy. An earlier request can have deleted it.
     pub missing: Vec<ServerName>,
+
     /// Servers still attached to the sync, or empty if the sync itself was removed.
     pub remaining: Vec<ServerName>,
 }

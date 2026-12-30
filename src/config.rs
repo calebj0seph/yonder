@@ -42,15 +42,18 @@ pub struct Server {
     pub root: DataRoot,
     #[serde(default)]
     pub remote_command: RemoteCommand,
+
     /// The `ssh` program for this server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshProgram>,
+
     /// Number of SSH connections the daemon keeps ready for `yonder exec` on this server.
     ///
     /// Because each connection has already logged in, any caller that can reach the daemon can run a
     /// command on the server without another login or touching a key that requires one.
     #[serde(default, skip_serializing_if = "ReadyCount::is_zero")]
     pub exec_ready: ReadyCount,
+
     /// Number of SSH connections for large files, in addition to the primary connection. With 1, the
     /// primary connection carries large files too.
     #[serde(
@@ -150,6 +153,7 @@ impl TryFrom<String> for ServerName {
 
     fn try_from(name: String) -> Result<Self, InvalidServerName> {
         let is_alphanumeric = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+
         if name.starts_with(is_alphanumeric)
             && name
                 .chars()
@@ -216,6 +220,7 @@ impl Config {
     /// Returns the [`Route`] for `name`, or `None` if `name` is not configured.
     pub fn route(&self, name: &ServerName) -> Option<Route> {
         let server = self.servers.get(name)?;
+
         // Destructure every field so adding a setting forces a decision on whether it affects the route.
         let Server {
             destination,
@@ -225,6 +230,7 @@ impl Config {
             exec_ready: _,
             connections: _,
         } = server.clone();
+
         Some(Route {
             destination,
             root,
@@ -260,6 +266,7 @@ pub fn add_server(path: &Path, name: &ServerName, server: &Server) -> Result<(),
         if config.servers.contains_key(name) {
             return Err(ConfigError::ServerExists(name.clone()));
         }
+
         let entry = toml_edit::ser::to_document(server).expect("a server is a table of strings");
         document
             .entry("servers")
@@ -272,6 +279,7 @@ pub fn add_server(path: &Path, name: &ServerName, server: &Server) -> Result<(),
             .as_table_like_mut()
             .expect("the file has been parsed as a configuration")
             .insert(name.as_str(), Item::Table(entry.as_table().clone()));
+
         Ok(())
     })
 }
@@ -280,18 +288,22 @@ pub fn add_server(path: &Path, name: &ServerName, server: &Server) -> Result<(),
 pub fn remove_server(path: &Path, name: &ServerName) -> Result<(), ConfigError> {
     edit(path, |config, document| {
         config.server(name)?;
+
         // The parser attaches comments at the top of the file to the first entry, so removing that entry can
         // remove them too.
         let is_comment = |line: &&str| line.trim().is_empty() || line.trim_start().starts_with('#');
         let text = document.to_string();
         let top: String = text.split_inclusive('\n').take_while(is_comment).collect();
+
         document["servers"]
             .as_table_like_mut()
             .expect("the file has been parsed as a configuration")
             .remove(name.as_str());
+
         if !document.to_string().starts_with(&top) {
             document.decor_mut().set_prefix(top);
         }
+
         Ok(())
     })
 }
@@ -322,6 +334,7 @@ fn edit(
                 path: path.to_owned(),
                 source: source.into(),
             })?;
+
     change(&config, &mut document)?;
     replace_and_keep_access(path, document.to_string().as_bytes())
         .map_err(|source| io_error(path, source))

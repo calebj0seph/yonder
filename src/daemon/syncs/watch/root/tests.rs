@@ -10,9 +10,11 @@ fn keeps_no_directory_whose_file_system_counts_no_links() {
     fs::create_dir(&path).unwrap();
     let directory = LocalDirectory::find(&path).unwrap();
     let directory = directory.open().unwrap().unwrap();
+
     // Removing the directory makes `is_deleted()` true immediately, as on a file system that does not track
     // link counts.
     fs::remove_dir(&path).unwrap();
+
     let root = WatchedRoot::default();
     root.keep(directory);
     assert!(root.is_closed());
@@ -26,8 +28,10 @@ fn keeps_the_proof_of_a_deletion_until_it_is_stored() {
     let path = place.path().join("root");
     fs::create_dir(&path).unwrap();
     let directory = LocalDirectory::find(&path).unwrap();
+
     let root = WatchedRoot::default();
     root.keep(directory.open().unwrap().unwrap());
+
     fs::remove_dir(&path).unwrap();
     root.close();
     assert!(root.is_deleted());

@@ -20,9 +20,11 @@ impl Place {
         let place = Self {
             directory: TestDirectory::new(),
         };
+
         fs::create_dir_all(place.path("root/tree")).unwrap();
         fs::create_dir(place.path("outside")).unwrap();
         fs::write(place.path("outside/file"), "content").unwrap();
+
         place
     }
 
@@ -56,6 +58,7 @@ fn removes_nested_directories() {
     let place = Place::new();
     fs::create_dir_all(place.path("root/tree/a/b/c")).unwrap();
     fs::write(place.path("root/tree/a/b/file"), "").unwrap();
+
     place.expect_removed();
 }
 
@@ -64,6 +67,7 @@ fn removes_a_tree_hundreds_of_levels_deep() {
     let place = Place::new();
     let deep = "root/tree".to_owned() + &"/d".repeat(DEPTH);
     fs::create_dir_all(place.path(&deep)).unwrap();
+
     place.expect_removed();
 }
 
@@ -72,6 +76,7 @@ fn removes_a_file_in_the_place_of_the_directory() {
     let place = Place::new();
     fs::remove_dir(place.path("root/tree")).unwrap();
     fs::write(place.path("root/tree"), "").unwrap();
+
     place.expect_removed();
 }
 
@@ -99,6 +104,7 @@ mod on_a_server {
         symlink("../../outside/file", place.path("root/tree/file")).unwrap();
         symlink("missing", place.path("root/tree/broken")).unwrap();
         fs::hard_link(place.path("outside/file"), place.path("root/tree/hard")).unwrap();
+
         place.expect_removed();
     }
 
@@ -107,6 +113,7 @@ mod on_a_server {
         let place = Place::new();
         fs::remove_dir(place.path("root/tree")).unwrap();
         symlink(place.path("outside"), place.path("root/tree")).unwrap();
+
         place.expect_removed();
     }
 
@@ -115,6 +122,7 @@ mod on_a_server {
         let place = Place::new();
         let long = [b'x'; 255];
         let names: [&[u8]; 8] = [b"-rf", b" ", b"\n", b"\\", b"a:b", b"*", &long, b"\xff\xfe"];
+
         // macOS rejects filenames that are not valid UTF-8.
         let count = if cfg!(target_os = "macos") { 7 } else { 8 };
         for name in &names[..count] {
@@ -122,6 +130,7 @@ mod on_a_server {
             fs::create_dir(&directory).unwrap();
             fs::write(directory.join(OsStr::from_bytes(name)), "").unwrap();
         }
+
         place.expect_removed();
     }
 
@@ -134,6 +143,7 @@ mod on_a_server {
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("file"), "").unwrap();
         symlink(place.path("outside"), nested.join("link")).unwrap();
+
         set_mode(&nested.join("file"), 0o400);
         for (path, mode) in [(&*nested, 0o500), (nested.parent().unwrap(), 0o400)] {
             set_mode(path, mode);
@@ -142,8 +152,10 @@ mod on_a_server {
         set_mode(&place.path("outside"), 0o500);
 
         place.expect_removed();
+
         let mode = fs::metadata(place.path("outside")).unwrap().mode();
         assert_eq!(mode & 0o777, 0o500);
+
         set_mode(&place.path("outside"), 0o700);
     }
 
@@ -154,6 +166,7 @@ mod on_a_server {
         fs::create_dir(place.path("root/sibling")).unwrap();
         set_mode(&place.path("root/sibling"), 0o500);
         symlink("sibling", place.path("root/link")).unwrap();
+
         let root = Dir::open_ambient_dir(place.path("root"), ambient_authority()).unwrap();
         let link = Path::new("link");
         assert!(
@@ -162,6 +175,7 @@ mod on_a_server {
                 .open(&root, link, link)
                 .is_err()
         );
+
         let mode = fs::metadata(place.path("root/sibling")).unwrap().mode();
         assert_eq!(mode & 0o777, 0o500);
     }
@@ -171,9 +185,11 @@ mod on_a_server {
         if rustix::process::geteuid().is_root() {
             return;
         }
+
         let place = Place::new();
         fs::create_dir_all(place.path("root/tree/closed/full")).unwrap();
         set_mode(&place.path("root/tree/closed"), 0o300);
+
         let error = place.remove().unwrap_err().to_string();
         set_mode(&place.path("root/tree/closed"), 0o700);
         assert!(error.contains("`tree/closed`"), "{error}");

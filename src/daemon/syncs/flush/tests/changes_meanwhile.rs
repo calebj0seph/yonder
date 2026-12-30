@@ -28,6 +28,7 @@ async fn with_large_change(files: &[&str]) -> (Network, Arc<Syncs>) {
         fs::write(network.path("my-project").join(file), "old").unwrap();
     }
     expect_success(&flush(&syncs).await);
+
     fs::write(network.path("my-project/a"), noise(2, 200_000)).unwrap();
     (network, syncs)
 }
@@ -66,10 +67,12 @@ async fn that_leave_out_a_file_keep_what_is_written_then() {
     for caller in CALLERS {
         let (network, syncs) = with_large_change(&["z"]).await;
         fs::write(network.path("my-project/z"), "new").unwrap();
+
         during_large_change(&network, |root| {
             fs::write(root.join(".yonderignore"), "z\n").unwrap();
             fs::write(root.join("z"), SECRET).unwrap();
         });
+
         expect_success(&flush_as(&syncs, caller).await);
         assert_eq!(on_server(&network, "z").as_deref(), Some("old"));
         assert_eq!(on_server(&network, ".yonderignore").as_deref(), Some("z\n"));
@@ -96,12 +99,15 @@ async fn that_only_change_the_capitalisation_give_away_nothing_that_is_left_out(
         )
         .unwrap();
         expect_success(&flush(&syncs).await);
+
         fs::write(network.path("my-project/a"), noise(3, 200_000)).unwrap();
         fs::write(network.path("my-project/export/deep/z"), "new").unwrap();
+
         during_large_change(&network, move |root| {
             fs::rename(root.join(old), root.join(new)).unwrap();
             fs::write(root.join("export/deep/z"), SECRET).unwrap();
         });
+
         expect_success(&flush_as(&syncs, Caller::Watcher).await);
         // The old name is gone, as after any other rename.
         assert_eq!(on_server(&network, "export/deep/z"), None, "{new}");
@@ -116,9 +122,11 @@ async fn that_remove_the_ignore_file_end_the_flush() {
         let (network, syncs) = with_large_change(&[]).await;
         fs::write(network.path("my-project/.yonderignore"), "z\n").unwrap();
         fs::write(network.path("my-project/z"), SECRET).unwrap();
+
         during_large_change(&network, |root| {
             fs::remove_file(root.join(".yonderignore")).unwrap();
         });
+
         let copy = flush_as(&syncs, caller).await;
         expect_failure(&copy, "ignore-file-gone", 6, "--without-ignore-file`");
         assert_eq!(on_server(&network, "z"), None);
@@ -131,10 +139,12 @@ async fn that_add_an_ignore_file_for_a_moment_end_the_flush_after_another_scan()
     for caller in CALLERS {
         let (network, syncs) = with_large_change(&["z"]).await;
         fs::write(network.path("my-project/z"), "new").unwrap();
+
         let (runtime, others) = (tokio::runtime::Handle::current(), Arc::clone(&syncs));
         during_large_change(&network, move |root| {
             fs::write(root.join(".yonderignore"), "z\n").unwrap();
             fs::write(root.join("z"), SECRET).unwrap();
+
             // Calling `block_on` directly on the runtime thread would panic.
             let scan = thread::spawn(move || {
                 runtime.block_on(async {
@@ -144,8 +154,10 @@ async fn that_add_an_ignore_file_for_a_moment_end_the_flush_after_another_scan()
                 });
             });
             scan.join().unwrap();
+
             fs::remove_file(root.join(".yonderignore")).unwrap();
         });
+
         let copy = flush_as(&syncs, caller).await;
         expect_failure(&copy, "ignore-file-gone", 6, "--without-ignore-file`");
         assert_eq!(on_server(&network, "z").as_deref(), Some("old"));
@@ -157,17 +169,20 @@ async fn that_add_an_ignore_file_for_a_moment_end_the_flush_after_another_scan()
 async fn that_add_an_ignore_file_for_a_moment_end_the_flush_that_has_seen_it() {
     for caller in CALLERS {
         let (network, syncs) = with_large_change(&["z"]).await;
+
         let network = Arc::new(network);
         let later = Arc::clone(&network);
         during_large_change(&network, move |root| {
             fs::write(root.join(".yonderignore"), "z\n").unwrap();
             fs::write(root.join("z"), SECRET).unwrap();
+
             // The client compares after the plan has ended, and scans again after that.
             let is_meant = |request: &Request| matches!(request, Request::CompareIndex { .. });
             later.before("devbox", is_meant, move || {
                 fs::remove_file(root.join(".yonderignore")).unwrap();
             });
         });
+
         let copy = flush_as(&syncs, caller).await;
         expect_failure(&copy, "ignore-file-gone", 6, "--without-ignore-file`");
         assert_eq!(on_server(&network, "z").as_deref(), Some("old"));
@@ -183,10 +198,12 @@ async fn that_undo_an_edit_keep_what_is_in_the_way_of_it() {
         fs::create_dir(network.path("my-project/a")).unwrap();
         fs::write(network.path("my-project/a/file"), "old").unwrap();
         expect_success(&flush(&syncs).await);
+
         let theirs = network.path("devbox/my-project/a");
         fs::remove_dir_all(&theirs).unwrap();
         fs::write(&theirs, "theirs").unwrap();
         fs::write(network.path("my-project/a/file"), "new").unwrap();
+
         let root = network.path("my-project");
         let is_meant = |request: &Request| matches!(request, Request::Apply { .. });
         network.before("devbox", is_meant, move || {
@@ -196,6 +213,7 @@ async fn that_undo_an_edit_keep_what_is_in_the_way_of_it() {
                 fs::write(root.join(".yonderignore"), "a/file\n").unwrap();
             }
         });
+
         flush_as(&syncs, Caller::Watcher).await;
         assert_eq!(on_server(&network, "a").as_deref(), Some("theirs"));
     }
@@ -208,6 +226,7 @@ async fn that_leave_out_many_failures_do_not_hide_another_one() {
     for caller in CALLERS {
         let (network, syncs) = with_sync(&["devbox"]).await;
         network.set_room("devbox", Some(100));
+
         fs::create_dir(network.path("my-project/build")).unwrap();
         for number in 0..MAX_FAILED {
             let file = network.path("my-project/build").join(number.to_string());
@@ -215,9 +234,11 @@ async fn that_leave_out_many_failures_do_not_hide_another_one() {
         }
         fs::write(network.path("my-project/code"), noise(1, MANY_PARTS)).unwrap();
         fs::write(network.path("my-project/z"), "small").unwrap();
+
         before_large_file(&network, |root| {
             fs::write(root.join(".yonderignore"), "build/\n").unwrap();
         });
+
         let copy = flush_as(&syncs, caller).await;
         expect_failure(&copy, "server-disk-full", 6, "Free some space");
         let failed: Vec<_> = copy.failed.iter().map(|one| &*one.path).collect();
@@ -230,6 +251,7 @@ async fn that_leave_out_many_failures_do_not_hide_another_one() {
 async fn that_leave_out_some_of_many_failures_change_their_number() {
     let (network, syncs) = with_sync(&["devbox"]).await;
     network.set_room("devbox", Some(100));
+
     for directory in ["build", "src"] {
         fs::create_dir(network.path("my-project").join(directory)).unwrap();
         for number in 0..1100 {
@@ -237,16 +259,20 @@ async fn that_leave_out_some_of_many_failures_change_their_number() {
             fs::write(file.join(number.to_string()), [0; 200]).unwrap();
         }
     }
+
     fs::write(network.path("my-project/z"), noise(1, MANY_PARTS)).unwrap();
     // The server can refuse `z` before Yonder rechecks `.yonderignore`, so `zz` triggers that recheck.
     fs::write(network.path("my-project/zz"), "small").unwrap();
+
     before_large_file(&network, |root| {
         fs::write(root.join(".yonderignore"), "build/\n").unwrap();
     });
+
     let copy = flush_as(&syncs, Caller::Command).await;
     let error = expect_failure(&copy, "server-disk-full", 6, "Free some space");
     let message = error.message;
     assert!(message.ends_with("and 1100 more paths failed"), "{message}");
+
     assert_eq!(copy.failed.len(), MAX_FAILED);
     assert!(copy.failed.iter().all(|one| one.path.starts_with("src/")));
 }
@@ -259,12 +285,14 @@ async fn that_put_a_directory_in_the_place_of_a_large_file_copy_it_at_once() {
         network.set_room("devbox", Some(100));
         fs::write(network.path("my-project/a"), noise(1, MANY_PARTS)).unwrap();
         fs::write(network.path("my-project/z"), "small").unwrap();
+
         before_large_file(&network, |root| {
             fs::write(root.join(".yonderignore"), "# none\n").unwrap();
             fs::remove_file(root.join("a")).unwrap();
             fs::create_dir(root.join("a")).unwrap();
             fs::write(root.join("a/file"), "content").unwrap();
         });
+
         expect_success(&flush_as(&syncs, caller).await);
         assert_eq!(on_server(&network, "a/file").as_deref(), Some("content"));
     }
@@ -276,6 +304,7 @@ async fn that_delete_a_file_are_reported_as_a_deletion() {
     let (network, syncs) = with_large_change(&["z"]).await;
     fs::write(network.path("my-project/.yonderignore"), "z\n").unwrap();
     drop(syncs);
+
     let root = network.path("my-project");
     let is_meant = |request: &Request| matches!(request, Request::CompareIndex { .. });
     // The scan is over, and the plan comes next.
@@ -283,6 +312,7 @@ async fn that_delete_a_file_are_reported_as_a_deletion() {
         fs::write(root.join(".yonderignore"), "# none\n").unwrap();
         fs::remove_file(root.join("z")).unwrap();
     });
+
     let copy = flush(&network.syncs()).await;
     let changes = expect_success(&copy);
     assert_eq!(on_server(&network, "z"), None);
@@ -311,6 +341,7 @@ async fn that_move_a_large_file_to_a_place_that_is_left_out_end_its_sending() {
         if cfg!(windows) && old == "d" {
             continue;
         }
+
         let (network, syncs) = with_sync(&["devbox"]).await;
         network.forbid("devbox", SECRET.as_bytes());
         for directory in ["d", "hidden/d"] {
@@ -318,14 +349,17 @@ async fn that_move_a_large_file_to_a_place_that_is_left_out_end_its_sending() {
         }
         fs::write(network.path("my-project/.yonderignore"), "/hidden/\n").unwrap();
         fs::write(network.path("my-project/d/large"), noise(1, MANY_PARTS)).unwrap();
+
         before_large_file(&network, move |root| {
             fs::rename(root.join(old), root.join(new)).unwrap();
+
             let secrets = SECRET.repeat(MANY_PARTS / SECRET.len() + 1);
             let place = root.join(if old == "d" { "hidden/e/large" } else { new });
             // The size stays the same at every moment.
             let mut file = fs::File::options().write(true).open(place).unwrap();
             file.write_all(&secrets.as_bytes()[..MANY_PARTS]).unwrap();
         });
+
         expect_success(&flush_as(&syncs, Caller::Watcher).await);
         assert_eq!(network.leak("devbox"), None, "{new}");
         assert!(!network.path("devbox/my-project/d/large").exists());
@@ -337,6 +371,7 @@ async fn that_move_a_large_file_to_a_place_that_is_left_out_end_its_sending() {
 async fn that_replace_the_directory_after_the_last_message_are_noticed() {
     let (network, syncs) = with_sync(&["devbox"]).await;
     expect_success(&flush(&syncs).await);
+
     fs::write(network.path("my-project/file"), "new").unwrap();
     let [root, away] = ["my-project", "away"].map(|path| network.path(path));
     let is_meant = |request: &Request| matches!(request, Request::CompareIndex { .. });
@@ -344,6 +379,7 @@ async fn that_replace_the_directory_after_the_last_message_are_noticed() {
         move_away(&root, &away);
         fs::create_dir(&root).unwrap();
     });
+
     let copy = flush(&syncs).await;
     expect_failure(&copy, "local-root-missing", 6, "");
     // The server had already received the change before the directory was replaced.
@@ -355,8 +391,10 @@ async fn that_replace_the_directory_after_the_last_message_are_noticed() {
 async fn flush_while_large_file_changes(count: usize) -> (Arc<Network>, FlushedCopy, usize) {
     let (network, syncs) = with_sync(&["devbox"]).await;
     expect_success(&flush(&syncs).await);
+
     let file = network.path("my-project/large");
     fs::write(&file, noise(1, MANY_PARTS)).unwrap();
+
     let network = Arc::new(network);
     let before = network.change_count("devbox");
     let known = LocalDirectory::find(&network.path("my-project")).unwrap();
@@ -373,8 +411,10 @@ async fn flush_while_large_file_changes(count: usize) -> (Arc<Network>, FlushedC
             }
         })),
     );
+
     let copy = flush(&syncs).await;
     test_moments::set(known.path(), None);
+
     let uploads = network.change_count("devbox") - before;
     (network, copy, uploads)
 }
@@ -385,6 +425,7 @@ async fn that_save_a_large_file_during_its_upload_reach_the_server() {
     let (network, copy, uploads) = flush_while_large_file_changes(1).await;
     expect_success(&copy);
     assert_eq!(uploads, 2);
+
     let [ours, theirs] = ["my-project", "devbox/my-project"]
         .map(|root| fs::read(network.path(root).join("large")).unwrap());
     assert!(ours == theirs);
@@ -420,6 +461,7 @@ async fn that_move_the_directory_away_end_the_flush() {
     ] {
         let (network, syncs) = with_sync(&["devbox"]).await;
         expect_success(&flush(&syncs).await);
+
         // The files need several messages.
         let write_all = |directory: &str, seed: u64| {
             fs::create_dir_all(network.path(directory)).unwrap();
@@ -430,8 +472,10 @@ async fn that_move_the_directory_away_end_the_flush() {
                 fs::write(file, content).unwrap();
             }
         };
+
         write_all("my-project", 0);
         write_all("other", 1000);
+
         let [root, away, other] = ["my-project", "away", "other"].map(|path| network.path(path));
         let is_meant = |request: &Request| matches!(request, Request::Apply { .. });
         network.before("devbox", is_meant, move || {
@@ -439,14 +483,17 @@ async fn that_move_the_directory_away_end_the_flush() {
             for number in 0..300 {
                 fs::write(away.join(format!("{number:03}")), "xxxx").unwrap();
             }
+
             match replacement {
                 Replacement::Nothing => {}
                 Replacement::Directory => move_away(&other, &root),
                 Replacement::Link => link_directory(&other, &root),
             }
         });
+
         let copy = flush(&syncs).await;
         expect_failure(&copy, "local-root-missing", 6, "");
+
         for file in fs::read_dir(network.path("devbox/my-project")).unwrap() {
             let file = file.unwrap().path();
             assert!(!fs::read(&file).unwrap().starts_with(b"xxxx"), "{file:?}");
@@ -472,11 +519,14 @@ mod with_only_a_new_executable_bit {
         let (network, syncs) = with_large_change(&["z"]).await;
         make_executable(&network, "z");
         fs::write(network.path("devbox/my-project/z"), "theirs").unwrap();
+
         during_large_change(&network, |root| {
             fs::write(root.join(".yonderignore"), "other\n").unwrap();
         });
+
         expect_success(&flush_as(&syncs, Caller::Watcher).await);
         assert_eq!(on_server(&network, "z").as_deref(), Some("theirs"));
+
         let copy = flush_as(&syncs, Caller::Command).await;
         assert_eq!(expect_success(&copy).restored.paths, ["z"]);
     }
@@ -486,16 +536,20 @@ mod with_only_a_new_executable_bit {
     async fn undo_no_edit_that_someone_makes_during_the_flush() {
         for (caller, content) in [(Caller::Watcher, "theirs"), (Caller::Command, "old")] {
             let (network, syncs) = with_large_change(&["0"]).await;
+
             let theirs = network.path("devbox/my-project/0");
             fs::hard_link(&theirs, network.path("elsewhere")).unwrap();
             make_executable(&network, "0");
+
             // By `EndFile`, the server has already answered about `0`'s executable bit.
             let is_meant = |request: &Request| matches!(request, Request::EndFile { .. });
             network.before("devbox", is_meant, move || {
                 fs::write(theirs, "theirs").unwrap();
             });
+
             let copy = flush_as(&syncs, caller).await;
             assert_eq!(on_server(&network, "0").as_deref(), Some(content));
+
             if caller == Caller::Command {
                 assert_eq!(expect_success(&copy).restored.paths, ["0"]);
             } else {
@@ -505,6 +559,7 @@ mod with_only_a_new_executable_bit {
                     6,
                     "`yonder flush my-project",
                 );
+
                 // Status still reports `0` as changed because the server does not have the executable bit.
                 let status = syncs.status(name("my-project")).await.unwrap();
                 let differences = status.syncs[0].servers[0].differences.as_ref();

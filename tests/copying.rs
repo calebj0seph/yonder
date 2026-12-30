@@ -85,6 +85,7 @@ fn large(version: &str) -> String {
     let lines = |numbers: Range<u32>| -> String {
         numbers.map(|number| format!("line {number}\n")).collect()
     };
+
     lines(0..60_000) + version + &lines(60_000..120_000)
 }
 
@@ -99,13 +100,16 @@ impl World {
         fs::create_dir(&source).unwrap();
         let world = Self { directory, source };
         world.configure();
+
         let (_, server) = world.run(&["server", "check", "devbox"]);
         assert_eq!(server["sandboxed"], true, "{server:#}");
+
         let write = |path: &str, content: &str| {
             let path = world.source.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, content).unwrap();
         };
+
         write("changed", "old");
         write("large", &"old".repeat(50_000));
         write("changed-in-parts", &large("old"));
@@ -114,14 +118,17 @@ impl World {
         write("file-to-directory", "old");
         write("directory-to-file/file", "old");
         write("replaced/file", "old");
+
         let source = world.source.to_str().unwrap();
         let create = ["sync", "create", source, "--server", "devbox", "--no-watch"];
         let created = world.run(&create);
         assert_eq!(created.0, 0, "{:#}", created.1);
         world.flush().unwrap();
+
         for path in ["build", "left/build"] {
             fs::write(world.copy().join(path), SOMEONES).unwrap();
         }
+
         // Replace a synced directory on the server with a file, which the next flush must restore.
         fs::remove_dir_all(world.copy().join("replaced")).unwrap();
         fs::write(world.copy().join("replaced"), "a file").unwrap();
@@ -130,6 +137,7 @@ impl World {
             fs::remove_dir_all(world.source.join(path)).unwrap();
         }
         fs::remove_file(world.source.join("file-to-directory")).unwrap();
+
         write("changed", "new");
         write("large", &"new".repeat(50_000));
         write("changed-in-parts", &large("new"));
@@ -138,6 +146,7 @@ impl World {
         write("file-to-directory/file", "new");
         write("directory-to-file", "new");
         symlink("new-file", world.source.join("link")).unwrap();
+
         world.run(&["daemon", "stop"]);
         world
     }
@@ -147,6 +156,7 @@ impl World {
         let ssh = self.path("ssh");
         fs::write(&ssh, SSH).unwrap();
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+
         let config = format!(
             "ssh = '{}'\n[servers.devbox]\ndestination = 'devbox'\nroot = '{}'\n\
              remote_command = '{}'\n",
@@ -154,6 +164,7 @@ impl World {
             self.path("root").display(),
             env!("CARGO_BIN_EXE_yonder"),
         );
+
         fs::create_dir_all(self.path("yonder")).unwrap();
         fs::write(self.path("yonder/config.toml"), config).unwrap();
     }
@@ -173,6 +184,7 @@ impl World {
         copy.arg("-a")
             .args([&self.path("root"), &self.path("state"), directory.path()]);
         assert!(copy.status().unwrap().success());
+
         let world = Self {
             directory,
             source: self.source.clone(),
@@ -190,6 +202,7 @@ impl World {
             .env("XDG_STATE_HOME", self.path("state"))
             .output()
             .unwrap();
+
         let document = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|error| panic!("{error} in {output:?}"));
         (output.status.code().unwrap(), document)
@@ -217,6 +230,7 @@ impl World {
     fn expect_repair(&self, number: usize) {
         // Run `server check` so the daemon reconnects immediately instead of waiting for backoff.
         assert_eq!(self.run(&["server", "check", "devbox"]).0, 0);
+
         self.flush()
             .unwrap_or_else(|error| panic!("{number}: {error:#}"));
         self.expect_copy(&["build", "left/build"], number);
@@ -235,6 +249,7 @@ impl World {
                 "{context}: {path}"
             );
         }
+
         copy.remove(Path::new("left"));
         let source = read_tree(&self.source);
         assert!(copy == source, "{context}: {:?}", copy.keys());
@@ -267,9 +282,11 @@ fn read_tree(root: &Path) -> Tree {
             } else {
                 Some(fs::read(&path).unwrap())
             };
+
             tree.insert(path.strip_prefix(root).unwrap().to_owned(), content);
         }
     }
+
     tree
 }
 
@@ -278,6 +295,7 @@ fn read_tree(root: &Path) -> Tree {
 fn for_each_change(test: impl Fn(usize) -> bool + Sync) -> usize {
     let next = AtomicUsize::new(1);
     let end = AtomicUsize::new(usize::MAX);
+
     thread::scope(|scope| {
         for _ in 0..thread::available_parallelism().unwrap().get().min(8) {
             scope.spawn(|| {
@@ -286,6 +304,7 @@ fn for_each_change(test: impl Fn(usize) -> bool + Sync) -> usize {
                     if number >= end.load(Ordering::Relaxed) {
                         break;
                     }
+
                     if !test(number) {
                         end.fetch_min(number, Ordering::Relaxed);
                     }
@@ -293,6 +312,7 @@ fn for_each_change(test: impl Fn(usize) -> bool + Sync) -> usize {
             });
         }
     });
+
     end.into_inner() - 1
 }
 
@@ -303,6 +323,7 @@ fn a_flush_goes_on_after_the_server_was_killed() {
     let count = for_each_change(|number| {
         let world = origin.fork();
         let (flushed, log) = world.flush_with_tracer(number, "");
+
         match flushed {
             Ok(()) => {
                 world.expect_copy(&["build", "left/build"], number);
@@ -313,15 +334,19 @@ fn a_flush_goes_on_after_the_server_was_killed() {
                 let is_connecting =
                     code == "server-unreachable" || code == "server-connection-lost";
                 assert!(is_connecting, "{number}: {document:#}");
+
                 for path in ["build", "left/build"] {
                     let content = fs::read_to_string(world.copy().join(path));
                     assert_eq!(content.unwrap(), SOMEONES, "{number}: {path}");
                 }
+
                 world.expect_repair(number);
             }
         }
+
         log.contains("killed")
     });
+
     // A full flush writes staged files, moves them into place and updates the index at least twice.
     assert!(count > 40, "{count}");
 }
@@ -332,9 +357,11 @@ fn a_flush_goes_on_after_the_server_was_killed() {
 fn create_during_flush(world: &World, path: &str, number: usize) -> String {
     let place = world.copy().join(path);
     let (flushed, log) = world.flush_with_tracer(number, place.to_str().unwrap());
+
     if log.contains("created") {
         assert_eq!(fs::read_to_string(&place).unwrap(), SOMEONES, "{number}");
         let document = flushed.expect_err("the file is in the way");
+
         let copy = &document["syncs"][0]["servers"][0];
         let failed = copy["failed"].as_array().unwrap();
         let failed: Vec<_> = failed
@@ -344,11 +371,13 @@ fn create_during_flush(world: &World, path: &str, number: usize) -> String {
         assert_eq!(failed.len(), 1, "{number}: {document:#}");
         assert_eq!(*failed[0].0, path, "{number}");
         assert_eq!(*failed[0].1, "path-blocked", "{number}");
+
         fs::remove_file(&place).unwrap();
     } else {
         // Either the path already existed or call `number` never occurred, so no blocking file was created.
         flushed.unwrap_or_else(|error| panic!("{number}: {error:#}"));
     }
+
     log
 }
 
@@ -356,15 +385,19 @@ fn create_during_flush(world: &World, path: &str, number: usize) -> String {
 fn a_file_that_appears_at_a_new_path_is_never_replaced() {
     let origin = World::new();
     let created_count = AtomicUsize::new(0);
+
     for_each_change(|number| {
         let world = origin.fork();
         let log = create_during_flush(&world, "new-file", number);
         world.expect_repair(number);
+
         if log.contains("created") {
             created_count.fetch_add(1, Ordering::Relaxed);
         }
+
         !log.is_empty()
     });
+
     let count = created_count.into_inner();
     assert!(count > 20, "{count}");
 }
@@ -375,14 +408,17 @@ fn a_file_that_appears_where_yonder_makes_a_directory_again_is_never_replaced() 
     let world = World::new();
     let log = create_during_flush(&world, "replaced", 0);
     assert!(log.contains("created"), "{log}");
+
     // An automatic flush skips checking files on disk, whereas an explicit flush checks every file.
     assert_eq!(world.run(&["sync", "start", "my-project"]).0, 0);
+
     let file = world.copy().join("replaced/file");
     let start = Instant::now();
     while !file.exists() {
         assert!(start.elapsed() < TIME_LIMIT, "the file does not come back");
         thread::sleep(Duration::from_millis(20));
     }
+
     world.expect_copy(&["build", "left/build"], 0);
 }
 
@@ -393,6 +429,7 @@ fn a_very_deep_directory_can_be_renamed() {
     fs::create_dir_all(deep("a")).unwrap();
     fs::write(deep("a").join("file"), "content").unwrap();
     world.flush().unwrap();
+
     fs::rename(world.source.join("a"), world.source.join("b")).unwrap();
     world.flush().unwrap();
     world.expect_copy(&["build", "left/build"], 0);
@@ -410,6 +447,7 @@ async fn one_connection_can_use_hundreds_of_syncs() {
         program: "sh".into(),
         arguments: arguments.map(str::to_owned).to_vec(),
     };
+
     let details = ClientDetails {
         role: Role::Primary,
         session: SessionId::random(),
@@ -418,6 +456,7 @@ async fn one_connection_can_use_hundreds_of_syncs() {
     let connection = transport::connect(&command, &root, &details).await;
     // Dropping `connection` closes stdin and terminates the server.
     let mut connection = connection.unwrap();
+
     let link = &mut connection.link;
     let mut request = async |message| {
         let frame = Frame {
@@ -425,6 +464,7 @@ async fn one_connection_can_use_hundreds_of_syncs() {
             message,
         };
         link.outgoing.send(frame).await.unwrap();
+
         loop {
             match link.incoming.recv().await.unwrap().message {
                 Reply::Compares(_) => {}
@@ -432,9 +472,11 @@ async fn one_connection_can_use_hundreds_of_syncs() {
             }
         }
     };
+
     let client = Id::random();
     let opened = request(Request::OpenRoot { client }).await;
     assert_eq!(opened, Reply::RootOpened);
+
     for number in 0..600 {
         let key = SyncKey {
             name: format!("sync-{number}").try_into().unwrap(),
@@ -442,6 +484,7 @@ async fn one_connection_can_use_hundreds_of_syncs() {
         };
         let created = request(Request::CreateSync(key.clone())).await;
         assert_eq!(created, Reply::SyncCreated(Vec::new()));
+
         let compare = Request::CompareIndex {
             key,
             digest: Digest::of(&Index::new()),

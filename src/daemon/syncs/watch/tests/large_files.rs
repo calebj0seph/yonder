@@ -27,10 +27,12 @@ async fn count_with_the_chunks_that_were_sent() {
     let large = world.network.path("my-project/large");
     let mut content = noise(1, LARGE);
     fs::write(&large, &content).unwrap();
+
     world.edit("file", "new");
     sleep(SOON).await;
     let before = world.automatic().await.unwrap();
     assert!(before.sent_bytes >= LARGE as u64);
+
     content[LARGE / 2] ^= 1;
     fs::write(&large, &content).unwrap();
     world
@@ -38,10 +40,12 @@ async fn count_with_the_chunks_that_were_sent() {
         .watchers
         .report_change("large", ChangeKind::Modified);
     sleep(SOON).await;
+
     let after = world.automatic().await.unwrap();
     assert_eq!(after.sent_files, before.sent_files + 1);
     let bytes = after.sent_bytes - before.sent_bytes;
     assert!((1..LARGE as u64 / 2).contains(&bytes), "{bytes} bytes");
+
     let copy = world.network.path("devbox/my-project/large");
     assert!(fs::read(copy).unwrap() == content);
 }
@@ -56,6 +60,7 @@ async fn do_not_hold_up_the_end_of_a_sync() {
     world.create(&["devbox"], true).await.unwrap();
     // Real time runs in this test, so wait for an explicit flush instead of sleeping a fixed duration.
     world.flush().await;
+
     let answer = |request: &Request| match request {
         Request::CompareIndex { .. } => vec![Reply::IndexEnd],
         Request::FileData { .. } => {
@@ -68,8 +73,10 @@ async fn do_not_hold_up_the_end_of_a_sync() {
             overwritten: Vec::new(),
         }],
     };
+
     world.network.set("devbox", Condition::Answers(answer));
     world.network.cut("devbox").await;
+
     // Large enough that the client blocks waiting for replies before finishing the transfer.
     let large = noise(1, 10 * LARGE);
     fs::write(world.network.path("my-project/file"), large).unwrap();
@@ -77,6 +84,7 @@ async fn do_not_hold_up_the_end_of_a_sync() {
     while !HAS_CONTENT.with_borrow(|has_content| *has_content) {
         sleep(Duration::from_millis(1)).await;
     }
+
     let started = Instant::now();
     assert_eq!(world.stop().await, []);
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -93,6 +101,7 @@ async fn do_not_hide_what_is_in_the_way_of_their_directory() {
         let small = world.network.path("my-project/a").join(number.to_string());
         fs::write(small, noise(number, 10_000)).unwrap();
     }
+
     let sent = async || world.automatic().await.unwrap().sent_files;
     let before = sent().await;
     world.edit("file", "one");
@@ -100,6 +109,7 @@ async fn do_not_hide_what_is_in_the_way_of_their_directory() {
     let first = sent().await;
     // Several files inside `a` can be sent before the server reports that `a` is blocked.
     assert!((1..=12).contains(&(first - before)), "{}", first - before);
+
     for content in ["two", "three", "four"] {
         world.edit("file", content);
         sleep(SOON).await;
@@ -107,6 +117,7 @@ async fn do_not_hide_what_is_in_the_way_of_their_directory() {
         let error = world.automatic().await.unwrap().error.unwrap();
         assert_eq!(error.code, "path-blocked");
     }
+
     assert_eq!(sent().await - first, 3);
 
     // An explicit flush retries postponed paths immediately.
@@ -122,12 +133,14 @@ async fn are_sent_again_when_the_user_moves_what_is_blocked() {
     let world = World::watched(&["devbox"]).await;
     fs::write(world.network.path("devbox/my-project/a"), "theirs").unwrap();
     fs::create_dir(world.network.path("my-project/a")).unwrap();
+
     world.edit("a/large", "content");
     sleep(SOON).await;
     assert_eq!(
         world.automatic().await.unwrap().error.unwrap().code,
         "path-blocked"
     );
+
     let [old, new] = ["my-project/a", "my-project/b"].map(|path| world.network.path(path));
     fs::rename(old, new).unwrap();
     world
@@ -138,6 +151,7 @@ async fn are_sent_again_when_the_user_moves_what_is_blocked() {
         .network
         .watchers
         .report_change("b", ChangeKind::NewDirectory);
+
     sleep(SOON).await;
     assert_eq!(world.automatic().await.unwrap().error, None);
     assert_eq!(world.on("devbox", "b/large").as_deref(), Some("content"));
@@ -157,6 +171,7 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
         let world = World::watched(&["devbox"]).await;
         COUNTS.take();
         FULL.set(is_full);
+
         let answer = |request: &Request| {
             let failed = match request {
                 Request::CompareIndex { .. } => {
@@ -174,6 +189,7 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
                     let reason = FailureReason::NoRoom;
                     let path = path.clone();
                     let failed = FailedPath { path, reason };
+
                     if FULL.with_borrow(|is_full| *is_full) {
                         Vec::new()
                     } else {
@@ -188,16 +204,20 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
                 }
                 _ => Vec::new(),
             };
+
             vec![Reply::Changed {
                 failed,
                 overwritten: Vec::new(),
             }]
         };
+
         world.network.set("devbox", Condition::Answers(answer));
         world.network.cut("devbox").await;
+
         fs::write(world.network.path("my-project/large"), noise(1, LARGE)).unwrap();
         world.edit("file", "new");
         sleep(SOON).await;
+
         let [large, others] = COUNTS.with_borrow(|counts| *counts);
         assert_eq!(large, 1);
         let code = if is_full {
@@ -211,12 +231,15 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
             world.edit("file", &format!("content {number}"));
             sleep(SOON).await;
         }
+
         let [large, others_now] = COUNTS.with_borrow(|counts| *counts);
         assert_eq!(large, 1, "while the disk is full: {is_full}");
         assert!(others_now >= others + 3);
         assert_eq!(world.automatic().await.unwrap().error.unwrap().code, code);
+
         sleep(schedule::FIRST_RETRY).await;
         assert_eq!(COUNTS.with_borrow(|counts| counts[0]), 2);
+
         // Retry intervals back off up to `LAST_RETRY`.
         sleep(HOUR).await;
         let count = COUNTS.with_borrow(|counts| counts[0]);
@@ -225,6 +248,7 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
         world.network.set("devbox", Condition::Up);
         world.network.cut("devbox").await;
         sleep(schedule::LAST_RETRY + SOON).await;
+
         let copy = world.network.path("devbox/my-project/large");
         assert!(fs::read(copy).unwrap() == noise(1, LARGE));
         assert_eq!(world.automatic().await.unwrap().error, None);
@@ -238,20 +262,25 @@ async fn that_failed_do_not_hold_up_smaller_ones() {
     let world = World::watched(&["devbox"]).await;
     world.network.set_room("devbox", Some(LARGE as u64 / 2));
     fs::write(world.network.path("my-project/large"), noise(1, 12 * LARGE)).unwrap();
+
     world.edit("small", "content");
     sleep(SOON).await;
     assert_eq!(world.on("devbox", "small").as_deref(), Some("content"));
+
     sleep(HOUR).await;
     world.edit("small", "new");
     sleep(SOON).await;
     assert_eq!(world.on("devbox", "small").as_deref(), Some("new"));
+
     let error = world.automatic().await.unwrap().error.unwrap();
     assert_eq!(error.code, "server-disk-full");
+
     let copy = world.flush().await;
     assert_eq!(copy.error.unwrap().code, "server-disk-full");
 
     world.network.set_room("devbox", None);
     sleep(schedule::LAST_RETRY + SOON).await;
+
     let copy = world.network.path("devbox/my-project/large");
     assert!(fs::read(copy).unwrap() == noise(1, 12 * LARGE));
 }
@@ -265,6 +294,7 @@ fn while_it_is_read(
     let root = world.network.path("my-project");
     let known = LocalDirectory::find(&root).unwrap();
     let file = root.join(file);
+
     let change = move |moment| change(moment, &file);
     test_moments::set(known.path(), Some(Arc::new(change)));
 }
@@ -276,10 +306,12 @@ async fn that_grow_all_the_time_arrive() {
     let world = World::watched(&["devbox"]).await;
     let log = world.network.path("my-project/log");
     fs::write(&log, noise(1, 3 * LARGE)).unwrap();
+
     while_it_is_read(&world, "log", |_, log| {
         let mut log = fs::File::options().append(true).open(log).unwrap();
         log.write_all(b"one more line\n").unwrap();
     });
+
     let before = world.automatic().await.unwrap().sent_bytes;
     let watchers = &world.network.watchers;
     let mut size = 0;
@@ -287,13 +319,16 @@ async fn that_grow_all_the_time_arrive() {
         watchers.report_change("log", ChangeKind::Modified);
         sleep(SOON).await;
         assert_eq!(world.automatic().await.unwrap().error, None);
+
         let copy = fs::read(world.network.path("devbox/my-project/log")).unwrap();
         assert!(copy.len() >= 3 * LARGE && fs::read(&log).unwrap().starts_with(&copy));
         assert!(copy.len() > size, "nothing new was copied");
         size = copy.len();
     }
+
     let known = LocalDirectory::find(&world.network.path("my-project")).unwrap();
     test_moments::set(known.path(), None);
+
     let sent = world.automatic().await.unwrap().sent_bytes - before;
     assert!(sent < 4 * LARGE as u64, "{sent} bytes");
 }
@@ -305,11 +340,13 @@ async fn that_are_rewritten_all_the_time_are_sent_less_and_less_often() {
     let world = World::watched(&["devbox"]).await;
     let file = world.network.path("my-project/database");
     fs::write(&file, noise(1, 3 * LARGE)).unwrap();
+
     let count = AtomicU64::new(0);
     while_it_is_read(&world, "database", move |moment, file| {
         if moment != Moment::Between {
             return;
         }
+
         // Rewrite the last eight bytes on every tenth `Moment::Between`.
         let number = count.fetch_add(1, Ordering::Relaxed);
         if number % 10 == 9 {
@@ -318,9 +355,11 @@ async fn that_are_rewritten_all_the_time_are_sent_less_and_less_often() {
             file.write_all(&number.to_le_bytes()).unwrap();
         }
     });
+
     let before = world.automatic().await.unwrap().sent_bytes;
     let watchers = &world.network.watchers;
     watchers.report_change("database", ChangeKind::Modified);
+
     // Postponement suppresses retries while edits to `other` flush.
     for number in 0..4 {
         world.edit("other", &number.to_string());
@@ -329,6 +368,7 @@ async fn that_are_rewritten_all_the_time_are_sent_less_and_less_often() {
         assert_eq!(error.code, "file-changing");
         assert_eq!(world.on("devbox", "other"), Some(number.to_string()));
     }
+
     let sent = world.automatic().await.unwrap().sent_bytes - before;
     assert!(
         (LARGE as u64..4 * LARGE as u64).contains(&sent),
@@ -339,6 +379,7 @@ async fn that_are_rewritten_all_the_time_are_sent_less_and_less_often() {
     test_moments::set(known.path(), None);
     sleep(HOUR).await;
     assert_eq!(world.automatic().await.unwrap().error, None);
+
     let copy = fs::read(world.network.path("devbox/my-project/database")).unwrap();
     assert!(copy == fs::read(&file).unwrap());
 }

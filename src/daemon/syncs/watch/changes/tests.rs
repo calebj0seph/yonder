@@ -24,10 +24,12 @@ impl Place {
             directory: TestDirectory::new(),
             changes: Changes::default(),
         };
+
         for directory in ["source", "target"] {
             fs::create_dir_all(place.root().join(directory)).unwrap();
             fs::write(place.root().join(directory).join("file"), "content").unwrap();
         }
+
         fs::write(place.root().join(IGNORE_FILE), patterns).unwrap();
         place.changes.start(&place.root(), needs, Box::new(|| {}));
         place
@@ -76,6 +78,7 @@ mod patterns {
                 assert!(!place.counts(path, kind), "{path} {kind:?}");
             }
         }
+
         for path in ["source/file", "source/new", "new/target-file"] {
             assert!(place.counts(path, ChangeKind::Modified), "{path}");
         }
@@ -96,10 +99,12 @@ mod patterns {
         assert!(!place.counts("target", ChangeKind::Appeared));
         // Could have been either a tracked file or an ignored directory.
         assert!(place.counts("target", ChangeKind::Removed));
+
         fs::remove_dir_all(place.root().join("target")).unwrap();
         // Cannot tell on disk whether the path was a file or an ignored directory.
         assert!(place.counts("target", ChangeKind::Appeared));
         assert!(!place.counts("target", ChangeKind::NewDirectory));
+
         fs::write(place.root().join("target"), "a file").unwrap();
         assert!(place.counts("target", ChangeKind::Modified));
     }
@@ -126,6 +131,7 @@ mod patterns {
         } else {
             &[".yonderignore"]
         };
+
         for spelling in spellings {
             let place = Place::scanned("target/\n");
             assert!(place.counts(spelling, ChangeKind::Modified), "{spelling}");
@@ -138,6 +144,7 @@ mod patterns {
         let place = Place::new("target/\n");
         let start = place.changes.start_scan();
         let scanned = place.scan();
+
         place.counts(IGNORE_FILE, ChangeKind::Modified);
         place.changes.finish_scan(&start, &scanned);
         assert!(place.counts("target/file", ChangeKind::Modified));
@@ -172,6 +179,7 @@ fn a_change_of_a_directory_itself_does_not_count() {
     for place in [Place::new(""), Place::scanned("")] {
         assert!(!place.counts("source", ChangeKind::Modified));
         assert!(place.counts("source", ChangeKind::Appeared));
+
         fs::remove_dir_all(place.root().join("source")).unwrap();
         fs::write(place.root().join("source"), "a file").unwrap();
         assert!(place.counts("source", ChangeKind::Modified));
@@ -186,13 +194,16 @@ fn new_directories_need_the_watcher_once_until_it_deals_with_them() {
         for path in paths {
             place.counts(path, ChangeKind::NewDirectory);
         }
+
         let mut count = 0;
         while let Ok(Need::Watches) = place.needed.try_recv() {
             count += 1;
         }
+
         place.changes.take_new_watches();
         count
     };
+
     assert_eq!(needed(&["a", "b"]), 1);
     assert_eq!(needed(&["c"]), 1);
     assert_eq!(needed(&["target/ignored"]), 0);

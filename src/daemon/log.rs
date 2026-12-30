@@ -28,6 +28,7 @@ pub fn start(directory: &StateDirectory) -> io::Result<()> {
         .with_target(false)
         .with_writer(log.and(io::stderr))
         .init();
+
     panic::set_hook(Box::new(|panic| tracing::error!("{panic}")));
     Ok(())
 }
@@ -47,6 +48,7 @@ impl LogFile {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
+
         Ok(Self {
             file: File::create_new(&path)?,
             path,
@@ -61,6 +63,7 @@ impl Write for LogFile {
         if self.size + bytes.len() as u64 > self.max_size {
             *self = Self::create(self.path.clone(), self.max_size)?;
         }
+
         let written = self.file.write(bytes)?;
         self.size += written as u64;
         Ok(written)

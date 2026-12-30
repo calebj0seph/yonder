@@ -20,6 +20,7 @@ pub type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 pub enum Pipes {
     /// Standard OS pipes supported by every `ssh` build.
     Ordinary,
+
     /// Overlapped named pipes whose reads and writes complete asynchronously. Windows' `ssh.exe` reads
     /// ordinary pipes in blocks of at most 2 KiB, capping uploads at about 14 MiB/s.
     #[cfg(windows)]
@@ -48,6 +49,7 @@ impl SshProcess {
             .env("SSH_ASKPASS", "/dev/null")
             .env("SSH_ASKPASS_REQUIRE", "force")
             .kill_on_drop(true);
+
         match pipes {
             Pipes::Ordinary => Self::start_ordinary(command),
             #[cfg(windows)]
@@ -59,11 +61,13 @@ impl SshProcess {
         // Remove `STDIO_MODE` inherited from the user's environment, or `ssh.exe` fails on ordinary pipes.
         #[cfg(windows)]
         command.env_remove(overlapped::STDIO_MODE);
+
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+
         let missing = "the child was started with a pipe";
         Ok(Self {
             stdin: Box::new(child.stdin.take().expect(missing)),

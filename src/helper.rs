@@ -106,12 +106,15 @@ pub fn guard(arguments: &[&str], root: &DataRoot) -> io::Result<()> {
         .args(arguments)
         .stderr(OwnedFd::from(helpers_socket))
         .spawn()?;
+
     // This fails only when no program starts.
     let _lock = share_lock_of_helper(socket, root);
+
     let session = Pid::from_child(&helper);
     // `NOWAIT` keeps the helper's process ID, and therefore the session ID, reserved until `wait`.
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     let ended = retry_on_intr(|| waitid(WaitId::Pid(session), options))?;
+
     // If the helper exited with status 0, it either ended the session itself or left it alone because the
     // program finished.
     if ended.and_then(|status| status.exit_status()) != Some(0) {
@@ -120,6 +123,7 @@ pub fn guard(arguments: &[&str], root: &DataRoot) -> io::Result<()> {
             .build()?;
         runtime.block_on(session::end(session));
     }
+
     helper.wait()?;
     Ok(())
 }
@@ -131,6 +135,7 @@ fn share_lock_of_helper(mut socket: UnixStream, root: &DataRoot) -> io::Result<P
     socket.read_exact(&mut id)?;
     let id = String::from_utf8_lossy(&id).into_owned();
     let id = Id::try_from(id).map_err(io::Error::other)?;
+
     let lock = server::share_program_lock(root, &id)?;
     socket.write_all(&LOCKED)?;
     Ok(lock)
@@ -155,6 +160,7 @@ pub fn input() -> io::Result<Box<dyn AsyncRead + Unpin>> {
     {
         return Ok(Box::new(pipe::Receiver::from_owned_fd(input)?));
     }
+
     let socket = UnixStream::from(input);
     socket.set_nonblocking(true)?;
     Ok(Box::new(tokio::net::UnixStream::from_std(socket)?))
@@ -167,10 +173,12 @@ pub async fn serve(
     root: &DataRoot,
 ) -> io::Result<()> {
     setsid()?;
+
     // The connection has ended if this fails.
     if send_banner(&mut writer).await.is_err() {
         return Ok(());
     }
+
     let reader = Box::pin(TimeoutReader::new(reader));
     let (mut link, carry) = link(
         FramedRead::new(reader, FrameCodec::new()),
@@ -178,6 +186,7 @@ pub async fn serve(
         QUEUE_LENGTH,
     );
     let mut carry = Box::pin(carry);
+
     let request = select! {
         request = link.incoming.recv() => request,
         _ = &mut carry => None,
@@ -201,6 +210,7 @@ pub async fn serve(
         yield_now().await;
         opened
     };
+
     let opened = select! {
         biased;
         // `carry` also reads whatever has arrived, so check it first.
@@ -209,6 +219,7 @@ pub async fn serve(
         _ = link.incoming.recv() => return Ok(()),
         opened = opened => opened,
     };
+
     let started = opened.and_then(|directory| start_program(directory, &start));
     let (program, _directory) = match started {
         Ok(started) => started,
@@ -222,15 +233,18 @@ pub async fn serve(
             return Ok(());
         }
     };
+
     let Link {
         outgoing, incoming, ..
     } = link;
+
     // The channel can hold every input chunk the client is allowed to have in flight, so sending another
     // chunk when the channel is full breaks the protocol.
     let (input, chunks) = mpsc::channel(INPUT_WINDOW);
     let input = start.has_input.then_some(input);
     let mut requests = Box::pin(follow_requests(incoming, input));
     let mut run = Box::pin(run(program, chunks, outgoing));
+
     let mut has_ended = false;
     loop {
         select! {
@@ -247,6 +261,7 @@ pub async fn serve(
 
     // Nobody receives the output from here on.
     drop(carry);
+
     let discard_output = async {
         // Keep draining output so a program blocked on a full pipe can still clean up.
         if !has_ended {
@@ -258,6 +273,7 @@ pub async fn serve(
         () = session::end(getpid()) => {}
         () = discard_output => {}
     }
+
     Ok(())
 }
 
@@ -279,14 +295,18 @@ fn start_program(
     start: &Start,
 ) -> Result<(Child, ProgramDirectory), NotStarted> {
     let path = processes::path_of(&directory.directory);
+
     // `sshd` always sets `SHELL` to the account's shell.
     let shell = PathBuf::from(std::env::var_os("SHELL").unwrap_or_default());
     let shell_name = shell.file_name().unwrap_or_default();
+
     // A leading `-` tells every shell to run as a login shell, whereas not every shell has a flag for this.
     let mut name = OsString::from("-");
     name.push(shell_name);
+
     // Some builds of `bash`, such as on macOS and Alpine, ignore a leading `-` when `-c` is given.
     let login_option = (shell_name == "bash").then_some("-l");
+
     let (arguments, text, words) = match &start.command {
         // `fish` does not support `$@`.
         ShellCommand::Text(text) => ("", &text[..], &[][..]),
@@ -295,6 +315,7 @@ fn start_program(
             (r#" "$YONDER_SHELL" "$@""#, &br#"exec "$@""#[..], &words[..])
         }
     };
+
     let text = OsString::from_vec([IN_DIRECTORY.as_bytes(), text].concat());
     let mut command = std::process::Command::new(&shell);
     command
@@ -316,6 +337,7 @@ fn start_program(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
     let program = Command::from(command).spawn();
     let program = program.map_err(|error| NotStarted::Shell(Failure(error.to_string())))?;
     Ok((program, directory))
@@ -350,10 +372,12 @@ async fn run(mut program: Child, chunks: mpsc::Receiver<Vec<u8>>, outgoing: ToCl
     let output = program.stdout.take().expect(missing);
     let errors = program.stderr.take().expect(missing);
     let input = program.stdin.take();
+
     // These fail only when the connection has ended.
     let _ = outgoing
         .send(frame(FromHelper::FromProgram(FromProgram::Started)))
         .await;
+
     let ended = async {
         let (status, (), ()) = tokio::join!(
             program.wait(),
@@ -362,6 +386,7 @@ async fn run(mut program: Child, chunks: mpsc::Receiver<Vec<u8>>, outgoing: ToCl
         );
         status.expect("the program is our child")
     };
+
     let status = select! {
         status = ended => status_code(status),
         never = pass_input(input, chunks, &outgoing) => match never {},
@@ -398,11 +423,13 @@ async fn pass_input(
             if input.write_all(&chunk).await.is_err() {
                 break;
             }
+
             let _ = outgoing
                 .send(frame(FromHelper::FromProgram(FromProgram::InputTaken)))
                 .await;
         }
     }
+
     drop(chunks);
     pending().await
 }

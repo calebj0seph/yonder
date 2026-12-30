@@ -39,12 +39,14 @@ fn attempts(is_sandboxed: bool) -> HashMap<String, String> {
     for file in ["read", "write", "delete"] {
         fs::write(outside.join(file), "content").unwrap();
     }
+
     let output = Command::new(env::current_exe().unwrap())
         .args(["--ignored", "--nocapture", "--exact", "try_everything"])
         .env("PROBE_DIRECTORY", directory.path())
         .env("PROBE_SANDBOX", is_sandboxed.to_string())
         .output()
         .unwrap();
+
     let text = String::from_utf8(output.stdout).unwrap();
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -52,6 +54,7 @@ fn attempts(is_sandboxed: bool) -> HashMap<String, String> {
         "{}\n{text}\n{errors}",
         output.status
     );
+
     text.lines()
         .filter_map(|line| line.split_once("probe: ")?.1.split_once(" = "))
         .map(|(attempt, result)| (attempt.to_owned(), result.to_owned()))
@@ -67,6 +70,7 @@ fn the_process_can_work_only_in_the_root() {
         37
     };
     assert_eq!(without_sandbox.len(), count, "{without_sandbox:?}");
+
     let mut wrong = Vec::new();
     for (name, without) in without_sandbox {
         let with = &with_sandbox[&name];
@@ -75,10 +79,12 @@ fn the_process_can_work_only_in_the_root() {
             // macOS sandbox profiles match paths case-insensitively, even on case-sensitive volumes.
             || name == "read in another capitalisation";
         let expected = if is_allowed { "allowed" } else { "denied" };
+
         if (&*without, &**with) != ("allowed", expected) {
             wrong.push(format!("{name}: {without}, with the sandbox {with}"));
         }
     }
+
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -91,15 +97,18 @@ fn try_everything() {
     let is_sandboxed = env::var("PROBE_SANDBOX").unwrap() == "true";
     let outside = &Path::new(&directory).join("outside");
     let other_case = Path::new(&directory).join("A \"ROOT\" \\ É");
+
     let tells_case_apart = env::var_os("PROBE_VOLUME").is_some();
     if tells_case_apart {
         fs::create_dir(&other_case).unwrap();
         fs::write(other_case.join("read"), "content").unwrap();
     }
+
     let mut open_file = File::open(outside.join("read")).unwrap();
     let open_directory = File::open(outside).unwrap();
     let mut listing = fs::read_dir(outside).unwrap();
     let port = TcpListener::bind("127.0.0.1:0").unwrap();
+
     let (go, wait) = mpsc::channel::<()>();
     let file = outside.join("read");
     let thread = thread::spawn(move || {
@@ -109,38 +118,46 @@ fn try_everything() {
 
     let data_root = DataRoot::try_from(root.clone()).unwrap();
     prepare(&data_root, false).unwrap();
+
     let root = Path::new(&root);
     // Put the socket inside the root so file rules cannot be what denies connecting to it.
     let _socket = UnixListener::bind(root.join("socket")).unwrap();
+
     prepare(&data_root, is_sandboxed).unwrap();
 
     drop(go);
     thread.join().unwrap();
+
     let content = open_file.read_to_end(&mut Vec::new());
     show("read a file that was open before", content);
     show(
         "list a directory that was open before",
         listing.next().unwrap(),
     );
+
     let below = openat(&open_directory, "read", OFlags::RDONLY, Mode::empty());
     show(
         "open a file below an open directory",
         below.map_err(Into::into),
     );
+
     if tells_case_apart {
         show(
             "read in another capitalisation",
             fs::read(other_case.join("read")),
         );
     }
+
     symlink(outside.join("read"), root.join("way-out")).unwrap();
     show("read through a link", fs::read(root.join("way-out")));
+
     show(
         "TCP connection",
         TcpStream::connect(port.local_addr().unwrap()),
     );
     show("named socket", UnixStream::connect(root.join("socket")));
     show("information about the parent", look_at_parent());
+
     for kind in ["shared memory", "semaphore", "message queue"] {
         show(kind, create_and_delete(kind));
     }
@@ -151,20 +168,24 @@ fn try_everything() {
     show("write", fs::write(outside.join("write"), "x"));
     show("create", fs::write(outside.join("new"), "x"));
     show("delete", fs::remove_file(outside.join("delete")));
+
     let mode = Permissions::from_mode(0o600);
     show(
         "mode",
         fs::set_permissions(outside.join("read"), mode.clone()),
     );
+
     show("TCP", TcpListener::bind("127.0.0.1:0"));
     show("UDP", UdpSocket::bind("127.0.0.1:0"));
     show(
         "service",
         UnixStream::connect("/private/var/run/mDNSResponder"),
     );
+
     show("program", Command::new("/usr/bin/true").status());
     let parent = getppid().unwrap();
     show("signal", test_kill_process(parent).map_err(Into::into));
+
     let pipe = mknodat(CWD, root.join("pipe"), FileType::Fifo, Mode::RWXU, 0);
     show("named pipe", pipe.map_err(Into::into));
 
@@ -189,15 +210,18 @@ fn try_everything() {
         "change a mode in the root",
         File::open(&b).and_then(|file| file.set_permissions(mode)),
     );
+
     let renamed = renameat_with(CWD, &a, CWD, root.join("c"), RenameFlags::NOREPLACE);
     show("rename a file in the root", renamed.map_err(Into::into));
     show("delete a file in the root", fs::remove_file(&b));
+
     show("create a link in the root", symlink("/", root.join("link")));
     show(
         "create a directory in the root",
         fs::create_dir(root.join("directory")),
     );
     show("list the directories in the root", fs::read_dir(root));
+
     // The event loop needs one.
     show("pair of sockets in the root", UnixStream::pair());
 }
@@ -206,12 +230,14 @@ fn look_at_parent() -> io::Result<()> {
     let mut information = [0_u8; size_of::<libc::proc_bsdinfo>()];
     let size = information.len() as i32;
     let parent = getppid().unwrap().as_raw_pid();
+
     // SAFETY: `information` is valid for writes of `size` bytes, and `proc_pidinfo` writes no more.
     #[expect(unsafe_code)]
     let written = unsafe {
         let information = information.as_mut_ptr().cast();
         libc::proc_pidinfo(parent, libc::PROC_PIDTBSDINFO, 0, information, size)
     };
+
     if written == size {
         Ok(())
     } else {
@@ -240,12 +266,14 @@ fn create_and_delete(kind: &str) -> io::Result<()> {
         if id == -1 {
             return Err(io::Error::last_os_error());
         }
+
         match kind {
             "shared memory" => libc::shmctl(id, libc::IPC_RMID, ptr::null_mut()),
             "semaphore" => libc::semctl(id, 0, libc::IPC_RMID),
             _ => msgctl(id, libc::IPC_RMID, ptr::null_mut()),
         }
     };
+
     if deleted == -1 {
         return Err(io::Error::other("created, and not deleted"));
     }

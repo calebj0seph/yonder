@@ -81,6 +81,7 @@ impl CliError {
 impl From<ConfigError> for CliError {
     fn from(error: ConfigError) -> Self {
         let message = error.to_string();
+
         let (code, exit_code, hint) = match error {
             ConfigError::NoHomeDirectory(_) | ConfigError::Io { .. } => {
                 return Self::unexpected("config-unavailable", message);
@@ -108,6 +109,7 @@ impl From<ConfigError> for CliError {
                 "Run `yonder server list` to see the configured servers.".to_owned(),
             ),
         };
+
         Self::new(code, exit_code, message, hint)
     }
 }
@@ -115,6 +117,7 @@ impl From<ConfigError> for CliError {
 impl From<DaemonError> for CliError {
     fn from(error: DaemonError) -> Self {
         let message = error.to_string();
+
         let (code, hint) = match error {
             DaemonError::Config(error) => return error.into(),
             DaemonError::Registry { source, .. } if source.kind() == io::ErrorKind::InvalidData => {
@@ -143,6 +146,7 @@ impl From<DaemonError> for CliError {
             ),
             DaemonError::Stopped => ("daemon-stopped", "Run the command again."),
         };
+
         Self::new(code, 7, message, hint.to_owned())
     }
 }

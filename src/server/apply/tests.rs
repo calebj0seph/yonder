@@ -45,12 +45,14 @@ impl Place {
     pub fn new() -> Self {
         let root = TestDirectory::new();
         fs::create_dir(root.path().join(".yonder")).unwrap();
+
         let records = Records::open(root.path()).unwrap();
         let key = SyncKey {
             name: "my-project".to_owned().try_into().unwrap(),
             id: Id::random(),
         };
         records.create(&Id::random(), &key, None).unwrap().unwrap();
+
         Self {
             sync: records.open_sync(&key).unwrap(),
             records,
@@ -110,6 +112,7 @@ impl Place {
         let [FailedPath { path, reason }] = failed.as_slice() else {
             panic!("{failed:?}");
         };
+
         assert_eq!(path.as_str(), blocked);
         assert!(matches!(reason, FailureReason::Blocked(_)), "{reason:?}");
     }
@@ -124,6 +127,7 @@ impl Place {
                 true
             })
             .unwrap();
+
         index.keys().map(|path| path.as_str().to_owned()).collect()
     }
 }
@@ -141,6 +145,7 @@ fn changes(removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Changes {
             Wanted::Link(target) => (Entry::Symlink(ContentId::of(target.as_bytes())), *target),
             Directory => (Entry::Directory, ""),
         };
+
         contents.extend_from_slice(content.as_bytes());
         Put {
             path: path(name),
@@ -148,6 +153,7 @@ fn changes(removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Changes {
             source: ContentSource::Sent(content.len() as u32),
         }
     });
+
     Changes {
         puts: puts.collect(),
         removals: removals.to_vec(),
@@ -166,6 +172,7 @@ mod our_paths {
     fn get_new_files_and_directories() {
         let mut place = Place::new();
         place.put(&[("a", Directory), ("a/b", File("one")), ("c", File(""))]);
+
         assert_eq!(place.read("a/b"), "one");
         assert_eq!(place.read("c"), "");
         assert_eq!(place.indexed(), ["a", "a/b", "c"]);
@@ -183,10 +190,12 @@ mod our_paths {
                 fs::create_dir(place.path("file")).unwrap();
             },
         ];
+
         for change in changes {
             let mut place = Place::with(&[("file", File("old"))]);
             change(&place);
             place.put(&[("file", File("new"))]);
+
             assert_eq!(place.read("file"), "new");
         }
     }
@@ -195,6 +204,7 @@ mod our_paths {
     fn are_deleted_even_when_someone_changed_the_file() {
         let mut place = Place::with(&[("file", File("old"))]);
         place.write("file", "someone's");
+
         assert_eq!(place.apply(&[remove("file")], &[]), []);
         assert!(!place.path("file").exists());
         assert_eq!(place.indexed(), [""; 0]);
@@ -205,6 +215,7 @@ mod our_paths {
         let mut place = Place::with(&[("a", Directory)]);
         fs::remove_dir(place.path("a")).unwrap();
         place.write("a", "someone's");
+
         place.put(&[("a", Directory), ("a/b", File("new"))]);
         assert_eq!(place.read("a/b"), "new");
     }
@@ -212,9 +223,11 @@ mod our_paths {
     #[test]
     fn change_between_a_file_and_a_directory() {
         let mut place = Place::with(&[("a", Directory), ("a/b", File("old")), ("c", File("old"))]);
+
         let removals = ["c", "a/b", "a"].map(remove);
         let new = [("a", File("new")), ("c", Directory), ("c/d", File("new"))];
         assert_eq!(place.apply(&removals, &new), []);
+
         assert_eq!(place.read("a"), "new");
         assert_eq!(place.read("c/d"), "new");
         assert_eq!(place.indexed(), ["a", "c", "c/d"]);
@@ -225,6 +238,7 @@ mod our_paths {
     fn are_given_up_together_with_the_directory_that_someone_deleted() {
         let mut place = Place::with(&[("a", Directory), ("a/b", File("old"))]);
         fs::remove_dir_all(place.path("a")).unwrap();
+
         assert_eq!(place.apply(&["a/b", "a"].map(remove), &[]), []);
         assert_eq!(place.indexed(), [""; 0]);
     }
@@ -233,6 +247,7 @@ mod our_paths {
     fn stay_without_a_change_when_they_are_forgotten() {
         let mut place = Place::with(&[("file", File("content"))]);
         assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+
         assert_eq!(place.read("file"), "content");
         assert_eq!(place.indexed(), [""; 0]);
     }
@@ -248,6 +263,7 @@ mod our_paths {
     fn are_replaced_when_they_come_back_after_they_were_forgotten() {
         let mut place = forgotten();
         place.put(&[("file", File("new"))]);
+
         assert_eq!(place.read("file"), "new");
         assert_eq!(place.indexed(), ["file"]);
     }
@@ -256,6 +272,7 @@ mod our_paths {
     fn are_someones_when_they_changed_after_they_were_forgotten() {
         let mut place = forgotten();
         place.write("file", "someone's");
+
         let failed = place.apply(&[], &[("file", File("new"))]);
         let FailureReason::Blocked(reason) = &failed[0].reason else {
             panic!("{failed:?}");
@@ -274,6 +291,7 @@ mod our_paths {
         // A file edited on the server after being forgotten must not be replaced by a directory.
         let mut place = forgotten();
         place.write("file", "someone's");
+
         let failed = place.apply(&[], &[("file", Directory), ("file/nested", File("new"))]);
         assert!(
             matches!(failed[0].reason, FailureReason::Blocked(_)),
@@ -290,6 +308,7 @@ mod our_paths {
         place.put(&[("file", Directory)]);
         fs::remove_dir(place.path("file")).unwrap();
         assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+
         place.write("file", "content");
         place.expect_blocked(&[], &[("file", File("new"))], "file");
     }
@@ -306,6 +325,7 @@ mod our_paths {
         ] {
             let mut place = Place::with(&[("a", old), ("z", Directory)]);
             assert_eq!(place.apply(&[Removal::Forget(path("a"))], &[]), []);
+
             place.put(&[("a", new)]);
             let found = fs::symlink_metadata(place.path("a")).unwrap();
             assert_eq!(found.is_symlink(), matches!(new, Link(_)));
@@ -320,10 +340,12 @@ mod our_paths {
     fn can_take_the_place_of_an_empty_directory_that_was_forgotten() {
         let mut place = Place::with(&[("a", Directory)]);
         assert_eq!(place.apply(&[Removal::Forget(path("a"))], &[]), []);
+
         let find = |place: &Place| {
             find_blocked(&place.directory(), &place.sync.index, &path("a"), 3).unwrap()
         };
         assert_eq!(find(&place), None);
+
         place.write("a/b", "someone's");
         assert!(find(&place).is_some());
         place.expect_blocked(&[], &[("a", File("new"))], "a");
@@ -341,6 +363,7 @@ mod our_paths {
         let mut place = forgotten();
         fs::remove_file(place.path("file")).unwrap();
         fs::create_dir(place.path("file")).unwrap();
+
         place.expect_blocked(&[], &[("file", File("new"))], "file");
         assert!(place.path("file").is_dir());
     }
@@ -352,9 +375,11 @@ mod our_paths {
         assert_eq!(place.apply(&[Removal::Forget(path("a"))], &[]), []);
         fs::remove_dir(place.path("a")).unwrap();
         place.write("a", "someone's");
+
         for new in [File("new"), Directory] {
             place.expect_blocked(&[], &[("a", new)], "a");
         }
+
         assert_eq!(place.read("a"), "someone's");
     }
 
@@ -366,6 +391,7 @@ mod our_paths {
             place.apply(&["a/b", "a"].map(|one| Removal::Forget(path(one))), &[]),
             []
         );
+
         place.expect_blocked(&[], &[("a", File("new"))], "a");
         assert_eq!(place.read("a/b"), "content");
     }
@@ -375,11 +401,13 @@ mod our_paths {
     fn are_someones_when_only_their_content_changed_after_they_were_forgotten() {
         for new in ["another", "longer than the old one"] {
             let mut place = Place::with(&[("file", File("content"))]);
+
             let set_time = |place: &Place| {
                 let file = fs::File::options().write(true).open(place.path("file"));
                 file.unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
             };
             set_time(&place);
+
             // Record the file's size and modification time in the index via a check.
             let mut learned = Learned::default();
             check(
@@ -392,16 +420,19 @@ mod our_paths {
             .unwrap();
             place.sync.index.set_all(&learned.confirmed).unwrap();
             assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+
             place.write("file", "someone");
             set_time(&place);
             place.expect_blocked(&[], &[("file", File(new))], "file");
             place.expect_blocked(&[], &[("file", Directory)], "file");
+
             let (directory, room) = (place.directory(), Arc::clone(&place.recipe_room));
             let large = place
                 .sync
                 .start_file(&directory, path("file"), 99, Transfer::Whole, &room);
             let failed = large.unwrap().failed;
             assert!(matches!(failed[0].reason, FailureReason::Blocked(_)));
+
             assert_eq!(place.read("file"), "someone");
         }
     }
@@ -413,6 +444,7 @@ mod our_paths {
         let mut place = forgotten();
         place.put(&[("file", File("new"))]);
         assert_eq!(place.apply(&[remove("file")], &[]), []);
+
         place.write("file", "content");
         place.expect_blocked(&[], &[("file", File("new"))], "file");
         assert_eq!(place.read("file"), "content");
@@ -427,6 +459,7 @@ mod other_paths {
         for new in [File("new"), Directory] {
             let mut place = Place::new();
             place.write("file", "someone's");
+
             place.expect_blocked(&[], &[("file", new)], "file");
             assert_eq!(place.read("file"), "someone's");
             assert_eq!(place.indexed(), [""; 0]);
@@ -446,6 +479,7 @@ mod other_paths {
         let mut place = Place::new();
         place.write("file", "content");
         let before = creation_time::at(&place.path("file")).unwrap();
+
         place.put(&[("file", File("content"))]);
         assert_eq!(creation_time::at(&place.path("file")), Some(before));
         assert_eq!(place.indexed(), ["file"]);
@@ -457,6 +491,7 @@ mod other_paths {
         let mut place = Place::new();
         fs::create_dir(place.path("a")).unwrap();
         place.write("a/file", "someone's");
+
         place.put(&[("a", Directory), ("a/b", File("new"))]);
         assert_eq!(place.read("a/file"), "someone's");
         assert_eq!(place.indexed(), ["a", "a/b"]);
@@ -466,10 +501,12 @@ mod other_paths {
     fn keep_a_directory_that_holds_them() {
         let mut place = Place::with(&[("a", Directory), ("a/b", File("old"))]);
         place.write("a/file", "someone's");
+
         assert_eq!(place.apply(&["a/b", "a"].map(remove), &[]), []);
         assert!(!place.path("a/b").exists());
         assert_eq!(place.read("a/file"), "someone's");
         assert_eq!(place.indexed(), [""; 0]);
+
         place.expect_blocked(&[], &[("a", File("new"))], "a");
         assert_eq!(place.read("a/file"), "someone's");
     }
@@ -480,8 +517,10 @@ mod other_paths {
         fs::remove_file(place.path("a")).unwrap();
         fs::create_dir(place.path("a")).unwrap();
         place.write("a/file", "someone's");
+
         place.expect_blocked(&[], &[("a", File("new"))], "a");
         assert_eq!(place.read("a/file"), "someone's");
+
         // It is still our path, so the file comes back when the directory is gone.
         assert_eq!(place.indexed(), ["a"]);
     }
@@ -493,6 +532,7 @@ mod other_paths {
         let entry = Entry::file(ContentId::of(b"new"));
         let staged = place.sync.staging.add(&entry, b"new").unwrap();
         place.write("file", "someone's");
+
         for (entry, staged) in [(entry, Some(staged)), (Entry::Directory, None)] {
             let planned = Planned {
                 new: New {
@@ -506,9 +546,11 @@ mod other_paths {
                     is_undoing: false,
                 },
             };
+
             let directory = place.directory();
             let staging = &place.sync.staging;
             let placed = super::super::place(&mut directory.position(), staging, &planned);
+
             let reason = placed.unwrap_err().reason;
             assert!(matches!(reason, FailureReason::Blocked(_)), "{reason:?}");
             assert_eq!(place.read("file"), "someone's");
@@ -521,6 +563,7 @@ mod other_paths {
     fn leave_the_index_when_the_last_step_fails() {
         let mut place = Place::new();
         place.expect_blocked(&[], &[("FILE", File("one")), ("file", File("two"))], "file");
+
         assert_eq!(place.read("file"), "one");
         assert_eq!(place.indexed(), ["FILE"]);
     }
@@ -533,6 +576,7 @@ mod failures {
     fn of_a_directory_are_not_repeated_for_what_is_below_it() {
         let mut place = Place::new();
         place.write("a", "someone's");
+
         let new = [
             ("a", Directory),
             ("a/b", Directory),
@@ -548,6 +592,7 @@ mod failures {
     fn name_the_directory_that_is_not_part_of_the_sync() {
         let mut place = Place::new();
         fs::create_dir(place.path("a")).unwrap();
+
         let failed = place.apply(&[], &[("a/b", File("new"))]);
         assert_eq!(failed[0].path, path("a"));
         assert!(!place.path("a/b").exists());
@@ -557,6 +602,7 @@ mod failures {
     fn name_the_directory_that_someone_deleted() {
         let mut place = Place::with(&[("a", Directory)]);
         fs::remove_dir(place.path("a")).unwrap();
+
         let failed = place.apply(&[], &[("a/b", File("new"))]);
         assert_eq!(failed[0].path, path("a"));
         assert_eq!(place.indexed(), ["a"]);
@@ -566,10 +612,12 @@ mod failures {
     #[test]
     fn keep_a_directory_whose_files_are_still_in_the_index() {
         let mut place = Place::with(&[("a", Directory), ("a/b", File("old"))]);
+
         for removal in [remove("a"), Removal::Forget(path("a"))] {
             let failed = place.apply(&[removal], &[]);
             assert_eq!(failed[0].path, path("a"));
         }
+
         fs::remove_dir_all(place.path("a")).unwrap();
         let failed = place.apply(&[], &[("a", File("new"))]);
         assert_eq!(failed[0].path, path("a"));
@@ -581,10 +629,12 @@ mod failures {
         let mut place = Place::new();
         let mut changes = changes(&[], &[("a", File("new")), ("b", File("new"))]);
         changes.puts[0].entry = Entry::file(ContentId::of(b"other"));
+
         let applied = place
             .sync
             .apply(&place.directory(), None, &changes, &mut Vec::new())
             .unwrap();
+
         assert_eq!(applied.failed[0].path, path("a"));
         assert!(!place.path("a").exists());
         assert_eq!(place.indexed(), ["b"]);
@@ -594,10 +644,13 @@ mod failures {
     fn come_from_messages_that_no_client_sends() {
         let mut place = Place::with(&[("b", File("old"))]);
         let file = ("b", File("new"));
+
         let mut too_short = changes(&[], &[file]);
         too_short.puts[0].source = ContentSource::Sent(4);
+
         let mut too_long = changes(&[], &[file]);
         too_long.puts[0].source = ContentSource::Sent(2);
+
         for changes in [
             changes(&[], &[file, ("a", File("new"))]),
             changes(&[], &[file, file]),
@@ -625,11 +678,13 @@ fn only_what_is_replaced_counts_as_overwritten() {
     fs::create_dir(place.path("kept")).unwrap();
     place.write("kept/file", "someone's");
     place.write("replaced", "someone's");
+
     let changes = changes(&[], &[("kept", File("new")), ("replaced", File("new"))]);
     let mut overwritten = Vec::new();
     let applied = place
         .sync
         .apply(&place.directory(), None, &changes, &mut overwritten);
+
     assert_eq!(applied.unwrap().failed[0].path, path("kept"));
     assert_eq!(overwritten, [path("replaced")]);
 }
@@ -643,6 +698,7 @@ mod large_files {
         place.write("same-size", "someone's");
         place.write("other-size", "file");
         fs::create_dir(place.path("directory")).unwrap();
+
         let directory = place.directory();
         let is_blocked = |name: &str, place: &mut Place| {
             let started =
@@ -654,6 +710,7 @@ mod large_files {
             assert_eq!(is_accepted, failed.is_empty());
             !failed.is_empty()
         };
+
         assert!(is_blocked("other-size", &mut place));
         assert!(is_blocked("directory", &mut place));
         assert!(!is_blocked("same-size", &mut place));
@@ -666,12 +723,14 @@ mod large_files {
     fn that_are_blocked_can_still_arrive() {
         let mut place = Place::new();
         place.write("file", "someone's");
+
         let directory = place.directory();
         let started = place
             .sync
             .start_file(&directory, path("file"), 3, Whole, &place.recipe_room)
             .unwrap();
         assert_eq!(started.failed.len(), 1);
+
         for _ in 0..2 {
             let added = place
                 .sync
@@ -679,6 +738,7 @@ mod large_files {
                 .unwrap();
             assert_eq!(added.failed, []);
         }
+
         let entry = Entry::file(ContentId::of(b"new"));
         assert_eq!(
             place
@@ -690,6 +750,7 @@ mod large_files {
         );
         assert_eq!(place.read("file"), "someone's");
         assert_eq!(place.indexed(), [""; 0]);
+
         assert!(
             place
                 .sync
@@ -702,6 +763,7 @@ mod large_files {
     fn are_given_up_when_another_one_starts() {
         let mut place = Place::new();
         let directory = place.directory();
+
         for content in ["first", "last"] {
             let started = place.sync.start_file(
                 &directory,
@@ -711,11 +773,13 @@ mod large_files {
                 &place.recipe_room,
             );
             assert_eq!(started.unwrap().failed, []);
+
             place
                 .sync
                 .add_to_file(&directory, &Compressed::new(content.as_bytes()))
                 .unwrap();
         }
+
         let entry = Entry::file(ContentId::of(b"last"));
         assert_eq!(
             place
@@ -725,6 +789,7 @@ mod large_files {
                 .failed,
             []
         );
+
         assert_eq!(place.read("file"), "last");
         assert_eq!(place.sync.staging.directory.entries().unwrap().count(), 0);
     }
@@ -732,6 +797,7 @@ mod large_files {
     #[test]
     fn with_other_content_leave_the_old_file() {
         let mut place = Place::with(&[("file", File("old"))]);
+
         let directory = place.directory();
         place
             .sync
@@ -741,12 +807,14 @@ mod large_files {
             .sync
             .add_to_file(&directory, &Compressed::new(b"new"))
             .unwrap();
+
         let entry = Entry::file(ContentId::of(b"other"));
         let failed = place
             .sync
             .end_file(&directory, entry, &mut Vec::new())
             .unwrap()
             .failed;
+
         assert_eq!(failed[0].path, path("file"));
         assert_eq!(place.read("file"), "old");
         assert_eq!(place.sync.staging.directory.entries().unwrap().count(), 0);
@@ -786,9 +854,11 @@ mod on_a_server {
     #[test]
     fn a_file_and_a_link_can_take_each_others_place() {
         let mut place = Place::with(&[("path", File("old"))]);
+
         place.put(&[("path", Link("target"))]);
         let target = fs::read_link(place.path("path")).unwrap();
         assert_eq!(target, PathBuf::from("target"));
+
         place.put(&[("path", File("new"))]);
         assert_eq!(place.read("path"), "new");
     }
@@ -798,6 +868,7 @@ mod on_a_server {
         let mut place = Place::new();
         let too_long = "a".repeat(5000);
         let failed = place.apply(&[], &[("bad", Link(&too_long)), ("good", Link("a"))]);
+
         assert_eq!(failed.len(), 1);
         assert_eq!(place.indexed(), ["good"]);
     }
@@ -811,7 +882,9 @@ mod on_a_server {
 
         let failed = place.apply(&[], &[("a/file", File("new"))]);
         assert_eq!(failed[0].path, path("a"));
+
         assert_eq!(place.apply(&[remove("a/file")], &[]), []);
+
         place.put(&[("a", Directory), ("a/file", File("new"))]);
         assert!(!fs::symlink_metadata(place.path("a")).unwrap().is_symlink());
         assert_eq!(place.read("a/file"), "new");
@@ -827,6 +900,7 @@ mod on_a_server {
         let outside = outside(&place);
         fs::remove_file(place.path("file")).unwrap();
         symlink(outside.join("file"), place.path("file")).unwrap();
+
         place.put(&[("file", File("new"))]);
         assert!(
             !fs::symlink_metadata(place.path("file"))
@@ -844,6 +918,7 @@ mod on_a_server {
         let mut place = Place::with(&[("file", File("old"))]);
         let mode = |place: &Place| fs::metadata(place.path("file")).unwrap().mode() & 0o777;
         assert_eq!(mode(&place) & 0o111, 0);
+
         for (before, after) in [(0o755, 0o755), (0o044, 0o444)] {
             fs::set_permissions(place.path("file"), fs::Permissions::from_mode(before)).unwrap();
             place.put(&[("file", File(&format!("{before}")))]);
@@ -886,10 +961,12 @@ mod executable_bits {
             };
             let mut changes = changes(&[], &[("file", File(content))]);
             changes.puts[0].entry = entry;
+
             if !has_content {
                 changes.puts[0].source = ContentSource::InPlace;
                 changes.contents = Compressed::new(&[]);
             }
+
             let mut overwritten = Vec::new();
             let directory = self.directory();
             let applied = self
@@ -897,6 +974,7 @@ mod executable_bits {
                 .apply(&directory, None, &changes, &mut overwritten);
             let applied = applied.unwrap();
             self.sync.index.set_all(&applied.corrections).unwrap();
+
             (applied.failed, overwritten)
         }
 
@@ -923,8 +1001,10 @@ mod executable_bits {
                 true
             })
             .unwrap();
+
             self.sync.index.set_all(&learned.confirmed).unwrap();
             self.sync.index.set_all(&learned.disproved).unwrap();
+
             has_drifted
         }
     }
@@ -949,13 +1029,16 @@ mod executable_bits {
             .sync
             .start_file(&directory, path("file"), 3, Transfer::Whole, &room);
         started.unwrap();
+
         let content = Compressed::new(b"new");
         place.sync.add_to_file(&directory, &content).unwrap();
+
         let entry = Entry::File {
             content: ContentId::of(b"new"),
             executable: Yes,
         };
         let ended = place.sync.end_file(&directory, entry, &mut Vec::new());
+
         assert_eq!(ended.unwrap().failed, []);
         assert_eq!(place.mode() & 0o100, 0o100);
     }
@@ -965,11 +1048,14 @@ mod executable_bits {
         let mut place = Place::new();
         place.expect_sent("one", No, true);
         place.set_mode(0o640);
+
         let before = fs::metadata(place.path("file")).unwrap();
         place.expect_sent("one", Yes, false);
         assert_eq!(place.mode(), 0o750);
+
         place.expect_sent("one", No, false);
         assert_eq!(place.mode(), 0o640);
+
         let after = fs::metadata(place.path("file")).unwrap();
         assert_eq!(
             (after.ino(), after.modified().unwrap()),
@@ -983,8 +1069,10 @@ mod executable_bits {
         place.expect_sent("one", Yes, true);
         place.expect_sent("one", NotSpecified, false);
         assert_eq!(place.mode() & 0o100, 0o100);
+
         place.set_mode(0o600);
         assert!(!place.has_drifted());
+
         place.expect_sent("two", NotSpecified, true);
         assert_eq!(place.mode(), 0o600);
     }
@@ -993,6 +1081,7 @@ mod executable_bits {
     fn never_come_with_those_that_run_a_program_as_another_user() {
         let mut place = Place::new();
         place.expect_sent("one", No, true);
+
         for (content, has_content) in [("one", false), ("two", true)] {
             place.set_mode(0o6644);
             place.expect_sent(content, Yes, has_content);
@@ -1012,12 +1101,15 @@ mod executable_bits {
                 place.write("file", "one");
                 place.set_mode(0o644);
             }
+
             let outside = place.root.path().join("outside");
             fs::hard_link(place.path("file"), &outside).unwrap();
+
             // The client sends the content of a file that is new to Yonder.
             let (failed, _) = place.send("one", Yes, !is_ours);
             assert_eq!(failed.len(), 1);
             assert_eq!(failed[0].reason, FailureReason::NeedsNewFile);
+
             let inode = |path: PathBuf| fs::metadata(path).unwrap().ino();
             assert_eq!(inode(place.path("file")), inode(outside.clone()));
             assert!(!place.has_drifted());
@@ -1037,10 +1129,12 @@ mod executable_bits {
         for mode in [0o644, 0] {
             let mut place = Place::new();
             place.expect_sent("one", No, true);
+
             // Backdate mtime so the check records the file's size and modification time.
             let file = fs::File::open(place.path("file")).unwrap();
             file.set_modified(std::time::UNIX_EPOCH).unwrap();
             assert!(!place.has_drifted());
+
             let outside = place.root.path().join("outside");
             fs::hard_link(place.path("file"), &outside).unwrap();
             place.set_mode(mode);
@@ -1049,6 +1143,7 @@ mod executable_bits {
             let (failed, _) = place.send("one", Yes, true);
             assert_eq!(failed.len(), 1);
             assert_eq!(failed[0].reason, FailureReason::NeedsNewFile);
+
             let inode = |path: PathBuf| fs::metadata(path).unwrap().ino();
             assert_eq!(inode(place.path("file")), inode(outside));
         }
@@ -1060,10 +1155,12 @@ mod executable_bits {
             // `root` can enter every directory.
             return;
         }
+
         let mut place = Place::with(&[("a", Directory), ("a/b", File("one"))]);
         let directory = place.path("a");
         let set_mode = |mode| fs::set_permissions(&directory, fs::Permissions::from_mode(mode));
         set_mode(0o600).unwrap();
+
         let mut changes = changes(&[], &[("a/b", File("one"))]);
         changes.puts[0].entry = Entry::File {
             content: ContentId::of(b"one"),
@@ -1071,13 +1168,16 @@ mod executable_bits {
         };
         changes.puts[0].source = ContentSource::InPlace;
         changes.contents = Compressed::new(&[]);
+
         let applied = place
             .sync
             .apply(&place.directory(), None, &changes, &mut Vec::new());
         set_mode(0o700).unwrap();
+
         let failed = applied.unwrap().failed;
         assert_eq!(failed.len(), 1);
         assert!(matches!(failed[0].reason, FailureReason::Failed(_)));
+
         let record = place.sync.index.get(&path("a/b")).unwrap().unwrap();
         assert_eq!(record.entry.executable(), NotSpecified);
     }
@@ -1089,6 +1189,7 @@ mod executable_bits {
         place.expect_sent("one", NotSpecified, true);
         place.expect_sent("one", No, false);
         place.expect_sent("one", NotSpecified, false);
+
         place.set_mode(0o755);
         let sent = place.send("one", No, false);
         assert_eq!(sent, (Vec::new(), vec![path("file")]));
@@ -1101,6 +1202,7 @@ mod executable_bits {
             place.expect_sent("one", NotSpecified, true);
             place.set_mode(0o755);
             fs::hard_link(place.path("file"), place.path("other")).unwrap();
+
             let sent = place.send(content, No, true);
             assert_eq!(sent, (Vec::new(), vec![path("file")]), "{content}");
             assert_eq!(place.mode() & 0o111, 0);
@@ -1114,6 +1216,7 @@ mod executable_bits {
             place.expect_sent("one", No, true);
             assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
             place.set_mode(0o755);
+
             let sent = place.send(content, No, true);
             assert_eq!(sent, (Vec::new(), vec![path("file")]), "{content}");
             assert_eq!(place.mode(), 0o644);
@@ -1127,11 +1230,14 @@ mod executable_bits {
         let mut place = Place::new();
         place.expect_sent("one", No, true);
         assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+
         place.set_mode(0o755);
         fs::hard_link(place.path("file"), place.path("other")).unwrap();
+
         let (failed, overwritten) = place.send("one", No, true);
         assert_eq!(failed[0].reason, FailureReason::NeedsNewFile);
         assert_eq!(overwritten, []);
+
         let sent = place.send("one", No, true);
         assert_eq!(sent, (Vec::new(), vec![path("file")]));
     }
@@ -1142,6 +1248,7 @@ mod executable_bits {
     fn name_an_edit_when_only_a_new_file_can_have_them() {
         let mut place = Place::new();
         place.expect_sent("one", No, true);
+
         let set_time = |place: &Place| {
             let file = fs::File::options().write(true).open(place.path("file"));
             let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
@@ -1149,9 +1256,11 @@ mod executable_bits {
         };
         set_time(&place);
         assert!(!place.has_drifted());
+
         fs::hard_link(place.path("file"), place.path("other")).unwrap();
         place.write("file", "two");
         set_time(&place);
+
         let sent = place.send("one", Yes, true);
         assert_eq!(sent, (Vec::new(), vec![path("file")]));
         assert_eq!(place.read("file"), "one");
@@ -1163,6 +1272,7 @@ mod executable_bits {
         for content in ["one", "two"] {
             let mut place = Place::new();
             place.expect_sent("one", No, true);
+
             place.set_mode(0o755);
             place.expect_sent(content, Yes, true);
             assert_eq!(place.mode(), 0o755);
@@ -1176,8 +1286,10 @@ mod executable_bits {
         let mut place = Place::new();
         place.expect_sent("one", No, true);
         let before = fs::metadata(place.path("file")).unwrap().ino();
+
         place.set_mode(0o755);
         assert!(place.has_drifted());
+
         let sent = place.send("one", No, true);
         assert_eq!(sent, (Vec::new(), vec![path("file")]));
         assert_eq!(place.mode(), 0o644);
@@ -1191,6 +1303,7 @@ mod executable_bits {
         let mut place = Place::new();
         place.write("file", "one");
         place.set_mode(0o644);
+
         place.expect_sent("one", Yes, true);
         assert_eq!(place.mode(), 0o755);
     }
@@ -1212,20 +1325,24 @@ mod executable_bits {
                 std::os::unix::fs::symlink("elsewhere", place.path("file")).unwrap();
             },
         ];
+
         for change in changes {
             for executable in [Yes, NotSpecified] {
                 let mut place = Place::new();
                 place.expect_sent("one", No, true);
                 assert!(!place.has_drifted());
+
                 change(&place);
                 let found = |place: &Place| {
                     let found = fs::symlink_metadata(place.path("file")).ok()?;
                     Some((found.ino(), found.len(), found.modified().unwrap()))
                 };
                 let before = found(&place);
+
                 place.expect_sent("one", executable, false);
                 assert_eq!(found(&place), before);
                 assert!(place.has_drifted());
+
                 let sent = place.send("one", executable, true);
                 assert_eq!(sent, (Vec::new(), vec![path("file")]));
                 assert_eq!(place.read("file"), "one");
@@ -1239,15 +1356,19 @@ mod executable_bits {
             // `root` can read everything.
             return;
         }
+
         let mut place = Place::new();
         place.expect_sent("one", No, true);
+
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
         let file = fs::File::options().write(true).open(place.path("file"));
         file.unwrap().set_modified(old).unwrap();
         assert!(!place.has_drifted());
+
         place.set_mode(0o000);
         let (failed, _) = place.send("one", Yes, false);
         assert_eq!(failed[0].reason, FailureReason::NeedsNewFile);
+
         assert_eq!(place.send("one", Yes, true).0, []);
         assert_eq!(place.mode() & 0o100, 0o100);
     }
@@ -1258,6 +1379,7 @@ mod executable_bits {
             let mut place = Place::new();
             place.expect_sent("one", No, true);
             place.set_mode(mode);
+
             let mut overwritten = Vec::new();
             let directory = place.directory();
             let removal = changes(&[remove("file")], &[]);
@@ -1265,6 +1387,7 @@ mod executable_bits {
                 .sync
                 .apply(&directory, None, &removal, &mut overwritten)
                 .unwrap();
+
             assert_eq!(overwritten, named);
         }
     }

@@ -58,20 +58,27 @@ fn is_left_out(patterns: &str, file: &str) -> bool {
 enum Action {
     /// Writes one of [`FILES`].
     Write(usize),
+
     /// Writes one of [`PATTERNS`].
     SetPatterns(usize),
+
     /// Writes patterns that exclude one of [`FILES`], then writes that file.
     Hide(usize),
+
     RemovePatterns,
+
     /// Accepts the missing `.yonderignore` (as `--without-ignore-file` does), after deleting the files
     /// that the old patterns excluded.
     GoOnWithoutPatterns,
+
     /// Replaces `.yonderignore` with a directory.
     SpoilPatterns,
+
     /// Replaces the synced directory with another directory, or with a symlink to it.
     TakePlace {
         is_link: bool,
     },
+
     GiveBack,
 }
 
@@ -93,13 +100,17 @@ fn action() -> impl Strategy<Value = Action> {
 struct Phase {
     /// Files modified before the flush so that it has work to do.
     edited: Vec<usize>,
+
     /// Actions run before the flush starts.
     before: Vec<Action>,
+
     /// Actions triggered during the flush, each entry specifying how many test moments to wait after the
     /// previous one. Multiple actions can run at the same moment.
     during: Vec<(usize, Vec<Action>)>,
+
     /// Whether the server's disk has no room for a large file.
     is_full: bool,
+
     restarts: bool,
 }
 
@@ -136,13 +147,17 @@ struct Client {
 
 struct State {
     syncs: Arc<Syncs>,
+
     /// What currently occupies `root` instead of the synced directory.
     taken_by: Option<Taker>,
+
     /// The last patterns that the user wrote and has not given up with `--without-ignore-file`, or an empty
     /// text if a directory took the place of the file before there were any.
     patterns: Option<&'static str>,
+
     /// Whether a scan has seen this `.yonderignore` or an earlier one since patterns were last cleared.
     is_seen: bool,
+
     write_count: usize,
 }
 
@@ -151,6 +166,7 @@ enum Taker {
     /// Nothing is at `root` because Windows refused part of the rename while a scan had something open in
     /// the directory.
     Nothing,
+
     Directory,
     Link,
 }
@@ -187,11 +203,13 @@ impl Client {
         let mut state = self.state.lock().unwrap();
         let place = self.place(&state).to_owned();
         let ignore_file = place.join(IGNORE_FILE);
+
         match action {
             Action::Write(number) => self.write(&mut state, number),
             Action::SetPatterns(number) => {
                 self.set_patterns(&mut state, PATTERNS[number]);
             }
+
             Action::Hide(number) => {
                 let (file, _) = FILES[number];
                 let mut all = PATTERNS.iter();
@@ -200,27 +218,33 @@ impl Client {
                     self.write(&mut state, number);
                 }
             }
+
             Action::RemovePatterns => {
                 // Yonder cannot know about a `.yonderignore` that was created and deleted between scans.
                 if !state.is_seen {
                     return;
                 }
+
                 let _ = fs::remove_dir(&ignore_file);
                 let _ = fs::remove_file(&ignore_file);
                 self.report(IGNORE_FILE, ChangeKind::Removed);
             }
+
             Action::GoOnWithoutPatterns => self.go_on_without_patterns(&mut state),
+
             Action::SpoilPatterns => {
                 let _ = fs::remove_file(&ignore_file);
                 let _ = fs::create_dir(&ignore_file);
                 state.patterns.get_or_insert("");
                 self.report(IGNORE_FILE, ChangeKind::Modified);
             }
+
             Action::TakePlace { is_link } => {
                 // Windows refuses the rename while something in the directory is open.
                 if state.taken_by.is_some() || fs::rename(&self.root, &self.away).is_err() {
                     return;
                 }
+
                 state.taken_by = Some(if is_link {
                     link_directory(&self.other, &self.root);
                     Taker::Link
@@ -230,6 +254,7 @@ impl Client {
                     Taker::Nothing
                 });
             }
+
             Action::GiveBack => {
                 give_back(self, &mut state);
             }
@@ -242,6 +267,7 @@ impl Client {
         let patterns = state.patterns;
         let is_forbidden = patterns.is_some_and(|patterns| is_left_out(patterns, file));
         let content = content(is_large, state.write_count, is_forbidden);
+
         // Windows can refuse the write while a flush is reading the file.
         if fs::write(self.place(state).join(file), content).is_ok() {
             self.report(file, ChangeKind::Modified);
@@ -259,14 +285,17 @@ impl Client {
         if !returning.all(|(file, _)| self.discard(&place, file)) {
             return false;
         }
+
         let ignore_file = place.join(IGNORE_FILE);
         let _ = fs::remove_dir(&ignore_file);
+
         let whole = self.away.with_file_name("patterns");
         fs::write(&whole, new).unwrap();
         let is_set = fs::rename(&whole, &ignore_file).is_ok();
         if is_set {
             state.patterns = Some(new);
         }
+
         self.report(IGNORE_FILE, ChangeKind::Modified);
         is_set
     }
@@ -278,22 +307,26 @@ impl Client {
         if place.join(IGNORE_FILE).symlink_metadata().is_ok() {
             return;
         }
+
         let patterns = state.patterns.unwrap_or_default();
         let mut left_out = FILES.iter().filter(|(file, _)| is_left_out(patterns, file));
         if !left_out.all(|(file, _)| self.discard(&place, file)) {
             return;
         }
+
         // A full flush command would wait for the scan or flush currently running.
         let accept = async {
             let key = state.syncs.find(&name("my-project")).await?;
             let sync = state.syncs.sync(&key).await?;
             state.syncs.accept_missing_ignore_file(&key, &sync).await
         };
+
         // Tokio forbids calling `block_on` on its own runtime thread.
         let accepted = thread::scope(|scope| {
             let accept = scope.spawn(|| self.runtime.block_on(accept));
             accept.join().unwrap()
         });
+
         // `accept_missing_ignore_file` fails while the synced directory is not at `root`.
         if accepted.is_ok() {
             state.patterns = None;
@@ -305,6 +338,7 @@ impl Client {
     fn expected(&self) -> Vec<(&'static str, bool, Vec<u8>)> {
         let state = self.state.lock().unwrap();
         let patterns = state.patterns.unwrap_or_default();
+
         let files = FILES
             .iter()
             .filter(|(file, _)| !is_left_out(patterns, file));
@@ -332,28 +366,33 @@ fn give_back(client: &Client, state: &mut State) -> bool {
         Some(Taker::Link) if cfg!(windows) => fs::remove_dir(&client.root).is_ok(),
         Some(Taker::Link) => fs::remove_file(&client.root).is_ok(),
     };
+
     if is_free {
         let is_back = fs::rename(&client.away, &client.root).is_ok();
         state.taken_by = (!is_back).then_some(Taker::Nothing);
     }
+
     state.taken_by.is_none()
 }
 
 /// Installs a test-moment hook that runs the scheduled `during` actions in subsequent scans and flushes.
 fn listen(client: &Arc<Client>, known: &Path, during: &[(usize, Vec<Action>)]) {
     let client = Arc::clone(client);
+
     let mut at = 0;
     let during = during.iter().map(|(wait, actions)| {
         at += wait;
         (at, actions.clone())
     });
     let during: Vec<_> = during.collect();
+
     let count = AtomicUsize::new(0);
     let action = move |moment| {
         if moment == Moment::IgnoreFileFound {
             client.state.lock().unwrap().is_seen = true;
             return;
         }
+
         let now = count.fetch_add(1, Ordering::Relaxed);
         for (_, actions) in during.iter().filter(|(at, _)| *at == now) {
             for action in actions {
@@ -361,6 +400,7 @@ fn listen(client: &Arc<Client>, known: &Path, during: &[(usize, Vec<Action>)]) {
             }
         }
     };
+
     test_moments::set(known, Some(Arc::new(action)));
 }
 
@@ -377,16 +417,20 @@ impl World {
     async fn new(is_watched: bool, patterns: Option<usize>) -> Self {
         let network = network(&["devbox"]);
         network.forbid("devbox", MARK.as_bytes());
+
         let [root, away, other] = ["my-project", "away", "other"].map(|path| network.path(path));
         for directory in [&root, &other] {
             fs::create_dir_all(directory.join("m")).unwrap();
         }
+
         for (file, is_large) in FILES {
             fs::write(root.join(file), content(is_large, 0, false)).unwrap();
             fs::write(other.join(file), content(is_large, 0, true)).unwrap();
         }
+
         fs::create_dir(other.join(MARK)).unwrap();
         fs::write(other.join(format!("m/{MARK}")), "").unwrap();
+
         let syncs = network.syncs();
         let client = Arc::new(Client {
             watchers: network.watchers.clone(),
@@ -403,20 +447,25 @@ impl World {
                 write_count: 0,
             }),
         });
+
         let known = LocalDirectory::find(&root).unwrap().path().to_owned();
         listen(&client, &known, &[]);
+
         create(&network, &syncs, "my-project", &["devbox"])
             .await
             .unwrap();
         expect_success(&flush(&syncs).await);
+
         if let Some(patterns) = patterns {
             client.act(Action::SetPatterns(patterns));
             expect_success(&flush(&syncs).await);
         }
+
         if is_watched {
             syncs.start(&name("my-project"), true).await.unwrap();
             sleep(Duration::from_secs(20)).await;
         }
+
         Self {
             network,
             syncs,
@@ -432,6 +481,7 @@ impl World {
         self.syncs.watches.lock().unwrap().clear();
         drop(turn);
         drop(self.syncs.registry.lock().await);
+
         self.syncs = self.network.syncs();
         self.client.state.lock().unwrap().syncs = Arc::clone(&self.syncs);
         self.syncs.watch_all().await;
@@ -455,18 +505,22 @@ impl World {
     async fn run(&mut self, phase: &Phase) {
         let room = phase.is_full.then_some(LARGE as u64 / 2);
         self.network.set_room("devbox", room);
+
         for file in &phase.edited {
             self.client.act(Action::Write(*file));
         }
         for action in &phase.before {
             self.client.act(*action);
         }
+
         if phase.restarts {
             self.restart().await;
         }
+
         listen(&self.client, &self.known, &phase.during);
         self.flush(Duration::from_secs(20)).await;
         listen(&self.client, &self.known, &[]);
+
         self.check_leak();
         self.settle().await;
     }
@@ -483,11 +537,14 @@ impl World {
         while !give_back(&self.client, &mut self.client.state.lock().unwrap()) {
             sleep(Duration::from_millis(10)).await;
         }
+
         if !self.is_watched {
             self.client.act(Action::GoOnWithoutPatterns);
         }
+
         self.flush(2 * LAST_RETRY).await;
         self.check_leak();
+
         let ignore_file = self.client.root.join(IGNORE_FILE);
         let is_usable = ignore_file.is_file();
         if !is_usable && self.client.state.lock().unwrap().patterns.is_some() {
@@ -495,9 +552,11 @@ impl World {
             // confirms `--without-ignore-file`.
             return;
         }
+
         if ignore_file.is_dir() {
             return;
         }
+
         for (file, is_large, content) in self.client.expected() {
             let copy = self.network.path("devbox/my-project").join(file);
             if !is_large || self.network.has_room("devbox") {
@@ -533,14 +592,17 @@ proptest! {
             .start_paused(true)
             .build()
             .unwrap();
+
         runtime.block_on(async {
             let mut world = World::new(is_watched, patterns).await;
             for phase in &phases {
                 world.run(phase).await;
             }
+
             world.network.set_room("devbox", None);
             world.settle().await;
         });
+
         drop(runtime);
         TestDirectory::delete_all();
     }

@@ -75,6 +75,7 @@ impl RootLock {
             path: path.clone(),
             source,
         };
+
         fs::create_dir_all(&directory).map_err(io_error)?;
         let mut file = OpenOptions::new()
             .read(true)
@@ -83,6 +84,7 @@ impl RootLock {
             .truncate(false)
             .open(&path)
             .map_err(io_error)?;
+
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -94,11 +96,13 @@ impl RootLock {
             }
             Err(TryLockError::Error(error)) => return Err(io_error(error)),
         }
+
         // This fails on a full disk, which must not keep a client from connecting, because the client may be
         // about to delete something.
         let _ = file
             .set_len(0)
             .and_then(|()| write!(file, "{}", std::process::id()));
+
         Ok(Self { file })
     }
 }

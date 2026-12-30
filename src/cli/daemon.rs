@@ -23,6 +23,7 @@ Error codes (exit code 7):
 pub enum DaemonCommand {
     /// Report whether the daemon is running without starting it
     Status,
+
     /// Start the daemon in the background if it is not running
     ///
     /// Commands that need the daemon start it automatically.
@@ -32,6 +33,7 @@ pub enum DaemonCommand {
     /// terminal first.
     #[command(verbatim_doc_comment)]
     Start,
+
     /// Stop the daemon until another command needs it
     ///
     /// While stopped, Yonder watches no directories and copies nothing. Stopping the
@@ -39,12 +41,14 @@ pub enum DaemonCommand {
     /// `yonder exec`.
     #[command(verbatim_doc_comment)]
     Stop,
+
     /// Restart the daemon using this build of Yonder
     ///
     /// Stops the daemon if it is running and starts a new one. This cancels every
     /// running flush and terminates every command running under `yonder exec`.
     #[command(verbatim_doc_comment)]
     Restart,
+
     /// Run the daemon in the foreground until a command stops it
     ///
     /// Prints the daemon log to standard error as well. If a daemon is already
@@ -63,6 +67,7 @@ pub struct RunArguments {
 
 pub async fn execute(command: DaemonCommand) -> Result<Output, CliError> {
     let directory = StateDirectory::prepare()?;
+
     match command {
         DaemonCommand::Status => match daemon::connect(&directory).await? {
             Some(daemon) => status(daemon, &directory).await,
@@ -73,6 +78,7 @@ pub async fn execute(command: DaemonCommand) -> Result<Output, CliError> {
             }),
         },
         DaemonCommand::Start => status(start(&directory).await?, &directory).await,
+
         DaemonCommand::Stop => {
             let was_running = daemon::stop(&directory).await?;
             let text = if was_running {
@@ -80,11 +86,13 @@ pub async fn execute(command: DaemonCommand) -> Result<Output, CliError> {
             } else {
                 "The daemon was not running"
             };
+
             Ok(Output {
                 text: text.to_owned(),
                 json: json!({ "stopped": was_running }),
             })
         }
+
         DaemonCommand::Restart => {
             daemon::stop(&directory).await?;
             status(start(&directory).await?, &directory).await
@@ -108,12 +116,14 @@ pub async fn start(directory: &StateDirectory) -> Result<AnyDaemon, CliError> {
         );
         print_warning(&warning, IS_JSON.get() == Some(&true));
     }
+
     Ok(daemon)
 }
 
 async fn status(daemon: AnyDaemon, directory: &StateDirectory) -> Result<Output, CliError> {
     let status = daemon.require_our_build()?.status().await?;
     let log = directory.log();
+
     Ok(Output {
         text: format!(
             "The daemon is running\n  process  {}\n  uptime   {} s\n  build    {BUILD}\n  \
@@ -144,6 +154,7 @@ async fn run(arguments: &RunArguments, directory: &StateDirectory) -> Result<Out
         Ending::AlreadyRunning => ("The daemon is already running", true),
         Ending::Stopped => ("The daemon has stopped", false),
     };
+
     Ok(Output {
         text: text.to_owned(),
         json: json!({ "already_running": was_running }),

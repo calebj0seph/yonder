@@ -59,8 +59,10 @@ pub fn convert_string_security_descriptor_to_security_descriptor(
         let message = "the security descriptor contains a NUL byte";
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     }
+
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let mut descriptor = ptr::null_mut();
+
     // SAFETY:
     // - `text` ends with a zero and has no other. It lives until the end of this function, and Windows only
     //   reads it.
@@ -79,6 +81,7 @@ pub fn convert_string_security_descriptor_to_security_descriptor(
     if is_converted == 0 {
         return Err(io::Error::last_os_error());
     }
+
     let descriptor = NonNull::new(descriptor);
     descriptor
         .map(SecurityDescriptor)
@@ -103,6 +106,7 @@ pub fn get_security_descriptor_dacl(descriptor: &SecurityDescriptor) -> io::Resu
     let mut is_present = 0;
     let mut list = ptr::null_mut();
     let mut is_default = 0;
+
     // SAFETY:
     // - The descriptor is valid while `descriptor` is borrowed.
     // - The other pointers are to local variables of the types that Windows writes, so they are valid and
@@ -119,6 +123,7 @@ pub fn get_security_descriptor_dacl(descriptor: &SecurityDescriptor) -> io::Resu
     if is_read == 0 {
         return Err(io::Error::last_os_error());
     }
+
     // Windows leaves `list` unset when no DACL is present, and sets it to null for a DACL that allows
     // everything.
     match NonNull::new(list) {
@@ -145,6 +150,7 @@ pub fn set_security_info(path: &Path, dacl: &Dacl<'_>) -> io::Result<()> {
         // Windows requires `BACKUP_SEMANTICS` to open a directory.
         .custom_flags(FILE_FLAG::BACKUP_SEMANTICS.raw())
         .open(path)?;
+
     // SAFETY:
     // - The handle stays open until this function returns and refers to a file or directory, because we
     //   opened it as such.
@@ -177,12 +183,14 @@ pub fn create_first_pipe_instance(
     descriptor: &SecurityDescriptor,
 ) -> io::Result<NamedPipeServer> {
     get_security_descriptor_dacl(descriptor)?;
+
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.0.as_ptr(),
         bInheritHandle: 0,
     };
     options.first_pipe_instance(true);
+
     // SAFETY: `attributes` is a valid `SECURITY_ATTRIBUTES` with its own size. It lives until this function
     // returns, and its descriptor stays valid while `descriptor` is borrowed. Windows only reads both during
     // the call (.NET relies on this too, freeing them before returning the pipe).

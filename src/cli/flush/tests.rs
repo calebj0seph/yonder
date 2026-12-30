@@ -52,6 +52,7 @@ fn the_text_names_some_paths_of_each_kind() {
         left_out: vec![socket],
         ..copy("devbox")
     };
+
     let new: Vec<_> = (10..20)
         .map(|number| format!("  copied    new-{number}\n"))
         .collect();
@@ -69,6 +70,7 @@ Skipped on this machine:
   socket: it is a socket",
         new.concat()
     );
+
     assert_eq!(flush_text(&report(vec![copied])), expected);
 }
 
@@ -86,6 +88,7 @@ fn the_text_names_every_restored_path() {
         changes: Some(changes),
         ..copy("devbox")
     };
+
     let text = flush_text(&report(vec![copied]));
     assert_eq!(text.matches("\n  restored  file-").count(), 30);
     assert!(text.ends_with("restored  (5 more omitted)"), "{text}");
@@ -99,6 +102,7 @@ fn the_text_says_why_large_files_are_slow() {
         connections_error: Some(error),
         ..copy("devbox")
     };
+
     let expected =
         "for large files: refused\n  Try the login. Then run `yonder server check devbox` so";
     let text = flush_text(&report(vec![copied]));
@@ -120,12 +124,14 @@ fn the_text_says_why_a_server_failed() {
         error: Some(CliError::usage("not shown twice".to_owned())),
         ..copy("buildbox")
     };
+
     let lost = FlushedCopy {
         up_to_date: false,
         changes: None,
         error: Some(CliError::usage("the connection ended".to_owned())),
         ..copy("devbox")
     };
+
     let expected = "my-project
 
 SERVER    RESULT  COPIED  CHANGED  REMOVED  RESTORED
@@ -137,6 +143,7 @@ On buildbox:
 
 On devbox:
   the connection ended";
+
     assert_eq!(flush_text(&report(vec![blocked, lost])), expected);
 }
 
@@ -146,6 +153,7 @@ fn the_text_names_the_syncs_that_were_skipped() {
         syncs: Vec::new(),
         skipped: vec!["old".to_owned().try_into().unwrap()],
     };
+
     let text = flush_text(&report);
     assert!(text.contains("Nothing to flush"), "{text}");
     assert!(text.ends_with("not started: old"), "{text}");
@@ -154,10 +162,12 @@ fn the_text_names_the_syncs_that_were_skipped() {
 #[test]
 fn a_time_can_have_a_unit() {
     let seconds = |text| parse_time(text).map(|time| time.as_secs()).ok();
+
     assert_eq!(seconds("90"), Some(90));
     assert_eq!(seconds("90s"), Some(90));
     assert_eq!(seconds("5m"), Some(300));
     assert_eq!(seconds("1h"), Some(3600));
+
     for wrong in ["", "s", "-1", "1.5", "5d", "ä"] {
         assert_eq!(seconds(wrong), None, "{wrong}");
     }
@@ -196,6 +206,7 @@ mod verification {
         let verification = verification(VerificationResult::Different, false);
         let devbox = BTreeSet::from(["devbox".to_owned().try_into().unwrap()]);
         let hint = |servers| verify_error(&verification, servers).unwrap().hint.unwrap();
+
         assert!(hint(&devbox).contains("`yonder flush my-project --server devbox`"));
         assert!(hint(&BTreeSet::new()).contains("`yonder flush my-project`"));
     }
@@ -203,9 +214,11 @@ mod verification {
     #[test]
     fn suggests_to_start_a_stopped_sync_first() {
         let verification = verification(VerificationResult::Different, true);
+
         let hint = verify_error(&verification, &BTreeSet::new()).unwrap().hint;
         let hint = hint.unwrap();
         assert!(hint.contains("`yonder sync start my-project --no-watch`"));
+
         let start = hint.find("`yonder sync start my-project`").unwrap();
         assert!(start < hint.find("`yonder flush my-project`").unwrap());
     }
@@ -213,9 +226,11 @@ mod verification {
     #[test]
     fn does_not_say_that_files_differ_when_nobody_can_tell() {
         let verification = verification(VerificationResult::Unclear, false);
+
         let error = verify_error(&verification, &BTreeSet::new()).unwrap();
         assert_eq!((&*error.code, error.exit_code), ("files-unclear", 6));
         assert!(!error.message.contains("differ"), "{error:?}");
+
         let text = verify_text(&verification);
         assert!(text.contains("devbox  unclear"), "{text}");
         assert!(text.contains("both     a"), "{text}");

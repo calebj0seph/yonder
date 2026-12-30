@@ -79,6 +79,7 @@ impl Records {
         let root = Dir::open_ambient_dir(path, ambient_authority())?;
         let private = root.open_dir(".yonder")?;
         private.create_dir_all("syncs")?;
+
         Ok(Self {
             path: path.to_owned(),
             syncs: private.open_dir("syncs")?,
@@ -112,12 +113,14 @@ impl Records {
         if names.is_empty() {
             return Ok(());
         }
+
         let index = ServerIndex::open(&self.private, id)?;
         let unplaced = index.unplaced()?.into_iter();
         let unplaced = unplaced.filter(|unplaced| names.contains(&unplaced.staged));
         let corrections: Vec<_> = unplaced
             .map(|unplaced| (unplaced.path, unplaced.previous))
             .collect();
+
         index.set_all(&corrections)?;
         Ok(staging.clear()?)
     }
@@ -135,6 +138,7 @@ impl Records {
             (self.path.join(".yonder"), &self.private),
             (self.path.join(".yonder/syncs"), &self.syncs),
         ];
+
         places.iter().all(|(path, opened)| {
             fs::metadata(path).is_ok_and(|now| {
                 let opened = opened.dir_metadata();
@@ -165,6 +169,7 @@ impl Records {
                 continue;
             };
             let name = SyncName::try_from(name.to_owned()).map_err(io::Error::other)?;
+
             // Another sync's deletion can finish while we are listing.
             if let Some(Record { id, mut state }) = self.read(&name)? {
                 // The directory was deleted or replaced, so report `Creating` to let the client
@@ -176,10 +181,12 @@ impl Records {
                 {
                     state = RecordState::Creating;
                 }
+
                 let key = SyncKey { name, id };
                 syncs.push(ServerSync { key, state });
             }
         }
+
         Ok(syncs)
     }
 
@@ -197,6 +204,7 @@ impl Records {
         let name = &key.name;
         let record = self.read(name)?;
         let existing = self.existing(name)?;
+
         match &record {
             Some(record) if record.id != key.id => return Ok(Err(CreationRefusal::NameTaken)),
             Some(Record { state, .. }) => match state {
@@ -204,6 +212,7 @@ impl Records {
                 // Someone may have deleted the directory or replaced it with something else.
                 RecordState::Created => {
                     self.claim(client)?;
+
                     return match &existing {
                         None => {
                             // Reset the index so the client does not treat missing files as synced.
@@ -238,26 +247,33 @@ impl Records {
 
         self.claim(client)?;
         self.write(key, RecordState::Creating)?;
+
         if existing.is_none() {
             self.root.create_dir(name)?;
         }
         flush_directory(&self.root)?;
+
         index::create(&self.private, &key.id)?;
         // Create the staging directory now because opening the sync later (such as for a comparison) could
         // not create it on a full disk.
         let staging = Staging::open(&self.private, &key.id)?;
+
         let Some((base, skipped)) = copy else {
             self.write(key, RecordState::Created)?;
             return Ok(Ok(Vec::new()));
         };
+
         let copied = self.require(base).and_then(|()| {
             let base = SyncDirectory::open(&self.root, &base.name, Arc::default())?;
             let left_out = untracked::copy(&staging, &base.directory, skipped)?;
+
             self.write(key, RecordState::Created)?;
             Ok(untracked::put_in_place(&staging, &self.root, name.as_str()).unwrap_or(left_out))
         });
+
         // Remove any partial copy after a failure so it does not waste space until the next connection.
         let _ = tree::remove(&staging.directory, untracked::COPY.as_ref());
+
         let left_out = copied?;
         flush_directory(&self.root)?;
         Ok(Ok(left_out))
@@ -282,12 +298,15 @@ impl Records {
                 had_directory: false,
             });
         }
+
         // Marking the record `Deleting` stops new `yonder exec` programs from starting in this directory.
         let recorded = self.write(key, RecordState::Deleting);
+
         let lock = ProgramLock::take(&self.private, &key.id, PROGRAM_TIME_LIMIT)?;
         let Some(_lock) = lock else {
             return Ok(Deletion::ProgramRuns);
         };
+
         staging::remove(&self.private, &key.id)?;
         match recorded {
             // Deletion must work on a full disk so users can free space. Removing the index instead of
@@ -296,13 +315,16 @@ impl Records {
             Err(error) if is_disk_full(&error) => index::remove(&self.private, &key.id)?,
             recorded => recorded?,
         }
+
         let had_directory = tree::remove(&self.root, key.name.as_ref())?;
         // Flush the deletion before removing the record so a power cut cannot resurrect the directory
         // without its record and make it look unowned.
         flush_directory(&self.root)?;
+
         index::remove(&self.private, &key.id)?;
         program_lock::remove(&self.private, &key.id)?;
         self.remove(&key.name)?;
+
         Ok(Deletion::Done { had_directory })
     }
 
@@ -310,6 +332,7 @@ impl Records {
     pub fn open_sync(&self, key: &SyncKey) -> Result<OpenSync, IndexError> {
         self.require(key)?;
         self.empty_staging(&key.id)?;
+
         Ok(OpenSync {
             key: key.clone(),
             staging: Staging::open(&self.private, &key.id)?,
@@ -360,9 +383,11 @@ impl Records {
         if self.client()?.as_ref() != Some(client) {
             return Err(io::Error::other("the data root belongs to another client"));
         }
+
         // Check before taking the program lock so we do not create a lock file for a nonexistent sync.
         self.require(key)?;
         let lock = self.share_program_lock(&key.id)?;
+
         // Recheck after taking the lock in case deletion started or finished before we acquired it.
         let directory = self.existing_directory(key, &Arc::default())?;
         Ok((directory, lock))
@@ -428,6 +453,7 @@ fn read<T: for<'a> Deserialize<'a>>(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         bytes => bytes?,
     };
+
     serde_json::from_slice(&bytes).map(Some).map_err(|error| {
         let message =
             format!("the file `.yonder/{file}` in the data root is damaged ({error}). {advice}");
@@ -443,11 +469,13 @@ fn write(directory: &Dir, file: &str, value: &impl Serialize) -> io::Result<()> 
         content.write_all(&serde_json::to_vec(value)?)?;
         content.sync_all()
     };
+
     if let Err(error) = write() {
         // Remove the temporary file on error so a full disk does not leave it behind permanently.
         let _ = directory.remove_file(&new);
         return Err(error);
     }
+
     directory.rename(&new, directory, file)?;
     flush_directory(directory)
 }

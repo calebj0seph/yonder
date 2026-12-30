@@ -33,6 +33,7 @@ pub fn address(state_directory: &Path) -> io::Result<String> {
             state_directory.display()
         ))
     })?;
+
     path.into_os_string()
         .into_string()
         .map_err(|_| io::Error::other("the state directory path is not valid Unicode"))

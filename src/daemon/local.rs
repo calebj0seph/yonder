@@ -33,11 +33,14 @@ pub const ACCESS_HINT: &str = if cfg!(target_os = "macos") {
 pub struct LocalDirectory {
     /// Canonical path with symlinks resolved, and on Windows using on-disk letter case and long names.
     path: String,
+
     /// Volume identifier recorded when the directory was found. Used only to detect renames, because Linux
     /// can assign a disk a different device number after a reboot.
     volume: u64,
+
     /// Inode or file index identifying the directory within its file system.
     file_id: u64,
+
     /// Creation time used to distinguish a new directory that reused a deleted directory's `file_id`. `None`
     /// on file systems that do not record creation time.
     created: Option<SystemTime>,
@@ -50,12 +53,15 @@ impl LocalDirectory {
         if !metadata.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
+
         let (volume, file_id) = place(&path)?;
         let created = creation_time::at(&path);
+
         let path = path
             .into_os_string()
             .into_string()
             .map_err(|_| io::Error::other("the directory path is not valid Unicode"))?;
+
         Ok(Self {
             path,
             volume,
@@ -85,6 +91,7 @@ impl LocalDirectory {
             }
             handle => handle?,
         };
+
         // Verify identity through the open handle, because the path could be replaced immediately after
         // opening.
         let (_, file_id) = place_of(&handle)?;
@@ -92,6 +99,7 @@ impl LocalDirectory {
         if (file_id, created) != (self.file_id, self.created) {
             return Ok(None);
         }
+
         Ok(Some(OpenDirectory {
             directory: self.clone(),
             handle: Arc::new(Dir::from_std_file(handle)),
@@ -282,5 +290,6 @@ fn open_handle(path: &Path) -> io::Result<File> {
     if !directory.metadata()?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
+
     Ok(directory)
 }

@@ -76,6 +76,7 @@ mod system {
             // Only a real server sets the bits.
             return BTreeMap::new();
         }
+
         let files = files(root).into_iter();
         files
             .map(|path| (path.clone(), is_executable(root, &path)))
@@ -114,14 +115,17 @@ mod system {
     fn save(root: &Path, tracked: &BTreeMap<String, (String, bool)>) {
         let mut files: Vec<_> = tracked.values().collect();
         files.sort();
+
         let entries = files.iter().map(|(path, is_executable)| {
             let mode = if *is_executable { 0o100_755 } else { 0o100_644 };
             (mode, 0, path.as_str())
         });
         let index = write(&entries.collect::<Vec<_>>(), true, 20);
+
         let repository = repository(root);
         fs::write(repository.join("index.lock"), index).unwrap();
         fs::rename(repository.join("index.lock"), repository.join("index")).unwrap();
+
         let lines = files.iter().map(|(path, is_executable)| {
             let bit = if *is_executable { "x" } else { "-" };
             format!("{bit}{path}\n")
@@ -134,12 +138,14 @@ mod system {
             // The server copy has no git repository on Windows.
             return;
         }
+
         let path = format!("my-project/{}", path.as_str());
         let mut tracked = load(root);
         tracked.remove(&path.to_lowercase());
         if let Some(is_executable) = is_executable {
             tracked.insert(path.to_lowercase(), (path, is_executable));
         }
+
         save(root, &tracked);
     }
 

@@ -33,6 +33,7 @@ use cache::{Cache, Known};
 
 mod cache;
 mod listing;
+
 #[cfg(test)]
 use crate::test_moments::{self, Moment};
 
@@ -97,18 +98,25 @@ pub struct LeftOut {
 pub enum Reason {
     /// The file or directory changed while being read.
     Changing,
+
     /// A socket, a named pipe or a device.
     SpecialFile,
+
     /// A symlink or a junction on Windows.
     Symlink,
+
     /// A file or directory that could not be read.
     Unreadable,
+
     /// Something is mounted at this path. Only a server reports this, `TooDeep` and `TooMany`, about its own
     /// files.
     Mounted,
+
     TooDeep,
+
     /// The list of left-out paths was truncated and is incomplete.
     TooMany,
+
     /// A name that cannot be sent to a server or stored there.
     UnsupportedName,
 }
@@ -177,10 +185,13 @@ enum Found {
         path: WirePath,
         known: Known,
     },
+
     /// Contents are reported separately. If listing the directory fails, a [`LeftOut`](Self::LeftOut)
     /// follows.
     Directory(WirePath),
+
     LeftOut(LeftOut),
+
     /// The root directory itself could not be read.
     Failed(io::Error),
 }
@@ -215,6 +226,7 @@ impl Scan {
         let patterns = ignore_file.as_ref();
         let patterns = patterns.map(|file| Patterns::parse(&file.content));
         let patterns = patterns.transpose()?;
+
         let walk = Walk {
             root: &root.place(),
             directory: root,
@@ -224,6 +236,7 @@ impl Scan {
             stop,
         };
         let files = walk.repeat_until_complete(cache)?;
+
         Ok(Self {
             index: Arc::new(files.index),
             size: files.size,
@@ -247,8 +260,10 @@ impl Scan {
             if after == before {
                 return Ok(scan);
             }
+
             before = after;
         }
+
         Err(IgnoreFileError::Changing.into())
     }
 
@@ -278,6 +293,7 @@ impl Scan {
             if found.is_ok_and(|index| self.left_out[index].reason.is_unread()) {
                 return Absence::Unread;
             }
+
             let is_directory = is_directory || part.len() < path.as_str().len();
             let patterns = self.patterns.as_ref();
             if patterns
@@ -286,6 +302,7 @@ impl Scan {
                 return Absence::LeftOut;
             }
         }
+
         Absence::Gone
     }
 }
@@ -318,6 +335,7 @@ impl Walk<'_> {
             if files.incomplete.is_empty() {
                 return Ok(files);
             }
+
             if attempt == MAX_ATTEMPTS {
                 let left_out = files.incomplete.drain(..).map(|path| LeftOut {
                     path: if path.is_empty() {
@@ -332,6 +350,7 @@ impl Walk<'_> {
                 files.left_out.sort();
                 return Ok(files);
             }
+
             attempt += 1;
         }
     }
@@ -355,9 +374,11 @@ impl Walk<'_> {
                 Found::Failed(error) => return Err(ScanError::Root(error)),
             }
         }
+
         if self.stop.is_cancelled() {
             return Err(ScanError::Stopped);
         }
+
         left_out.sort();
         files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
@@ -366,6 +387,7 @@ impl Walk<'_> {
         let large = large.filter(|(_, known)| known.stat.size > MAX_SMALL_FILE);
         let large = large.map(|(path, known)| (path.clone(), known.stat));
         let large = large.collect();
+
         // A file modified within `TIME_RESOLUTION` of `started` could still be edited again within the same
         // timestamp step, so omit it from the cache and re-read it on the next scan.
         let settled = nanoseconds(started - TIME_RESOLUTION);
@@ -374,6 +396,7 @@ impl Walk<'_> {
                 .iter()
                 .filter(|(_, known)| known.stat.modified < settled),
         );
+
         index.extend(files.into_iter().map(|(path, known)| (path, known.entry)));
         let mut files = Files {
             index,
@@ -403,11 +426,13 @@ impl Walk<'_> {
         let mut incomplete = Vec::new();
         let started = nanoseconds(started - listing::TIME_STEP);
         let place = |directory: &String| self.root.join(directory);
+
         directories.retain(|directory| {
             // Ignore errors: a vanished directory is no longer synced, and an unreadable one was already
             // reported by the walk.
             listing::changed(&place(directory)).is_ok_and(|changed| changed >= started)
         });
+
         for list in 0..MAX_LISTS {
             if directories.is_empty() {
                 break;
@@ -415,18 +440,22 @@ impl Walk<'_> {
             if list > 0 {
                 thread::sleep(listing::TIME_STEP);
             }
+
             directories.retain(|directory| {
                 let Ok(listing) = listing::list(&place(directory)) else {
                     return false;
                 };
+
                 let mut names = listing.names.iter();
                 if names.any(|name| self.is_missed(&Path::new(directory).join(name), files)) {
                     incomplete.push(directory.clone());
                     return false;
                 }
+
                 !listing.is_complete
             });
         }
+
         incomplete
     }
 
@@ -439,6 +468,7 @@ impl Walk<'_> {
         {
             return false;
         }
+
         fs::symlink_metadata(self.root.join(path)).is_ok_and(|found| {
             self.patterns
                 .is_none_or(|patterns| !patterns.leaves_out_entry(path, found.is_dir()))
@@ -448,34 +478,41 @@ impl Walk<'_> {
     /// Walks the directory using [`Threads`], also hashing files that can have changed.
     fn start(&self, cache: &Cache) -> mpsc::Receiver<Found> {
         let (sender, found) = mpsc::channel();
+
         let mut walk = WalkBuilder::new(self.root);
         // Disable the walker's built-in filters (such as `.gitignore` and hidden files), which are not ours.
         walk.standard_filters(false);
         if self.threads == Threads::One {
             walk.threads(1);
         }
+
         let openers = Mutex::new(Vec::new());
         thread::scope(|scope| {
             let (_ends_with_walk, end) = mpsc::channel();
             scope.spawn(|| close_idle(&openers, end));
+
             walk.build_parallel().run(|| {
                 let sender = sender.clone();
                 let opener = Arc::new(Mutex::new(Opener::new(self.directory.handle)));
                 openers.lock().unwrap().push(Arc::clone(&opener));
+
                 Box::new(move |entry| {
                     if self.stop.is_cancelled() {
                         return WalkState::Quit;
                     }
+
                     let found = match entry {
                         // The root.
                         Ok(entry) if entry.depth() == 0 => return WalkState::Continue,
                         Ok(entry) => self.visit(&entry, cache, &mut opener.lock().unwrap()),
                         Err(error) => describe_error(self.root, &error),
                     };
+
                     let is_entered = matches!(found, Some(Found::Directory(_)));
                     if let Some(found) = found {
                         sender.send(found).expect("the receiver outlives the walk");
                     }
+
                     if is_entered {
                         WalkState::Continue
                     } else {
@@ -484,6 +521,7 @@ impl Walk<'_> {
                 })
             });
         });
+
         drop(sender);
         found
     }
@@ -493,15 +531,18 @@ impl Walk<'_> {
     fn visit(&self, entry: &DirEntry, cache: &Cache, opener: &mut Opener) -> Option<Found> {
         #[cfg(test)]
         test_moments::reach(self.directory.path, Moment::Between);
+
         let relative = relative(self.root, entry.path());
         let text = wire_text(relative);
         let kind = entry.file_type().expect("only standard input has no type");
+
         if self
             .patterns
             .is_some_and(|patterns| patterns.leaves_out_entry(relative, kind.is_dir()))
         {
             return None;
         }
+
         let left_out = |reason, message: &str| {
             Some(Found::LeftOut(LeftOut {
                 path: text.clone(),
@@ -509,20 +550,25 @@ impl Walk<'_> {
                 message: message.to_owned(),
             }))
         };
+
         if relative.to_str().is_none() {
             return left_out(Reason::UnsupportedName, "the name is not valid Unicode");
         }
+
         let path = match WirePath::try_from(text.clone()) {
             Ok(path) => path,
             Err(error) => return left_out(Reason::UnsupportedName, &error.to_string()),
         };
+
         if kind.is_dir() {
             return Some(Found::Directory(path));
         }
+
         if !kind.is_file() && !kind.is_symlink() {
             let message = "a socket, named pipe or device";
             return left_out(Reason::SpecialFile, message);
         }
+
         if kind.is_symlink() && cfg!(windows) {
             let message = "a symlink or junction, which Yonder does not sync from Windows";
             return left_out(Reason::Symlink, message);
@@ -533,6 +579,7 @@ impl Walk<'_> {
             Ok(metadata) => metadata,
             Err(error) => return describe_error(self.root, &error),
         };
+
         let known = Stat::of(&metadata).and_then(|stat| {
             let known = match self.reads {
                 Reads::Changed => cache
@@ -545,6 +592,7 @@ impl Walk<'_> {
                 None => self.read(opener, &path, kind.is_symlink()),
             }
         });
+
         match known {
             Ok(Some(known)) => Some(Found::File { path, known }),
             Ok(None) => left_out(Reason::Changing, "changed while being read"),
@@ -573,14 +621,17 @@ impl Walk<'_> {
                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(None),
                 link => link?,
             };
+
             let entry = Entry::Symlink(ContentId::of(&target));
             return Ok(Some(Known { stat, entry }));
         }
+
         let (file, stat) = match opener.open(path)? {
             Opened::File(file, stat) => (file, stat),
             Opened::Gone => return Err(io::ErrorKind::NotFound.into()),
             Opened::OtherKind => return Ok(None),
         };
+
         let mut file = Stoppable {
             file,
             stop: self.stop,
@@ -588,12 +639,14 @@ impl Walk<'_> {
         let content = file.hash_start(stat.size)?;
         #[cfg(test)]
         test_moments::reach(self.directory.path, Moment::FileRead);
+
         let metadata = file.file.metadata()?;
         let is_same_again = || {
             file.file.rewind()?;
             Ok(file.hash_start(stat.size)? == content)
         };
         let is_steady = stat.is_steady(Stat::of(&metadata)?, is_same_again)?;
+
         Ok(content.filter(|_| is_steady).map(|content| Known {
             stat,
             entry: Entry::File {
@@ -642,6 +695,7 @@ impl Read for Stoppable<'_> {
         if self.stop.is_cancelled() {
             return Err(io::Error::other("the scan was stopped"));
         }
+
         self.file.read(buffer)
     }
 }
@@ -652,10 +706,12 @@ fn describe_error(root: &Path, error: &ignore::Error) -> Option<Found> {
     let io_error = error.io_error();
     // Use the underlying I/O error message when available, because `ignore::Error` repeats the path.
     let message = io_error.map_or_else(|| error.to_string(), io::Error::to_string);
+
     let Some(path) = place(error).filter(|path| *path != root) else {
         let kind = io_error.map_or(io::ErrorKind::Other, io::Error::kind);
         return Some(Found::Failed(io::Error::new(kind, message)));
     };
+
     let is_gone = io_error.is_some_and(|error| error.kind() == io::ErrorKind::NotFound);
     (!is_gone).then(|| {
         Found::LeftOut(LeftOut {

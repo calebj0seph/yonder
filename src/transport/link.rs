@@ -44,11 +44,14 @@ pub type LimitedReader<R> = Pin<Box<TimeoutReader<R>>>;
 /// Channels for a live connection sending `Ours` messages and receiving `Theirs` messages.
 pub struct Link<Ours, Theirs> {
     pub outgoing: mpsc::Sender<Frame<Ours>>,
+
     /// Incoming frames. Callers must keep draining this even when `outgoing` is full, because two sides that
     /// both block on writing without reading would deadlock.
     pub incoming: mpsc::Receiver<Frame<Theirs>>,
+
     /// Round-trip duration of the last answered ping, or `None` before the first reply.
     pub round_trip: watch::Receiver<Option<Duration>>,
+
     pub probe: Probe,
 }
 
@@ -71,6 +74,7 @@ impl Probe {
             asked: Arc::clone(&asked),
             answered,
         };
+
         (probe, asked, answers)
     }
 
@@ -80,6 +84,7 @@ impl Probe {
         // after the daemon wakes from suspend.
         let now = ping_id(self.started);
         self.asked.notify_one();
+
         let is_answer = |id: &Option<u64>| id.is_some_and(|id| id >= now);
         self.answered.wait_for(is_answer).await.is_ok()
     }
@@ -131,10 +136,13 @@ where
     let (outgoing, mut to_send) = mpsc::channel(QUEUE_LENGTH);
     let (received, incoming) = mpsc::channel(incoming_length);
     let (measured, round_trip) = watch::channel(None);
+
     // Keep only the latest ping. Buffering pings in a queue would let two sides blocking on writes deadlock.
     let (pinged, mut unanswered) = watch::channel(0);
+
     let (probe, asked, answers) = Probe::new();
     let started = probe.started;
+
     // Timestamp when the reader started waiting for space in `received`.
     let deaf_since = Arc::new(Mutex::new(None::<Instant>));
     let reader_deaf_since = Arc::clone(&deaf_since);
@@ -145,11 +153,13 @@ where
         // reading, and the write timeout covers that interval instead.
         let reader = frames.get_mut().as_mut();
         reader.set_timeout_pinned(Some(SILENCE_LIMIT));
+
         while let Some(frame) = frames.next().await {
             let Frame {
                 request_id,
                 message,
             } = frame?;
+
             match message {
                 Message::Ping => {
                     pinged.send_replace(request_id);
@@ -161,11 +171,13 @@ where
                     measured.send_replace(Some(started.elapsed().saturating_sub(sent)));
                     answers.send_replace(Some(request_id));
                 }
+
                 Message::Content(message) => {
                     let frame = Frame {
                         request_id,
                         message,
                     };
+
                     // Ignore send errors because this side can drop `incoming` while its last outgoing
                     // messages are still in flight.
                     *reader_deaf_since.lock().unwrap() = Some(Instant::now());
@@ -174,6 +186,7 @@ where
                 }
             }
         }
+
         Ok(())
     };
 
@@ -181,8 +194,10 @@ where
         let mut writer = Box::pin(TimeoutWriter::new(writer));
         writer.as_mut().set_timeout_pinned(Some(SILENCE_LIMIT));
         let mut writer = FramedWrite::new(writer, FrameCodec::new());
+
         let mut pings = interval(PING_INTERVAL);
         pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
         loop {
             let (request_id, message) = tokio::select! {
                 frame = to_send.recv() => match frame {
@@ -193,11 +208,13 @@ where
                 _ = pings.tick() => (ping_id(started), Message::Ping),
                 () = asked.notified() => (ping_id(started), Message::Ping),
             };
+
             let frame = Frame {
                 request_id,
                 message,
             };
             let mut sent = writer.send(frame).await.map_err(LinkError::from);
+
             // A slow peer (for example on a busy disk) can stall reads while staying alive. As long as our
             // reader is still listening, its read timeout distinguishes a stalled peer from a dead link.
             // Once `received` is full, we keep retrying writes until we have been unable to read for
@@ -209,6 +226,7 @@ where
             while matches!(sent, Err(LinkError::Silent)) && !is_deaf() {
                 sent = writer.flush().await.map_err(LinkError::from);
             }
+
             sent?;
         }
     };
@@ -219,6 +237,7 @@ where
         round_trip,
         probe,
     };
+
     let carry = async move {
         tokio::pin!(read);
         tokio::select! {
@@ -235,5 +254,6 @@ where
             },
         }
     };
+
     (link, carry)
 }

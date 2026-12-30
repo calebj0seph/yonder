@@ -22,6 +22,7 @@ pub fn watch_with_notify() -> StartWatcher {
         if is_on_network(root) {
             return Err(WatchError::NetworkDrive);
         }
+
         start(root, on_notice)
     })
 }
@@ -40,6 +41,7 @@ fn start(root: &Path, on_notice: OnNotice) -> Result<Watcher, WatchError> {
         .with_event_kinds(EVENT_KINDS)
         // Do not follow symlinks, which can point to large directories outside the sync.
         .with_follow_symlinks(false);
+
     let on_event = {
         let root = root.to_owned();
         move |event| {
@@ -48,6 +50,7 @@ fn start(root: &Path, on_notice: OnNotice) -> Result<Watcher, WatchError> {
             }
         }
     };
+
     let mut watcher = RecommendedWatcher::new(on_event, config).map_err(|error| {
         if is_out_of_files(&error) {
             WatchError::TooManyWatchers
@@ -55,9 +58,11 @@ fn start(root: &Path, on_notice: OnNotice) -> Result<Watcher, WatchError> {
             WatchError::Failed(error.to_string())
         }
     })?;
+
     watcher
         .watch(root, RecursiveMode::Recursive)
         .map_err(|error| describe(&error))?;
+
     Ok(Box::new(Watching {
         watcher,
         root: root.to_owned(),
@@ -110,15 +115,18 @@ fn notices(root: &Path, event: notify::Result<Event>, are_combined: bool) -> Vec
             };
         }
     };
+
     if event.need_rescan() {
         return vec![Notice::Lost];
     }
+
     let kind = event.kind;
     let paths = event.paths.iter().enumerate();
     let notices = paths.filter_map(|(index, place)| {
         let Ok(path) = place.strip_prefix(root) else {
             return Some(Notice::Lost);
         };
+
         if path.as_os_str().is_empty() {
             let is_gone = matches!(
                 kind,
@@ -126,6 +134,7 @@ fn notices(root: &Path, event: notify::Result<Event>, are_combined: bool) -> Vec
             );
             return is_gone.then_some(Notice::Ended(WatchError::RootGone));
         }
+
         let kind = match kind {
             _ if are_combined && is_missing(place) => ChangeKind::Removed,
             EventKind::Create(CreateKind::Folder) => ChangeKind::NewDirectory,
@@ -144,9 +153,11 @@ fn notices(root: &Path, event: notify::Result<Event>, are_combined: bool) -> Vec
             EventKind::Modify(_) | EventKind::Access(_) => ChangeKind::Modified,
             _ => ChangeKind::Appeared,
         };
+
         let path = path.to_owned();
         Some(Notice::Change(Change { path, kind }))
     });
+
     notices.collect()
 }
 
@@ -207,6 +218,7 @@ pub(super) fn is_on_network(root: &Path) -> bool {
         0x5346_414f, // AFS
         0x6573_5546, // FUSE, such as `sshfs`
     ];
+
     // `f_type` is signed 32-bit on some Linux targets and 64-bit on others.
     rustix::fs::statfs(root).is_ok_and(|found| SHARED.contains(&(found.f_type as u32)))
 }
@@ -216,6 +228,7 @@ pub(super) fn is_on_network(root: &Path) -> bool {
 pub(super) fn is_on_network(root: &Path) -> bool {
     /// `MNT_LOCAL` from `statfs(2)`.
     const LOCAL: u32 = 0x1000;
+
     rustix::fs::statfs(root).is_ok_and(|found| found.f_flags & LOCAL == 0)
 }
 

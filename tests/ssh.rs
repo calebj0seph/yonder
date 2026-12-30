@@ -47,6 +47,7 @@ impl Client {
             known_hosts: keys().join("known_hosts"),
             settings: String::new(),
         };
+
         client.write_ssh_config();
         client
     }
@@ -113,8 +114,10 @@ impl Client {
         } else {
             "ssh".into()
         };
+
         let config = self.ssh_config().to_str().unwrap().to_owned();
         let arguments = ["-F", &config, "-T", "tester@devbox", remote];
+
         SshCommand {
             program,
             arguments: arguments.map(str::to_owned).to_vec(),
@@ -142,9 +145,11 @@ impl Client {
             "--ssh",
             WRAPPER,
         ];
+
         let output = self.run(&[&add[..], options].concat());
         let document = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|error| panic!("{error} in {output:?}"));
+
         (output.status.code().unwrap(), document)
     }
 
@@ -158,6 +163,7 @@ impl Client {
             Vec::<String>::new(),
             "the server was added"
         );
+
         document["error"]["message"].as_str().unwrap().to_owned()
     }
 
@@ -197,6 +203,7 @@ impl Drop for Client {
             .exists()
         {
             self.run(&["daemon", "stop"]);
+
             // On Windows, an exiting `ssh` process can briefly hold the daemon's directory open.
             for _ in 0..200 {
                 if fs::remove_dir_all(self.directory.path()).is_ok() {
@@ -225,10 +232,12 @@ mod success {
     #[ignore = "needs tests/ssh/run.sh"]
     fn adds_a_server_that_answers() {
         let client = Client::new();
+
         let (exit_code, document) = client.add("tester@devbox", &[]);
         assert_eq!(exit_code, 0, "{document:#}");
         assert_eq!(document["server_version"], env!("CARGO_PKG_VERSION"));
         assert!(document["round_trip_ms"].is_number(), "{document:#}");
+
         assert_eq!(client.server_names(), ["devbox"]);
         assert_eq!(client.connection_count(), 1);
     }
@@ -307,6 +316,7 @@ mod success {
              LocalCommand echo connected\n",
             taken_port.local_addr().unwrap(),
         );
+
         let client = Client::new().with_settings(settings);
         let (exit_code, document) = client.add("tester@devbox", &[]);
         assert_eq!(exit_code, 0, "{document:#}");
@@ -327,13 +337,17 @@ mod success {
         while !socket.exists() {
             thread::sleep(Duration::from_millis(10));
         }
+
         let settings = format!("ForwardAgent yes\nIdentityAgent {}\n", socket.display());
         let client = Client::new().with_settings(settings);
+
         // This command fails when it finds a forwarded agent.
         let options = ["--remote-command", "yonder-without-agent"];
         let (exit_code, document) = client.add("tester@devbox", &options);
+
         agent.kill().unwrap();
         agent.wait().unwrap();
+
         assert_eq!(exit_code, 0, "{document:#}");
     }
 
@@ -347,12 +361,14 @@ mod success {
             "{} server add devbox tester@devbox --ssh {WRAPPER}",
             env!("CARGO_BIN_EXE_yonder")
         );
+
         // `ssh` drops what someone types before it asks.
         let script = r#"
             wait_for() { timeout 60 sh -c 'until grep -q "$0" "$1"; do sleep 0.05; done' "$1" "$2"; }
             touch "$1"
             (wait_for "continue connecting" "$1"; echo yes; wait_for "Added\|error" "$1") |
                 script -qfec "$0" "$1""#;
+
         let printed = client.directory.path().join("printed");
         let output = Command::new("sh")
             .args(["-c", script, &add])
@@ -360,6 +376,7 @@ mod success {
             .envs(client.environment())
             .output()
             .unwrap();
+
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(text.contains("Added devbox"), "{text}");
         assert!(read(&client.known_hosts).starts_with("yonder-test "));
@@ -392,9 +409,11 @@ mod daemon {
             let script = format!("XDG_STATE_HOME=~/survives yonder daemon {command} --json");
             serde_json::from_str::<Value>(&on_server(&client, &script)).unwrap()
         };
+
         let started = in_directory("start");
         let status = in_directory("status");
         in_directory("stop");
+
         assert_eq!(started["running"], true);
         assert_eq!(status["process_id"], started["process_id"]);
     }
@@ -409,6 +428,7 @@ mod daemon {
         on_server(&client, "XDG_STATE_HOME=~/refuses yonder daemon start");
         // Only the mode of the socket still keeps other users out.
         on_server(&client, "chmod 711 ~ ~/refuses ~/refuses/yonder");
+
         let connect = |user: &str| {
             let id = Command::new("id").args(["-u", user]).output().unwrap();
             let id = String::from_utf8(id.stdout)
@@ -416,6 +436,7 @@ mod daemon {
                 .trim()
                 .parse()
                 .unwrap();
+
             let output = Command::new("ssh-add")
                 .arg("-l")
                 .env("SSH_AUTH_SOCK", "/home/tester/refuses/yonder/daemon.sock")
@@ -424,9 +445,11 @@ mod daemon {
                 .unwrap();
             String::from_utf8(output.stderr).unwrap()
         };
+
         let (ours, theirs) = (connect("tester"), connect("stranger"));
         on_server(&client, "chmod 700 ~/refuses/yonder");
         on_server(&client, "XDG_STATE_HOME=~/refuses yonder daemon stop");
+
         assert!(!ours.contains("Error connecting"), "{ours}");
         assert!(theirs.contains("Permission denied"), "{theirs}");
     }
@@ -474,6 +497,7 @@ mod connection {
         let root = DataRoot::try_from("~/locked".to_owned()).unwrap();
         let connection = transport::connect(&ssh, &root, &details()).await.unwrap();
         assert!(connection.server.is_sandboxed);
+
         let request = Frame {
             request_id: 1,
             message: Request::OpenRoot {
@@ -481,6 +505,7 @@ mod connection {
             },
         };
         connection.link.outgoing.send(request).await.unwrap();
+
         connection
     }
 
@@ -502,6 +527,7 @@ mod connection {
         let mut second = ask_for_root(&client).await;
         let early = timeout(Duration::from_millis(500), second.link.incoming.recv()).await;
         assert!(early.is_err(), "two clients hold the lock: {early:?}");
+
         drop(first);
         expect_root(&mut second).await;
     }
@@ -515,13 +541,16 @@ mod connection {
         let details = details();
         let greeting = greet_server(process.stdout, &mut process.stdin, &details);
         let greeting = greeting.await.unwrap();
+
         let started = Instant::now();
         // From here the client neither reads nor writes, and `ssh` still runs.
         let _frames: FramedRead<_, FrameCodec<Message<Reply>>> = greeting.frames;
+
         let status = timeout(Duration::from_secs(20), process.child.wait()).await;
         let status = status.expect("the server process still runs").unwrap();
         assert_eq!(status.code(), Some(1));
         assert!(started.elapsed() > Duration::from_secs(14));
+
         let output = process.stderr.finish().await.to_string();
         assert!(output.contains("was silent for 15 seconds"), "{output}");
     }
@@ -546,6 +575,7 @@ mod forced_command {
             "--remote-command",
             "yonder-without-sandbox",
         ];
+
         for (login, root) in LOGINS {
             let (exit_code, document) = Client::new().add(login, &options);
             assert_eq!(exit_code, 0, "{document:#}");
@@ -577,6 +607,7 @@ mod without_landlock {
         let error = &document["error"];
         assert_eq!(error["code"], "server-sandbox-unavailable", "{document:#}");
         assert_eq!(exit_code, 4);
+
         let message = error["message"].as_str().unwrap();
         assert!(message.contains("support Landlock version 3"), "{message}");
         let hint = error["hint"].as_str().unwrap();
@@ -698,6 +729,7 @@ mod failure {
                 let _ = connection.read(&mut [0; 4096]);
             }
         });
+
         let client = Client::new().with_port(&port);
         let message = client.expect_failure("server-unreachable", "tester@devbox", &[]);
         assert!(!message.contains("printed nothing"), "{message}");
@@ -721,6 +753,7 @@ mod failure {
             .env("YONDER_TEST_REFUSE_AND_WAIT", "1")
             .output()
             .unwrap();
+
         let document: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(
             document["error"]["code"], "server-auth-failed",
@@ -767,16 +800,20 @@ mod failure {
     fn reports_a_daemon_that_does_not_hear_of_the_check() {
         let client = Client::new();
         client.add("tester@devbox", &[]);
+
         let started = client.run(&["daemon", "start", "--json"]);
         let started: Value = serde_json::from_slice(&started.stdout).unwrap();
+
         let signal = |name: &str| {
             let id = started["process_id"].to_string();
             let status = Command::new("kill").args(["-s", name, &id]).status();
             assert!(status.unwrap().success());
         };
+
         signal("STOP");
         let output = client.run(&["server", "check", "devbox", "--json"]);
         signal("CONT");
+
         let document: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(document["error"]["code"], "daemon-not-answering");
         assert_eq!(output.status.code(), Some(7));

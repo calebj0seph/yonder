@@ -44,8 +44,10 @@ struct Waiting {
     /// Configured `ssh` command at login time (as in [`State`](super::State)). The connection is only used
     /// while the configuration still matches.
     ssh: SshCommand,
+
     helper: HelperConnection,
     since: Instant,
+
     /// Background task that removes this connection from the queue if it closes or reaches [`AGE_LIMIT`].
     _end: JoinSet<()>,
 }
@@ -76,14 +78,17 @@ impl Servers {
         let server = self.server(name);
         let helper = {
             let mut place = pin!(maybe_done(server.helper_logins.acquire()));
+
             // Register for a login slot before probing ready connections so later commands cannot jump the
             // queue.
             poll_immediate(place.as_mut()).await;
+
             let mut patience = ANSWER_LIMIT;
             loop {
                 if let Some(helper) = self.take_ready(name, &mut patience).await {
                     break helper;
                 }
+
                 select! {
                     // Prefer a newly ready connection over starting a new login, which could fail even when
                     // the ready one works.
@@ -97,6 +102,7 @@ impl Servers {
                 }
             }
         };
+
         self.order(name).await;
         Ok(helper)
     }
@@ -118,6 +124,7 @@ impl Servers {
             let asked = Instant::now();
             let answer = timeout(*patience, helper.link.probe.is_answered()).await;
             *patience = patience.saturating_sub(asked.elapsed());
+
             match answer {
                 Ok(true) => {
                     // Re-check configuration because `name` may point to a different account or machine since
@@ -138,6 +145,7 @@ impl Servers {
                 }
             }
         }
+
         None
     }
 
@@ -150,10 +158,12 @@ impl Servers {
         if count == 0 {
             return;
         }
+
         let server = self.server(name);
         let ready = &mut server.state.lock().unwrap().ready;
         let is_running = ready.ordered > 0;
         ready.ordered = count.saturating_sub(ready.connections.len());
+
         if !is_running && ready.ordered > 0 {
             ready.refill = JoinSet::new();
             ready.refill.spawn(Arc::clone(self).refill(name.clone()));
@@ -171,6 +181,7 @@ impl Servers {
             let Ok((ssh, helper)) = login.await else {
                 break;
             };
+
             let mut end = JoinSet::new();
             end.spawn({
                 let server = Arc::downgrade(&server);
@@ -178,12 +189,14 @@ impl Servers {
                 async move {
                     let ended = async { while round_trip.changed().await.is_ok() {} };
                     let _ = timeout(AGE_LIMIT, ended).await;
+
                     if let Some(server) = server.upgrade() {
                         let ready = &mut server.state.lock().unwrap().ready;
                         ready.connections.retain(|waiting| !waiting.is_over());
                     }
                 }
             });
+
             let ready = &mut server.state.lock().unwrap().ready;
             ready.connections.push_back(Waiting {
                 ssh,
@@ -194,6 +207,7 @@ impl Servers {
             ready.ordered -= 1;
             server.became_ready.notify_one();
         }
+
         server.state.lock().unwrap().ready.ordered = 0;
     }
 }

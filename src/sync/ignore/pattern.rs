@@ -59,11 +59,13 @@ pub fn parse(line: usize, text: &str) -> Result<Option<(Rule, Paths)>, PatternEr
     if text.is_empty() {
         return Ok(None);
     }
+
     let rule = Rule {
         line,
         is_negative: positive.is_some(),
         is_for_directories: directory.is_some(),
     };
+
     // `a` matches at every depth, but `/a` and `a/b` only from the root.
     let is_from_root = text.contains('/');
     let (mut parts, end) = translate(text.strip_prefix('/').unwrap_or(text))?;
@@ -79,6 +81,7 @@ pub fn parse(line: usize, text: &str) -> Result<Option<(Rule, Paths)>, PatternEr
             Paths::Matching(Hir::concat(parts))
         }
     };
+
     Ok(Some((rule, paths)))
 }
 
@@ -95,6 +98,7 @@ fn without_spaces_at_end(line: &str) -> &str {
             end = chars.offset();
         }
     }
+
     &line[..end]
 }
 
@@ -107,6 +111,7 @@ fn translate(pattern: &str) -> Result<(Vec<Hir>, Vec<u8>), PatternError> {
     while let Some(first) = take(&mut rest) {
         let part = match first {
             '?' => one_of(not_slash()),
+
             '*' => {
                 let before = &pattern[..pattern.len() - rest.len() - 1];
                 let after = rest.trim_start_matches('*');
@@ -114,6 +119,7 @@ fn translate(pattern: &str) -> Result<(Vec<Hir>, Vec<u8>), PatternError> {
                 let is_double =
                     after.len() < rest.len() && (before.is_empty() || before.ends_with('/'));
                 rest = after;
+
                 match rest.strip_prefix('/') {
                     // `**/a` also matches `a` at the root, so the slash is optional along with the leading
                     // directories.
@@ -127,6 +133,7 @@ fn translate(pattern: &str) -> Result<(Vec<Hir>, Vec<u8>), PatternError> {
                     _ => repeat(None, one_of(not_slash())),
                 }
             }
+
             '[' => one_of(class(&mut rest)?),
             '\\' => {
                 literal.push(take(&mut rest).ok_or(PatternError::Backslash)?);
@@ -137,10 +144,12 @@ fn translate(pattern: &str) -> Result<(Vec<Hir>, Vec<u8>), PatternError> {
                 continue;
             }
         };
+
         parts.push(Hir::literal(compose(&literal).into_bytes()));
         parts.push(part);
         literal.clear();
     }
+
     Ok((parts, compose(&literal).into_bytes()))
 }
 
@@ -148,6 +157,7 @@ fn translate(pattern: &str) -> Result<(Vec<Hir>, Vec<u8>), PatternError> {
 fn class(rest: &mut &str) -> Result<ClassBytes, PatternError> {
     let negated = rest.strip_prefix(['!', '^']);
     *rest = negated.unwrap_or(rest);
+
     let mut class = ClassBytes::empty();
     // Previous byte that `-` can start a range from. After a range or group, `-` is literal, as in `[0-9-_]`.
     let mut start = None;
@@ -155,6 +165,7 @@ fn class(rest: &mut &str) -> Result<ClassBytes, PatternError> {
     // A `]` at the start is an ordinary character.
     while is_first || !rest.starts_with(']') {
         is_first = false;
+
         if let Some(after) = rest.strip_prefix("[:") {
             let (name, after) = after.split_once(']').ok_or(PatternError::Unclosed)?;
             // Without a colon before the `]`, the `[` and the `:` are ordinary characters.
@@ -165,6 +176,7 @@ fn class(rest: &mut &str) -> Result<ClassBytes, PatternError> {
                 continue;
             }
         }
+
         if let Some(from) = start
             && let Some(after) = rest.strip_prefix('-')
             && !after.starts_with(']')
@@ -178,14 +190,17 @@ fn class(rest: &mut &str) -> Result<ClassBytes, PatternError> {
             start = None;
             continue;
         }
+
         let byte = member(rest)?;
         class.push(ClassBytesRange::new(byte, byte));
         start = Some(byte);
     }
+
     take(rest);
     if negated.is_some() {
         class.negate();
     }
+
     class.intersect(&not_slash());
     Ok(class)
 }
@@ -196,6 +211,7 @@ fn member(rest: &mut &str) -> Result<u8, PatternError> {
     if char == Some('\\') {
         char = take(rest);
     }
+
     match char {
         Some(char) if char.is_ascii() => Ok(char as u8),
         Some(_) if rest.contains(']') => Err(PatternError::NotAscii),
@@ -221,6 +237,7 @@ fn group(name: &str) -> Result<ClassBytes, PatternError> {
         "xdigit" => u8::is_ascii_hexdigit,
         _ => return Err(PatternError::UnknownGroup(name.to_owned())),
     };
+
     let members = (0..=u8::MAX).filter(is_member);
     Ok(ClassBytes::new(
         members.map(|byte| ClassBytesRange::new(byte, byte)),

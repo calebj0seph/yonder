@@ -81,9 +81,11 @@ pub fn copy(staging: &Staging, base: &Dir, skipped: &[WirePath]) -> io::Result<V
     let list = staging.directory.read(LIST)?;
     let start = system::status(&staging.directory, LIST)?.ok_or(io::ErrorKind::NotFound)?;
     staging.directory.remove_file(LIST)?;
+
     // Remove any leftover copy that a full disk prevented an earlier connection from deleting.
     tree::remove(&staging.directory, COPY.as_ref())?;
     staging.directory.create_dir(COPY)?;
+
     let mut copy = Copy {
         staging,
         placed: postcard::from_bytes(&list).map_err(io::Error::other)?,
@@ -93,22 +95,27 @@ pub fn copy(staging: &Staging, base: &Dir, skipped: &[WirePath]) -> io::Result<V
         target: open_directory(&staging.directory, COPY)?,
         left_out: Vec::new(),
     };
+
     copy.enter(base, "").map_err(|obstacle| match obstacle {
         Obstacle::Failed(error) => error,
         Obstacle::LeftOut(cause) => io::Error::other(format!("the base {}", cause.message)),
     })?;
+
     wait_for_next_second(start.modified);
+
     let (count, mut length) = (copy.left_out.len(), 0);
     copy.left_out.truncate(MAX_LEFT_OUT);
     copy.left_out.retain(|one| {
         length += one.path.len() + one.message.len();
         length < MAX_PATHS_LENGTH
     });
+
     if copy.left_out.len() < count {
         let message = "more paths were left out than this list can hold";
         let cut = left_out(".", Reason::TooMany, message);
         copy.left_out.insert(0, cut);
     }
+
     Ok(copy.left_out)
 }
 
@@ -119,6 +126,7 @@ pub fn put_in_place(staging: &Staging, root: &Dir, name: &str) -> Option<Vec<Lef
     // On Windows (where only tests run a server), `rename` does not replace an empty directory.
     #[cfg(not(has_server))]
     let _ = root.remove_dir(name);
+
     let error = staging.directory.rename(COPY, root, name).err()?;
     let message = format!("nothing was copied because the new directory changed ({error})");
     Some(vec![left_out(".", Reason::Changing, &message)])
@@ -126,9 +134,11 @@ pub fn put_in_place(staging: &Staging, root: &Dir, name: &str) -> Option<Vec<Lef
 
 fn wait_for_next_second(start: i128) {
     const SECOND: i128 = 1_000_000_000;
+
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_nanos().cast_signed());
     let rest = (start / SECOND + 1) * SECOND - now;
+
     // Clamp in case the system clock was set backwards.
     sleep(Duration::from_nanos(rest.clamp(0, SECOND) as u64));
 }
@@ -152,6 +162,7 @@ impl Copy<'_> {
                 Ok(name) => join(path, name),
                 Err(cause) => cause.path.clone(),
             };
+
             let name = name.map_err(Obstacle::from);
             match name.and_then(|name| self.visit(from, &name, &path)) {
                 Err(Obstacle::LeftOut(cause)) => self.left_out.push(LeftOut {
@@ -170,10 +181,12 @@ impl Copy<'_> {
     /// any matching on-disk spelling in `placed` or `skipped`.
     fn names(&mut self, from: &Dir, path: &str) -> Result<Names, LeftOut> {
         let names = names(from, path)?;
+
         let id = |name: &str| {
             let found = system::status(from, name).map_err(|error| unread(path, &error))?;
             Ok(found.map(|found| (found.mount, found.inode)))
         };
+
         let start = join(path, "");
         for paths in [&mut self.placed, &mut self.skipped] {
             let below = paths.range(start.clone()..);
@@ -187,9 +200,11 @@ impl Copy<'_> {
                     unlisted.push((join(path, name), id));
                 }
             }
+
             let mut new = Vec::new();
             for name in names.iter().flatten().filter(|_| !unlisted.is_empty()) {
                 let id = id(name)?;
+
                 // Match every hard link sharing the same inode, because we cannot tell which link
                 // is the recorded or skipped entry.
                 for (old, _) in unlisted.iter().filter(|(_, other)| *other == id) {
@@ -199,8 +214,10 @@ impl Copy<'_> {
                     new.extend(rests.map(|rest| join(path, name) + rest));
                 }
             }
+
             paths.extend(new);
         }
+
         Ok(names)
     }
 
@@ -208,16 +225,19 @@ impl Copy<'_> {
         if self.skipped.contains(path) {
             return Ok(());
         }
+
         let below = format!("{path}/");
         let mut others = self.placed.range(below.clone()..);
         let has_ours = others.next().is_some_and(|other| other.starts_with(&below));
         if !has_ours && !self.placed.contains(path) {
             return self.copy_unit(from, name, path);
         }
+
         // Skip Yonder-owned files and symlinks here because the first flush transfers them.
         if self.look(from, name, path)?.kind == Kind::Directory {
             self.enter(&self.open(from, name, path)?, path)?;
         }
+
         Ok(())
     }
 
@@ -225,13 +245,16 @@ impl Copy<'_> {
         let way = path.rsplit_once('/').map_or(".", |(way, _)| way);
         self.target.create_dir_all(way)?;
         let to = self.target.open_dir(way)?;
+
         let copied = self.copy(from, name, &to, path);
         #[cfg(test)]
         test_moments::reach(self.staging.id.as_ref(), Moment::Between);
+
         let copied = copied.and_then(|()| Ok(self.check(from, name, path)?));
         if copied.is_err() {
             tree::remove(&to, name.as_ref())?;
         }
+
         copied
     }
 
@@ -242,11 +265,13 @@ impl Copy<'_> {
                 let text = system::read_link(from, name).map_err(|error| unread(path, &error))?;
                 Ok(system::create_symlink(&text, to, name)?)
             }
+
             Kind::Directory => {
                 let from = self.open(from, name, path)?;
                 let mut is_complete = true;
                 to.create_dir(name)?;
                 let to = open_directory(to, name)?;
+
                 for name in self.names(&from, path)? {
                     let name = name?;
                     let path = join(path, &name);
@@ -256,11 +281,13 @@ impl Copy<'_> {
                         self.copy(&from, &name, &to, &path)?;
                     }
                 }
+
                 // When entries were skipped, do not preserve the directory's old modification time,
                 // or a program caching whole-directory results would mistake them for current.
                 let (from, to) = (from.into_std_file(), to.into_std_file());
                 Ok(system::copy_attributes(&from, &to, is_complete)?)
             }
+
             Kind::Special => {
                 let message = "is a socket, a named pipe or a device";
                 Err(left_out(path, Reason::SpecialFile, message).into())
@@ -273,6 +300,7 @@ impl Copy<'_> {
         let found = system::status_of_open(&original).map_err(|error| unread(path, &error))?;
         self.check_mount(found.mount, path)?;
         self.staging.check_room(found.size)?;
+
         let mut new = system::create_file(to, name)?;
         // Cap the copy at the initial size because another program could keep appending indefinitely.
         let copied = io::copy(&mut (&original).take(found.size), &mut new);
@@ -280,6 +308,7 @@ impl Copy<'_> {
             true => Obstacle::Failed(error),
             false => unread(path, &error).into(),
         })?;
+
         Ok(system::copy_attributes(&original, &new, true)?)
     }
 
@@ -287,6 +316,7 @@ impl Copy<'_> {
         if path.split('/').count() > MAX_DEPTH {
             return Err(left_out(path, Reason::TooDeep, "is nested too deeply"));
         }
+
         let found = system::status(from, name).map_err(|error| unread(path, &error))?;
         found.ok_or_else(|| changed(path))
     }
@@ -297,6 +327,7 @@ impl Copy<'_> {
         if mount != self.mount {
             return Err(left_out(path, Reason::Mounted, "is on another file system"));
         }
+
         Ok(())
     }
 
@@ -314,7 +345,9 @@ impl Copy<'_> {
         if self.skipped.contains(path) {
             return Ok(());
         }
+
         let found = self.look(from, name, path)?;
+
         // Check children before the directory itself so we report the specific changed entry.
         if found.kind == Kind::Directory {
             let directory = self.open(from, name, path)?;
@@ -323,6 +356,7 @@ impl Copy<'_> {
                 self.check(&directory, &name, &join(path, &name))?;
             }
         }
+
         if found.changed >= self.start {
             return Err(changed(path));
         }
@@ -333,6 +367,7 @@ impl Copy<'_> {
                 "has a modification time in the future",
             ));
         }
+
         Ok(())
     }
 }
@@ -346,6 +381,7 @@ fn names(directory: &Dir, path: &str) -> Result<Names, LeftOut> {
         let path = join(path, &name.to_string_lossy());
         left_out(&path, Reason::UnsupportedName, "is not valid Unicode")
     };
+
     let names = directory.entries().and_then(|entries| {
         let names = entries.map(|entry| Ok(entry?.file_name().into_string().map_err(invalid)));
         names.collect::<io::Result<_>>()

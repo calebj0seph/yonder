@@ -15,6 +15,7 @@ pub const TIME_STEP: Duration = Duration::from_millis(20);
 /// Entry names read from a directory.
 pub struct Listing {
     pub names: Vec<OsString>,
+
     /// Whether the directory had settled before listing and did not change during it, so `names` includes
     /// every entry.
     pub is_complete: bool,
@@ -39,8 +40,10 @@ pub fn changed(_directory: &Path) -> io::Result<i128> {
 pub fn list(directory: &Path) -> io::Result<Listing> {
     let before = changed(directory)?;
     let age = nanoseconds(std::time::SystemTime::now()) - before;
+
     let names = fs::read_dir(directory)?.map(|entry| Ok(entry?.file_name()));
     let names = names.collect::<io::Result<_>>()?;
+
     Ok(Listing {
         names,
         // Use `unsigned_abs` so a timestamp left in the future by a clock step backwards still counts as

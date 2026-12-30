@@ -81,6 +81,7 @@ impl Listener {
         // would let every user read from the pipe.
         let rules = format!("D:P(A;;GA;;;{})", current_user()?);
         let rules = convert_string_security_descriptor_to_security_descriptor(&rules)?;
+
         let mut options = ServerOptions::new();
         options.max_instances(INSTANCES);
         // The first instance sets the security descriptor and instance limit for the whole pipe.
@@ -89,11 +90,13 @@ impl Listener {
             address,
             &rules,
         )?];
+
         // Creating all remaining slots ensures that if another program raced us and created an instance, the
         // final iteration fails.
         for _ in 1..INSTANCES {
             instances.push(options.create(address)?);
         }
+
         let waiting = instances.into_iter().map(|instance| {
             let instance = Arc::new(Mutex::new(instance));
             async { wait_for_client(instance.lock_owned().await).await }.boxed()

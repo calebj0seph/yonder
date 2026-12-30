@@ -28,9 +28,11 @@ fn an_insertion_changes_only_the_chunks_near_it() {
     let old = noise(1, 2_000_000);
     let mut new = old.clone();
     new.insert(1_000_000, 7);
+
     let known: HashSet<_> = split_all(&old).into_iter().collect();
     let new = split_all(&new);
     let changed = new.iter().filter(|chunk| !known.contains(*chunk));
+
     assert!(new.len() > 20);
     assert!(changed.count() <= 2);
 }

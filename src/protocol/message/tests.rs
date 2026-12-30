@@ -39,6 +39,7 @@ fn a_recipe_weighs_at_least_what_it_takes_up() {
         },
         chunks: vec![chunk; 1000],
     };
+
     let encoded = postcard::to_stdvec(&recipe).unwrap();
     assert!(recipe.weight() >= encoded.len());
 }

@@ -67,6 +67,7 @@ impl Created {
                 if error.kind() == io::ErrorKind::NotFound {
                     break;
                 }
+
                 assert!(
                     started.elapsed() < Duration::from_secs(10),
                     "something still uses `{}`: {error}",

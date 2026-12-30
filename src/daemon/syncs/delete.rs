@@ -41,16 +41,19 @@ impl Syncs {
         let key = self.find(&name).await?;
         let sync = self.sync(&key).await?;
         self.refuse_other_servers(&name, &sync, &servers).await?;
+
         if servers.len() == sync.servers.len() {
             return Err(CliError::usage(format!(
                 "`{name}` has no other servers. To delete the whole sync, run `yonder sync delete {name}`"
             )));
         }
+
         let is_removal = !servers.is_empty();
         let all: BTreeSet<_> = sync.servers.keys().cloned().collect();
         let chosen = if is_removal { &servers } else { &all };
         let config = self.servers.existing_config().await?;
         let remaining: Vec<_> = all.difference(chosen).cloned().collect();
+
         if !is_confirmed {
             let mut error = unconfirmed(&config, &name, chosen);
             if is_removal {
@@ -61,6 +64,7 @@ impl Syncs {
                               as soon as it is reachable again.";
                 }
             }
+
             return Err(error);
         }
 
@@ -71,16 +75,20 @@ impl Syncs {
                 *answer = Err(missing_server(server));
             }
         }
+
         // Another sync may have taken `name` while `check` ran, and the error hint below would delete it.
         self.sync(&key).await?;
+
         let unreachable = reached.into_iter().filter(|(_, answer)| answer.is_err());
         let unreachable: Vec<_> = unreachable.collect();
         let skipped: Vec<_> = unreachable
             .iter()
             .map(|(server, _)| server.clone())
             .collect();
+
         if !skips_unreachable && let Some(mut error) = failure(unreachable) {
             error.message = format!("{}\nNothing has been deleted", error.message);
+
             // The hint for an unconfigured server already covers this.
             if error.code != SERVER_NOT_FOUND {
                 error.hint = Some(format!(
@@ -88,6 +96,7 @@ impl Syncs {
                     error.hint.unwrap_or_default()
                 ));
             }
+
             return Err(error);
         }
 
@@ -98,6 +107,7 @@ impl Syncs {
                  deleted. Run the command again"
             )));
         }
+
         // When removing servers, configured skipped servers still owe a deletion once reachable again. When
         // deleting the whole sync, skipped servers keep their copies as orphans.
         let owing = chosen
@@ -106,12 +116,14 @@ impl Syncs {
         let owed = owed_by(&config, &name, &sync, owing);
         let owing = owed.iter().map(|owed| &owed.server);
         let owing: Vec<_> = owing.filter(|on| skipped.contains(on)).cloned().collect();
+
         // Another command can finish a deletion as soon as it is stored, and this command still needs the
         // result.
         let deletion = self.prepare_deletion(&owed);
         self.forget(&key, chosen, owed).await?;
         let attempts = self.start_deletion(deletion);
         drop(turn);
+
         if is_removal && sync.state == SyncState::Started {
             // The daemon only connects automatically after a command has tried the server, and this
             // command counts for all remaining servers of the sync.
@@ -126,6 +138,7 @@ impl Syncs {
             if skipped.contains(&server) {
                 continue;
             }
+
             match attempt.await.expect("the daemon keeps the task") {
                 Ok(Settled::Deleted(Some(path))) => deleted.push(RemoteDirectory { server, path }),
                 Ok(Settled::Deleted(None)) => missing.push(server),
@@ -136,6 +149,7 @@ impl Syncs {
                 Err(error) => failed.push((server, error)),
             }
         }
+
         if !failed.is_empty() {
             let mut error = combine(failed);
             if !skipped.is_empty() {
@@ -147,6 +161,7 @@ impl Syncs {
             }
             return Err(error);
         }
+
         Ok(Deletion {
             deleted,
             skipped,
@@ -165,10 +180,12 @@ impl Syncs {
         // No turn is needed because no active sync can reuse an orphan copy's ID.
         let config = self.config().await?;
         config.server(&server)?;
+
         // Delete over the same connection that found the orphan, because the server name can point to a
         // different machine or data root later.
         let list = async |primary: Arc<Primary>| Ok((primary.list_syncs().await?, primary));
         let (syncs, primary) = self.ask_one(&server, Caller::Command, &list).await?;
+
         let known = self.registry.lock().await.known_copies();
         let mut keys = syncs.into_iter().map(|sync| sync.key);
         let copy = keys.find(|key| key.name == name);
@@ -178,6 +195,7 @@ impl Syncs {
         {
             return Err(in_use(&name, &server));
         }
+
         let orphan = copy.filter(|key| !known.has(&key.id, &server));
         let Some(key) = orphan else {
             return Err(CliError::new(
@@ -187,9 +205,11 @@ impl Syncs {
                 "Run `yonder sync list` to see any orphan copies.".to_owned(),
             ));
         };
+
         if !is_confirmed {
             return Err(unconfirmed(&config, &name, [&server]));
         }
+
         let path = delete_through(&primary, &server, &key).await;
         let path = path.map_err(|mut error| {
             error.message = format!(
@@ -198,6 +218,7 @@ impl Syncs {
             );
             error
         })?;
+
         Ok(Deletion {
             deleted: Vec::from_iter(path.map(|path| RemoteDirectory { server, path })),
             skipped: Vec::new(),
@@ -219,15 +240,18 @@ impl Syncs {
                     return;
                 };
                 drop(syncs);
+
                 warn!(
                     "could not delete {} with its directory: {}",
                     key.name, error.message
                 );
+
                 let wait = next_retry(retry);
                 retry = Some(wait);
                 sleep(wait).await;
             }
         };
+
         self.deletions.lock().unwrap().spawn(deletion);
     }
 
@@ -243,6 +267,7 @@ impl Syncs {
             if !self.is_directory_deleted(&sync.id).await {
                 continue;
             }
+
             let key = sync.key(&other);
             let path = path.to_owned();
             let has_path = blocking(move || {
@@ -252,6 +277,7 @@ impl Syncs {
                 self.delete_with_directory(&key).await?;
             }
         }
+
         Ok(())
     }
 
@@ -262,12 +288,15 @@ impl Syncs {
         if !self.is_directory_deleted(&key.id).await {
             return Ok(());
         }
+
         let sync = self.registered(key).await?;
+
         // Record the deleted directory before removing the sync from the registry, because a command can
         // look up the sync as soon as it leaves the registry.
         let (name, directory) = (key.name.clone(), sync.directory.clone());
         let deleted_directories = &self.deleted_directories;
         deleted_directories.lock().unwrap().insert(name, directory);
+
         let servers = sync.servers.keys().cloned().collect();
         let stored = async {
             let config = self.servers.existing_config().await?;
@@ -277,16 +306,19 @@ impl Syncs {
             Ok(owed)
         };
         let stored: Result<_, CliError> = stored.await;
+
         for copy in sync.servers.values() {
             self.attempts.note(copy, stored.as_ref().err());
         }
         let owed = stored?;
+
         info!(
             "deleting {} on {}, because its directory `{}` was deleted",
             key.name,
             join(owed.iter().map(|owed| &owed.server)),
             sync.directory
         );
+
         self.start_deletion(self.prepare_deletion(&owed));
         Ok(())
     }
@@ -304,8 +336,10 @@ impl Syncs {
         if deleted.is_empty() {
             return Ok(());
         }
+
         let config = self.servers.existing_config().await?;
         let caches: Vec<_> = deleted.iter().map(|(_, sync)| self.cache(sync)).collect();
+
         self.change(move |content| {
             for (key, sync) in deleted {
                 // The deletion task may have already removed the sync.
@@ -317,6 +351,7 @@ impl Syncs {
             }
         })
         .await?;
+
         blocking(move || {
             for cache in caches {
                 // As in `forget`, leaving a cache file behind only wastes disk space.
@@ -324,6 +359,7 @@ impl Syncs {
             }
         })
         .await;
+
         Ok(())
     }
 
@@ -332,6 +368,7 @@ impl Syncs {
         let Some(turns) = self.turns.find(sync) else {
             return false;
         };
+
         blocking(move || turns.root.is_deleted()).await
     }
 }
@@ -347,6 +384,7 @@ pub(super) async fn delete_through(
         info!("{server} has no directory left for deleted sync {name}");
         return Ok(None);
     }
+
     let path = remote_path(&primary.root, name);
     info!("deleted {name} on {server} (`{}`)", escape_controls(&path));
     Ok(Some(path))
@@ -420,6 +458,7 @@ fn unconfirmed<'a>(
             Err(error) => format!("  {server}: {error}"),
         })
         .collect();
+
     CliError::new(
         "confirmation-required",
         2,

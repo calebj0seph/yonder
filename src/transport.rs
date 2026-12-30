@@ -78,6 +78,7 @@ async fn open(ssh: &SshCommand, details: &ClientDetails) -> Result<Connection, C
         Err(error) if error.could_be_caused_by_pipes() => {}
         result => return result,
     }
+
     attempt(ssh, Pipes::Ordinary, details).await
 }
 
@@ -92,12 +93,14 @@ async fn attempt(
         stdout,
         stderr,
     } = start(ssh, pipes).await?;
+
     let deadline = Instant::now() + CONNECT_TIME_LIMIT;
     let greeting = greet_server(limited(stdout), &mut writer, details);
     let (greeting, mut child, stderr) = greeted(child, stderr, deadline, greeting).await?;
 
     let (mut link, carry) = link(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
     let carried = tokio::spawn(carry);
+
     // The server sends its hello without waiting for ours, so only a ping reply proves our write path works.
     let answer = timeout_at(deadline, link.round_trip.wait_for(Option::is_some)).await;
     let round_trip = answer.map(|answer| answer.ok().and_then(|round_trip| *round_trip));
@@ -110,12 +113,14 @@ async fn attempt(
             ended: carried,
             ssh: Some(child),
         }),
+
         Ok(None) => match carried.await {
             Ok(Err(LinkError::Frame(error @ FrameError::UnknownMessage { .. }))) => {
                 Err(ConnectError::UnknownMessage(error))
             }
             _ => Err(diagnose_closed(child, stderr).await),
         },
+
         Err(_) => {
             let _ = child.kill().await;
             Err(ConnectError::NoReply(stderr.finish().await))

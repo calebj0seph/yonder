@@ -77,6 +77,7 @@ pub fn install() -> Result<(), seccompiler::Error> {
             WITHOUT_ACCESS,
         )
     };
+
     #[cfg(target_arch = "x86_64")]
     rules.insert(libc::SYS_open, vec![without_access(1)?]);
     rules.insert(libc::SYS_openat, vec![without_access(2)?]);

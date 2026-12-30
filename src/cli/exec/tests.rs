@@ -8,9 +8,11 @@ async fn console(parts: &[&[u8]]) -> Vec<u8> {
         writer: Vec::new(),
         unfinished: Some(Vec::new()),
     };
+
     for part in parts {
         output.write(part).await.unwrap();
     }
+
     output.finish().await;
     output.writer
 }
@@ -39,8 +41,10 @@ async fn shows_that_the_last_character_is_not_complete() {
 #[tokio::test]
 async fn changes_nothing_anywhere_else() {
     let mut output = Output::new(Vec::new(), false);
+
     output.write(b"a\xff\xe2").await.unwrap();
     output.finish().await;
+
     assert_eq!(output.writer, b"a\xff\xe2");
 }
 
@@ -80,6 +84,7 @@ mod command {
             let crate::cli::Command::Exec(arguments) = cli.command else {
                 panic!("another command");
             };
+
             let request = ExecRequest::try_from(arguments).unwrap();
             let words = expected.split(',').map(|word| word.into()).collect();
             assert_eq!(request.command, ShellCommand::Words(words), "{typed}");
@@ -119,6 +124,7 @@ mod command {
             for result in [command(&[text], &[]), command(&[], &words)] {
                 assert_eq!(result.is_err(), is_refused, "{text}");
             }
+
             shell_command(vec![text.into()], Vec::new(), true).unwrap();
         }
     }
@@ -138,6 +144,7 @@ mod command {
     fn has_the_length_that_linux_allows() {
         let longest = "a".repeat(127 * 1024 - 1);
         command(&[&longest], &[]).unwrap();
+
         let expected = "script in the sync's directory";
         expect_error(&[&(longest.clone() + "a")], &[], expected);
         expect_error(&[], &["a", &longest], expected);

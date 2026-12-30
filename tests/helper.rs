@@ -57,9 +57,11 @@ const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 /// A data root with the sync `my-project`.
 struct Root {
     directory: TempDir,
+
     /// Isolated home directory for the login shell, so the test runner's own startup files cannot print
     /// output.
     home: TempDir,
+
     client: Id,
     key: SyncKey,
 }
@@ -68,6 +70,7 @@ impl Root {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
         let root = Self {
             client: Id::random(),
             key: SyncKey {
@@ -77,11 +80,13 @@ impl Root {
             directory,
             home: tempfile::tempdir().unwrap(),
         };
+
         fs::create_dir_all(root.path(".yonder/syncs")).unwrap();
         fs::create_dir(root.path("my-project")).unwrap();
         let client = serde_json::to_vec(&root.client).unwrap();
         fs::write(root.path(".yonder/client"), client).unwrap();
         root.record("created");
+
         root
     }
 
@@ -102,11 +107,13 @@ impl Root {
         let directory = fs::metadata(self.path("my-project")).unwrap();
         let created = creation_time::at(&self.path("my-project")).unwrap();
         let created = created.duration_since(UNIX_EPOCH).unwrap();
+
         let boot_id = if cfg!(target_os = "macos") {
             output_of("sysctl", &["-n", "kern.bootsessionuuid"])
         } else {
             fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap()
         };
+
         Start {
             directory: FlushedDirectory {
                 boot_id: boot_id.trim_end().to_owned(),
@@ -154,9 +161,11 @@ impl Root {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true);
+
         let mut guard = one_at_a_time(|| yonder.spawn()).unwrap();
         let (stdin, stdout) = (guard.stdin.take().unwrap(), guard.stdout.take().unwrap());
         let (link, carried) = connect(stdin, stdout).await;
+
         Helper {
             guard,
             link,
@@ -210,12 +219,14 @@ impl Helper {
     async fn receive(&mut self) -> Option<FromHelper> {
         let received = timeout_at(self.deadline, self.link.incoming.recv()).await;
         let message = received.expect("the helper takes too long")?.message;
+
         if let FromHelper::FromProgram(FromProgram::Output(bytes) | FromProgram::Errors(bytes)) =
             &message
         {
             self.received += bytes.len();
             assert!(self.received <= MAX_OUTPUT, "the output has no end");
         }
+
         Some(message)
     }
 
@@ -234,6 +245,7 @@ impl Helper {
                 other => panic!("{other:?}"),
             }
         }
+
         let line = line.split(|byte| *byte == b'\n').next().unwrap();
         let line = str::from_utf8(line).unwrap();
         let ids = line.split_whitespace().map(|id| id.parse().unwrap());
@@ -291,6 +303,7 @@ fn is_running(id: Pid) -> bool {
         let state = output_of("ps", &["-o", "stat=", "-p", &id.to_string()]);
         return !state.is_empty() && !state.contains(['E', 'Z']);
     }
+
     let status = fs::read_to_string(format!("/proc/{id}/stat"));
     status.is_ok_and(|status| !status.contains(") Z ") && !status.contains(") X "))
 }
@@ -321,17 +334,21 @@ mod start {
         let arguments = [
             "", " ", "a b", "'", "\"", "\\", "*", "$HOME", "`id`", "a\nb", "-x", "--", "é😀", ";",
         ];
+
         let show = root.path("my-project/show");
         fs::write(&show, "#!/bin/sh\nprintf '%s\\0' \"$@\"").unwrap();
         fs::set_permissions(&show, fs::Permissions::from_mode(0o755)).unwrap();
+
         let words = [&["./show"], &arguments[..]].concat();
         let mut start = root.start(&words);
         if let ShellCommand::Words(words) = &mut start.command {
             words.push(b"\xff".to_vec());
         }
+
         let mut helper = root.ask(start).await;
         helper.expect_start().await;
         let (output, _, status) = helper.finish().await;
+
         let mut expected = arguments.join("\0").into_bytes();
         expected.extend(b"\0\xff\0");
         assert_eq!(output, expected);
@@ -344,11 +361,14 @@ mod start {
         let script = root.path("my-project/show.sh");
         fs::write(&script, "#!/bin/sh\npwd -P").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
         let mut helper = root.ask(root.start(&["./show.sh"])).await;
         helper.expect_start().await;
+
         // On macOS, a symlink leads to the directory for temporary files.
         let directory = root.path("my-project").canonicalize().unwrap();
         let directory = directory.display();
+
         let (output, _, _) = helper.finish().await;
         let output = String::from_utf8(output).unwrap();
         assert_eq!(output, format!("{directory}\n"));
@@ -379,10 +399,12 @@ mod start {
     async fn run_text(root: &Root, text: &str, yonder: Command) -> (String, String, u8) {
         let mut start = root.start(&[]);
         start.command = ShellCommand::Text(text.into());
+
         let mut helper = root.connect(yonder).await;
         helper.request(ToHelper::Start(start)).await;
         helper.expect_start().await;
         let (output, errors, status) = helper.finish().await;
+
         let [output, errors] = [output, errors].map(|text| String::from_utf8(text).unwrap());
         (output, errors, status)
     }
@@ -405,8 +427,10 @@ mod start {
         if cfg!(target_os = "linux") {
             profile += r#"mv "$place" "$place-moved"; mkdir "$place""#;
         }
+
         fs::write(root.home.path().join(PROFILE), profile).unwrap();
         fs::write(root.path("my-project/file"), "here").unwrap();
+
         let text = "# A comment\necho \"$greeting\"; cat file; exit 3";
         let yonder = Command::new(env!("CARGO_BIN_EXE_yonder"));
         let expected = ("it is read\nhere".to_owned(), String::new(), 3);
@@ -418,6 +442,7 @@ mod start {
         let root = Root::new();
         let profile = "set -e; set -- one two; pwd() { echo function; }\n";
         fs::write(root.home.path().join(PROFILE), profile).unwrap();
+
         let text = r#"false; [ "$(pwd)" = "$PWD" ] && echo "$# ${YONDER_COMMAND-none} ${YONDER_SHELL-none}""#;
         let yonder = Command::new(env!("CARGO_BIN_EXE_yonder"));
         let expected = ("0 none none\n".to_owned(), String::new(), 0);
@@ -430,6 +455,7 @@ mod start {
         let root = Root::new();
         let profile = "pwd() { echo /; }; export -f pwd; echo profile";
         fs::write(root.home.path().join(".bash_profile"), profile).unwrap();
+
         let directory = root.path("my-project").canonicalize().unwrap();
         let ran = run_text(&root, "echo \"$PWD\"", yonder_with("SHELL=/bin/bash")).await;
         assert_eq!(
@@ -461,6 +487,7 @@ mod start {
     async fn runs_no_logout_file() {
         let root = Root::new();
         fs::write(root.home.path().join(".bash_logout"), "echo logout; false").unwrap();
+
         for status in [0, 7] {
             let text = format!("set -e; exit {status}");
             let ran = run_text(&root, &text, yonder_with("SHELL=/bin/bash")).await;
@@ -473,6 +500,7 @@ mod start {
     async fn reads_no_startup_file_for_a_terminal() {
         let root = Root::new();
         fs::write(root.home.path().join(".bashrc"), "echo bashrc").unwrap();
+
         let yonder = yonder_with("SHLVL=0 SSH_CLIENT=client SHELL=/bin/bash");
         let ran = run_text(&root, "echo done", yonder).await;
         assert_eq!(ran, ("done\n".to_owned(), String::new(), 0));
@@ -483,6 +511,7 @@ mod start {
         let root = Root::new();
         let mut helper = root.connect(yonder_with("SHELL=/no-shell")).await;
         helper.request(ToHelper::Start(root.start(&["true"]))).await;
+
         let Some(FromHelper::NotStarted(NotStarted::Shell(reason))) = helper.receive().await else {
             panic!("it started");
         };
@@ -516,9 +545,11 @@ mod refusal {
         let root = Root::new();
         let mut copy = Root::new();
         let start = root.start(&["true"]);
+
         fs::copy(root.path(".yonder/client"), copy.path(".yonder/client")).unwrap();
         copy.key = root.key.clone();
         copy.record("created");
+
         expect_other_directory(&copy, start).await;
     }
 
@@ -527,6 +558,7 @@ mod refusal {
     async fn refuses_a_new_directory_in_the_place_of_the_old_one() {
         let root = Root::new();
         let start = root.start(&["true"]);
+
         fs::remove_dir(root.path("my-project")).unwrap();
         fs::create_dir(root.path("my-project")).unwrap();
         expect_other_directory(&root, start).await;
@@ -570,6 +602,7 @@ mod refusal {
         let outside = tempfile::tempdir().unwrap();
         fs::remove_dir(root.path("my-project")).unwrap();
         symlink(outside.path(), root.path("my-project")).unwrap();
+
         expect_refusal(&root, root.start(&["true"]), "no longer a directory").await;
     }
 
@@ -580,6 +613,7 @@ mod refusal {
         let moved = outside.path().join("records");
         fs::rename(root.path(".yonder"), &moved).unwrap();
         symlink(&moved, root.path(".yonder")).unwrap();
+
         expect_refusal(&root, root.start(&["true"]), "outside").await;
     }
 }
@@ -595,6 +629,7 @@ mod output {
         let mut helper = root.ask(root.start(&["sh", "-c", script])).await;
         helper.expect_start().await;
         let (output, errors, status) = helper.finish().await;
+
         assert_eq!((output.len(), errors.len()), (20_000_000, 8_000_000));
         assert!(output.iter().all(|byte| *byte == 0));
         assert!(errors.iter().all(|byte| *byte == b'e'));
@@ -617,8 +652,10 @@ mod output {
         // The rest of the first piece of output can arrive together with the ID.
         let script = r"printf '%s\nmore' $$; exec tee copied </dev/zero";
         let (helper, ids) = root.run_script(script).await;
+
         let copied = root.path("my-project/copied");
         let printed = || fs::metadata(&copied).map_or(0, |file| file.len());
+
         let slowed_down = async {
             let mut last = 0;
             loop {
@@ -631,9 +668,11 @@ mod output {
                 last = now;
             }
         };
+
         timeout(TIME_LIMIT, slowed_down)
             .await
             .expect("the program does not start");
+
         expect_gone(&mut helper.disconnect(), &ids).await;
     }
 }
@@ -648,6 +687,7 @@ mod input {
         start.has_input = true;
         let mut helper = root.ask(start).await;
         helper.expect_start().await;
+
         let mut window = INPUT_WINDOW;
         let (mut unsent, mut received) = (200, 0);
         while received < 200 * CHUNK_LENGTH {
@@ -655,6 +695,7 @@ mod input {
                 helper.send(ToProgram::Input(vec![7; CHUNK_LENGTH])).await;
                 (unsent, window) = (unsent - 1, window - 1);
             }
+
             match helper.receive().await.unwrap() {
                 FromHelper::FromProgram(FromProgram::InputTaken) => window += 1,
                 FromHelper::FromProgram(FromProgram::Output(bytes)) => {
@@ -664,12 +705,14 @@ mod input {
                 other => panic!("{other:?}"),
             }
         }
+
         helper.send(ToProgram::EndInput).await;
         while let Some(message) = helper.receive().await {
             if message == FromHelper::FromProgram(FromProgram::Ended { status: 0 }) {
                 return;
             }
         }
+
         panic!("the program did not end");
     }
 
@@ -682,9 +725,11 @@ mod input {
         let mut helper = root.ask(start).await;
         helper.expect_start().await;
         helper.read_ids().await;
+
         for _ in 0..INPUT_WINDOW {
             helper.send(ToProgram::Input(vec![7; CHUNK_LENGTH])).await;
         }
+
         helper
     }
 
@@ -692,6 +737,7 @@ mod input {
     async fn that_nobody_reads_does_not_hold_up_an_interrupt() {
         let root = Root::new();
         let mut helper = with_full_window(&root).await;
+
         // The pipe of the program takes the first messages.
         helper.send(ToProgram::Interrupt).await;
         loop {
@@ -710,6 +756,7 @@ mod input {
     async fn beyond_the_window_ends_the_program() {
         let root = Root::new();
         let mut helper = with_full_window(&root).await;
+
         // The program's pipe and the write that waits for it make some room.
         for _ in 0..INPUT_WINDOW {
             let message = frame(ToHelper::ToProgram(ToProgram::Input(vec![7; CHUNK_LENGTH])));
@@ -717,6 +764,7 @@ mod input {
                 break;
             }
         }
+
         expect_gone(&mut helper.guard, &[]).await;
     }
 }
@@ -730,10 +778,12 @@ mod normal_end {
         let script = "sleep 1000 >/dev/null 2>&1 & echo $!";
         let (mut helper, ids) = root.run_script(script).await;
         assert_eq!(helper.finish().await.2, 0);
+
         timeout(TIME_LIMIT, helper.guard.wait())
             .await
             .unwrap()
             .unwrap();
+
         assert!(is_running(ids[0]));
         assert!(!root.is_locked(), "the process holds up a deletion");
         kill_process(ids[0], Signal::KILL).unwrap();
@@ -744,6 +794,7 @@ mod normal_end {
         let root = Root::new();
         let script = "(while [ ! -e go ]; do sleep 0.01; done; echo last) & echo $$; exit 3";
         let (mut helper, ids) = root.run_script(script).await;
+
         wait_for_end(ids[0]).await;
         fs::write(root.path("my-project/go"), "").unwrap();
         assert_eq!(helper.finish().await, (b"last\n".to_vec(), Vec::new(), 3));
@@ -765,13 +816,16 @@ mod lock {
                 if !is_running(program) {
                     break;
                 }
+
                 assert!(is_locked, "the program still runs");
                 sleep(Duration::from_millis(1)).await;
             }
         };
+
         timeout(TIME_LIMIT, still_locked)
             .await
             .expect("the program does not end");
+
         expect_gone(guard, &[program]).await;
         assert!(!root.is_locked());
     }
@@ -797,14 +851,17 @@ mod lock {
         let (mut helper, ids) = root.run_script(STUBBORN).await;
         helper.guard.kill().await.unwrap();
         assert!(root.is_locked());
+
         // The end of the connection reaches the helper as well.
         let mut guard = helper.disconnect();
+
         let still_locked = async {
             while is_running(ids[0]) {
                 assert!(root.is_locked() || !is_running(ids[1]));
                 sleep(Duration::from_millis(1)).await;
             }
         };
+
         timeout(TIME_LIMIT, still_locked)
             .await
             .expect("the helper does not end");
@@ -818,6 +875,7 @@ mod lock {
         fs::create_dir(file.parent().unwrap()).unwrap();
         let deletion = fs::File::create(file).unwrap();
         deletion.lock().unwrap();
+
         let mut helper = root.ask(root.start(&["true"])).await;
         let answer = helper.receive().await;
         let refused = matches!(
@@ -839,11 +897,13 @@ mod early_end {
             [(true, false), (false, false), (true, true), (false, true)]
         {
             let root = Root::new();
+
             // Ignore `SIGTERM` so the session ending does not kill the program before we observe whether
             // it ran.
             let mut yonder = Command::new("sh");
             let script = r#"trap "" TERM; exec "$0" "$@""#;
             yonder.args(["-c", script, env!("CARGO_BIN_EXE_yonder")]);
+
             let helper = root.connect(yonder).await;
             let guard = helper.guard.id().unwrap();
             let child = if cfg!(target_os = "macos") {
@@ -853,6 +913,7 @@ mod early_end {
             };
             let [guard, child] = [guard.cast_signed(), child.trim().parse().unwrap()]
                 .map(|id| Pid::from_raw(id).unwrap());
+
             kill_process(guard, Signal::STOP).unwrap();
             let start = root.start(&["touch", "started"]);
             helper.request(ToHelper::Start(start)).await;
@@ -868,18 +929,22 @@ mod early_end {
             if is_cancelled {
                 helper.request(ToHelper::End).await;
             }
+
             sleep(pause).await;
             let mut process = if is_cancelled {
                 helper.guard
             } else {
                 helper.disconnect()
             };
+
             sleep(pause).await;
             kill_process(guard, Signal::CONT).unwrap();
             sleep(pause).await;
             kill_process(child, Signal::CONT).ok();
+
             let ended = timeout(TIME_LIMIT, process.wait()).await;
             ended.expect("it still runs").unwrap();
+
             let has_started = root.path("my-project/started").exists();
             assert!(!has_started, "{is_cancelled} {is_helper_stopped}");
         }
@@ -911,6 +976,7 @@ mod early_end {
         // This is more than a pipe can hold, even one that `head` enlarges.
         let script = "trap 'head -c 8000000 /dev/zero; echo >done; exit' TERM; echo $$; \
                       while :; do sleep 0.01; done";
+
         let (helper, ids) = root.run_script(script).await;
         expect_gone(&mut helper.disconnect(), &ids).await;
         assert!(root.path("my-project/done").exists());
@@ -927,6 +993,7 @@ mod early_end {
             .await
             .unwrap();
         expect_gone(&mut helper.guard, &ids).await;
+
         // Closing the connection signals that the program has exited.
         assert_eq!(helper.receive().await, None);
     }
@@ -962,6 +1029,7 @@ async fn is_not_what_yonder_serve_answers_as() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
+
     let mut server = one_at_a_time(|| server.spawn()).unwrap();
     let answer = receive_banner::<_, ToHelper>(server.stdout.take().unwrap()).await;
     assert!(answer.unwrap_err().is_from_server());

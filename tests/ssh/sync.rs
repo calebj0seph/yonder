@@ -17,6 +17,7 @@ impl Client {
         let options = ["--root", &root, "--remote-command", command];
         let (exit_code, document) = client.add("tester@devbox", &options);
         assert_eq!(exit_code, 0, "{document:#}");
+
         fs::create_dir(client.directory.path().join("my-project")).unwrap();
         client
     }
@@ -27,6 +28,7 @@ impl Client {
         let output = output.output().unwrap();
         let document = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|error| panic!("{error} in {output:?}"));
+
         (output.status.code().unwrap(), document)
     }
 
@@ -74,6 +76,7 @@ impl Client {
                     part.split_whitespace().collect()
                 }
             });
+
             let (exit_code, document) = self.json(&words.collect::<Vec<_>>());
             let asks = document["error"]["code"] == "confirmation-required";
             assert!(exit_code == 0 || asks, "`{command}`: {document:#}");
@@ -101,9 +104,11 @@ fn go_from_creation_to_deletion_over_one_connection() {
     let client = Client::with_data_root("syncs");
     let (exit_code, document) = client.create();
     assert_eq!(exit_code, 0, "{document:#}");
+
     let path = client.succeed(&["path", "my-project"])["path"].clone();
     assert_eq!(path, format!("/home/tester/syncs-{OS}/my-project"));
     assert_eq!(client.state(), "connected");
+
     client.succeed(&["sync", "stop", "my-project"]);
     assert_eq!(client.state(), "stopped");
     client.succeed(&["sync", "start", "my-project"]);
@@ -116,10 +121,12 @@ fn go_from_creation_to_deletion_over_one_connection() {
          ln -s ~/outside-{OS} link && ln -s ~/outside-{OS} cache/module/link && \
          chmod 500 ~/outside-{OS} cache/module/nested cache/module cache",
     ));
+
     let delete = ["sync", "delete", "my-project"];
     let (exit_code, document) = client.json(&delete);
     assert_eq!(document["error"]["code"], "confirmation-required");
     assert_eq!(exit_code, 2);
+
     client.succeed(&[&delete[..], &["--yes"]].concat());
     let left = client.on_server(&format!(
         "ls ~/syncs-{OS}; cat ~/outside-{OS}/file; stat -c %a ~/outside-{OS}"
@@ -144,11 +151,13 @@ fn report_the_files_that_differ_until_the_index_is_lost() {
     fs::write(directory.join("source/main.rs"), "content").unwrap();
     fs::write(directory.join("ignored"), "content").unwrap();
     assert_eq!(client.create().0, 0);
+
     let status = || {
         let document = client.succeed(&["sync", "status", "my-project"]);
         let differences = document["syncs"][0]["servers"][0]["differences"].clone();
         (document, differences)
     };
+
     let (document, differences) = status();
     let created = serde_json::json!(["ignored", "source/", "source/main.rs"]);
     assert_eq!(differences["create"], created, "{document:#}");
@@ -160,6 +169,7 @@ fn report_the_files_that_differ_until_the_index_is_lost() {
 
     // The server reads the whole index only when it opens it.
     client.run(&["daemon", "stop"]);
+
     let private = format!("~/compared-{OS}/.yonder");
     let index = format!("{private}/indexes/*.redb");
     for damage in [
@@ -174,6 +184,7 @@ fn report_the_files_that_differ_until_the_index_is_lost() {
         let code = &document["unavailable_servers"][0]["code"];
         assert_eq!(code, "index-lost", "{document:#}");
     }
+
     client.succeed(&["sync", "delete", "my-project", "--yes"]);
     assert_eq!(
         client.on_server(&format!("ls ~/compared-{OS}/.yonder/indexes")),
@@ -186,8 +197,10 @@ fn report_the_files_that_differ_until_the_index_is_lost() {
 fn belong_to_the_client_that_created_them() {
     let first = Client::with_data_root("owned");
     assert_eq!(first.create().0, 0);
+
     let removed = first.succeed(&["server", "remove", "devbox"]);
     assert_eq!(removed["syncs"], serde_json::json!(["my-project"]));
+
     let other = Client::with_data_root("owned");
     let (exit_code, document) = other.create();
     let code = &document["error"]["code"];
@@ -206,6 +219,7 @@ fn never_ask_about_the_key_of_a_jump_host() {
          Match originalhost jump\nHostKeyAlias unknown\nMatch all\n"
             .to_owned(),
     );
+
     let started = Instant::now();
     let document = client.succeed(&["sync", "list"]);
     let message = document["unavailable_servers"][0]["message"].to_string();
@@ -224,10 +238,13 @@ fn work_again_after_a_check_that_reaches_the_server() {
         let document = client.succeed(&["sync", "list"]);
         document["unavailable_servers"] == serde_json::json!([])
     };
+
     let client = Client::with_data_root("again").with_known_hosts("");
     assert!(!is_available(&client));
+
     fs::copy(keys().join("known_hosts"), &client.known_hosts).unwrap();
     assert!(!is_available(&client));
+
     client.succeed(&["server", "check", "devbox"]);
     assert!(is_available(&client));
 }
@@ -239,6 +256,7 @@ fn leave_the_data_root_when_the_user_removes_the_server() {
     let first = Client::with_data_root("removed");
     first.succeed(&["sync", "list"]);
     first.succeed(&["server", "remove", "devbox"]);
+
     let next = Client::with_data_root("removed");
     let document = next.succeed(&["sync", "list"]);
     assert_eq!(document["unavailable_servers"], serde_json::json!([]));
@@ -249,6 +267,7 @@ fn leave_the_data_root_when_the_user_removes_the_server() {
 fn can_be_created_again_after_the_data_root_was_deleted() {
     let client = Client::with_data_root("deleted");
     assert_eq!(client.create().0, 0);
+
     client.on_server(&format!("rm -r ~/deleted-{OS}"));
     let (exit_code, document) = client.create();
     assert_eq!(exit_code, 0, "{document:#}");
@@ -276,6 +295,7 @@ fn say_what_to_delete_by_hand_when_it_belongs_to_another_user() {
         let message = document["error"]["message"].to_string();
         assert!(message.contains("`my-project/cache/foreign`"), "{message}");
         assert!(message.contains("from the data root manually"), "{message}");
+
         fs::remove_dir_all(&foreign).unwrap();
         fs::remove_dir_all(Path::new(&foreign).parent().unwrap()).unwrap();
         client.expect_deletion();
@@ -301,6 +321,7 @@ mod mounts {
         client.on_server(&format!(
             "cd {home}/my-project && mkdir -p a z/directory && touch a/file z/file"
         ));
+
         let mount_point = format!("{home}/my-project{place}");
         succeed("mount", &[options, &[&*mount_point]].concat());
         succeed("touch", &[kept]);
@@ -310,12 +331,14 @@ mod mounts {
         let is_kept = Path::new(kept).exists();
         let is_unchanged = place.is_empty() || Path::new(home).join("my-project/a/file").exists();
         succeed("umount", &[&mount_point]);
+
         let message = document["error"]["message"].to_string();
         assert!(is_kept, "the mounted files are gone: {message}");
         let named = format!("`my-project{place}` is a mount point");
         assert!(message.contains(&named), "{message}");
         assert!(message.contains("Unmount it"), "{message}");
         assert!(is_unchanged, "something was deleted: {message}");
+
         client.expect_deletion();
     }
 
@@ -330,6 +353,7 @@ mod mounts {
         let mounted = format!("{home}/my-project/z/directory/file");
         let tmpfs = ["-t", "tmpfs", "-o", "mode=0777", "tmpfs"];
         expect_untouched(&client, &home, &tmpfs, "/z/directory", &mounted);
+
         // A bind mount from the same file system has the same device number.
         let bind = ["--bind", &outside];
         expect_untouched(&client, &home, &bind, "/z/directory", &file);

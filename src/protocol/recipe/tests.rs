@@ -8,6 +8,7 @@ fn a_set_has_the_chunks_that_were_added() {
     for position in positions {
         set.insert(position);
     }
+
     let found = (0..1000).filter(|position| set.contains(*position));
     assert!(found.eq(positions));
 }

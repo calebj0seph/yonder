@@ -34,9 +34,11 @@ use crate::{
 pub struct Scanned {
     pub scan: Scan,
     pub digest: Digest,
+
     /// [`Changes`](super::watch::changes::Changes) count when the scan started, which the scan is guaranteed
     /// to reflect.
     pub change_count: u64,
+
     pub git: git::Findings,
 }
 
@@ -77,6 +79,7 @@ impl Syncs {
     ) -> Result<Option<Arc<Scanned>>, CliError> {
         let asked = Instant::now();
         let turns = self.turns.of(&sync.id);
+
         loop {
             turns.command_scans.none().await;
             let scan = async {
@@ -85,6 +88,7 @@ impl Syncs {
                 self.scan_since(asked, name, sync, Reads::Changed, Threads::One)
                     .await
             };
+
             select! {
                 () = turns.command_scans.any() => {}
                 scanned = scan => return scanned,
@@ -112,21 +116,26 @@ impl Syncs {
         {
             return Ok(Some(scanned));
         }
+
         let own = self.own_directories.clone();
         let directory = sync.directory.clone();
         let cache = self.cache(sync);
         let seen = self.seen(name, sync);
+
         let stop = CancellationToken::new();
         let _stops_when_dropped = stop.clone().drop_guard();
+
         let scan = blocking(move || {
             let started = Instant::now();
             let changes = turns.changes.start_scan();
+
             let Some(root) = turns.open_root(&directory)? else {
                 return Ok(None);
             };
             if let Some(own) = directory.find_overlap(&own) {
                 return Err(NotScanned::Reserved(own.to_owned()));
             }
+
             let scan = Scan::run(
                 Root {
                     handle: root.handle(),
@@ -138,11 +147,13 @@ impl Syncs {
                 &stop,
                 || seen.read_ignore_file(&root),
             );
+
             // A drive that disconnected during the scan would look like an empty directory.
             if !root.is_in_place() {
                 turns.changes.report_missing_root();
                 return Ok(None);
             }
+
             let mut scan = scan?;
             let git = if cfg!(windows) {
                 git::read(
@@ -152,20 +163,24 @@ impl Syncs {
             } else {
                 git::Findings::default()
             };
+
             let scanned = Arc::new(Scanned {
                 digest: Digest::of(&scan.index),
                 scan,
                 change_count: changes.count,
                 git,
             });
+
             turns.changes.finish_scan(&changes, &scanned.scan);
             *last = Some(LastScan {
                 started,
                 reads,
                 scanned: Arc::downgrade(&scanned),
             });
+
             Ok(Some(scanned))
         });
+
         scan.await.map_err(|error| match error {
             NotScanned::Reserved(own) => reserved(&sync.directory, &own),
             NotScanned::Failed(error) => scan_failed(name, sync, &error),
@@ -231,6 +246,7 @@ impl Seen {
             crate::test_moments::reach(root.path(), crate::test_moments::Moment::IgnoreFileFound);
             self.note()
         })?;
+
         if found.is_none()
             && self
                 .registry
@@ -239,6 +255,7 @@ impl Seen {
         {
             return Err(ScanError::IgnoreFileGone);
         }
+
         Ok(found)
     }
 }
@@ -263,14 +280,17 @@ impl Scanned {
         if !self.git.has_unknown() {
             return Arc::clone(self);
         }
+
         let mut scan = self.scan.clone();
         let index = Arc::make_mut(&mut scan.index);
         self.git.keep_unknown(index, server);
+
         let digest = Digest::of(index);
         if digest == self.digest {
             // Reuse the shared scan if keeping the server's executable bits produced the same index.
             return Arc::clone(self);
         }
+
         Arc::new(Self {
             digest,
             scan,
@@ -293,6 +313,7 @@ impl Scanned {
 
 pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> CliError {
     let directory = &sync.directory;
+
     match error {
         ScanError::IgnoreFile(error) => CliError::new(
             "ignore-file-unusable",
@@ -309,6 +330,7 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
             }
             .to_owned(),
         ),
+
         ScanError::Root(error) => CliError::new(
             "local-root-unreadable",
             6,
@@ -319,6 +341,7 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
             }
             .to_owned(),
         ),
+
         ScanError::IgnoreFileGone => CliError::new(
             IGNORE_FILE_GONE,
             6,
@@ -332,6 +355,7 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
                  exclude to every server."
             ),
         ),
+
         ScanError::NotNoted(error) => registry_unavailable(error),
         ScanError::Stopped => unreachable!("only a caller that has gone stops a scan"),
     }

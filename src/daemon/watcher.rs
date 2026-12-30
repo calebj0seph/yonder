@@ -15,11 +15,14 @@ pub use notify::watch_with_notify;
 #[derive(Debug)]
 pub enum Notice {
     Change(Change),
+
     /// Something changed and the watcher cannot say what, for example because events were dropped. On Linux,
     /// a new directory may have been missed and left unwatched.
     Lost,
+
     /// A directory below the root cannot be watched, for example because this user lacks read permission.
     Incomplete,
+
     /// The watcher stopped working.
     Ended(WatchError),
 }
@@ -36,11 +39,14 @@ pub struct Change {
 pub enum ChangeKind {
     /// The entry at the path changed content or metadata.
     Modified,
+
     /// A directory appeared at the path. Changes inside it can be missed until
     /// [`Watch::finish_new_watches`] returns.
     NewDirectory,
+
     /// A non-directory entry appeared at the path, as far as the operating system reports.
     Appeared,
+
     /// The entry at the path was removed or renamed away. Another entry may already have replaced it.
     Removed,
 }

@@ -47,6 +47,7 @@ pub struct Content {
     /// Identifies this client to servers. Must persist across daemon restarts because each data root belongs
     /// to one client.
     client: Id,
+
     pub syncs: Syncs,
     pub owed_deletions: Vec<OwedDeletion>,
 }
@@ -57,17 +58,22 @@ pub type Syncs = BTreeMap<SyncName, Sync>;
 pub struct Sync {
     pub id: Id,
     pub directory: LocalDirectory,
+
     /// Servers and the copy ID on each. Re-adding a server assigns a new copy ID so requests meant for an old
     /// copy cannot affect the new one.
     pub servers: BTreeMap<ServerName, Id>,
+
     pub direction: Direction,
     pub state: SyncState,
+
     /// Whether a `.yonderignore` file has been seen in the local directory. If it disappears later, Yonder
     /// stops copying until the file returns or `yonder flush --without-ignore-file` clears this flag.
     pub has_seen_ignore_file: bool,
+
     /// Base sync copies from which servers can copy matching files until a flush succeeds with no failed
     /// paths. The base sync may have been deleted since, and a different sync may now reuse its name.
     pub base: BTreeMap<ServerName, SyncKey>,
+
     /// Paths restored by flushes on each server that no command has shown to the user yet.
     pub unseen: BTreeMap<ServerName, Unseen>,
 }
@@ -106,6 +112,7 @@ impl Unseen {
         for path in &seen.paths {
             self.paths.remove(path);
         }
+
         let more_count = seen.count.saturating_sub(seen.paths.len());
         self.more_count = self.more_count.saturating_sub(more_count);
     }
@@ -117,6 +124,7 @@ pub struct OwedDeletion {
     pub key: SyncKey,
     pub directory: LocalDirectory,
     pub server: ServerName,
+
     /// Configured route to the server when the copy was deleted. If the server name later points elsewhere,
     /// that other machine does not owe this deletion.
     pub route: Route,
@@ -128,6 +136,7 @@ pub struct KnownCopies {
     /// Copy IDs belonging to registered syncs. Recognised on any server name because a server can be renamed
     /// or configured under more than one name.
     pub synced: BTreeSet<Id>,
+
     /// The copies that servers still have to delete.
     pub owed: BTreeSet<(Id, ServerName)>,
 }
@@ -220,6 +229,7 @@ impl Registry {
             bytes => serde_json::from_slice(&bytes?)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
         };
+
         Ok(Self {
             path,
             content,
@@ -249,6 +259,7 @@ impl Registry {
         let owed = self.owed_deletions().iter();
         let owed = owed.map(|owed| (owed.key.id.clone(), owed.server.clone()));
         let synced = self.syncs().values().flat_map(|sync| sync.servers.values());
+
         KnownCopies {
             synced: synced.cloned().collect(),
             owed: owed.collect(),
@@ -282,6 +293,7 @@ impl Registry {
         if self.has_stored_ignore_file(key) || !self.has_seen_ignore_file(key) {
             return Ok(());
         }
+
         self.change(|_| ())
     }
 
@@ -298,8 +310,10 @@ impl Registry {
         if restored.is_empty() {
             return unseen.list();
         }
+
         unseen.add(restored);
         let list = unseen.list();
+
         let changed = self.change(|content| {
             if let Some(sync) = content.sync_mut(key) {
                 sync.unseen.insert(server.clone(), unseen);
@@ -308,6 +322,7 @@ impl Registry {
         if let Err(error) = changed {
             warn!("could not save the list of files that a flush restored: {error}");
         }
+
         list
     }
 
@@ -315,14 +330,17 @@ impl Registry {
     /// stays unchanged and the next successful write replaces whatever reached disk.
     pub fn change(&mut self, change: impl FnOnce(&mut Content)) -> io::Result<()> {
         let mut content = self.content.clone();
+
         // Snapshot pending sightings so any sighting added concurrently by a watcher is kept for the next
         // write.
         let stored = self.sightings.0.lock().unwrap().clone();
         for sync in content.syncs.values_mut() {
             sync.has_seen_ignore_file |= stored.contains(&sync.id);
         }
+
         change(&mut content);
         replace(&self.path, &serde_json::to_vec_pretty(&content)?)?;
+
         self.content = content;
         self.sightings
             .0

@@ -31,6 +31,7 @@ fn replace_with(
         }
         target => target?,
     };
+
     let directory = target.parent().expect("a file has a parent directory");
     let mut temporary =
         tempfile::Builder::new().make_in(directory, |path| File::create_new(path))?;
@@ -39,9 +40,11 @@ fn replace_with(
             .as_file()
             .set_permissions(metadata.permissions())?;
     }
+
     temporary.write_all(content)?;
     temporary.as_file().sync_all()?;
     move_over(&temporary.into_temp_path(), &target)?;
+
     // Without syncing the directory, a power cut could bring the old file back. Windows does not support
     // syncing directories.
     #[cfg(unix)]
@@ -63,11 +66,13 @@ fn move_over(new: &Path, old: &Path) -> io::Result<()> {
             }
             _ => Err(io::Error::other("the path is not valid Unicode")),
         };
+
         match replaced {
             Ok(()) => return Ok(()),
             Err(error) if old.try_exists()? => return Err(error),
             Err(_) => {}
         }
     }
+
     fs::rename(new, old)
 }

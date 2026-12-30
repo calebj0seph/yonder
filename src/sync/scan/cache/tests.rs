@@ -47,6 +47,7 @@ fn starts_again_after_damage() {
     for damaged in [&b"text"[..], &content[..content.len() / 2]] {
         fs::write(&path, damaged).unwrap();
         assert_eq!(get(&path), None);
+
         Cache::open(&path).save([(file(), KNOWN)].iter());
         assert_eq!(get(&path), Some(KNOWN));
     }
@@ -57,6 +58,7 @@ fn does_without_a_file_that_cannot_be_written() {
     let directory = TestDirectory::new();
     fs::write(directory.path().join("file"), "").unwrap();
     let path = directory.path().join("file/cache");
+
     Cache::open(&path).save([(file(), KNOWN)].iter());
     assert_eq!(get(&path), None);
 }

@@ -40,6 +40,7 @@ pub fn read_raw(directory: impl AsFd, name: impl Arg) -> io::Result<Raw> {
             statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
         }
     })?;
+
     let nanoseconds = |seconds, rest| i128::from(seconds) * 1_000_000_000 + i128::from(rest);
     Ok(Raw {
         mode: status.st_mode.into(),

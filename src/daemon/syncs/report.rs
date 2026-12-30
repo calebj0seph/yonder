@@ -50,13 +50,16 @@ pub(super) type Answers = BTreeMap<ServerName, Result<Holdings, CliError>>;
 impl Syncs {
     pub(super) async fn list(&self) -> Result<Reports, CliError> {
         let config = self.config().await?;
+
         let (before, known_before) = {
             let registry = self.registry.lock().await;
             (registry.syncs().clone(), registry.known_copies())
         };
+
         let in_syncs = before.values().flat_map(|sync| sync.servers.keys());
         let servers: BTreeSet<_> = config.servers.keys().chain(in_syncs).collect();
         let answers = self.holdings(servers, Caller::Command).await;
+
         let (after, owed_deletions, known_after) = {
             let registry = self.registry.lock().await;
             let owed_deletions = registry.owed_deletions().to_vec();
@@ -73,6 +76,7 @@ impl Syncs {
             report.servers.extend(in_use(sync, &answers));
             reports.push(report);
         }
+
         for owed in &owed_deletions {
             let OwedDeletion {
                 key,
@@ -83,9 +87,11 @@ impl Syncs {
             let copies = [(server, &key.id)];
             reports.push(self.report_deletion(&key.name, &key.id, directory, copies, &answers));
         }
+
         // A copy created or deleted while we queried servers may appear in only one snapshot. Neither makes
         // it an orphan.
         reports.extend(orphans(&answers, [&known_before, &known_after]));
+
         Ok(with_errors(reports, answers))
     }
 
@@ -102,6 +108,7 @@ impl Syncs {
         let directory = sync.directory.clone();
         let is_in_place = blocking(move || directory.is_in_place()).await;
         let turns = self.turns.of(&sync.id);
+
         if !is_in_place {
             // The watcher may have missed that the local directory is gone.
             turns.changes.report_missing_root();
@@ -115,6 +122,7 @@ impl Syncs {
                 return self.report_deletion(name, id, directory, servers, answers);
             }
         }
+
         report_with(name, sync, answers, is_in_place, &turns)
     }
 
@@ -138,6 +146,7 @@ impl Syncs {
                 deletion_error: self.attempts.last_error(copy),
             }
         });
+
         SyncReport {
             name: name.clone(),
             id: id.clone(),
@@ -179,6 +188,7 @@ pub(super) fn report_with(
             state => state,
         };
         let automatic = turns.copy(server).automatic.lock().unwrap().report();
+
         ServerReport {
             server: server.clone(),
             state,
@@ -188,6 +198,7 @@ pub(super) fn report_with(
             deletion_error: None,
         }
     });
+
     let watching = match &*turns.watching.borrow() {
         // The operating system does not always report that the directory was moved.
         Watching::On if !is_in_place => Watching::Failed {
@@ -195,6 +206,7 @@ pub(super) fn report_with(
         },
         watching => watching.clone(),
     };
+
     SyncReport {
         name: name.clone(),
         id: sync.id.clone(),
@@ -213,9 +225,11 @@ fn state(sync: &Sync, copy: &Id, is_in_place: bool, holdings: Option<&Holdings>)
         SyncState::Stopped => return State::Stopped,
         SyncState::Started | SyncState::StartedWithoutWatching => {}
     }
+
     let Some(holdings) = holdings else {
         return State::Disconnected;
     };
+
     let record = holdings.syncs.iter().find(|held| held.key.id == *copy);
     match record.map(|record| record.state) {
         Some(RecordState::Created) => State::Connected,
@@ -251,10 +265,12 @@ fn orphans(answers: &Answers, known: [&KnownCopies; 2]) -> Vec<SyncReport> {
     let mut orphans = Vec::new();
     for (server, answer) in answers {
         let Ok(holdings) = answer else { continue };
+
         for ServerSync { key, .. } in &holdings.syncs {
             if known.iter().any(|known| known.has(&key.id, server)) {
                 continue;
             }
+
             orphans.push(SyncReport {
                 name: key.name.clone(),
                 id: key.id.clone(),
@@ -273,6 +289,7 @@ fn orphans(answers: &Answers, known: [&KnownCopies; 2]) -> Vec<SyncReport> {
             });
         }
     }
+
     orphans
 }
 
@@ -283,6 +300,7 @@ pub(super) fn with_errors(syncs: Vec<SyncReport>, answers: Answers) -> Reports {
             error: answer.err()?,
         })
     });
+
     Reports {
         syncs,
         unavailable_servers: unavailable.collect(),

@@ -12,6 +12,7 @@ use crate::{ipc, unix::keep_open_files};
 pub fn launch(working_directory: &Path) -> io::Result<(Child, bool)> {
     // Validate the socket path before spawning, because the detached daemon cannot report path errors back.
     ipc::address(working_directory)?;
+
     let mut command = Command::new(std::env::current_exe()?);
     command
         .args(["daemon", "run", "--new-session"])
@@ -19,6 +20,7 @@ pub fn launch(working_directory: &Path) -> io::Result<(Child, bool)> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+
     // Mark extra file descriptors close-on-exec so the daemon does not inherit them from our parent.
     // Otherwise a program reading from an inherited pipe until EOF would block until the daemon exits.
     keep_open_files()?;

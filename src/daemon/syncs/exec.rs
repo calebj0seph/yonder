@@ -37,8 +37,10 @@ pub struct Prepared {
 /// Handle to a program that the helper has been asked to start.
 pub struct Starting {
     pub helper: HelperConnection,
+
     /// Primary connection used by the flush.
     pub primary: Weak<Primary>,
+
     /// Prevents the sync from being stopped or deleted while startup is in flight. Drop once the helper
     /// replies, otherwise the program could start after a stop or delete command has already returned.
     pub turn: OwnedRwLockReadGuard<()>,
@@ -52,6 +54,7 @@ impl Syncs {
         let config = self.servers.existing_config().await?;
         config.server(&request.server)?;
         self.started_sync(&key, &request.server).await?;
+
         let end = self.commands.add(&key.id, &request.server);
         Ok((key, end))
     }
@@ -77,13 +80,16 @@ impl Syncs {
             // The server has every file, so this is only about executable bits.
             Ok((copy.error, directory, primary))
         };
+
         let ((warning, directory, primary), mut helper) =
             tokio::try_join!(flush, self.servers.helper(server))?;
+
         // The server can close the helper connection during a long flush. Because we have not sent the start
         // request yet, reconnecting cannot run the program twice.
         if helper.ended.is_finished() {
             helper = self.servers.helper(server).await?;
         }
+
         Ok(Prepared {
             warning,
             helper,
@@ -106,8 +112,10 @@ impl Syncs {
             directory,
             primary,
         } = prepared;
+
         let turn = self.turns.of(&key.id).shared().await;
         let sync = self.started_sync(key, &request.server).await?;
+
         let start = Start {
             directory,
             client: self.registry.lock().await.client().clone(),
@@ -115,12 +123,15 @@ impl Syncs {
             command: request.command.clone(),
             has_input: request.has_input,
         };
+
         // Yield so the runtime processes connection events that happened meanwhile (for example while the
         // daemon was suspended), letting the caller notice if the CLI command has disconnected.
         yield_now().await;
+
         let sent = helper.link.outgoing.send(frame(ToHelper::Start(start)));
         // From here on, we cannot tell whether the start request reached the helper.
         sent.await.map_err(|_| lost_before(&request.server))?;
+
         Ok(Starting {
             helper,
             primary,
@@ -141,6 +152,7 @@ impl Syncs {
         if sync.state == SyncState::Stopped {
             return Err(stopped_before(&key.name));
         }
+
         Ok(sync)
     }
 }

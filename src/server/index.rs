@@ -55,6 +55,7 @@ pub const PART_SIZE: usize = 256 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub entry: Entry,
+
     /// Metadata observed when we last read this file or symlink and confirmed it matched `entry`. `None`
     /// for directories, unread entries, or when a subsequent change might not show in metadata.
     pub seen: Option<Seen>,
@@ -126,9 +127,11 @@ pub enum IndexError {
 /// Creates an empty index for a new sync, replacing any leftover file from an interrupted creation.
 pub fn create(private: &Dir, id: &Id) -> io::Result<()> {
     private.create_dir_all(DIRECTORY)?;
+
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(true);
     let file = private.open_with(path(id), &options)?.into_std();
+
     let write = || -> Result<(), redb::Error> {
         let database = Builder::new().create_with_backend(FileBackend::new(file))?;
         let transaction = begin_write(&database)?;
@@ -138,10 +141,12 @@ pub fn create(private: &Dir, id: &Id) -> io::Result<()> {
         transaction.commit()?;
         Ok(database.close()?)
     };
+
     write().map_err(|error| match unusable(&path(id), error) {
         IndexError::Io(error) => error,
         IndexError::Lost(reason) => io::Error::other(reason),
     })?;
+
     flush_directory(&private.open_dir(DIRECTORY)?)
 }
 
@@ -187,18 +192,22 @@ impl ServerIndex {
                 io::Error::new(error.kind(), message)
             })?,
         };
+
         let file = file.into_std();
         let inode = status_of_open(&file)?.inode;
+
         let open = || -> Result<_, redb::Error> {
             let database = Builder::new()
                 .set_cache_size(CACHE_SIZE)
                 // Without the check, a damaged file can cause a panic.
                 .set_check_integrity_on_open(true)
                 .create_with_backend(FileBackend::new(file))?;
+
             // `redb` treats an empty file as a new database, which lacks the `ENTRIES` table.
             database.begin_read()?.open_table(ENTRIES)?;
             Ok(database)
         };
+
         match open() {
             Ok(database) => Ok(Self {
                 place,
@@ -229,11 +238,13 @@ impl ServerIndex {
     ) -> Result<T, IndexError> {
         let unusable = |error| unusable(&self.place, error);
         let transaction = begin_write(&self.database).map_err(unusable)?;
+
         let changed = {
             let open = |table| {
                 let table = transaction.open_table(table);
                 table.map_err(|error| unusable(error.into()))
             };
+
             let mut entries = Entries {
                 place: &self.place,
                 table: open(ENTRIES)?,
@@ -242,13 +253,17 @@ impl ServerIndex {
                     .open_table(UNPLACED)
                     .map_err(|error| unusable(error.into()))?,
             };
+
             let removed = entries.unplaced.remove(()).map(drop);
             removed.map_err(|error| unusable(error.into()))?;
+
             change(&mut entries)?
         };
+
         transaction
             .commit()
             .map_err(|error| unusable(error.into()))?;
+
         Ok(changed)
     }
 
@@ -257,6 +272,7 @@ impl ServerIndex {
         if records.is_empty() {
             return Ok(());
         }
+
         self.change(|entries| {
             // Iterate in reverse so entries inside a directory are updated before the directory itself.
             for (path, record) in records.iter().rev() {
@@ -286,6 +302,7 @@ impl ServerIndex {
                 .get(path.as_str())?
                 .map(|record| record.value().to_vec()))
         };
+
         let record = read().map_err(|error| unusable(&self.place, error))?;
         record
             .map(|record| decode(&self.place, &record))
@@ -298,6 +315,7 @@ impl ServerIndex {
             let table = self.database.begin_read()?.open_table(UNPLACED)?;
             Ok(table.get(())?.map(|unplaced| unplaced.value().to_vec()))
         };
+
         let unplaced = read().map_err(|error| unusable(&self.place, error))?;
         unplaced.map_or(Ok(Vec::new()), |unplaced| decode(&self.place, &unplaced))
     }
@@ -318,18 +336,22 @@ impl ServerIndex {
     ) -> Result<(), IndexError> {
         let mut part = Vec::new();
         let mut size = 0;
+
         self.for_each(|path, record| {
             size += path.as_str().len() + size_of::<Entry>();
             part.push((path, record.entry));
             if size < PART_SIZE {
                 return Ok(true);
             }
+
             size = 0;
             Ok(send(std::mem::take(&mut part)))
         })?;
+
         if !part.is_empty() {
             send(part);
         }
+
         Ok(())
     }
 
@@ -345,6 +367,7 @@ impl ServerIndex {
             }
             Ok(paths)
         };
+
         read().map_err(|error| unusable(&self.place, error))
     }
 
@@ -357,14 +380,17 @@ impl ServerIndex {
         let read =
             || -> Result<_, redb::Error> { Ok(self.database.begin_read()?.open_table(ENTRIES)?) };
         let table = read().map_err(unusable)?;
+
         for item in table.iter().map_err(|error| unusable(error.into()))? {
             let (path, record) = item.map_err(|error| unusable(error.into()))?;
             let path = WirePath::try_from(path.value().to_owned())
                 .map_err(|error| damaged(&self.place, &error))?;
+
             if !visit(path, decode(&self.place, record.value())?)? {
                 break;
             }
         }
+
         Ok(())
     }
 }
@@ -434,6 +460,7 @@ impl Entries<'_> {
         if record.is_some() {
             return Ok(());
         }
+
         let [start, end] = inside(path);
         self.table
             .retain_in(start.as_str()..end.as_str(), |_, _| false)

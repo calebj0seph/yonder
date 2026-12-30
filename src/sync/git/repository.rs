@@ -63,6 +63,7 @@ impl Repository {
                 Err(Refused::Io(error)) if is_missing(&error) => continue,
                 found => found.map_err(|refused| (top.to_owned(), refused))?,
             };
+
             return Ok(git_directory.map(|git_directory| Self {
                 top: top.to_owned(),
                 git_directory,
@@ -82,6 +83,7 @@ fn find_git_directory(top: &Path, root: &Path) -> Result<Option<PathBuf>, Refuse
         open_part(&Dir::from_std_file(found), "HEAD".as_ref(), false)?;
         return Ok(Some(place));
     }
+
     let mut link = String::new();
     found.take(MAX_GIT_FILE_SIZE).read_to_string(&mut link)?;
     Ok(link
@@ -100,11 +102,13 @@ pub fn open(path: &Path, root: &Path) -> Result<(PathBuf, File), Refused> {
         if leaves_machine(&path, root) {
             return Err(Refused::Share(path));
         }
+
         match walk(&path, root)? {
             Ok(found) => return Ok(found),
             Err(other) => path = other,
         }
     }
+
     Err(io::Error::other("too many links in the path").into())
 }
 
@@ -120,6 +124,7 @@ fn walk(path: &Path, root: &Path) -> io::Result<Result<(PathBuf, File), PathBuf>
     let mut starts = path.ancestors();
     let start = starts.find(|start| root.starts_with(start) || start.parent().is_none());
     let mut place = start.expect("the last one has no parent").to_owned();
+
     let mut parts = path
         .strip_prefix(&place)
         .expect("it starts so")
@@ -136,6 +141,7 @@ fn walk(path: &Path, root: &Path) -> io::Result<Result<(PathBuf, File), PathBuf>
                     directories.push(Dir::from_std_file(open_start(&place)?));
                 }
             }
+
             Component::Normal(name) => {
                 let directory = directories.last().expect("one is left");
                 let is_last = parts.as_path().as_os_str().is_empty();
@@ -145,22 +151,27 @@ fn walk(path: &Path, root: &Path) -> io::Result<Result<(PathBuf, File), PathBuf>
                     }
                     Part::Other(file) => {
                         place.push(name);
+
                         #[cfg(windows)]
                         if is_last && has_replaced_content(&file.metadata()?) {
                             let message = "Windows stores a file's content externally, for \
                                            example due to deduplication, and Yonder cannot read it";
                             return Err(io::Error::other(message));
                         }
+
                         if is_last {
                             return Ok(Ok((place, file)));
                         }
+
                         directories.push(Dir::from_std_file(file));
                     }
                 }
             }
+
             Component::CurDir | Component::Prefix(_) | Component::RootDir => {}
         }
     }
+
     let last = directories.pop().expect("one is left");
     Ok(Ok((place, last.into_std_file())))
 }
@@ -169,6 +180,7 @@ fn walk(path: &Path, root: &Path) -> io::Result<Result<(PathBuf, File), PathBuf>
 fn open_start(place: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
+
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -176,6 +188,7 @@ fn open_start(place: &Path) -> io::Result<File> {
         let flags = winsafe::co::FILE_FLAG::BACKUP_SEMANTICS;
         options.access_mode(0).custom_flags(flags.raw());
     }
+
     options.open(place)
 }
 
@@ -189,6 +202,7 @@ fn open_part(directory: &Dir, name: &OsStr, reads: bool) -> io::Result<Part> {
     let text = name
         .to_str()
         .ok_or_else(|| io::Error::other("a name in the path is not valid Unicode"))?;
+
     let opened = open_entry(directory, text, reads);
     let is_link = match &opened {
         Ok(file) => file.metadata()?.is_symlink(),
@@ -200,6 +214,7 @@ fn open_part(directory: &Dir, name: &OsStr, reads: bool) -> io::Result<Part> {
                     .is_ok_and(|found| found.is_symlink())
         }
     };
+
     Ok(if is_link {
         Part::Link(with_prefix(directory.read_link_contents(name)?))
     } else {
@@ -232,6 +247,7 @@ fn share(path: &Path) -> Option<String> {
         Some(device) => device.strip_prefix("unc\\").unwrap_or(device),
         None => path.strip_prefix(r"\\")?,
     };
+
     let names = place.split('\\').filter(|name| !name.is_empty()).take(2);
     Some(names.collect::<Vec<_>>().join("\\"))
 }

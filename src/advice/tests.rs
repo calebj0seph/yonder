@@ -17,6 +17,7 @@ fn no_other_text_names_the_command() {
             }
         }
     }
+
     files.retain(|file| *file != source.join("advice/tests.rs"));
     assert_eq!(files, [source.join("advice.rs")]);
 }

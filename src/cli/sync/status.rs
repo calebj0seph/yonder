@@ -25,6 +25,7 @@ pub fn status_text(sync: &SyncReport) -> String {
         escape_controls(directory),
         watched_text(sync.watching.as_ref()),
     );
+
     if let Some(files) = &sync.local_files {
         let ignore_file = if files.has_ignore_file {
             ".yonderignore"
@@ -61,6 +62,7 @@ pub fn status_text(sync: &SyncReport) -> String {
             text += &format!("\n\nOn {}:\n{}", server.server, lines.join("\n"));
         }
     }
+
     let mut compared = sync.servers.iter().filter_map(|on| on.differences.as_ref());
     if compared.any(|differences| difference_count(differences) != (0, 0)) {
         let mut servers = sync.servers.iter();
@@ -74,11 +76,14 @@ pub fn status_text(sync: &SyncReport) -> String {
             format!("\n\nRun `yonder flush {name}` to bring the servers up to date.")
         };
     }
+
     text += &automatic_text(sync);
+
     if let Some(files) = &sync.local_files {
         text += &left_out_text("this machine", &files.left_out);
         text += &executable_problem_text(files);
     }
+
     text
 }
 
@@ -90,6 +95,7 @@ fn difference_count(differences: &DifferentPaths) -> (usize, usize) {
         remove,
         keep: _,
     } = differences;
+
     let paths = [create, change, remove].into_iter().flatten();
     let (directories, files): (Vec<_>, Vec<_>) = paths.partition(|path| is_directory(path));
     (files.len(), directories.len())
@@ -112,6 +118,7 @@ fn difference_lines(differences: &DifferentPaths) -> Vec<String> {
         remove,
         keep,
     } = differences;
+
     path_lines([
         ("create", create),
         ("change", change),

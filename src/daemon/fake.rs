@@ -77,8 +77,10 @@ struct Watched {
     /// Keyed by start number, because a new daemon can start watching a directory before the previous one
     /// stops.
     running: BTreeMap<usize, (PathBuf, OnNotice)>,
+
     /// Total number of watches started.
     start_count: usize,
+
     error: Option<WatchError>,
 }
 
@@ -118,8 +120,10 @@ pub enum Condition {
     Up,
     Down,
     RefusesLogins,
+
     /// A login hangs for [`CONNECT_TIME_LIMIT`] (15 seconds) and then fails without answering.
     Hangs,
+
     /// Up, with a server that accepts the initial `OpenRoot` and passes later requests to the given handler.
     /// After any [`Reply::Working`], the server keeps sending [`Reply::Working`] every 10 seconds. A later
     /// `OpenRoot` check succeeds unless the handler answers it with `[Reply::Working]`.
@@ -131,9 +135,11 @@ impl Network {
     pub fn new(names: &[&str]) -> Self {
         let directory = TestDirectory::new();
         fs::create_dir(directory.path().join("client")).unwrap();
+
         let hosts = names.iter().map(|name| {
             let root = directory.path().join(name);
             fs::create_dir(&root).unwrap();
+
             let host = Host {
                 condition: Condition::Up,
                 root,
@@ -151,14 +157,17 @@ impl Network {
                 change_count: Arc::default(),
                 transferred: Arc::default(),
             };
+
             ((*name).to_owned(), host)
         });
+
         let network = Self {
             hosts: Arc::new(Mutex::new(hosts.collect())),
             watchers: FakeWatchers::default(),
             has_panicked: Arc::default(),
             directory,
         };
+
         network.configure(names);
         network
     }
@@ -332,6 +341,7 @@ impl Network {
             .served
             .take();
         let served = served.expect("the server has a connection");
+
         served.abort();
         let _ = served.await;
     }
@@ -352,11 +362,13 @@ impl Network {
     pub fn dial(&self) -> Dial {
         let hosts = Arc::clone(&self.hosts);
         let has_panicked = Arc::clone(&self.has_panicked);
+
         Arc::new(move |ssh, _, role| {
             // The destination comes before the remote command.
             let name = ssh.arguments[ssh.arguments.len() - 2].clone();
             let hosts = Arc::clone(&hosts);
             let has_panicked = Arc::clone(&has_panicked);
+
             Box::pin(async move {
                 let hangs = matches!(hosts.lock().unwrap()[&name].condition, Condition::Hangs);
                 if hangs {
@@ -364,7 +376,9 @@ impl Network {
                     sleep(CONNECT_TIME_LIMIT).await;
                     return Err(ConnectError::Closed(Default::default()));
                 }
+
                 let (stream, server) = duplex(1024);
+
                 {
                     let mut hosts = hosts.lock().unwrap();
                     let host = hosts.get_mut(&name).unwrap();
@@ -378,6 +392,7 @@ impl Network {
                             return Err(ConnectError::LoginFailed(Default::default()));
                         }
                     }
+
                     let details = server_details(&host.root, host.boot_id.as_deref());
                     let (reader, writer) = split(server);
                     let left = host.cuts.pop_front().unwrap_or(u64::MAX);
@@ -389,6 +404,7 @@ impl Network {
                     };
                     let reader = InspectReader::new(reader.take(left), count(&host.transferred));
                     let writer = InspectWriter::new(writer, count(&host.transferred));
+
                     let freeze = Arc::clone(&host.freeze);
                     let condition = host.condition;
                     let served = tokio::spawn(async move {
@@ -396,6 +412,7 @@ impl Network {
                             serve_strangely(reader, writer, &details, answer, &has_panicked).await;
                             return Ok(());
                         }
+
                         let mut served =
                             pin!(server::serve(reader, writer, Ok(details), pending()));
                         tokio::select! {
@@ -403,10 +420,12 @@ impl Network {
                             () = freeze.notified() => pending().await,
                         }
                     });
+
                     if role == Role::Primary {
                         host.served = Some(served);
                     }
                 }
+
                 let details = ClientDetails {
                     role,
                     session: SessionId::random(),
@@ -415,12 +434,15 @@ impl Network {
                 let reader = Box::pin(TimeoutReader::new(reader));
                 let greeting = greet_server(reader, &mut writer, &details).await;
                 let greeting = greeting.map_err(|_| ConnectError::Closed(Default::default()))?;
+
                 let (mut link, carry) = link(greeting.frames, writer, ANSWER_QUEUE_LENGTH);
                 let (outgoing, mut requests) = mpsc::channel::<Frame<Request>>(1);
                 let sent = std::mem::replace(&mut link.outgoing, outgoing);
+
                 let count = Arc::clone(&hosts.lock().unwrap()[&name].change_count);
                 let (depart, mut on_the_way) = mpsc::unbounded_channel::<(_, Frame<Request>)>();
                 let held = hosts.lock().unwrap()[&name].holds_deletions.subscribe();
+
                 tokio::spawn(async move {
                     while let Some((at, request)) = on_the_way.recv().await {
                         sleep_until(at).await;
@@ -432,14 +454,17 @@ impl Network {
                             });
                             continue;
                         }
+
                         let _ = sent.send(request).await;
                     }
                 });
+
                 tokio::spawn(async move {
                     while let Some(request) = requests.recv().await {
                         if let Request::Apply { .. } | Request::StartFile { .. } = request.message {
                             count.fetch_add(1, Ordering::Relaxed);
                         }
+
                         let (delay, action) = {
                             let mut hosts = hosts.lock().unwrap();
                             let host = hosts.get_mut(&name).unwrap();
@@ -448,16 +473,20 @@ impl Network {
                                 let mut leak = host.leak.lock().unwrap();
                                 *leak = leak.take().or(found);
                             }
+
                             let before = &mut host.before;
                             let action = before.take_if(|(is_meant, _)| is_meant(&request.message));
                             (host.delay, action)
                         };
+
                         if let Some((_, action)) = action {
                             action();
                         }
+
                         let _ = depart.send((Instant::now() + delay, request));
                     }
                 });
+
                 Ok(Connection {
                     software_version: greeting.software_version,
                     server: greeting.details,
@@ -492,10 +521,12 @@ impl FakeWatchers {
             if let Some(error) = &watched.error {
                 return Err(error.clone());
             }
+
             watched.start_count += 1;
             let number = watched.start_count;
             let watch = (root.to_owned(), on_notice);
             watched.running.insert(number, watch);
+
             Ok(Box::new(Watching(watchers.clone(), number)))
         })
     }
@@ -549,6 +580,7 @@ impl FakeWatchers {
 /// `"a large file"`.
 fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
     let is_in = |bytes: &[u8]| bytes.windows(forbidden.len()).any(|part| part == forbidden);
+
     match request {
         Request::Apply { changes, .. } => {
             let contents = changes.contents.decompress().unwrap();
@@ -560,6 +592,7 @@ fn find_forbidden(request: &Request, forbidden: &[u8]) -> Option<String> {
                 };
                 let content = &contents[start..start + length];
                 start += length;
+
                 let path = put.path.as_str();
                 (is_in(content) || is_in(path.as_bytes())).then(|| path.to_owned())
             })
@@ -591,6 +624,7 @@ async fn serve_strangely(
     let reader = Box::pin(TimeoutReader::new(reader));
     let greeting = greet_client(reader, &mut writer, details).await.unwrap();
     let (mut link, carry): (Link<Reply, Request>, _) = link(greeting.frames, writer, QUEUE_LENGTH);
+
     let answered = async {
         let mut is_open = false;
         while let Some(request) = link.incoming.recv().await {
@@ -603,10 +637,12 @@ async fn serve_strangely(
                     resume_unwind(panic)
                 });
             }
+
             if is_opening && replies != [Reply::Working] {
                 is_open = true;
                 replies = vec![Reply::RootOpened];
             }
+
             for message in replies {
                 let reply = Frame {
                     request_id: request.request_id,
@@ -614,6 +650,7 @@ async fn serve_strangely(
                 };
                 let is_working = reply.message == Reply::Working;
                 let _ = link.outgoing.send(reply).await;
+
                 if is_working {
                     let (outgoing, request_id) = (link.outgoing.clone(), request.request_id);
                     tokio::spawn(async move {
@@ -633,5 +670,6 @@ async fn serve_strangely(
             }
         }
     };
+
     let _ = tokio::join!(answered, carry);
 }

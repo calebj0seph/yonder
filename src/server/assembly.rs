@@ -65,6 +65,7 @@ impl Recipe {
                 "the client sent more chunks than it announced",
             ));
         }
+
         for chunk in chunks {
             let places = self.places.entry(*chunk).or_insert_with(|| Places {
                 first_position: self.chunk_count,
@@ -74,10 +75,12 @@ impl Recipe {
             self.chunk_count += 1;
             self.length += u64::from(chunk.length);
         }
+
         if self.length > self.size {
             let message = "the chunks exceed the file size announced by the client";
             return Err(io::Error::other(message));
         }
+
         Ok(())
     }
 
@@ -114,10 +117,12 @@ impl Assembly {
             room,
             ..
         } = recipe;
+
         let (mut file, staged) = match name {
             Some(name) => staging.create_as(name.as_str().to_owned(), size)?,
             None => staging.create(size)?,
         };
+
         for content in old.into_iter().flat_map(chunks::split) {
             let Ok(content) = content else { break };
             if let Some(places) = places.remove(&Chunk::of(&content))
@@ -127,16 +132,20 @@ impl Assembly {
                 staging.discard(&staged);
                 return Err(error);
             }
+
             if places.is_empty() {
                 break;
             }
         }
+
         let mut missing: Vec<_> = places.into_iter().collect();
         missing.sort_unstable_by_key(|(_, places)| places.first_position);
+
         let mut set = ChunkSet::default();
         for (_, places) in &missing {
             set.insert(places.first_position);
         }
+
         let assembly = Self {
             path,
             file,
@@ -144,6 +153,7 @@ impl Assembly {
             missing: missing.into_iter(),
             _room: room,
         };
+
         Ok((assembly, set))
     }
 
@@ -158,6 +168,7 @@ impl Assembly {
             let Some(content) = content.split_off(..chunk.length as usize) else {
                 return Err(io::Error::other("the client sent an incomplete chunk"));
             };
+
             write(&mut self.file, content, &places, staging, steps)?;
         }
         Ok(())
@@ -171,14 +182,17 @@ impl Assembly {
         steps: &Steps,
     ) -> io::Result<Result<(), &'static str>> {
         let file = system::open_file(&staging.directory, &self.staged.name)?;
+
         // Another connection could have written far past the end, and hashing all of it would take too long.
         if file.metadata()?.len() != self.staged.size {
             return Ok(Err(OTHER_CONTENT));
         }
+
         let content = Counted { file, steps }.hash()?;
         if !entry.has_content_of(&Entry::file(content)) {
             return Ok(Err(OTHER_CONTENT));
         }
+
         // Otherwise, a power cut could leave the file with its full size but without some parts in the
         // middle, which only `yonder verify` would find.
         self.file.sync_data()?;

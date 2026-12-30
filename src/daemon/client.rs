@@ -45,6 +45,7 @@ pub async fn connect(directory: &StateDirectory) -> Result<Option<AnyDaemon>, Da
             Err(_) => sleep(RETRY_INTERVAL).await,
         }
     }
+
     Ok(None)
 }
 
@@ -55,6 +56,7 @@ async fn try_connect(
     let path = directory.endpoint();
     let endpoint =
         Endpoint::read(&path).map_err(|source| DaemonError::EndpointFile { path, source })?;
+
     match timeout_at(deadline, endpoint.connect()).await {
         Ok(Ok((connection, build))) => Ok(AnyDaemon { connection, build }),
         _ => Err(DaemonError::NotAnswering),
@@ -72,13 +74,16 @@ async fn try_connect(
 pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), DaemonError> {
     let deadline = Instant::now() + TIME_LIMIT;
     let (mut launched, mut is_in_job) = (None, false);
+
     loop {
         if let Some(daemon) = connect(directory).await? {
             return Ok((daemon, is_in_job));
         }
+
         if Instant::now() >= deadline {
             return Err(DaemonError::NotAnswering);
         }
+
         let needs_process = match &mut launched {
             None => true,
             Some(process) => match launch::exit_code(process).map_err(DaemonError::Start)? {
@@ -95,6 +100,7 @@ pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), Daem
             (process, is_in_job) = launch::launch(directory.path()).map_err(DaemonError::Start)?;
             launched = Some(process);
         }
+
         sleep(RETRY_INTERVAL).await;
     }
 }
@@ -147,6 +153,7 @@ impl Daemon {
             self.0.send(&Request::Received).await?;
             self.0.receive::<()>().await
         };
+
         // If the daemon misses this confirmation, the next flush can report the same restored paths again.
         let _ = timeout(TIME_LIMIT, confirmed).await;
     }

@@ -15,6 +15,7 @@ fn report(differences: Option<DifferentPaths>) -> SyncReport {
         reason: Reason::SpecialFile,
         message: "it is a socket".to_owned(),
     };
+
     SyncReport {
         name: "my-project".to_owned().try_into().unwrap(),
         id: Id::random(),
@@ -48,6 +49,7 @@ fn names_some_files_of_each_kind() {
         remove: vec!["old\n".to_owned()],
         keep: vec!["ignored".to_owned()],
     };
+
     let new: Vec<_> = (10..20)
         .map(|number| format!("  create  new-{number}\n"))
         .collect();
@@ -72,6 +74,7 @@ Skipped on this machine:
   socket: it is a socket",
         new.concat()
     );
+
     assert_eq!(status_text(&report(Some(differences))), expected);
 }
 
@@ -83,6 +86,7 @@ fn tells_equal_files_from_files_that_were_not_compared() {
         let row = text.lines().find(|line| line.starts_with("devbox"));
         row.unwrap().split_whitespace().nth(2).unwrap().to_owned()
     };
+
     assert_eq!(row(Some(DifferentPaths::default())), "0");
     assert_eq!(row(None), "-");
 }
@@ -96,6 +100,7 @@ fn says_to_start_a_stopped_sync_before_a_flush() {
     };
     let mut report = report(Some(differences));
     report.servers[0].state = State::Stopped;
+
     let text = status_text(&report);
     assert!(text.contains("`yonder sync start my-project --no-watch`"));
     let start = text.find("`yonder sync start my-project`").unwrap();
@@ -106,11 +111,13 @@ fn says_to_start_a_stopped_sync_before_a_flush() {
 fn says_why_it_does_not_know_which_files_are_executable() {
     let mut report = report(None);
     assert!(!status_text(&report).contains("executable"));
+
     let files = report.local_files.as_mut().unwrap();
     files.executable_problem = Some(Problem {
         message: "it is damaged".to_owned(),
         hint: Some("Repair it.".to_owned()),
         hides_bits: true,
     });
+
     assert!(status_text(&report).ends_with("from the last copy:\n  it is damaged\n  Repair it."));
 }

@@ -53,15 +53,18 @@ impl Recipe {
         let mut chunks = Vec::new();
         for content in chunks::split(file.by_ref().take(size)) {
             let content = content?;
+
             if !is_wanted() {
                 return Err(Interrupted::Closed.into());
             }
             if chunks.len() == MAX_CHUNKS {
                 return Ok(Reading::TooMany);
             }
+
             hasher.update(&content);
             chunks.push(Chunk::of(&content));
         }
+
         Ok(if put.has_hash(&hasher) {
             Reading::Complete(Self { chunks })
         } else {
@@ -86,6 +89,7 @@ impl Sender {
     ) -> Result<Option<Entry>, Failure> {
         let chunks = &recipe.chunks;
         let chunk_count = chunks.len() as u32;
+
         let mut upload = parts.map(Upload::new);
         let name = upload.as_ref().map(|upload| upload.name.clone());
         let transfer = match name {
@@ -93,6 +97,7 @@ impl Sender {
             None => Transfer::Missing { chunk_count },
         };
         let number = self.start_file(put, size, transfer)?;
+
         let mut parts = chunks.chunks(CHUNKS_PER_MESSAGE);
         let last = parts.next_back().unwrap_or_default();
         for part in parts {
@@ -100,21 +105,28 @@ impl Sender {
                 // The reply to `StartFile` already carries the failure reason.
                 return Ok(Some(put.entry));
             }
+
             self.send_recipe(part, Step::FilePart)?;
         }
+
         self.send_recipe(last, Step::EndRecipe)?;
         let missing = self.missing.blocking_recv().ok_or(Interrupted::Closed)?;
+
         let has_all = self.send_chunks(number, put, file, chunks, &missing, upload.as_mut())?;
         let is_stored = upload.is_none_or(Upload::finish);
+
         if self.is_refused(number) {
             return Ok(Some(put.entry));
         }
+
         if !is_stored {
             return self.send_parts(put, file, size, recipe, None);
         }
+
         if !has_all {
             return Ok(None);
         }
+
         let entry = put.entry_with(&file.metadata()?);
         self.end_file(number, entry)?;
         Ok(Some(entry))
@@ -144,6 +156,7 @@ impl Sender {
         // time, so track missing chunks to send their later occurrences too.
         let mut everywhere = HashSet::new();
         let is_bulk = upload.is_some();
+
         let mut part = Vec::new();
         let mut part_start = 0;
         let mut offset = 0;
@@ -151,15 +164,19 @@ impl Sender {
             let start = offset;
             let length = u64::from(chunk.length);
             offset += length;
+
             if self.is_refused(number) {
                 return Ok(true);
             }
+
             if is_bulk && missing.contains(position) {
                 everywhere.insert(chunk);
             }
+
             if !missing.contains(position) && !everywhere.contains(chunk) {
                 continue;
             }
+
             let has_gap = is_bulk && !part.is_empty() && part_start + part.len() as u64 != start;
             if has_gap || part.len() + chunk.length as usize > MAX_CONTENT_LENGTH {
                 let upload = upload.as_deref_mut().map(|upload| (upload, part_start));
@@ -168,9 +185,11 @@ impl Sender {
                 }
                 part.clear();
             }
+
             if part.is_empty() {
                 part_start = start;
             }
+
             let part_length = part.len();
             file.seek(SeekFrom::Start(start))?;
             file.by_ref().take(length).read_to_end(&mut part)?;
@@ -178,6 +197,7 @@ impl Sender {
                 return Ok(false);
             }
         }
+
         let upload = upload.map(|upload| (upload, part_start));
         Ok(part.is_empty() || self.send_data(put, file, &part, upload)?)
     }

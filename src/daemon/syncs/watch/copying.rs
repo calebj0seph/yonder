@@ -42,16 +42,19 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
         let interval = spread(syncs.check_interval, name, &server);
         (turns, syncs.servers.subscribe(&server), interval)
     };
+
     let copy = turns.copy(&server);
     let find_copied = || {
         let current = syncs.upgrade()?.servers.current(&server);
         let copied = copy.copied(current.as_ref());
+
         // When a connection ends, `servers.current` still holds the closed connection whose `ended()` future
         // is already ready, while the `ended` branch below resets `copied` to 0. Filtering on `copied > 0`
         // keeps that branch from firing repeatedly in a tight loop until another flush succeeds.
         let current = current.filter(|_| copied > 0);
         Some((copied, current.map(|current| current.ended())))
     };
+
     let mut changes = turns.changes.subscribe();
     let mut watching = turns.watching.subscribe();
     let mut schedule = Schedule::default();
@@ -60,12 +63,14 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
         let Some((copied, ended)) = find_copied() else {
             return;
         };
+
         let due = schedule.due(count, copied);
         let is_check = due.is_none();
         let at = due.unwrap_or_else(|| {
             let compared = copy.compared_at();
             compared.unwrap_or_else(Instant::now) + interval
         });
+
         select! {
             // Check the timer first so continuous local changes cannot starve a due flush. Check `reached`
             // before `ended` so a command notification from before the disconnect is consumed first rather
@@ -77,12 +82,14 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
                 schedule.retry_now();
                 continue;
             }
+
             // Even when we were up to date, a command may have opened a new connection to a server that is
             // not up to date.
             _ = reached.changed(), if is_check || schedule.waits_for_server() => {
                 schedule.retry_now();
                 continue;
             }
+
             // Forget the copied state when the connection drops so we reconnect on schedule instead of
             // waiting until the next local change or command.
             Some(_) = OptionFuture::from(ended), if is_check => {
@@ -92,6 +99,7 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
                 continue;
             }
         }
+
         copy.commands.none().await;
         let count = *changes.borrow();
         let Some((copied, _)) = find_copied() else {
@@ -101,6 +109,7 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
             // Either a command already copied everything, or a new change arrived while we waited.
             continue;
         }
+
         if *watching.borrow_and_update() != Watching::On {
             // While watching is not active, only commands copy. When the watch restarts, it bumps the change
             // count so we scan again.
@@ -110,8 +119,10 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
         }
 
         let Some(syncs) = syncs.upgrade() else { return };
+
         let started = Instant::now();
         reached.borrow_and_update();
+
         let watch_ended = CancellationToken::new();
         let watch_ends = async {
             let is_off = watching.wait_for(|watching| *watching != Watching::On);
@@ -119,15 +130,18 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
             watch_ended.cancel();
             pending::<Infallible>().await
         };
+
         let (mut flushed, sent, _) = select! {
             flushed = syncs.flush_copy(&key, &server, Caller::Watcher, &watch_ended) => flushed,
             never = watch_ends => match never {},
         };
         drop(syncs);
+
         // Record sent files and bytes even if the flush failed or was interrupted.
         let mut history = copy.automatic.lock().unwrap();
         history.add_sent(sent.paths, sent.bytes);
         drop(history);
+
         let ending = match &flushed.error {
             None => Ending::UpToDate,
             Some(error) if error.code == INTERRUPTED => continue,
@@ -141,21 +155,25 @@ pub async fn keep_copying(syncs: Weak<Syncs>, key: LocalKey, server: ServerName)
             Some(error) if error.code == EXECUTABLE_BIT_NOT_SET => Ending::UpToDate,
             Some(_) => Ending::Failed,
         };
+
         let has_changed = |changes: &CopyChanges| {
             changes.copied.count + changes.changed.count + changes.removed.count > 0
         };
         if is_check && flushed.changes.as_ref().is_some_and(has_changed) {
             warn!("periodic check of {name} found unreported changes for {server}");
         }
+
         if is_check && ending != Ending::UpToDate {
             // Clear the copied count so the failure schedule applies instead of waiting another full check
             // interval.
             copy.forget_copied();
         }
+
         schedule.finish(started, count, ending);
         if let Some(until) = copy.postponed.lock().unwrap().until() {
             schedule.retry_by(until);
         }
+
         let is_worth_telling = |error: &CliError| error.code != NOT_USED;
         if flushed.error.as_ref().is_none_or(is_worth_telling) {
             let error = flushed.error.take();
@@ -181,11 +199,13 @@ fn with_retry(error: CliError, name: &SyncName, server: &ServerName) -> CliError
     if [LOGIN_REFUSED, IGNORE_FILE_GONE, EXECUTABLE_BIT_NOT_SET].contains(&&*error.code) {
         return error;
     }
+
     let retry = format!(
         "Yonder retries within {} minutes, or you can run `yonder flush {name} --server {server}` \
          to retry immediately.",
         LAST_RETRY.as_secs() / 60
     );
+
     CliError {
         hint: Some(match error.hint {
             Some(hint) => format!("{hint} {retry}"),

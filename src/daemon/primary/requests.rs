@@ -88,19 +88,25 @@ pub type Answered = Result<(Reply, Answer), CliError>;
 pub struct Requests {
     /// The name of the server.
     server: String,
+
     /// The absolute path of the data root on the server.
     root: String,
+
     state: Mutex<State>,
+
     /// Memory budget for replies on this connection, shared across primary connections to the same server so
     /// data retained from earlier connections still counts.
     pub budget: Budget,
+
     /// Wakes tasks waiting for unanswered-request room or for in-flight changes to finish.
     changed: Notify,
+
     end: CancellationToken,
 }
 
 enum State {
     Open(Open),
+
     /// The connection has ended, so every request fails with this error. The set lists syncs with changes the
     /// server had not yet acknowledged when the connection ended.
     Ended(CliError, BTreeSet<SyncKey>),
@@ -108,10 +114,12 @@ enum State {
 
 struct Open {
     last_id: u64,
+
     /// Keyed by request ID, matching the order in which the server receives them. Entries remain until the
     /// final reply arrives even if the caller dropped its [`Pending`], because the request still counts
     /// towards the server's unanswered limits until then.
     waiting: BTreeMap<u64, Waiting>,
+
     /// When the most recent reply to any request arrived.
     last_reply: Instant,
 }
@@ -119,16 +127,21 @@ struct Open {
 struct Waiting {
     /// Sync name this request targets, used to enforce per-sync unanswered limits.
     sync: Option<SyncName>,
+
     /// Sync whose visible files this request can change (`Apply` or `EndFile`).
     changed_sync: Option<SyncKey>,
+
     weight: usize,
     expected: Expected,
+
     /// Caller's reply channel and accumulated [`Answer`]. Cleared to `None` if the answer exceeds the budget
     /// or the caller drops [`Pending`], so remaining parts are discarded.
     asker: Option<(oneshot::Sender<Answered>, Answer)>,
+
     /// When the request was queued or we last received a reply for the same sync. Until we know the server
     /// has received this request, any reply counts.
     last_progress: Instant,
+
     /// Whether the server has definitely received this request, inferred from a reply to it or a later ID.
     has_arrived: bool,
 }
@@ -170,20 +183,24 @@ impl Requests {
             Request::Apply { key, .. } | Request::EndFile { key, .. } => Some(key.clone()),
             _ => None,
         };
+
         let weight = message.weight();
         let limits = message.limits();
         let is_unlimited = matches!(message, Request::GiveUpFile { .. });
         let started = Instant::now();
+
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+
             let deadline = || -> Result<Instant, CliError> {
                 if is_unlimited {
                     return Ok(Instant::now() + RESPONSE_LIMIT);
                 }
                 Ok(self.lock().open()?.deadline(sync.as_ref(), started))
             };
+
             let has_room = self.lock().open()?.has_room(sync.as_ref(), weight, limits);
             let place = async {
                 if has_room {
@@ -192,6 +209,7 @@ impl Requests {
                 changed.await;
                 None
             };
+
             let permit = match timeout_at(deadline()?, place).await {
                 Ok(Some(Ok(permit))) => permit,
                 // `outgoing` closed, so wait for `ended()` to report the connection's closing error.
@@ -207,8 +225,10 @@ impl Requests {
             if !open.has_room(sync.as_ref(), weight, limits) {
                 continue;
             }
+
             open.last_id += 1;
             let request_id = open.last_id;
+
             let (asker, answered) = oneshot::channel();
             let waiting = Waiting {
                 sync,
@@ -220,11 +240,13 @@ impl Requests {
                 has_arrived: false,
             };
             open.waiting.insert(request_id, waiting);
+
             // Send while holding the lock so requests reach the server in request-ID order.
             permit.send(Frame {
                 request_id,
                 message,
             });
+
             return Ok(Pending {
                 id: request_id,
                 answered,
@@ -249,6 +271,7 @@ impl Requests {
         let Some(answered) = open.waiting.get_mut(&request_id) else {
             return Ok(());
         };
+
         let sync = answered.sync.clone();
         let no_room = || self.no_room();
         let is_expected = match message {
@@ -271,6 +294,7 @@ impl Requests {
                 self.server
             );
             let error = CliError::unexpected(super::SERVER_FAILED, message);
+
             self.end_with(error.clone());
             return Err(error);
         }
@@ -283,8 +307,10 @@ impl Requests {
             if waiting.sync == sync || !waiting.has_arrived {
                 waiting.last_progress = now;
             }
+
             waiting.has_arrived |= *id <= request_id;
         }
+
         drop(state);
         self.changed.notify_waiters();
         Ok(())
@@ -321,6 +347,7 @@ impl Requests {
             let unfinished = state.unfinished_changes();
             *state = State::Ended(error, unfinished);
         }
+
         drop(state);
         self.end.cancel();
         self.changed.notify_waiters();
@@ -338,6 +365,7 @@ impl Requests {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+
             {
                 let state = self.lock();
                 let is_finished = !state.unfinished_changes().contains(sync);
@@ -345,6 +373,7 @@ impl Requests {
                     return is_finished;
                 }
             }
+
             changed.await;
         }
     }
@@ -392,6 +421,7 @@ impl Open {
         let Some(sync) = sync else {
             return true;
         };
+
         let (mut of_sync, mut of_all) = (weight, weight);
         for waiting in self.waiting.values() {
             if waiting.sync.is_some() {
@@ -401,6 +431,7 @@ impl Open {
                 of_sync += waiting.weight;
             }
         }
+
         let [max_of_sync, max_of_all] = limits;
         of_sync <= max_of_sync && of_all <= max_of_all
     }
@@ -442,10 +473,12 @@ impl Waiting {
         if !is_expected || self.asker.is_none() {
             return is_expected;
         }
+
         let Some(memory) = budget.reserve(size_of_reply(&part)) else {
             self.fail(no_room());
             return true;
         };
+
         let (_, answer) = self.asker.as_mut().expect("somebody waits");
         match part {
             Reply::Compares(directory) => answer.directory = Some(directory),
@@ -455,6 +488,7 @@ impl Waiting {
             Reply::Missing(chunks) => answer.missing = Counted::new(chunks, memory),
             _ => unreachable!("the others are the last reply"),
         }
+
         true
     }
 
@@ -464,6 +498,7 @@ impl Waiting {
             self.fail(no_room());
             return;
         };
+
         if let Some((asker, mut answer)) = self.asker.take() {
             answer.last = Some(memory);
             // Ignore send errors if the caller already dropped `Pending`.
@@ -496,6 +531,7 @@ impl Pending {
                 Ok(Err(_)) => return Err(self.lost()),
                 Err(_) => {}
             }
+
             if let State::Open(open) = &*self.requests.lock()
                 && let Some(waiting) = open.waiting.get(&self.id)
             {
@@ -523,9 +559,11 @@ impl Pending {
                 "the data root `{}` was deleted or replaced",
                 self.requests.root
             );
+
             // Mark the connection ended immediately so the next command does not wait for the server to close
             // it.
             self.requests.end(&message);
+
             return Err(CliError::new(
                 ROOT_REPLACED,
                 4,
@@ -535,6 +573,7 @@ impl Pending {
                     .to_owned(),
             ));
         }
+
         Ok(answered)
     }
 

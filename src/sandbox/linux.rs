@@ -66,5 +66,6 @@ pub fn confine(root: &File) -> Result<(), SandboxError> {
         .create()?
         .add_rule(PathBeneath::new(root, ALLOWED))?
         .restrict_self()?;
+
     Ok(filter::install()?)
 }

@@ -48,9 +48,11 @@ pub struct Problem {
 pub struct Findings {
     /// The first problem that hides executable bits, or the first problem overall if none does.
     pub problem: Option<Problem>,
+
     /// Directories where a problem prevented reading executable bits, each with a trailing `/` (or empty for
     /// the root).
     unknown: Vec<String>,
+
     /// Paths of every relevant git index file, for a watcher, including ones git has not created yet.
     ///
     /// Git replaces the index file rather than editing it in place, so watch its parent directory. This list
@@ -81,6 +83,7 @@ impl Findings {
 
     fn add(&mut self, problem: Problem, directory: String) {
         self.unknown.push(directory);
+
         let is_worse = |known: &Problem| !known.hides_bits && problem.hides_bits;
         if self.problem.as_ref().is_none_or(is_worse) {
             self.problem = Some(problem);
@@ -94,18 +97,21 @@ pub fn read(root: &Path, index: &mut Index) -> Findings {
     let deadline = Instant::now() + TIME_LIMIT;
     let mut findings = Findings::default();
     let mut directories = Directories::default();
+
     // Working tree paths relative to `root`, using the same trailing-`/` format as `Findings::unknown`.
     let mut places = vec![String::new()];
     while let Some(place) = places.pop() {
         if files_in(index, &place).next().is_none() {
             continue;
         }
+
         if Instant::now() > deadline {
             let message = "reading git's index files took too long";
             let hint = "Exclude submodules with `.yonderignore` if the servers do not need them.";
             findings.add(Problem::new(message, hint), place);
             continue;
         }
+
         let tree = match WorkingTree::read(root, &place, &mut findings.index_files) {
             Ok(Some(tree)) => tree,
             Ok(None) => continue,
@@ -114,6 +120,7 @@ pub fn read(root: &Path, index: &mut Index) -> Findings {
                 continue;
             }
         };
+
         tree.index.for_each(|path, tracked| {
             let directory = match tracked {
                 Tracked::File(_) => return,
@@ -127,14 +134,17 @@ pub fn read(root: &Path, index: &mut Index) -> Findings {
                 }
             };
             let Some(directory) = directory else { return };
+
             if tracked == Tracked::Submodule {
                 places.push(directory);
             } else if files_in(index, &directory).next().is_some() {
                 findings.add(collapsed(&tree.top, path.trim_end_matches('/')), directory);
             }
         });
+
         tree.apply(&place, index);
     }
+
     findings
 }
 
@@ -146,6 +156,7 @@ fn files_in<'a>(index: &'a mut Index, directory: &'a str) -> impl Iterator<Item 
         // The root.
         Err(_) => Bound::Unbounded,
     };
+
     let entries = index
         .range_mut((from, Bound::Unbounded))
         // Sibling names such as `library-2` sort before entries inside `library/`.
@@ -169,6 +180,7 @@ impl Directories {
         if index.get(&exact) == Some(&Entry::Directory) {
             return Some(format!("{path}/"));
         }
+
         let names = self.0.get_or_insert_with(|| {
             let mut names = HashMap::new();
             let entries = index.iter();
@@ -180,6 +192,7 @@ impl Directories {
             }
             names
         });
+
         names.get(&path.to_lowercase())?.clone()
     }
 }
@@ -189,9 +202,11 @@ type FileOnDisk<'a> = (&'a str, &'a mut Executable);
 
 struct WorkingTree {
     top: PathBuf,
+
     /// Path from `top` to the synced directory, with a trailing `/`. Empty for a submodule or when the synced
     /// directory is `top`.
     prefix: String,
+
     index: IndexFile,
 }
 
@@ -208,23 +223,28 @@ impl WorkingTree {
         let Some(Repository { top, git_directory }) = found else {
             return Ok(None);
         };
+
         let (git_directory, _) =
             open(&git_directory, root).map_err(|refused| explain(&top, refused))?;
         let path = git_directory.join("index");
         index_files.push(path.clone());
+
         let content = open(&path, root).and_then(|(_, file)| Ok(index_file::read(file)?));
         let content = match content {
             // A new repository has no index file before its first `git add`.
             Err(Refused::Io(error)) if is_missing(&error) => return Ok(None),
             content => content.map_err(|refused| explain(&top, refused))?,
         };
+
         let index = IndexFile::new(content).map_err(|error| unusable(&path, error))?;
+
         let below = if place.is_empty() {
             root.strip_prefix(&top).expect("the top is above")
         } else {
             Path::new("")
         };
         let names = below.iter().map(|name| name.to_string_lossy() + "/");
+
         Ok(Some(Self {
             prefix: names.collect(),
             top,
@@ -259,6 +279,7 @@ impl WorkingTree {
         if names.is_empty() {
             return;
         }
+
         self.for_each_file(&mut files, |files, found, path, executable| {
             if found.is_none()
                 && let Some(path) = strip_directory(path, &self.prefix)
@@ -294,6 +315,7 @@ impl WorkingTree {
                     let is_found = files.get(next).is_some_and(|(other, _)| *other == below);
                     is_found.then_some(next)
                 });
+
                 visit(files, found, path, executable);
             }
         });
@@ -310,6 +332,7 @@ fn strip_directory<'a>(path: &'a str, directory: &str) -> Option<&'a str> {
             return None;
         }
     }
+
     Some(rest.as_str())
 }
 
@@ -377,6 +400,7 @@ fn unusable(index: &Path, error: Unusable) -> Problem {
             "A newer version of Yonder may support this format.",
         ),
     };
+
     let index = index.display();
     Problem::new(
         &format!("Yonder could not read git's index `{index}`: {reason}"),
