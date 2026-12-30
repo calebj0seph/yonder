@@ -314,6 +314,8 @@ pub async fn run(
         progress.more_failed = 0;
         progress.failed_again.clear();
 
+        // The server can restore these paths before the round fails, and the report then names them. After a
+        // round that succeeds, the server's replies have named every path it restored.
         let sent_before = progress.sent_again.clone();
         let drifted_in_scan = drifted
             .iter()
@@ -778,7 +780,7 @@ impl Source<'_> {
                     }
                     // The server accepts `EndFile` for a refused file without applying anything, so do
                     // not count it as a change.
-                    (Some(number), Step::EndFile(_))
+                    (Some(number), Step::EndFile)
                         if *number != failures.refused.load(Ordering::Relaxed) =>
                     {
                         progress.change_count += 1;

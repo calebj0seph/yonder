@@ -494,10 +494,7 @@ mod large_file {
         assert!(received == content);
 
         let part = Step::FilePart;
-        assert_eq!(
-            steps,
-            [Step::StartFile(1), part, part, part, Step::EndFile(1)]
-        );
+        assert_eq!(steps, [Step::StartFile(1), part, part, part, Step::EndFile]);
     }
 
     /// Otherwise the client would send the whole file over the connection for nothing.

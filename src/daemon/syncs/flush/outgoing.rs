@@ -68,8 +68,8 @@ pub enum Step {
 
     FilePart,
 
-    /// Moves the staged large file with this number into place, if nothing fails.
-    EndFile(u64),
+    /// Moves the staged large file into place, if nothing fails.
+    EndFile,
 
     /// Completes a large file's recipe. The [`Sender`] then waits for the server to report which chunks it
     /// needs.
@@ -80,7 +80,7 @@ impl Step {
     /// Returns whether this request can change visible entries in the server's copy.
     pub fn changes_files(self) -> bool {
         match self {
-            Self::Change | Self::EndFile(_) => true,
+            Self::Change | Self::EndFile => true,
             Self::StartFile(_) | Self::FilePart | Self::EndRecipe => false,
         }
     }
@@ -553,7 +553,7 @@ impl Sender {
         }
 
         let entry = put.entry_with(&file.metadata()?);
-        self.end_file(number, entry)?;
+        self.end_file(entry)?;
         Ok(Some(entry))
     }
 
@@ -644,12 +644,12 @@ impl Sender {
         })))
     }
 
-    fn end_file(&mut self, number: u64, entry: Entry) -> Result<(), Interrupted> {
+    fn end_file(&mut self, entry: Entry) -> Result<(), Interrupted> {
         let end = Request::EndFile {
             key: self.key.clone(),
             entry,
         };
-        self.queue(end, Step::EndFile(number))
+        self.queue(end, Step::EndFile)
     }
 
     fn send_batch(&mut self) -> Result<(), Interrupted> {

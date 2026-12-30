@@ -128,7 +128,7 @@ impl Sender {
         }
 
         let entry = put.entry_with(&file.metadata()?);
-        self.end_file(number, entry)?;
+        self.end_file(entry)?;
         Ok(Some(entry))
     }
 

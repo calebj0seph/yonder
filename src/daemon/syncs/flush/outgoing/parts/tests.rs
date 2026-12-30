@@ -205,7 +205,7 @@ fn a_recipe_ends_early_when_the_server_refuses_the_file() {
             chunk_count += chunks.len();
         }
 
-        assert!(![Step::EndRecipe, Step::EndFile(1)].contains(&step));
+        assert!(![Step::EndRecipe, Step::EndFile].contains(&step));
     }
 
     sending.join().unwrap();

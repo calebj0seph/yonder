@@ -49,7 +49,7 @@ pub struct Turns {
     /// Keyed by sync ID so a task waiting on a deleted sync never touches a newer sync with the same name.
     syncs: Mutex<BTreeMap<Id, Arc<SyncTurns>>>,
     /// Unwatched copies with a cached server index, ordered from least to most recently flushed.
-    known: Mutex<VecDeque<Weak<ServerCopy>>>,
+    cached_copies: Mutex<VecDeque<Weak<ServerCopy>>>,
 }
 
 #[derive(Default)]
@@ -145,7 +145,7 @@ impl Turns {
             index,
         });
 
-        let mut all = self.known.lock().unwrap();
+        let mut all = self.cached_copies.lock().unwrap();
         all.retain(|other| {
             other
                 .upgrade()
