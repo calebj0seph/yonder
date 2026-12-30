@@ -559,6 +559,30 @@ mod time_limit {
         assert!(started.elapsed() < 2 * RESPONSE_LIMIT);
     }
 
+    /// The server lists its syncs in a task of its own for each request, so one can hang on a slow disk while
+    /// later ones finish.
+    #[tokio::test(start_paused = true)]
+    async fn runs_while_the_server_answers_only_later_requests_without_a_sync() {
+        let line = Line::new();
+        let mut stuck = line.send(Request::ListSyncs).await.unwrap();
+
+        let others = async {
+            loop {
+                let request = line.send(Request::ListSyncs).await.unwrap();
+                sleep(Duration::from_secs(5)).await;
+                line.reply(&request, Reply::Syncs(Vec::new()));
+            }
+        };
+
+        let answered = tokio::select! {
+            answered = stuck.answer() => answered,
+            () = others => unreachable!(),
+            () = sleep(2 * RESPONSE_LIMIT) => panic!("the wait has no end"),
+        };
+
+        assert_eq!(code(answered), "server-not-responding");
+    }
+
     /// Once the server has sent any reply for a request, it has already received that request, so another
     /// sync's progress no longer extends its timeout.
     #[tokio::test(start_paused = true)]

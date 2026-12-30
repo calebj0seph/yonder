@@ -305,8 +305,10 @@ impl Requests {
         open.last_reply = now;
         for (id, waiting) in &mut open.waiting {
             // Until we know the server has received a request, any reply on the connection shows the link is
-            // still moving.
-            if waiting.sync == sync || !waiting.has_arrived {
+            // still moving. The server handles requests without a sync independently of each other, so progress
+            // on one says nothing about another.
+            let is_same_sync = sync.is_some() && waiting.sync == sync;
+            if is_same_sync || !waiting.has_arrived {
                 waiting.last_progress = now;
             }
 
