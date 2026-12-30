@@ -708,7 +708,9 @@ impl World {
 
     async fn lose_directory(&mut self, sync: &str, on: &str) {
         let nested = format!("{sync}/nested");
-        let theirs = self.network.path(on).join(&nested);
+        let empty = self.network.path(on).join(&nested).join("empty");
+        // The first copy can still be under way, and then makes `empty` only later.
+        let had_empty = empty.exists();
         if !self.lose(on, &nested)() {
             return;
         }
@@ -719,7 +721,7 @@ impl World {
         }
         self.edit_nested(sync);
         sleep(Duration::from_secs(3)).await;
-        let is_restored = theirs.join("empty").exists();
+        let is_restored = had_empty && empty.exists();
         assert!(
             !is_restored,
             "a change of a file restored another directory"
