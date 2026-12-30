@@ -29,6 +29,7 @@ pub use output::escape_controls;
 pub mod process;
 pub mod program;
 pub mod remote;
+pub mod stream;
 
 /// Maximum time either side waits for the peer's hello. On the client this covers both SSH login and the
 /// first ping.
