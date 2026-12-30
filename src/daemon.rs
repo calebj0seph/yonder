@@ -1,7 +1,8 @@
 //! The client daemon, which is one background process for each user.
 
 use std::{
-    fs, io,
+    fs::{self, File},
+    io,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -112,7 +113,19 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
     tokio::spawn(async move { watching.watch_all().await });
 
     let stopping = serve(&mut listener, endpoint, Arc::clone(&syncs)).await;
+    end(directory, &syncs, lock, listener, stopping).await;
+    Ok(Ending::Stopped)
+}
 
+/// Finishes the daemon's work and then lets another daemon start. The lock is released after the registry and
+/// the endpoint file are done with, because the next daemon uses both as soon as it has the lock.
+async fn end(
+    directory: &StateDirectory,
+    syncs: &Syncs,
+    lock: File,
+    listener: Listener,
+    stopping: impl Sized,
+) {
     if let Err(error) = syncs.store_deletions().await {
         warn!(
             "could not record which synced directories were deleted: {}",
@@ -128,7 +141,6 @@ pub async fn run(directory: &StateDirectory) -> Result<Ending, DaemonError> {
     // handles stay open until the listener is dropped too.
     drop(lock);
     drop((stopping, listener));
-    Ok(Ending::Stopped)
 }
 
 /// Connections from stop commands waiting for the daemon to exit.

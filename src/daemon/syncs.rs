@@ -60,7 +60,7 @@ pub struct Syncs {
     /// Directory holding a [cache](crate::sync::scan) for each sync.
     caches: PathBuf,
 
-    registry: Arc<tokio::sync::Mutex<Registry>>,
+    pub(super) registry: Arc<tokio::sync::Mutex<Registry>>,
     pub(super) servers: Arc<Servers>,
     turns: Turns,
     start_watcher: Arc<StartWatcher>,

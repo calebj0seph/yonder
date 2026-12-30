@@ -1,8 +1,8 @@
 use std::{
-    cell::Cell,
     fs::{self, File},
     future::poll_fn,
     pin::pin,
+    sync::Arc,
     thread,
 };
 
@@ -10,7 +10,7 @@ use tokio::time;
 
 use super::*;
 use crate::{
-    daemon::{fake::Network, serve},
+    daemon::{end, fake::Network, serve},
     ipc,
     test_directory::TestDirectory,
 };
@@ -21,10 +21,23 @@ fn directory() -> (TestDirectory, StateDirectory) {
     (parent, directory)
 }
 
+/// Checks, when the daemon closes its connections, that another daemon can already start.
+struct ExpectNoDaemon<'a>(&'a StateDirectory);
+
+impl Drop for ExpectNoDaemon<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            return;
+        }
+        assert!(!self.0.has_daemon().unwrap());
+        assert!(!self.0.endpoint().exists());
+    }
+}
+
 #[tokio::test]
 async fn stop_waits_for_a_daemon_that_is_starting() {
     let (_parent, directory) = directory();
-    let lock = directory.lock().await.unwrap();
+    let lock = directory.lock().await.unwrap().unwrap();
 
     let mut stop = Box::pin(stop(&directory));
     let early = time::timeout(Duration::ZERO, &mut stop).await;
@@ -36,9 +49,8 @@ async fn stop_waits_for_a_daemon_that_is_starting() {
     let syncs = Network::new(&[]).syncs();
 
     let daemon = async {
-        let stopping = serve(&mut listener, endpoint, syncs).await;
-        drop(lock);
-        drop((stopping, listener));
+        let stopping = serve(&mut listener, endpoint, Arc::clone(&syncs)).await;
+        end(&directory, &syncs, lock, listener, stopping).await;
     };
 
     let (stopped, ()) = tokio::join!(stop, daemon);
@@ -49,33 +61,36 @@ async fn stop_waits_for_a_daemon_that_is_starting() {
 #[tokio::test]
 async fn stop_waits_for_a_daemon_that_another_command_stops() {
     let (_parent, directory) = directory();
-    let lock = directory.lock().await.unwrap();
+    let lock = directory.lock().await.unwrap().unwrap();
     let endpoint = Endpoint::new(directory.path()).unwrap();
     let mut listener = endpoint.listen().unwrap();
     endpoint.write(&directory.endpoint()).unwrap();
     let syncs = Network::new(&[]).syncs();
 
-    let is_free = Cell::new(false);
     let daemon = async {
-        let stopping = serve(&mut listener, endpoint, syncs).await;
-        // The daemon still has state to finish writing before releasing the lock.
-        sleep(Duration::from_millis(300)).await;
-        is_free.set(true);
-        drop(lock);
-        drop((stopping, listener));
+        let stopping = serve(&mut listener, endpoint, Arc::clone(&syncs)).await;
+
+        // Storing the pending deletions needs the registry.
+        let registry = Arc::clone(&syncs.registry).lock_owned().await;
+        let stopping = (ExpectNoDaemon(&directory), stopping);
+        let mut ending = pin!(end(&directory, &syncs, lock, listener, stopping));
+        let early = time::timeout(Duration::ZERO, &mut ending).await;
+        assert!(early.is_err(), "the daemon did not wait for the registry");
+        assert!(directory.has_daemon().unwrap());
+        assert!(directory.endpoint().exists());
+
+        drop(registry);
+        ending.await;
     };
 
     let commands = async {
         let first = connect(&directory).await.unwrap().unwrap();
         let second = connect(&directory).await.unwrap().unwrap();
-
-        let later = async {
-            sleep(Duration::from_millis(100)).await;
-            second.stop().await.unwrap();
-            assert!(is_free.get(), "the second command did not wait");
+        let stop = async |daemon: AnyDaemon| {
+            daemon.stop().await.unwrap();
+            assert!(!directory.has_daemon().unwrap());
         };
-        let (stopped, ()) = tokio::join!(first.stop(), later);
-        stopped.unwrap();
+        tokio::join!(stop(first), stop(second));
     };
 
     tokio::join!(daemon, commands);
@@ -85,7 +100,7 @@ async fn stop_waits_for_a_daemon_that_another_command_stops() {
 #[tokio::test]
 async fn stop_reaches_a_daemon_that_gave_up_on_its_first_connection() {
     let (_parent, directory) = directory();
-    let lock = directory.lock().await.unwrap();
+    let lock = directory.lock().await.unwrap().unwrap();
     let endpoint = Endpoint::new(directory.path()).unwrap();
     let mut listener = endpoint.listen().unwrap();
     endpoint.write(&directory.endpoint()).unwrap();
@@ -111,9 +126,8 @@ async fn stop_reaches_a_daemon_that_gave_up_on_its_first_connection() {
         assert!(matches!(proof, Ok(Some(_))), "{proof:?}");
         drop(connection);
 
-        let stopping = serve(&mut listener, endpoint, syncs).await;
-        drop(lock);
-        drop((stopping, listener));
+        let stopping = serve(&mut listener, endpoint, Arc::clone(&syncs)).await;
+        end(&directory, &syncs, lock, listener, stopping).await;
     };
 
     let both = async { tokio::join!(stop(&directory), daemon) };
