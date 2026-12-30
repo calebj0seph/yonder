@@ -591,7 +591,7 @@ mod rename {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn contacts_no_server_and_can_end_the_watch() {
+    async fn can_end_the_watch_while_the_server_is_unreachable() {
         let world = watched_on(&["buildbox"]).await;
         let renamed = rename_directory(&world, "renamed");
         fs::write(renamed.join("file"), "new").unwrap();

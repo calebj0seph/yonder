@@ -148,6 +148,81 @@ On devbox:
 }
 
 #[test]
+fn the_json_has_every_part_of_the_report() {
+    let list = |path: &str| paths([path.to_owned()]);
+    let changes = CopyChanges {
+        copied: list("copied"),
+        changed: list("changed"),
+        removed: list("removed"),
+        restored: list("restored"),
+        kept: list("kept"),
+    };
+    let failed = FailedPath {
+        path: "failed".to_owned(),
+        code: "path-blocked".into(),
+        message: "something is in the way".to_owned(),
+        server_message: None,
+        hint: "Move it.".to_owned(),
+    };
+    let skipped = LeftOut {
+        path: "socket".to_owned(),
+        reason: Reason::SpecialFile,
+        message: "it is a socket".to_owned(),
+    };
+    let devbox = FlushedCopy {
+        up_to_date: false,
+        changes: Some(changes),
+        left_out: vec![skipped],
+        failed: vec![failed],
+        error: Some(CliError::usage("an error".to_owned())),
+        connections_error: Some(CliError::usage("a refused login".to_owned())),
+        ..copy("devbox")
+    };
+    let report = FlushReport {
+        skipped: vec!["old".to_owned().try_into().unwrap()],
+        ..report(vec![devbox])
+    };
+
+    let expected = json!({
+        "syncs": [{
+            "name": "my-project",
+            "directory": "/work/my-project",
+            "servers": [{
+                "server": "devbox",
+                "up_to_date": false,
+                "changes": {
+                    "copied": { "count": 1, "paths": ["copied"] },
+                    "changed": { "count": 1, "paths": ["changed"] },
+                    "removed": { "count": 1, "paths": ["removed"] },
+                    "restored": { "count": 1, "paths": ["restored"] },
+                    "kept": { "count": 1, "paths": ["kept"] },
+                },
+                "left_out": [{
+                    "path": "socket",
+                    "reason": "special-file",
+                    "message": "it is a socket",
+                }],
+                "failed": [{
+                    "path": "failed",
+                    "code": "path-blocked",
+                    "message": "something is in the way",
+                    "server_message": null,
+                    "hint": "Move it.",
+                }],
+                "error": { "code": "usage", "message": "an error", "hint": null },
+                "connections_error": {
+                    "code": "usage",
+                    "message": "a refused login",
+                    "hint": null,
+                },
+            }],
+        }],
+        "skipped": ["old"],
+    });
+    assert_eq!(flush_json(&report), expected);
+}
+
+#[test]
 fn the_text_names_the_syncs_that_were_skipped() {
     let report = FlushReport {
         syncs: Vec::new(),
@@ -198,6 +273,48 @@ mod verification {
                 error: None,
             }],
         }
+    }
+
+    #[test]
+    fn has_every_part_in_the_json() {
+        let list = |path: &str| vec![path.to_owned()];
+        let mut verification = verification(VerificationResult::Different, false);
+        let copy = &mut verification.servers[0];
+        copy.differences = Some(DifferentPaths {
+            create: list("create"),
+            change: list("change"),
+            remove: list("remove"),
+            keep: list("keep"),
+        });
+        copy.changed_on_server = list("restore");
+        copy.changed_on_both = list("both");
+        copy.error = Some(CliError::usage("an error".to_owned()));
+
+        let expected = json!({
+            "name": "my-project",
+            "directory": "/work/my-project",
+            "local_files": {
+                "count": 1,
+                "size": 1,
+                "has_ignore_file": false,
+                "left_out": [],
+                "executable_problem": null,
+            },
+            "servers": [{
+                "server": "devbox",
+                "result": "different",
+                "differences": {
+                    "create": ["create"],
+                    "change": ["change"],
+                    "remove": ["remove"],
+                    "keep": ["keep"],
+                },
+                "changed_on_server": ["restore"],
+                "changed_on_both": ["both"],
+                "error": { "code": "usage", "message": "an error", "hint": null },
+            }],
+        });
+        assert_eq!(verify_json(&verification), expected);
     }
 
     /// Flushing every server could overwrite edits on a server the user did not ask to verify.

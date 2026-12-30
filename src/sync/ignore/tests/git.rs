@@ -49,17 +49,22 @@ const CASES: &[(&str, &[&str])] = &[
     ("**\\/a", &["a", "x/a", "x/y/a"]),
     ("***/build.log", &["build.log", "a/b/build.log"]),
     ("a\r", &["a", "a\r"]),
-    ("a/b**/c", &["a/bx/c", "a/bc", "a/bx/y/c"]),
 ];
+
+/// Versions of git before 2.52 wrongly match `a/bc` here.
+const CASE_SINCE_GIT_2_52: (&str, &[&str]) = ("a/b**/c", &["a/bx/c", "a/bc", "a/bx/y/c"]);
 
 /// Ignore file content paired with paths to check.
 type Case = (String, Vec<String>);
 
 /// A repository in which each case has a directory with its own ignore file.
-struct Git(TestDirectory);
+struct Git {
+    directory: TestDirectory,
+    is_since_2_52: bool,
+}
 
 impl Git {
-    /// Returns `None` if `git` is unavailable or older than 2.52, where `a/b**/c` wrongly matches `a/bc`.
+    /// Returns `None` if `git` is unavailable.
     fn new() -> Option<Self> {
         let directory = TestDirectory::new();
 
@@ -70,12 +75,13 @@ impl Git {
         let mut numbers = version
             .split([' ', '.'])
             .filter_map(|part| part.parse::<u32>().ok());
-        if (numbers.next().unwrap(), numbers.next().unwrap()) < (2, 52) {
-            return None;
-        }
+        let is_since_2_52 = (numbers.next().unwrap(), numbers.next().unwrap()) >= (2, 52);
 
         test_git::run(directory.path(), &["init", "-q"]);
-        Some(Self(directory))
+        Some(Self {
+            directory,
+            is_since_2_52,
+        })
     }
 
     /// Starts `git check-ignore` reading NUL-separated paths from stdin and printing excluded paths.
@@ -83,7 +89,7 @@ impl Git {
         let settings = ["-c", "core.ignoreCase=false", "-c", "core.excludesFile="];
         let arguments = ["check-ignore", "--no-index", "-z", "--stdin"];
 
-        test_git::command(self.0.path(), &[&settings[..], &arguments].concat())
+        test_git::command(self.directory.path(), &[&settings[..], &arguments].concat())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -95,7 +101,7 @@ impl Git {
     fn differences(&self, cases: &[Case]) -> Vec<(String, String, bool)> {
         let mut input = Vec::new();
         for (number, (content, paths)) in cases.iter().enumerate() {
-            let root = self.0.path().join(number.to_string());
+            let root = self.directory.path().join(number.to_string());
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join(".gitignore"), compose(content)).unwrap();
             for path in paths {
@@ -273,6 +279,7 @@ fn leaves_out_the_same_paths() {
     let paths = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
     let cases: Vec<_> = CASES
         .iter()
+        .chain(git.is_since_2_52.then_some(&CASE_SINCE_GIT_2_52))
         .map(|(content, names)| ((*content).to_owned(), paths(names)))
         .collect();
     assert_eq!(git.differences(&cases), []);
@@ -294,7 +301,10 @@ fn has_the_same_groups_of_characters() {
 
 #[test]
 fn leaves_out_the_same_random_paths() {
-    let Some(git) = Git::new() else { return };
+    // The random patterns contain ones that earlier versions match differently.
+    let Some(git) = Git::new().filter(|git| git.is_since_2_52) else {
+        return;
+    };
     proptest!(config(), |(cases in vec(case(), 100))| {
         prop_assert_eq!(git.differences(&cases), []);
     });

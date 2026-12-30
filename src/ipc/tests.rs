@@ -188,6 +188,61 @@ mod command {
     }
 }
 
+/// A command has to stop a daemon of any other build, so none of this can change.
+mod what_every_build_shares {
+    use serde_json::{json, to_value};
+
+    use super::*;
+
+    const KEY: [u8; 32] = [1; 32];
+
+    #[test]
+    fn is_the_endpoint_file() {
+        let directory = TestDirectory::new();
+        let path = directory.path().join("daemon.json");
+        let content = json!({ "address": "an address", "key": KEY });
+        fs::write(&path, content.to_string()).unwrap();
+
+        let endpoint = Endpoint::read(&path).unwrap();
+        assert_eq!((&*endpoint.address, endpoint.key), ("an address", KEY));
+        assert_eq!(to_value(&endpoint).unwrap(), content);
+    }
+
+    #[test]
+    fn is_the_greeting() {
+        let greeting = Greeting {
+            challenge: [2; 32],
+            proof: [3; 32],
+            build: "a build".to_owned(),
+        };
+        let expected =
+            json!({ "challenge": vec![2; 32], "proof": vec![3; 32], "build": "a build" });
+        assert_eq!(to_value(&greeting).unwrap(), expected);
+    }
+
+    #[test]
+    fn are_the_proofs() {
+        let endpoint = Endpoint {
+            address: String::new(),
+            key: KEY,
+        };
+        let proof = |side| endpoint.proof(side, &[2; 32], &[3; 32]).to_hex();
+        assert_eq!(
+            proof(Side::Daemon).as_str(),
+            "2b9ddbc3ebce5464638c2342f4942b6a7f681974c8ccfb5c3c2e5223a95d294b"
+        );
+        assert_eq!(
+            proof(Side::Command).as_str(),
+            "d9259268235e10f79b48bdf045bcdffa38fe5ba35618998d105d1bfa8a008a77"
+        );
+    }
+
+    #[test]
+    fn is_the_request_to_stop() {
+        assert_eq!(to_value(Request::Stop).unwrap(), json!("stop"));
+    }
+}
+
 /// A reply listing many file names exceeds the handshake line limit.
 #[tokio::test]
 async fn a_command_receives_a_long_answer_of_the_daemon() {

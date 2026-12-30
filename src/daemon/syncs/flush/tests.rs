@@ -207,6 +207,19 @@ mod changes {
         assert_eq!(expect_success(&again), &CopyChanges::default());
     }
 
+    /// A program on the server can put the content back after the server has compared its files.
+    #[tokio::test]
+    async fn do_not_name_a_file_that_the_server_did_not_have_to_overwrite() {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        drop(syncs);
+
+        let copy = flush_after(&network, || {
+            let file = "file".to_owned().try_into().unwrap();
+            vec![Reply::Drifted(vec![file]), Reply::IndexEqual]
+        });
+        assert_eq!(expect_success(&copy.await).restored.paths, [""; 0]);
+    }
+
     /// Because the daemon already knows the server's index, it sends changes before the server inspects its
     /// own files.
     #[tokio::test]
@@ -1794,31 +1807,42 @@ mod lost_connection {
         assert_eq!(network.login_count("devbox"), 3);
     }
 
-    /// The reply naming the restored file can be lost after the server has already replaced it.
+    /// The server restores the file and loses its connection before the reply. It then has nothing left to
+    /// restore, so only the first attempt knows about the file.
     #[tokio::test]
     async fn does_not_hide_what_the_flush_overwrote() {
-        let (network, syncs) = with_sync(&["devbox"]).await;
-        expect_success(&flush(&syncs).await);
-
-        for budget in (200..2000).step_by(60) {
-            fs::write(network.path("devbox/my-project/file"), "theirs").unwrap();
-            network.cut("devbox").await;
-            network.cut_after("devbox", &[budget]);
-
-            let mut copy = flush(&syncs).await;
-            if copy.error.is_some() {
-                // The connection broke before the data root was open.
-                syncs
-                    .servers
-                    .forget_failure(&server("devbox"))
-                    .await
-                    .unwrap();
-                copy = flush(&syncs).await;
-            }
-
-            let restored = &expect_success(&copy).restored.paths;
-            assert_eq!(*restored, ["file"], "after {budget} bytes");
+        thread_local! {
+            static HAS_RESTORED: Cell<bool> = const { Cell::new(false) };
         }
+
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        drop(syncs);
+
+        let answer = |request: &Request| match request {
+            Request::CompareIndex { .. } if HAS_RESTORED.get() => vec![Reply::IndexEqual],
+            Request::CompareIndex { .. } => {
+                let file = "file".to_owned().try_into().unwrap();
+                vec![Reply::Drifted(vec![file]), Reply::IndexEqual]
+            }
+            Request::Apply { .. } => {
+                HAS_RESTORED.set(true);
+                Vec::new()
+            }
+            request => panic!("{request:?}"),
+        };
+        network.set("devbox", Condition::Answers(answer));
+
+        let syncs = network.syncs();
+        let cut = async {
+            while !HAS_RESTORED.get() {
+                tokio::task::yield_now().await;
+            }
+            network.cut("devbox").await;
+        };
+        let (copy, ()) = tokio::join!(flush(&syncs), cut);
+
+        assert_eq!(expect_success(&copy).restored.paths, ["file"]);
+        assert_eq!(network.login_count("devbox"), 3);
     }
 
     /// An SSH server can block an address that makes many connections.

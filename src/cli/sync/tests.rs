@@ -58,6 +58,52 @@ my-project  devbox  connected  yes      1 min ago             /work/my-project";
     }
 
     #[test]
+    fn has_every_part_in_the_json() {
+        let sync = report(State::Connected, Watching::On, None);
+        let id = sync.id.clone();
+        let reports = Reports {
+            syncs: vec![sync],
+            unavailable_servers: vec![UnavailableServer {
+                server: "buildbox".to_owned().try_into().unwrap(),
+                error: error("server-unreachable", 4),
+            }],
+        };
+
+        let expected = json!({
+            "syncs": [{
+                "name": "my-project",
+                "id": id,
+                "directory": "/work/my-project",
+                "direction": null,
+                "watching": { "state": "on" },
+                "local_files": null,
+                "servers": [{
+                    "server": "devbox",
+                    "state": "connected",
+                    "path": null,
+                    "differences": null,
+                    "automatic_flushes": {
+                        "last_seconds_ago": 75,
+                        "error": null,
+                        "flush_count": 14,
+                        "sent_files": 20,
+                        "sent_bytes": 1_250_000,
+                        "most_sent": [{ "path": "build/log.txt", "count": 12 }],
+                    },
+                    "deletion_error": null,
+                }],
+            }],
+            "unavailable_servers": [{
+                "server": "buildbox",
+                "code": "server-unreachable",
+                "message": "server-unreachable!",
+                "hint": "mend server-unreachable",
+            }],
+        });
+        assert_eq!(reports_json(&reports), expected);
+    }
+
+    #[test]
     fn says_what_to_do_when_changes_are_not_copied() {
         let watching = Watching::Failed {
             error: error("watch-limit", 6),

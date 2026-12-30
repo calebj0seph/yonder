@@ -803,12 +803,18 @@ mod commands {
 
         let error = expect_error(world.create(&["devbox"], false).await, "sync-exists");
         assert!(error.hint.unwrap().contains("--no-watch"));
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn do_not_start_an_ended_watch_when_they_are_repeated() {
+        let world = World::watched(&["devbox"]).await;
         let started = world.syncs.start(&name("my-project"), false).await;
         assert_eq!(started.unwrap().watching, Watching::Off);
 
-        let created = world.create(&["devbox"], false).await.unwrap();
-        assert_eq!(created.sync.watching, Some(Watching::Off));
+        for is_watched in [false, true] {
+            let created = world.create(&["devbox"], is_watched).await.unwrap();
+            assert_eq!(created.sync.watching, Some(Watching::Off), "{is_watched}");
+        }
     }
 }
 

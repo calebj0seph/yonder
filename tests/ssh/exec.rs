@@ -214,6 +214,17 @@ mod run {
         }
     }
 
+    /// The next program in a pipeline can stop reading, as `head` does.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn ends_like_a_program_in_a_pipeline_when_nobody_reads_the_output() {
+        let client = client("exec-no-reader");
+        let running = client.start(1, "echo $$; exec yes");
+        drop(running.output);
+        let output = running.child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(141), "{output:?}");
+    }
+
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn passes_on_large_input_and_output() {
