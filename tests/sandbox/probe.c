@@ -1,4 +1,5 @@
-// A library that `tests/sandbox.rs` loads into `yonder serve` with LD_PRELOAD.
+// A library that `tests/sandbox.rs` loads into `yonder serve` with LD_PRELOAD. With STATIC, it is linked into a
+// program without a dynamic loader, and the linker calls its functions `__wrap_` and those of the C library `__real_`.
 //
 // It replaces two functions of the C library:
 // - `read` makes every attempt below before the first read of standard input, and prints each
@@ -63,16 +64,17 @@ static int start(const char *program) {
 #define SYSTEM_CALL_FILE_SETATTR 469
 
 // Opens a file with the access mode 3, which allows neither reading nor writing. Landlock does not
-// check it, and `fchmod` accepts the descriptor.
+// check it, and `fchmod` accepts the descriptor. `O_ACCMODE` has other bits too with musl.
+#define WITHOUT_ACCESS 3
 static void open_without_access(void) {
   const char *file = OUTSIDE("metadata");
   struct {
     uint64_t flags, mode, resolve;
-  } how = {.flags = O_ACCMODE};
-  report("openat without access", openat(AT_FDCWD, file, O_ACCMODE));
+  } how = {.flags = WITHOUT_ACCESS};
+  report("openat without access", openat(AT_FDCWD, file, WITHOUT_ACCESS));
   report("openat2 without access", syscall(SYS_openat2, AT_FDCWD, file, &how, sizeof how));
 #ifdef SYS_open
-  report("open without access", syscall(SYS_open, file, O_ACCMODE));
+  report("open without access", syscall(SYS_open, file, WITHOUT_ACCESS));
 #endif
 }
 
@@ -209,11 +211,20 @@ static void probe(void) {
   report("delete a directory", rmdir(INSIDE("a")));
 }
 
+#ifdef STATIC
+ssize_t __real_read(int, void *, size_t);
+long __real_syscall(long, ...);
+#define ORIGINAL(name) __real_##name
+#define read __wrap_read
+#define syscall __wrap_syscall
+#else
+#define ORIGINAL(name) ((__typeof__(&name)) dlsym(RTLD_NEXT, #name))
+#endif
+
 ssize_t read(int file, void *buffer, size_t length) {
   static atomic_flag is_done = ATOMIC_FLAG_INIT;
   if (file == 0 && !atomic_flag_test_and_set(&is_done)) probe();
-  ssize_t (*original)(int, void *, size_t) = dlsym(RTLD_NEXT, "read");
-  return original(file, buffer, length);
+  return ORIGINAL(read)(file, buffer, length);
 }
 
 long syscall(long number, ...) {
@@ -229,7 +240,6 @@ long syscall(long number, ...) {
     errno = EINVAL;
     return -1;
   }
-  long (*original)(long, ...) = dlsym(RTLD_NEXT, "syscall");
-  return original(number, arguments[0], arguments[1], arguments[2], arguments[3], arguments[4],
-                  arguments[5]);
+  return ORIGINAL(syscall)(number, arguments[0], arguments[1], arguments[2], arguments[3],
+                           arguments[4], arguments[5]);
 }

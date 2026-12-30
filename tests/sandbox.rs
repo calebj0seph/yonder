@@ -4,11 +4,14 @@
 //! `LD_PRELOAD` puts the library from `tests/sandbox/probe.c` into the real `yonder`. When the
 //! process first reads its input, the library tries what an attacker would try there. Every
 //! attempt that the sandbox must deny is also made with `--no-sandbox`, where nothing may deny it.
+//!
+//! A static program ignores `LD_PRELOAD`, so we link the probe into another build of `yonder` there. This needs
+//! `musl-gcc`, or the compiler in `CC`.
 #![cfg(all(has_server, target_os = "linux"))]
 
 use std::{
     collections::HashMap,
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::LazyLock,
@@ -27,6 +30,40 @@ static PROBE: LazyLock<PathBuf> = LazyLock::new(|| {
     library
 });
 
+/// The `yonder` that has the probe or loads it.
+static PROGRAM: LazyLock<PathBuf> = LazyLock::new(|| {
+    if cfg!(not(target_feature = "crt-static")) {
+        return env!("CARGO_BIN_EXE_yonder").into();
+    }
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("static");
+    let probe = directory.join("probe.o");
+    fs::create_dir_all(&directory).unwrap();
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sandbox/probe.c");
+    let compiler = Command::new(env::var_os("CC").unwrap_or_else(|| "musl-gcc".into()))
+        .args(["-DSTATIC", "-Wall", "-Werror", "-c", source, "-o"])
+        .arg(&probe)
+        .status();
+    assert!(compiler.unwrap().success());
+    let target = format!("{}-unknown-linux-musl", env::consts::ARCH);
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let cargo = Command::new(env!("CARGO"))
+        .args(["rustc", "--locked", "--bin", "yonder", "--target", &target])
+        .args((profile == "release").then_some("--release"))
+        .arg("--target-dir")
+        .arg(&directory)
+        .args(["--", "-C", "link-arg=-Wl,--wrap=read,--wrap=syscall", "-C"])
+        .arg(format!("link-arg={}", probe.display()))
+        // The probe comes after the C library, and uses functions that nothing else does.
+        .args(["-C", "link-arg=-lc"])
+        .status();
+    assert!(cargo.unwrap().success());
+    directory.join(target).join(profile).join("yonder")
+});
+
 /// Runs `yonder serve` with the probe, on a data root that does not exist yet.
 fn serve(options: &[&str], environment: &[(&str, &str)]) -> Output {
     let directory = tempfile::tempdir().unwrap();
@@ -36,11 +73,14 @@ fn serve(options: &[&str], environment: &[(&str, &str)]) -> Output {
         fs::write(outside.join(file), "content").unwrap();
     }
     let root = directory.path().join("root");
-    Command::new(env!("CARGO_BIN_EXE_yonder"))
+    let mut command = Command::new(&*PROGRAM);
+    if cfg!(not(target_feature = "crt-static")) {
+        command.env("LD_PRELOAD", &*PROBE);
+    }
+    command
         .args(["serve", "--stdio", "--root"])
         .arg(&root)
         .args(options)
-        .env("LD_PRELOAD", &*PROBE)
         .env("PROBE_ROOT", &root)
         .env("PROBE_OUTSIDE", &outside)
         .envs(environment.iter().copied())

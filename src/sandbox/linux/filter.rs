@@ -68,9 +68,14 @@ pub fn install() -> Result<(), seccompiler::Error> {
 
     // Landlock allows a file outside the root to be opened with access mode 3, which permits
     // neither reading nor writing. `fchmod` accepts such a file.
+    // `libc::O_ACCMODE` has more bits than these with musl.
+    const WITHOUT_ACCESS: u64 = 3;
     let without_access = |argument| {
-        let mode = libc::O_ACCMODE as u64;
-        deny_when(argument, SeccompCmpOp::MaskedEq(mode), mode)
+        deny_when(
+            argument,
+            SeccompCmpOp::MaskedEq(WITHOUT_ACCESS),
+            WITHOUT_ACCESS,
+        )
     };
     #[cfg(target_arch = "x86_64")]
     rules.insert(libc::SYS_open, vec![without_access(1)?]);
