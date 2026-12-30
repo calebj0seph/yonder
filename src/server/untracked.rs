@@ -11,7 +11,6 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     io::{self, Read},
-    mem::replace,
     thread::sleep,
     time::{Duration, SystemTime},
 };
@@ -164,7 +163,7 @@ struct Copy<'a> {
 impl Copy<'_> {
     /// Walks a directory containing Yonder-owned entries and copies each untracked unit inside it.
     fn enter(&mut self, from: &Dir, path: &str) -> Result<(), Obstacle> {
-        for name in self.names(from, path)? {
+        for name in names(from, path)? {
             let (path, visited) = match name {
                 Ok(name) => {
                     let path = join(path, &name);
@@ -184,58 +183,6 @@ impl Copy<'_> {
             }
         }
         Ok(())
-    }
-
-    /// Lists the entry names in `from`. A recorded or skipped path can differ in spelling from the name on
-    /// disk (for example on macOS, where an existing directory keeps its capitalisation), so we also record
-    /// any matching on-disk spelling in `placed` or `skipped`.
-    fn names(&mut self, from: &Dir, path: &str) -> Result<Names, LeftOut> {
-        let names = names(from, path)?;
-
-        let read_id = |name: &str| {
-            let found = system::status(from, name).map_err(|error| unread(path, &error))?;
-            Ok(found.map(|found| (found.mount, found.inode)))
-        };
-
-        let prefix = join(path, "");
-        for paths in [&mut self.placed, &mut self.skipped] {
-            let known_names = paths
-                .range(prefix.clone()..)
-                .map_while(|known| known.strip_prefix(&*prefix)?.split('/').next());
-            let mut unlisted = Vec::new();
-            let mut previous = "";
-            for name in known_names {
-                let is_repeated = replace(&mut previous, name) == name;
-                if is_repeated || names.contains(&Ok(name.to_owned())) {
-                    continue;
-                }
-                if let id @ Some(_) = read_id(name)? {
-                    unlisted.push((join(path, name), id));
-                }
-            }
-            if unlisted.is_empty() {
-                continue;
-            }
-
-            let mut on_disk_paths = Vec::new();
-            for name in names.iter().flatten() {
-                let id = read_id(name)?;
-
-                // Match every hard link sharing the same inode, because we cannot tell which link
-                // is the recorded or skipped entry.
-                for (known_path, _) in unlisted.iter().filter(|(_, other)| *other == id) {
-                    let rests = paths
-                        .range(known_path.clone()..)
-                        .map_while(|known| known.strip_prefix(&**known_path))
-                        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
-                    on_disk_paths.extend(rests.map(|rest| join(path, name) + rest));
-                }
-            }
-
-            paths.extend(on_disk_paths);
-        }
-
-        Ok(names)
     }
 
     fn visit(&mut self, from: &Dir, name: &str, path: &str) -> Result<(), Obstacle> {
@@ -305,7 +252,7 @@ impl Copy<'_> {
         let new = open_directory(to, name)?;
 
         let mut is_complete = true;
-        for name in self.names(&original, path)? {
+        for name in names(&original, path)? {
             let name = name?;
             let path = join(path, &name);
             if self.skipped.contains(&path) {
@@ -370,7 +317,7 @@ impl Copy<'_> {
     /// Checks a unit, ignoring skipped paths, and fails on the first entry whose change or modification time
     /// is at or after `self.start`. No program can set the change time, so earlier change times prove the
     /// copied entries stayed unchanged, and a future modification time could be newer than the first flush.
-    fn check(&mut self, from: &Dir, name: &str, path: &str) -> Result<(), LeftOut> {
+    fn check(&self, from: &Dir, name: &str, path: &str) -> Result<(), LeftOut> {
         if self.skipped.contains(path) {
             return Ok(());
         }
@@ -380,7 +327,7 @@ impl Copy<'_> {
         // Check children before the directory itself so we report the specific changed entry.
         if found.kind == Kind::Directory {
             let directory = self.open(from, name, path)?;
-            for name in self.names(&directory, path)? {
+            for name in names(&directory, path)? {
                 let name = name?;
                 self.check(&directory, &name, &join(path, &name))?;
             }

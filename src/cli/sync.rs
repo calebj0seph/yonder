@@ -383,7 +383,8 @@ pub struct CreateArguments {
     with_untracked: bool,
 
     /// Exclude a literal path from `--with-untracked`
-    /// (not a pattern, repeat for multiple paths)
+    /// (not a pattern, spelled as on the server, repeat
+    /// for multiple paths)
     #[arg(long, verbatim_doc_comment, value_name = "PATH", requires = "with_untracked",
         value_parser = |path: &str| parse::<WirePath>(path.trim_end_matches('/')))]
     skip_untracked: Vec<WirePath>,
