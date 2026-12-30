@@ -255,13 +255,8 @@ mod replacing_the_file {
 
         // Files created here can be renamed, but whoever owns them cannot change their access rules.
         let directory = fixture.path.parent().unwrap();
-        let rule = "*S-1-3-4:(OI)(CI)M";
-        icacls(&[
-            directory.to_str().unwrap(),
-            "/inheritance:r",
-            "/grant:r",
-            rule,
-        ]);
+        let rule = "*S-1-3-4:(OI)(CI)(WDAC)";
+        icacls(&[directory.to_str().unwrap(), "/deny", rule]);
 
         let error = add_server(&fixture.path, &name("new"), &server()).unwrap_err();
         assert!(matches!(error, ConfigError::Io { .. }), "{error}");
