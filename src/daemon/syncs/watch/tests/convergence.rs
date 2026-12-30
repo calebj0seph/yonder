@@ -740,12 +740,18 @@ impl World {
 
     async fn stop(&mut self, sync: &'static str) {
         self.release(sync);
-        // Only record servers still in the sync, because a previously removed server may still be deleting
-        // its copy.
-        let servers = self.servers_of(sync).await;
-        if let Ok(stopped) = self.syncs.stop(&name(sync)).await {
-            for on in servers {
-                if !stopped.unfinished_servers.contains(&server(on)) {
+        let ours = self.sync(sync).await;
+        let stopped = self.syncs.stop(&name(sync)).await;
+        if let (Some(ours), Ok(stopped)) = (ours, stopped) {
+            for on in SERVERS {
+                let Some(copy) = ours.servers.get(&server(on)) else {
+                    continue;
+                };
+                // The request to delete an older copy may already be on its way to the server, even if the
+                // server has rejoined the sync since.
+                let record = self.record(sync, on);
+                let has_older = record.is_some_and(|record| !record.contains(copy.as_str()));
+                if !has_older && !stopped.unfinished_servers.contains(&server(on)) {
                     self.stopped.insert((sync, on), self.copy(sync, on));
                 }
             }
