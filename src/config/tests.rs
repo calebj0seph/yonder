@@ -289,15 +289,48 @@ mod removing {
 
     #[test]
     fn keeps_the_comments_at_the_top() {
-        let top = "# For every machine.\n\n# ssh = \"other-ssh\"\n\n";
-        let [first, second] = ["old", "kept"].map(|name| {
+        const TOP: &str = "# For every machine.\n\n# ssh = \"other-ssh\"\n\n";
+        let tables = ["first", "second"].map(|name| {
             format!("[servers.{name}]\ndestination = \"{name}\"\nroot = \"~/yonder\"\n")
         });
-        let fixture = Fixture::new(&format!("{top}{first}{second}"));
-        remove_server(&fixture.path, &name("old")).unwrap();
-        assert_eq!(fixture.text(), format!("{top}{second}"));
-        remove_server(&fixture.path, &name("kept")).unwrap();
-        assert_eq!(fixture.text(), top);
+        let dotted = ["first", "second"].map(|name| {
+            format!("servers.{name}.destination = \"{name}\"\nservers.{name}.root = \"~/yonder\"\n")
+        });
+        for [first, second] in [tables, dotted] {
+            for line_end in ["\n", "\r\n"] {
+                let text = format!("{TOP}{first}{second}").replace('\n', line_end);
+                for (removed, rest) in [
+                    (&["first"][..], &*second),
+                    (&["second"], &*first),
+                    (&["first", "second"], ""),
+                ] {
+                    let fixture = Fixture::new(&text);
+                    for server in removed {
+                        remove_server(&fixture.path, &name(server)).unwrap();
+                    }
+                    // The parser always writes a line feed.
+                    assert_eq!(
+                        fixture.text(),
+                        format!("{TOP}{rest}"),
+                        "{removed:?} of {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_equal_comments_of_two_servers_apart() {
+        let [first, second] = ["first", "second"].map(|name| {
+            format!(
+                "# A server.\n\n[servers.{name}]\ndestination = \"{name}\"\nroot = \"~/yonder\"\n"
+            )
+        });
+        for (removed, rest) in [("first", &second), ("second", &first)] {
+            let fixture = Fixture::new(&format!("{first}{second}"));
+            remove_server(&fixture.path, &name(removed)).unwrap();
+            assert_eq!(fixture.text(), *rest);
+        }
     }
 
     #[test]
