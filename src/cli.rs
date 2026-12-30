@@ -277,6 +277,14 @@ pub fn run() -> ExitCode {
     };
     IS_JSON.get_or_init(|| cli.json);
 
+    // Must run before anything opens a file or starts a program.
+    #[cfg(windows)]
+    if let Err(error) = crate::windows::disable_backup_privileges() {
+        let message = format!("could not disable the backup privileges of this process: {error}");
+        let error = CliError::unexpected("privileges-failed", message);
+        return report(&error, cli.json);
+    }
+
     let result = match cli.command {
         Command::Server(command) => block_on(server::execute(command, cli.json)).map(succeeded),
         Command::Sync(command) => block_on(sync::execute(command)).map(succeeded),

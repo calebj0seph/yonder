@@ -7,6 +7,10 @@ use std::{
 };
 
 use win32job::{ExtendedLimitInfo, Job};
+use winsafe::{
+    DisabPriv, HACCESSTOKEN, HPROCESS, LUID_AND_ATTRIBUTES, LookupPrivilegeValue, TOKEN_PRIVILEGES,
+    TokenInfo, co,
+};
 
 use super::*;
 
@@ -75,6 +79,56 @@ fn takes_access_from_another_account_that_had_it() {
     for path in files.iter().chain([&directory]) {
         assert_eq!(accounts(path), ["OW", us], "{}", path.display());
     }
+}
+
+/// Git Bash enables these privileges for administrators, and Windows then ignores access rules and read locks.
+#[test]
+fn disables_the_backup_privileges() {
+    let ids = [co::SE_PRIV::BACKUP_NAME, co::SE_PRIV::RESTORE_NAME]
+        .map(|name| LookupPrivilegeValue(None, name).unwrap());
+    // Returns whether each of these privileges that the process has is enabled.
+    let are_enabled = |token: &HACCESSTOKEN| -> Vec<bool> {
+        let class = co::TOKEN_INFORMATION_CLASS::Privileges;
+        let TokenInfo::Privileges(all) = token.GetTokenInformation(class).unwrap() else {
+            unreachable!("the information has the requested class");
+        };
+        all.Privileges()
+            .iter()
+            .filter(|privilege| ids.contains(&privilege.Luid))
+            .map(|privilege| privilege.Attributes.has(co::SE_PRIV_ATTR::ENABLED))
+            .collect()
+    };
+
+    let rights = co::TOKEN::QUERY | co::TOKEN::ADJUST_PRIVILEGES;
+    let ours = HPROCESS::GetCurrentProcess()
+        .OpenProcessToken(rights)
+        .unwrap();
+    let count = are_enabled(&ours).len();
+    if count == 0 {
+        eprintln!("not tested, because only an administrator has these privileges");
+        return;
+    }
+
+    let enabled = ids.map(|id| LUID_AND_ATTRIBUTES::new(id, co::SE_PRIV_ATTR::ENABLED));
+    let enabled = TOKEN_PRIVILEGES::new(&enabled).unwrap();
+    ours.AdjustTokenPrivileges(DisabPriv::Privs(&enabled))
+        .unwrap();
+    assert_eq!(are_enabled(&ours), vec![true; count]);
+
+    let user = User::new();
+    let mut command = user.command(&["run"]);
+    let mut daemon = command.stderr(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    let line = lines.next().unwrap().unwrap();
+    assert!(line.contains("started"), "{line}");
+
+    let process =
+        HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, daemon.id()).unwrap();
+    let theirs = process.OpenProcessToken(co::TOKEN::QUERY).unwrap();
+    assert_eq!(are_enabled(&theirs), vec![false; count]);
+
+    user.run("stop");
+    daemon.wait().unwrap();
 }
 
 #[test]
