@@ -132,11 +132,14 @@ impl Syncs {
             .iter()
             .find_map(|local_files| local_files.executable_problem.clone());
 
-        // Servers may have used different scans, so pick the one with the most left-out paths because it
-        // explains the most.
+        // Servers may have used different scans, so pick the one whose left-out paths explain the most. A path
+        // that could not be read comes first, because the command fails with it as the reason.
         let local_files = local_files_of_scans
             .into_iter()
-            .max_by_key(|local_files| local_files.left_out.len())
+            .max_by_key(|LocalFiles { left_out, .. }| {
+                let has_unread = left_out.iter().any(|one| one.reason.is_unread());
+                (has_unread, left_out.len())
+            })
             .expect("a sync has a server");
 
         Ok(Verification {

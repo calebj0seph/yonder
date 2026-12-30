@@ -1,10 +1,15 @@
 use std::fs;
 
 use super::*;
+#[cfg(windows)]
+use crate::test_directory::link_directory;
 use crate::{
     daemon::{
         fake::{Condition, Network},
-        syncs::tests::{create, name, network},
+        syncs::{
+            flush::tests::Locked,
+            tests::{create, key, name, network},
+        },
     },
     ipc::sync::FlushedSyncs,
     sync::index::{ContentId, Entry, Executable},
@@ -66,6 +71,49 @@ async fn says_how_to_create_a_missing_copy_again() {
     let error = copy.error.unwrap();
     assert_eq!(error.code, "sync-not-created");
     assert!(error.hint.unwrap().contains("`yonder sync create \""));
+}
+
+/// Each server has a scan of its own when one of them is busy.
+#[tokio::test]
+async fn does_not_hide_an_unread_file_behind_the_skipped_paths_of_another_scan() {
+    let servers = ["buildbox", "devbox"];
+    let network = network(&servers);
+    let directory = network.path("my-project");
+    fs::write(directory.join("file"), "content").unwrap();
+    let syncs = network.syncs();
+    create(&network, &syncs, "my-project", &servers)
+        .await
+        .unwrap();
+
+    let Some(locked) = Locked::new(&directory, "file".as_ref()) else {
+        // `root` can read everything.
+        return;
+    };
+    let turns = syncs.turns.of(&key(&syncs, "my-project").await.unwrap().id);
+    let devbox = turns.copy(&"devbox".to_owned().try_into().unwrap());
+    let busy = devbox.known.lock().await;
+
+    let scan_again = async {
+        while turns.scan.lock().await.is_none() {
+            tokio::task::yield_now().await;
+        }
+
+        drop(locked);
+        let skipped = ["a", "b"].map(|name| directory.join(name));
+        #[cfg(unix)]
+        let _sockets = skipped.map(|path| std::os::unix::net::UnixListener::bind(path).unwrap());
+        #[cfg(windows)]
+        for path in skipped {
+            link_directory(&network.path("devbox"), &path);
+        }
+        drop(busy);
+    };
+
+    let my_project = name("my-project");
+    let verified = syncs.verify(&my_project, BTreeSet::new());
+    let (verified, ()) = tokio::join!(verified, scan_again);
+    let left_out = verified.unwrap().local_files.left_out;
+    assert_eq!(left_out[0].path, "file");
 }
 
 /// Git is no longer tracking the file, so the client cannot tell which executable bit is intended.

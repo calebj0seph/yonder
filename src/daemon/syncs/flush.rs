@@ -50,7 +50,7 @@ mod plan;
 pub mod postponed;
 mod rounds;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 mod unfinished;
 
 /// Error code for a flush that yielded to a command or whose watch ended. No caller is waiting to see it.

@@ -44,7 +44,7 @@ mod convergence;
 mod convergence_with_changes_meanwhile;
 mod copies;
 mod interrupted_server;
-use convergence::Locked;
+pub use convergence::Locked;
 
 /// Timeout for tests waiting on an operation that might hang. A busy disk can make a flush take many seconds.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
