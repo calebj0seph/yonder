@@ -374,14 +374,17 @@ fn copies_again_after_something_has_killed_the_server() {
     copy.client.on_server(&format!(
         "mkdir {root}/my-project/cache && cd {root}/my-project/cache && seq 20000 | xargs touch"
     ));
+    let is_ready = format!("{root}.killer-is-ready");
     let kill = format!(
-        "timeout 60 sh -c 'until [ -e {root}/.yonder/staging/*/copy/cache/1000 ]; do sleep 0.005; done' && \
+        "touch {is_ready}; timeout 60 sh -c 'until [ -e {root}/.yonder/staging/*/copy/cache/1000 ]; do sleep 0.005; done' && \
          pkill -9 -f '[s]erve --stdio.*killed-copy-{OS}'; ls -d {root}/.yonder/staging/*/copy/cache | wc -l"
     );
     let (exit_code, failed) = thread::scope(|scope| {
         let killed = scope.spawn(|| copy.client.on_server(&kill));
         // The other thread has to be there before the copy.
-        thread::sleep(Duration::from_secs(1));
+        copy.client.on_server(&format!(
+            "timeout 60 sh -c 'until [ -e {is_ready} ]; do sleep 0.05; done'"
+        ));
         let created = copy_to_feature(&copy);
         assert_eq!(killed.join().unwrap(), "1\n");
         created

@@ -516,8 +516,8 @@ mod early_end {
         let root = format!("~/exec-stuck-{OS}");
         client.on_server(&format!(
             "echo >{root}/my-project/file; \
-             flock --shared {root}/.yonder/programs/* sleep 1000 >/dev/null 2>&1 & \
-             sleep 0.2; echo $! >{root}/holder"
+             flock --shared {root}/.yonder/programs/* sh -c 'echo $PPID >{root}/holder; exec sleep 1000' \
+             >/dev/null 2>&1 & timeout 60 sh -c 'until [ -s {root}/holder ]; do sleep 0.05; done'"
         ));
         let delete = ["sync", "delete", "my-project", "--yes"];
         let (exit_code, document) = client.json(&delete);

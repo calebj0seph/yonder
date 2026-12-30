@@ -347,12 +347,16 @@ mod success {
             "{} server add devbox tester@devbox --ssh {WRAPPER}",
             env!("CARGO_BIN_EXE_yonder")
         );
+        // `ssh` drops what someone types before it asks.
+        let script = r#"
+            wait_for() { timeout 60 sh -c 'until grep -q "$0" "$1"; do sleep 0.05; done' "$1" "$2"; }
+            touch "$1"
+            (wait_for "continue connecting" "$1"; echo yes; wait_for "Added\|error" "$1") |
+                script -qfec "$0" "$1""#;
+        let printed = client.directory.path().join("printed");
         let output = Command::new("sh")
-            .args([
-                "-c",
-                r#"(sleep 2; echo yes; sleep 3) | script -qec "$0" /dev/null"#,
-                &add,
-            ])
+            .args(["-c", script, &add])
+            .arg(printed)
             .envs(client.environment())
             .output()
             .unwrap();

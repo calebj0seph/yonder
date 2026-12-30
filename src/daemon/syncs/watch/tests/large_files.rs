@@ -51,7 +51,10 @@ async fn count_with_the_chunks_that_were_sent() {
 async fn do_not_hold_up_the_end_of_a_sync() {
     thread_local!(static HAS_CONTENT: RefCell<bool> = const { RefCell::new(false) });
 
-    let world = World::watched(&["devbox"]).await;
+    let world = World::new(&["devbox"]);
+    world.create(&["devbox"], true).await.unwrap();
+    // The clock runs here, so no fixed time is enough for the first copy.
+    world.flush().await;
     let answer = |request: &Request| match request {
         Request::CompareIndex { .. } => vec![Reply::IndexEnd],
         Request::FileData { .. } => {

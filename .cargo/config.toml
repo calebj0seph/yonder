@@ -1,0 +1,3 @@
+# With another `umask`, others could change the directories of the tests, and Yonder refuses to work in those.
+[target.'cfg(unix)']
+runner = ["sh", "-c", 'umask 022 && exec "$0" "$@"']

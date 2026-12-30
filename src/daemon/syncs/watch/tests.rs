@@ -486,7 +486,10 @@ mod commands {
 
     #[tokio::test]
     async fn that_an_automatic_flush_sends_nothing_more_after_its_watch() {
-        let world = World::watched(&["devbox"]).await;
+        let world = World::new(&["devbox"]);
+        world.create(&["devbox"], true).await.unwrap();
+        // The clock runs here, so no fixed time is enough for the first copy.
+        world.flush().await;
         world
             .network
             .set_delay("devbox", Duration::from_millis(500));
