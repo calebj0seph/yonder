@@ -20,7 +20,7 @@ use crate::{
         servers::Caller,
     },
     error::CliError,
-    ipc::sync::Creation,
+    ipc::sync::{Creation, State},
     protocol::message::{CreationRefusal, RecordState, ServerSync, SyncKey},
     sync::{id::Id, ignore::IGNORE_FILE, name::SyncName, path::WirePath, scan::LeftOut},
     transport::escape_controls,
@@ -116,11 +116,22 @@ impl Syncs {
         // The user may have deleted the local directory meanwhile.
         self.sync(&key).await?;
 
-        let added = sync
+        let added: Vec<_> = sync
             .servers
             .into_keys()
             .filter(|server| !servers_before.contains_key(server))
             .collect();
+
+        // Adding a server skips the others, and an earlier attempt can have failed on one of those.
+        let lacking: Vec<_> = report
+            .servers
+            .iter()
+            .filter(|one| one.state == State::NotCreated)
+            .map(|one| one.server.clone())
+            .collect();
+        if !is_new && !lacking.is_empty() {
+            return Err(still_lacking(&key.name, &lacking, &added));
+        }
 
         Ok(Creation {
             sync: report,
@@ -509,6 +520,21 @@ fn already_watched(name: &SyncName) -> CliError {
             start_command(name, false)
         ),
     )
+}
+
+/// Returns the error for a sync that still has to be created on the `lacking` servers, after this command has
+/// created it on the `added` ones.
+fn still_lacking(name: &SyncName, lacking: &[ServerName], added: &[ServerName]) -> CliError {
+    let mut message = format!(
+        "the sync `{name}` still has to be created on {}",
+        join(lacking)
+    );
+    if !added.is_empty() {
+        message += &format!(". It was created on {}", join(added));
+    }
+
+    let hint = "Run the same command again to create it there.".to_owned();
+    CliError::new("sync-not-created", 6, message, hint)
 }
 
 /// Returns the [`local_root_missing`] error. If `directory` may be the sync's directory under a new path but

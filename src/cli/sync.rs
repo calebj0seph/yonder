@@ -96,7 +96,9 @@ Error codes:
   server-not-found         No server with that name is configured (3)
   sync-not-found           No sync exists with the name given to `--base` (3)
   base-not-on-server       A server for the new sync does not have the base
-                           sync (2)";
+                           sync (2)
+  sync-not-created         The sync has another server that still does not have
+                           it (6)";
 
 /// Help text for `yonder sync`, explaining `.yonderignore` for the sync commands.
 pub const IGNORE_FILE_HELP: &str = "\

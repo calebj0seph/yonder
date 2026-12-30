@@ -363,6 +363,42 @@ mod create {
         assert!(taken.is_dir());
     }
 
+    /// In the first attempt, `devbox` refuses the sync and `testbox` fails. The second one adds only `devbox`
+    /// again.
+    #[tokio::test]
+    async fn names_a_server_that_an_earlier_attempt_missed() {
+        let servers = ["buildbox", "devbox", "testbox"];
+        let network = network(&servers);
+        let syncs = network.syncs();
+        create(&network, &syncs, "my-project", &["buildbox"])
+            .await
+            .unwrap();
+        syncs.list().await.unwrap();
+
+        let taken = network.path("devbox/my-project");
+        fs::create_dir(&taken).unwrap();
+        let record = network.path("testbox/.yonder/syncs/my-project.json");
+        fs::write(&record, "damaged").unwrap();
+        let created = create(&network, &syncs, "my-project", &servers).await;
+        assert!(created.is_err());
+
+        fs::remove_dir(&taken).unwrap();
+        fs::remove_file(&record).unwrap();
+        let created = create(&network, &syncs, "my-project", &servers).await;
+        let error = expect_error(created, "sync-not-created");
+        let message =
+            "the sync `my-project` still has to be created on testbox. It was created on devbox";
+        assert_eq!(error.message, message);
+        assert!(error.hint.unwrap().contains("Run the same command again"));
+
+        create(&network, &syncs, "my-project", &servers)
+            .await
+            .unwrap();
+        for server in servers {
+            assert!(network.path(server).join("my-project").is_dir());
+        }
+    }
+
     /// Deleting the sync would also remove the copy on the server that already has it.
     #[tokio::test]
     async fn never_suggests_deleting_a_sync_that_existed_before() {
