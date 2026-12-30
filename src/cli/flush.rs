@@ -48,7 +48,8 @@ Changes reported for a server:
             that still holds other files stays
   restored  Modified or deleted on the server, which this flush or an automatic
             flush undid
-  kept      Now excluded by `.yonderignore`, so Yonder leaves it on the server
+  kept      Left on the server, because `.yonderignore` now excludes it or
+            another name there leads to the same file
 
 What a successful flush does not cover:
   Files still being written when the flush ran.
@@ -65,6 +66,9 @@ Error codes:
                          background (5)
   path-blocked           Something Yonder did not create on the server is in
                          the way (6)
+  name-clash             The server's file system treats two local names as the
+                         same, for example `Src` and `src`. Rename one of
+                         them (6)
   path-failed            The server could not update a path (6)
   file-unreadable        A local file cannot be read, for example because a
                          program locks it (6)

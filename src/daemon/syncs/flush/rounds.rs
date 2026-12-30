@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     failure::{self, MAX_FAILED},
-    interruption,
+    interruption, name_clashes,
     outgoing::{Interrupted, Outgoing, Sender, Sent, Step, Unread},
     plan::{Client, Plan},
     postponed::PostponedFiles,
@@ -279,6 +279,12 @@ pub async fn run(
         progress.scanned_changes = scanned.change_count;
         progress.executable_problem.clone_from(&scanned.git.problem);
 
+        if primary.ignores_case {
+            let (scanned, name) = (Arc::clone(&scanned), source.name.clone());
+            let server = source.server.clone();
+            blocking(move || name_clashes::refuse(&scanned.scan, &name, &server)).await?;
+        }
+
         let index = match server {
             Some(index) => index,
             None => {
@@ -495,8 +501,15 @@ impl Source<'_> {
     ) -> Result<Round, CliError> {
         let root = Arc::clone(self.root);
         let (scan, server) = (Arc::clone(scanned), index.clone());
-        let mut plan =
-            blocking(move || Plan::new(&scan.scan, &server, &drifted, &Now::new(&root))).await;
+        let ignores_case = primary.ignores_case;
+        let mut plan = blocking(move || {
+            let mut plan = Plan::new(&scan.scan, &server, &drifted, &Now::new(&root));
+            if ignores_case {
+                plan.keep_shared_files(&server);
+            }
+            plan
+        })
+        .await;
 
         for put in &mut plan.puts {
             put.has_content &= !progress.needs_new_file.contains(&put.path);

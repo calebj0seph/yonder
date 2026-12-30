@@ -45,6 +45,7 @@ use failure::EXECUTABLE_BIT_NOT_SET;
 use rounds::{Progress, SentContent, Source};
 
 pub mod failure;
+mod name_clashes;
 mod outgoing;
 mod plan;
 pub mod postponed;

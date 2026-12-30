@@ -46,6 +46,9 @@ mod copies;
 mod interrupted_server;
 pub use convergence::Locked;
 
+/// Both the user and the daemon can start the flush.
+const CALLERS: [Caller; 2] = [Caller::Command, Caller::Watcher];
+
 /// Timeout for tests waiting on an operation that might hang. A busy disk can make a flush take many seconds.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 
@@ -160,6 +163,15 @@ fn expect_failure(copy: &FlushedCopy, code: &str, exit_code: u8, hint: &str) -> 
     assert!(!actual.contains("--yes"), "{error:?}");
 
     error
+}
+
+async fn flush_as(syncs: &Arc<Syncs>, caller: Caller) -> FlushedCopy {
+    let key = key(syncs, "my-project").await.unwrap();
+    let server = server("devbox");
+    syncs
+        .flush_copy(&key, &server, caller, &CancellationToken::new())
+        .await
+        .0
 }
 
 mod changes {
@@ -315,6 +327,76 @@ mod changes {
         }
 
         expect_success(&flush(&syncs).await);
+    }
+
+    /// Only Linux can have both names in one directory by default.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_before_they_send_two_names_that_the_server_cannot_tell_apart() {
+        for caller in CALLERS {
+            let (network, connected) = with_sync(&["devbox"]).await;
+            expect_success(&flush(&connected).await);
+            drop(connected);
+            network.ignore_case("devbox");
+            let syncs = network.syncs();
+            command_connection(&syncs).await;
+
+            let (ours, theirs) = (
+                network.path("my-project"),
+                network.path("devbox/my-project"),
+            );
+            fs::remove_file(ours.join("file")).unwrap();
+            for directory in ["Src", "src"] {
+                fs::create_dir(ours.join(directory)).unwrap();
+                fs::write(ours.join(directory).join("x"), directory).unwrap();
+            }
+
+            let copy = flush_as(&syncs, caller).await;
+            let error = expect_failure(&copy, "name-clash", 6, "rename one of the two");
+            assert!(error.message.ends_with(": `Src` and `src`"), "{error:?}");
+            assert!(theirs.join("file").exists());
+            assert!(!theirs.join("Src").exists() && !theirs.join("src").exists());
+
+            fs::remove_dir_all(ours.join("Src")).unwrap();
+            expect_success(&flush_as(&syncs, caller).await);
+            assert_eq!(fs::read_to_string(theirs.join("src/x")).unwrap(), "src");
+            assert!(!theirs.join("file").exists());
+        }
+    }
+
+    /// The file system of the test server tells the names apart, so `x` stands for the file that both share.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn keep_a_file_that_has_two_names_on_the_server_when_one_is_deleted() {
+        let (network, connected) = with_sync(&["devbox"]).await;
+        let (ours, theirs) = (
+            network.path("my-project"),
+            network.path("devbox/my-project"),
+        );
+        fs::write(ours.join("x"), "same").unwrap();
+        expect_success(&flush(&connected).await);
+        drop(connected);
+        network.ignore_case("devbox");
+        let syncs = network.syncs();
+        command_connection(&syncs).await;
+
+        // The scan misses `x`, so the flush sends `X`. The next scan finds both.
+        fs::remove_file(ours.join("x")).unwrap();
+        fs::write(ours.join("X"), "same").unwrap();
+        let missed = ours.join("x");
+        let is_compare = |request: &Request| matches!(request, Request::CompareIndex { .. });
+        network.before("devbox", is_compare, move || {
+            fs::write(missed, "same").unwrap();
+        });
+        let copy = flush_as(&syncs, Caller::Watcher).await;
+        expect_failure(&copy, "name-clash", 6, "rename one of the two");
+        assert_eq!(fs::read_to_string(theirs.join("X")).unwrap(), "same");
+
+        fs::remove_file(ours.join("x")).unwrap();
+        expect_success(&flush_as(&syncs, Caller::Watcher).await);
+        for name in ["X", "x"] {
+            assert_eq!(fs::read_to_string(theirs.join(name)).unwrap(), "same");
+        }
     }
 
     /// The server-side edit is already gone, even when another path keeps the server from being up to date.

@@ -92,3 +92,22 @@ mod decoding {
         }
     }
 }
+
+#[test]
+fn names_that_differ_only_in_capitals_or_accents_are_equal_when_folded() {
+    for [one, other] in [
+        ["Src/x", "src/X"],
+        ["\u{c9}", "e\u{301}"],
+        ["\u{3c3}", "\u{3c2}"],
+        ["\u{df}", "\u{1e9e}"],
+        // APFS treats these as the same too.
+        ["\u{df}", "ss"],
+        ["\u{212a}", "k"],
+        ["\u{3aa}\u{301}", "\u{3ca}\u{301}"],
+        // The accents of the first one are in another order.
+        ["\u{3b1}\u{345}\u{301}", "\u{1fb4}"],
+    ] {
+        assert_eq!(fold(one), fold(other));
+    }
+    assert_ne!(fold("e"), fold("\u{e9}"));
+}

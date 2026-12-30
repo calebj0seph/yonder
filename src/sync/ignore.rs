@@ -13,8 +13,7 @@ use cap_std::fs::Dir;
 
 use regex_automata::{Input, MatchKind, PatternSet, meta, nfa::thompson::WhichCaptures};
 
-pub use self::pattern::compose;
-use self::pattern::{Paths, PatternError, Rule};
+use self::pattern::{Paths, PatternError, Rule, compose};
 use super::{
     path::WirePath,
     source::{Opened, Opener, Stat},

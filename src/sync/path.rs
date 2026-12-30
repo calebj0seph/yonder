@@ -1,6 +1,7 @@
 //! Validated relative paths sent over the connection.
 
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
 mod tests;
@@ -98,4 +99,23 @@ impl TryFrom<String> for WirePath {
 
         Ok(Self(path))
     }
+}
+
+/// Returns `name` in a form that is equal for all names that a file system can treat as the same, because
+/// they differ only in capitals or in the Unicode form of an accent. It is also equal for some names that
+/// most file systems tell apart.
+pub fn fold(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+
+    // Going to capitals and back also joins the characters that share a capital, such as `ς` and `σ`, and
+    // `ß` and `ss`. We convert each character on its own, because `str::to_lowercase` depends on the
+    // neighbours of a character.
+    name.nfd()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .nfd()
+        .collect()
 }

@@ -4,6 +4,8 @@
 //! symlinks, so another process replacing a directory with a symlink cannot redirect us elsewhere.
 
 use std::io;
+#[cfg(has_server)]
+use std::{fs, path::Path};
 
 use crate::sync::index::Executable;
 
@@ -96,6 +98,15 @@ pub fn with_executable(mode: u32, wanted: Executable) -> u32 {
     } else {
         mode & !0o111
     }
+}
+
+/// Returns whether the file system of the data root `root` treats names that differ only in capitals as the
+/// same. Creates `.yonder` in it if necessary. Can take a path, because `root::prepare` has refused a data
+/// root in which other users can write.
+#[cfg(has_server)]
+pub fn detect_ignored_case(root: &Path) -> io::Result<bool> {
+    fs::create_dir_all(root.join(".yonder"))?;
+    fs::exists(root.join(".YONDER"))
 }
 
 /// Returns whether `error` indicates that the disk or user quota is full.

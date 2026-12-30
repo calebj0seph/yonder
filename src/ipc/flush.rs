@@ -68,7 +68,8 @@ pub struct CopyChanges {
     /// `paths` list can be shorter than `count`.
     pub restored: PathList,
 
-    /// Paths now excluded by an ignore pattern. They stay on the server and Yonder no longer touches them.
+    /// Paths that left the sync and stay on the server, because an ignore pattern now excludes them or another
+    /// name there leads to the same file.
     pub kept: PathList,
 }
 

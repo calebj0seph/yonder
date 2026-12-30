@@ -22,6 +22,7 @@ fn server_details() -> ServerDetails {
         home: Some("/home/user".to_owned()),
         is_sandboxed: true,
         boot_id: None,
+        ignores_case: false,
     }
 }
 

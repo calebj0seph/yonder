@@ -10,9 +10,8 @@ use crate::{
     protocol::{change::Removal, message::SyncKey},
     sync::{
         compare::{Differences, compare},
-        ignore::compose,
         index::{Entry, Index},
-        path::WirePath,
+        path::{WirePath, fold},
         scan::Scan,
         source::Stat,
     },
@@ -177,6 +176,42 @@ impl Plan {
         }
     }
 
+    /// Forgets a path instead of deleting its file if the server's index has the same path in other capitals
+    /// and keeps that one. On a server that ignores capitals, both lead to one file. The index gets both when a
+    /// scan misses `x` and the flush sends a new `X`.
+    pub fn keep_shared_files(&mut self, server: &Index) {
+        if self.removals.is_empty() {
+            return;
+        }
+
+        let deleted: HashSet<_> = self
+            .removals
+            .iter()
+            .filter(|removal| matches!(removal, Removal::Remove(_)))
+            .map(Removal::path)
+            .collect();
+        let staying: HashSet<_> = server
+            .keys()
+            .filter(|path| !deleted.contains(path))
+            .map(|path| fold(path.as_str()))
+            .collect();
+        let is_shared = |path: &WirePath| staying.contains(&fold(path.as_str()));
+
+        for removal in &mut self.removals {
+            if is_shared(removal.path()) {
+                *removal = Removal::Forget(removal.path().clone());
+            }
+        }
+
+        let sources = self
+            .puts
+            .iter_mut()
+            .filter_map(|put| put.copied_from.as_mut());
+        for source in sources {
+            source.is_last_use &= !is_shared(&source.path);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.removals.is_empty() && self.puts.is_empty()
     }
@@ -209,8 +244,7 @@ fn find_copies(
         }
     }
 
-    let folded = |path: &str| compose(path).to_lowercase();
-    let removed: HashSet<_> = removals.keys().map(|path| folded(path.as_str())).collect();
+    let removed: HashSet<_> = removals.keys().map(|path| fold(path.as_str())).collect();
 
     let mut used = HashSet::new();
     // Iterate in reverse so the first time we see a source is its last use in forward order.
@@ -220,7 +254,7 @@ fn find_copies(
             && !put
                 .path
                 .with_parents()
-                .any(|part| removed.contains(&folded(part)))
+                .any(|part| removed.contains(&fold(part)))
         {
             let has_to_go = matches!(removals.get(path), Some(Removal::Remove(_)));
             put.copied_from = Some(CopySource {
@@ -245,7 +279,7 @@ fn find_unread_renames(
     let removed: HashMap<_, _> = differences
         .remove
         .iter()
-        .map(|path| (path.as_str().to_lowercase(), path))
+        .map(|path| (fold(path.as_str()), path))
         .collect();
 
     let in_scan = scan
@@ -262,7 +296,7 @@ fn find_unread_renames(
     let mut unread = Vec::new();
     for (new, error) in in_scan.chain(after_scan) {
         let Some(old) = removed
-            .get(&new.to_lowercase())
+            .get(&fold(new))
             .filter(|old| client.has_other_name(old))
         else {
             continue;

@@ -206,6 +206,35 @@ fn removes_a_file_whose_place_an_ignored_directory_took() {
     assert_eq!(plan.unread, []);
 }
 
+/// When the scan misses `x` and a new `X` has the same content, the server records both names for one file.
+/// `x` is gone later.
+#[test]
+fn keeps_a_file_that_the_server_also_has_under_a_name_that_stays() {
+    let client = scan(index(&[("X", ""), ("copy", "")]));
+    let server = index(&[("X", ""), ("gone", ""), ("x", "")]);
+
+    let mut plan = Plan::new(&client, &server, &BTreeSet::new(), &Now::default());
+    plan.puts[0].copied_from = Some(CopySource {
+        path: path("x"),
+        is_last_use: true,
+    });
+    plan.keep_shared_files(&server);
+
+    let expected = [Removal::Forget(path("x")), Removal::Remove(path("gone"))];
+    assert_eq!(plan.removals, expected);
+    let source = plan.puts[0].copied_from.as_ref().unwrap();
+    assert!(!source.is_last_use);
+
+    // `x` is excluded now, so its file has to stay when `X` is deleted.
+    let mut client = scan(Index::new());
+    client.patterns = Some(Arc::new(Patterns::parse(b"x\n").unwrap()));
+    let server = index(&[("X", ""), ("x", "")]);
+    let mut plan = Plan::new(&client, &server, &BTreeSet::new(), &Now::default());
+    plan.keep_shared_files(&server);
+    let expected = ["x", "X"].map(|name| Removal::Forget(path(name)));
+    assert_eq!(plan.removals, expected);
+}
+
 /// Renaming a file only in case keeps the file locally, so the server must not remove the old name until it
 /// receives the new one.
 mod another_capitalisation {

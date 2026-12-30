@@ -51,18 +51,6 @@ fn on_server(network: &Network, path: &str) -> Option<String> {
     fs::read_to_string(network.path("devbox/my-project").join(path)).ok()
 }
 
-/// Both the user and the daemon can start the flush.
-const CALLERS: [Caller; 2] = [Caller::Command, Caller::Watcher];
-
-async fn flush_as(syncs: &Arc<Syncs>, caller: Caller) -> FlushedCopy {
-    let key = key(syncs, "my-project").await.unwrap();
-    let server = server("devbox");
-    syncs
-        .flush_copy(&key, &server, caller, &CancellationToken::new())
-        .await
-        .0
-}
-
 #[tokio::test]
 async fn that_leave_out_a_file_keep_what_is_written_then() {
     for caller in CALLERS {
@@ -595,5 +583,41 @@ async fn that_cannot_look_for_a_missed_file_keep_it_on_the_server() {
         assert_eq!(on_server(&network, FILE).as_deref(), Some("content"));
         expect_failure(&copy, "file-unreadable", 6, "");
         expect_success(&flush_as(&syncs, caller).await);
+    }
+}
+
+/// The plan keeps the old name because nobody can read the file, but the new name is sent after all. The server
+/// then has both names for one file, and the old one has to go.
+#[cfg(windows)]
+#[tokio::test]
+async fn that_come_after_a_short_lock_on_a_file_with_a_new_capitalisation_keep_it_on_the_server() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    for caller in CALLERS {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        expect_success(&flush(&syncs).await);
+        drop(syncs);
+
+        // A new client compares the indexes between the scan and the plan.
+        let syncs = network.syncs();
+        command_connection(&syncs).await;
+        let known = LocalDirectory::find(&network.path("my-project")).unwrap();
+        let file = known.path().join("FILE");
+        fs::rename(known.path().join("file"), &file).unwrap();
+
+        let root = known.path().to_owned();
+        let is_compare = |request: &Request| matches!(request, Request::CompareIndex { .. });
+        network.before("devbox", is_compare, move || {
+            let lock = fs::File::options().read(true).share_mode(0).open(file);
+            let lock = std::sync::Mutex::new(Some(lock.unwrap()));
+            // The first moment after the plan was made.
+            let release = move |_: Moment| drop(lock.lock().unwrap().take());
+            test_moments::set(&root, Some(Arc::new(release)));
+        });
+
+        let copy = flush_as(&syncs, caller).await;
+        test_moments::set(known.path(), None);
+        expect_success(&copy);
+        assert_eq!(on_server(&network, "FILE").as_deref(), Some("content"));
     }
 }

@@ -28,6 +28,7 @@ impl Server {
                 home: None,
                 is_sandboxed: true,
                 boot_id: None,
+                ignores_case: false,
             },
             round_trip: Default::default(),
             link: Link {

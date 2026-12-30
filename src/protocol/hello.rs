@@ -103,6 +103,10 @@ pub struct ServerDetails {
     /// Random ID of the server's current boot. `None` when the system hides it, as a service with its own
     /// `/proc` can.
     pub boot_id: Option<String>,
+
+    /// Whether the data root's file system treats names that differ only in capitals as the same, as is
+    /// usual on macOS.
+    pub ignores_case: bool,
 }
 
 /// Reason a server refuses to serve a client, sent instead of [`ServerDetails`].

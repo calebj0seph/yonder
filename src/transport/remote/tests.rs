@@ -101,6 +101,7 @@ mod comparison {
             home: home.map(str::to_owned),
             is_sandboxed: true,
             boot_id: None,
+            ignores_case: false,
         })
     }
 

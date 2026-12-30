@@ -60,6 +60,8 @@ pub struct Primary {
     /// The absolute path of the data root on the server.
     pub root: String,
     pub boot_id: Option<String>,
+    /// See [`ServerDetails::ignores_case`](crate::protocol::hello::ServerDetails::ignores_case).
+    pub ignores_case: bool,
     /// Sequence number of the most recently started large file transfer.
     pub last_file: Arc<AtomicU64>,
     /// One permit for each open sync slot the server allows.
@@ -136,6 +138,7 @@ impl Primary {
         Self {
             root: server.root,
             boot_id: server.boot_id,
+            ignores_case: server.ignores_case,
             last_file: Arc::default(),
             flush_places: Semaphore::new(MAX_OPEN_SYNCS),
             automatic_places: Semaphore::new(MAX_AUTOMATIC_FLUSHES),

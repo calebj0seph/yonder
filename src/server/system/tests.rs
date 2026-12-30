@@ -1,8 +1,16 @@
 use std::fs;
+#[cfg(target_os = "macos")]
+use std::{collections::BTreeSet, fs::File, io::Write};
 
 use cap_std::{ambient_authority, fs::Dir};
+#[cfg(target_os = "macos")]
+use rustix::io::Errno;
+#[cfg(target_os = "macos")]
+use unicode_normalization::UnicodeNormalization;
 
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::sync::path::fold;
 use crate::test_directory::TestDirectory;
 
 /// Creates a temporary directory containing files `one` and `two`, each holding its own name.
@@ -176,5 +184,43 @@ fn a_file_becomes_executable_for_those_who_may_read_it() {
     ] {
         let mode = with_executable(before, executable);
         assert_eq!(mode, after, "{before:o} {executable:?} gives {mode:o}");
+    }
+}
+
+/// `fold` may treat more names as the same than the file system does, but not fewer, because then two
+/// names would share a file. The file systems of Linux tell all of these names apart, so only macOS shows
+/// anything, and the Macs of the GitHub workflow run this test.
+#[cfg(target_os = "macos")]
+#[test]
+fn names_that_share_a_file_are_equal_when_folded() {
+    let has_other_form = |c: &char| {
+        let text = c.to_string();
+        let is_hangul = ('\u{ac00}'..='\u{d7a3}').contains(c);
+        !is_hangul
+            && (text.to_lowercase() != text
+                || text.to_uppercase() != text
+                || !text.nfd().eq(text.chars()))
+    };
+    let forms = ('\0'..=char::MAX).filter(has_other_form).flat_map(|c| {
+        let text = c.to_string();
+        let decomposed = text.nfd().collect();
+        [text.to_lowercase(), text.to_uppercase(), decomposed, text]
+    });
+
+    let directory = TestDirectory::new();
+    for form in forms.collect::<BTreeSet<String>>() {
+        for name in [format!("_{form}_"), format!("_{form}\u{301}_")] {
+            let place = directory.path().join(&name);
+            match File::create_new(&place) {
+                Ok(mut file) => file.write_all(name.as_bytes()).unwrap(),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let other = fs::read_to_string(&place).unwrap();
+                    assert_eq!(fold(&name), fold(&other), "{name:?} and {other:?}");
+                }
+                // APFS refuses characters that are newer than its version of Unicode.
+                Err(error) if error.raw_os_error() == Some(Errno::ILSEQ.raw_os_error()) => {}
+                Err(error) => panic!("{name:?}: {error}"),
+            }
+        }
     }
 }

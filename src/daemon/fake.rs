@@ -95,6 +95,8 @@ struct Host {
     root: PathBuf,
     /// Boot ID reported by the server, or `None` when hidden.
     boot_id: Option<String>,
+    /// Whether the server reports a file system that ignores capitals even if its own does not.
+    ignores_case: bool,
     login_count: usize,
     served: Option<JoinHandle<Result<(), ServeError>>>,
     freeze: Arc<Notify>,
@@ -145,6 +147,7 @@ impl Network {
                 root,
                 // Each server is a machine of its own.
                 boot_id: Some((*name).to_owned()),
+                ignores_case: false,
                 login_count: 0,
                 served: None,
                 freeze: Arc::default(),
@@ -256,6 +259,17 @@ impl Network {
     /// Sets the boot ID reported by future connections to `name`, or `None` to hide it.
     pub fn set_boot_id(&self, name: &str, boot_id: Option<&str>) {
         self.hosts.lock().unwrap().get_mut(name).unwrap().boot_id = boot_id.map(str::to_owned);
+    }
+
+    /// Makes future connections to `name` say that its file system ignores capitals.
+    #[cfg(target_os = "linux")]
+    pub fn ignore_case(&self, name: &str) {
+        self.hosts
+            .lock()
+            .unwrap()
+            .get_mut(name)
+            .unwrap()
+            .ignores_case = true;
     }
 
     /// Cuts each subsequent connection to `name` after the client sends the corresponding number of bytes.
@@ -396,7 +410,8 @@ impl Network {
                         }
                     }
 
-                    let details = server_details(&host.root, host.boot_id.as_deref());
+                    let mut details = server_details(&host.root, host.boot_id.as_deref());
+                    details.ignores_case |= host.ignores_case;
                     let (reader, writer) = split(server);
                     let bytes_until_cut = host.cuts.pop_front().unwrap_or(u64::MAX);
                     let count_into = |transferred: &Arc<AtomicU64>| {

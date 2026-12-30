@@ -155,12 +155,18 @@ fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
     // Every request that changes files needs mount IDs, so refuse a server that cannot report them.
     system::mount_id(&handle, "").map_err(|error| without_mount_id(&path, error))?;
 
+    let ignores_case = system::detect_ignored_case(Path::new(&path)).map_err(|source| {
+        let path = path.clone().into();
+        Refusal::RootUnusable(root::RootError::Io { path, source }.to_string())
+    })?;
+
     let details = ServerDetails {
         root: path,
         home,
         is_sandboxed: false,
         // Read the boot ID before sandboxing, because the sandbox hides it.
         boot_id: system::boot_id(),
+        ignores_case,
     };
 
     Ok((details, handle))

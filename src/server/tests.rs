@@ -29,6 +29,7 @@ pub fn server_details(root: &Path, boot_id: Option<&str>) -> ServerDetails {
         home: None,
         is_sandboxed: true,
         boot_id: boot_id.map(str::to_owned),
+        ignores_case: cfg!(any(windows, target_os = "macos")),
     }
 }
 
@@ -830,4 +831,18 @@ async fn a_part_changes_only_a_file_that_is_on_its_way() {
     std::fs::write(&file, "0123456").unwrap();
     assert_eq!(client.request(store).await, Reply::Stored(false));
     assert_eq!(std::fs::read(&file).unwrap(), b"0123456");
+}
+
+#[cfg(has_server)]
+#[test]
+fn tells_the_client_whether_its_file_system_ignores_capitals() {
+    use std::fs;
+
+    let directory = data_root();
+    fs::write(directory.path().join("file"), "").unwrap();
+    let expected = directory.path().join("FILE").exists();
+
+    let root = directory.path().join("root").into_os_string().into_string();
+    let (details, _) = prepare_root(&root.unwrap().try_into().unwrap()).unwrap();
+    assert_eq!(details.ignores_case, expected);
 }
