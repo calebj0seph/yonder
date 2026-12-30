@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # Only the actions are listed, because we check each crate by hand before updating it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
