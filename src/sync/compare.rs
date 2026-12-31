@@ -39,6 +39,18 @@ pub enum Absence {
     Unread,
 }
 
+impl Differences {
+    /// Adds a path that only the server's index has.
+    fn add_absent(&mut self, path: &WirePath, absence: Absence) {
+        let list = match absence {
+            Absence::Gone => &mut self.remove,
+            Absence::LeftOut => &mut self.forget,
+            Absence::Unread => &mut self.keep,
+        };
+        list.push(path.clone());
+    }
+}
+
 /// Compares `client` and `server`. `absence` reports why a path present in `server` is missing from
 /// `client`.
 pub fn compare(
@@ -47,25 +59,27 @@ pub fn compare(
     absence: impl Fn(&WirePath, &Entry) -> Absence,
 ) -> Differences {
     let mut differences = Differences::default();
+    // Without changes, a flush compares an index with itself.
+    if std::ptr::eq(client, server) {
+        return differences;
+    }
+
+    // Both indexes are sorted, so walk through them side by side.
+    let mut server = server.iter().peekable();
     for (path, entry) in client {
-        match server.get(path) {
+        while let Some((gone, old)) = server.next_if(|(other, _)| *other < path) {
+            differences.add_absent(gone, absence(gone, old));
+        }
+
+        match server.next_if(|(other, _)| *other == path) {
             None => differences.create.push(path.clone()),
-            Some(old) if old != entry => differences.change.push(path.clone()),
+            Some((_, old)) if old != entry => differences.change.push(path.clone()),
             Some(_) => {}
         }
     }
 
-    for (path, entry) in server {
-        if client.contains_key(path) {
-            continue;
-        }
-
-        let list = match absence(path, entry) {
-            Absence::Gone => &mut differences.remove,
-            Absence::LeftOut => &mut differences.forget,
-            Absence::Unread => &mut differences.keep,
-        };
-        list.push(path.clone());
+    for (gone, old) in server {
+        differences.add_absent(gone, absence(gone, old));
     }
 
     differences

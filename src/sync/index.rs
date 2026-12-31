@@ -89,7 +89,10 @@ pub enum Executable {
 
 /// BLAKE3 hash of a file's content or a symlink's target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ContentId(pub [u8; 32]);
+pub struct ContentId(
+    // Otherwise `serde` handles each byte on its own, which takes most of the time for a large index.
+    #[serde(with = "serde_bytes")] pub [u8; 32],
+);
 
 impl ContentId {
     pub fn of(content: &[u8]) -> Self {
@@ -113,17 +116,28 @@ impl Digest {
 
 /// Streaming builder for the [`Digest`] of an index that is not held in memory as a whole.
 #[derive(Default)]
-pub struct Digester(blake3::Hasher);
+pub struct Digester {
+    hasher: blake3::Hasher,
+    /// Encoded entries that are not in `hasher` yet, because BLAKE3 hashes long inputs several times faster.
+    encoded: Vec<u8>,
+}
 
 impl Digester {
     /// Adds an entry to the digest. Entries must be added in path order.
     pub fn add(&mut self, path: &WirePath, entry: &Entry) {
+        const MAX_ENCODED: usize = 64 * 1024;
+
         // Postcard prefixes each path with its length, so two different indexes never encode to the same
         // bytes.
-        postcard::to_io(&(path, entry), &mut self.0).expect("a hasher accepts every write");
+        postcard::to_io(&(path, entry), &mut self.encoded).expect("a `Vec` accepts every write");
+        if self.encoded.len() >= MAX_ENCODED {
+            self.hasher.update(&self.encoded);
+            self.encoded.clear();
+        }
     }
 
-    pub fn finish(&self) -> Digest {
-        Digest(self.0.finalize().into())
+    pub fn finish(mut self) -> Digest {
+        self.hasher.update(&self.encoded);
+        Digest(self.hasher.finalize().into())
     }
 }

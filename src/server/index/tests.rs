@@ -100,27 +100,28 @@ fn has_a_fixed_encoding() {
         executable,
     };
 
-    // Kind, hash and executable bit, then whether there is metadata, with its size, time and inode.
+    // Kind, length of the hash, hash and executable bit, then whether there is metadata, with its size, time
+    // and inode.
     for (entry, seen, expected) in [
         (
             file(Executable::Yes),
             Some(seen),
-            [&[0][..], &[7; 32], &[0, 1, 172, 2, 1, 5]].concat(),
+            [&[0, 32][..], &[7; 32], &[0, 1, 172, 2, 1, 5]].concat(),
         ),
         (
             file(Executable::No),
             None,
-            [&[0][..], &[7; 32], &[1, 0]].concat(),
+            [&[0, 32][..], &[7; 32], &[1, 0]].concat(),
         ),
         (
             file(Executable::NotSpecified),
             None,
-            [&[0][..], &[7; 32], &[2, 0]].concat(),
+            [&[0, 32][..], &[7; 32], &[2, 0]].concat(),
         ),
         (
             Entry::Symlink(content),
             None,
-            [&[1][..], &[7; 32], &[0]].concat(),
+            [&[1, 32][..], &[7; 32], &[0]].concat(),
         ),
         (Entry::Directory, None, vec![2, 0]),
     ] {
