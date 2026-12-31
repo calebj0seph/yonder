@@ -62,15 +62,20 @@ fn start(max_count: usize) -> Option<ThreadPool> {
         .ok()
 }
 
-/// Calls `work` with each of `items` and the index of the thread, and returns the results in the same order.
+/// Calls `work` with each of `items` and the index of the thread, and collects the results in the same order.
+/// If `work` can fail, they can be collected as a [`Result`], and then an error keeps most other items from
+/// being started.
 ///
 /// Do not call this from `work`. A thread that waits for others starts another item in the meantime, so such
 /// calls could pile up until the stack is full.
-pub fn map_all<T: Send, R: Send>(
+pub fn map_all<T: Send, R: Send, C>(
     pool: Option<&ThreadPool>,
     items: Vec<T>,
     work: impl Fn(T, usize) -> R + Sync,
-) -> Vec<R> {
+) -> C
+where
+    C: FromIterator<R> + FromParallelIterator<R> + Send,
+{
     match pool {
         Some(pool) => pool.install(|| {
             items

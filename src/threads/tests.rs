@@ -1,4 +1,7 @@
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use super::*;
 
@@ -29,12 +32,24 @@ fn visits_each_item_once() {
 fn returns_the_results_in_order() {
     for pool in [None, start_threads()] {
         let thread_count = pool.as_ref().map_or(1, ThreadPool::current_num_threads);
-        let doubled = map_all(pool.as_ref(), (0..1000).collect(), |number, thread| {
+        let doubled: Vec<_> = map_all(pool.as_ref(), (0..1000).collect(), |number, thread| {
             assert!(thread < thread_count);
             number * 2
         });
         assert!(doubled.into_iter().eq((0..1000).map(|number| number * 2)));
     }
+}
+
+/// Each further try can take long on a broken disk.
+#[test]
+fn stops_after_a_failed_item() {
+    let started = AtomicUsize::new(0);
+    let mapped: Result<Vec<_>, _> = map_all(None, (0..100).collect(), |number, _| {
+        started.fetch_add(1, Ordering::Relaxed);
+        if number < 2 { Ok(()) } else { Err(number) }
+    });
+    assert_eq!(mapped, Err(2));
+    assert_eq!(started.into_inner(), 3);
 }
 
 #[test]

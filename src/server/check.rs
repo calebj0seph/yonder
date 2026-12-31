@@ -94,7 +94,7 @@ pub fn check(
             return Ok(digester.finish());
         }
 
-        let checked = map_all(pool, next, |batch, _| {
+        let checked: Vec<_> = map_all(pool, next, |batch, _| {
             check_batch(directory, batch, reads_all, settled_before)
         });
         for batch in checked {

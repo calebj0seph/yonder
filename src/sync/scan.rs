@@ -484,7 +484,7 @@ impl Walk<'_> {
         let mut incomplete = Vec::new();
         let place = |directory: &str| self.place.join(directory);
 
-        let changed = map_all(pool, listed, |(directory, status), _| {
+        let changed: Vec<_> = map_all(pool, listed, |(directory, status), _| {
             // Ignore errors: a vanished directory is no longer synced, and an unreadable one was already
             // reported by the walk.
             let now = missed::Status::of(&place(directory)).ok()?;
@@ -565,7 +565,7 @@ impl Walk<'_> {
             })
             .collect();
 
-        let read = map_all(pool, unread, |(number, file), thread| {
+        let read: Vec<_> = map_all(pool, unread, |(number, file), thread| {
             let mut opener = openers[thread].lock().unwrap();
             Some((number, self.read_file(&mut opener, file)?))
         });

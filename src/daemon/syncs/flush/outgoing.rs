@@ -703,7 +703,7 @@ impl Sender {
 
     fn send_full_batches(&mut self) -> Result<(), Interrupted> {
         let batches = std::mem::take(&mut self.full_batches);
-        let compressed = map_all(self.pool.as_ref(), batches, |batch, _| Changes {
+        let compressed: Vec<_> = map_all(self.pool.as_ref(), batches, |batch, _| Changes {
             removals: batch.removals,
             puts: batch.puts,
             contents: Compressed::new(&batch.contents),
