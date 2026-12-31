@@ -615,6 +615,27 @@ mod keeps_the_sync_with_keeps_remote {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn and_names_it_in_the_advice_to_turn_off_automatic_copying() {
+        let world = World::watched(&["devbox"]).await;
+        let created = world
+            .syncs
+            .create(NewSync {
+                name: name(SYNC),
+                directory: world.network.path(SYNC),
+                servers: BTreeSet::from([server("devbox")]),
+                is_watched: false,
+                keeps_remote: true,
+                base: None,
+                skipped: None,
+            })
+            .await;
+
+        let hint = expect_error(created, "sync-exists").hint.unwrap();
+        let command = "`yonder sync start my-project --no-watch --keep-remote`";
+        assert!(hint.contains(command), "{hint}");
+    }
+
     /// Copying the new directory would delete everything in the copy that the new one lacks.
     #[tokio::test(start_paused = true)]
     async fn when_an_empty_directory_takes_its_place() {

@@ -403,7 +403,7 @@ impl Syncs {
                     .all(|server| servers.contains(server));
                 if is_same_directory && has_all_existing_servers {
                     if wants_no_watch {
-                        return Err(already_watched(&name));
+                        return Err(already_watched(&name, keeps_remote));
                     }
 
                     if base.is_some() && existing.servers.len() < servers.len() {
@@ -523,14 +523,15 @@ fn directory_taken(other: &SyncName, sync: &Sync) -> CliError {
 }
 
 /// Error when `--no-watch` is used on an already-watched sync. Without it, the user would assume nothing is
-/// copied automatically.
-fn already_watched(name: &SyncName) -> CliError {
+/// copied automatically. The command fails before it sets `keeps_remote`, so the suggested command has to.
+fn already_watched(name: &SyncName, keeps_remote: bool) -> CliError {
+    let keep_remote = if keeps_remote { " --keep-remote" } else { "" };
     CliError::new(
         "sync-exists",
         2,
         format!("`{name}` already exists and is watched for automatic copying"),
         format!(
-            "Run `{}` to turn off automatic copying while keeping the sync.",
+            "Run `{}{keep_remote}` to turn off automatic copying while keeping the sync.",
             start_command(name, false)
         ),
     )
