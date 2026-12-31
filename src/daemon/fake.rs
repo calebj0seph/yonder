@@ -47,7 +47,7 @@ use crate::{
         link::{ANSWER_QUEUE_LENGTH, Link, QUEUE_LENGTH, link_over_stream},
         process::{Reader, Writer},
         remote::SshCommand,
-        stream,
+        stream::{self, MAX_CONNECTIONS},
     },
 };
 
@@ -446,6 +446,8 @@ impl Network {
     /// Adds an extra connection for each of `cuts` to the next primary connection to `name`, as soon as the
     /// data root is open. Each is cut after the client has sent the corresponding number of bytes over it.
     pub fn join_at_once(&self, name: &str, cuts: &[u64]) {
+        // The daemon closes connections over the maximum.
+        self.set_max_connections(MAX_CONNECTIONS);
         let mut hosts = self.hosts.lock().unwrap();
         hosts.get_mut(name).unwrap().extra.joining = cuts.to_vec();
     }

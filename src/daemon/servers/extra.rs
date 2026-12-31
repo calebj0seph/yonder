@@ -3,10 +3,14 @@
 use std::{sync::Weak, time::Duration};
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use tokio::{select, sync::watch, time::sleep};
+use tokio::{
+    select,
+    sync::watch,
+    time::{Instant, MissedTickBehavior, interval},
+};
 use tracing::{info, warn};
 
-use super::DialExtra;
+use super::{DialExtra, Server};
 use crate::{
     config::{MaxConnections, ServerName},
     daemon::primary::{Primary, unexpected},
@@ -17,12 +21,11 @@ use crate::{
     },
 };
 
+pub mod rule;
 #[cfg(test)]
 mod tests;
 
-/// Maximum number of concurrent logins to one server for extra connections. Before raising it, read
-/// [`MAX_HELPER_LOGINS`](super::MAX_HELPER_LOGINS).
-pub const MAX_EXTRA_LOGINS: usize = 3;
+use rule::{Measured, Rule};
 
 /// Reason why an extra connection could not join.
 #[derive(Debug, thiserror::Error)]
@@ -53,57 +56,71 @@ pub struct ExtraConnections {
     pub dial: DialExtra,
     /// `max_connections` from the configuration.
     pub maximum: watch::Receiver<MaxConnections>,
+    /// Doesn't keep the server alive, because the server holds the primary connection.
+    pub(super) server: Weak<Server>,
 }
 
 impl ExtraConnections {
-    /// Opens extra connections once the primary one is busy, and closes some when the user lowers
-    /// `max_connections`. Finishes when the primary connection has `ended`.
+    /// Opens and closes extra connections as the [rule](rule) decides, until the primary connection has
+    /// `ended`.
     ///
     /// When the primary connection ends, the extra ones close too, and each `ssh` ends within about a second.
     /// When the runtime ends, each `ssh` is killed.
-    pub async fn manage_until<E>(mut self, ended: impl Future<Output = E>) {
-        let keep = async {
-            // With the default of 1, this waits until the user raises it.
-            let _ = self.maximum.wait_for(|maximum| maximum.get() > 1).await;
-            wait_until_busy(&self.connections).await;
-            self.open_all().await;
-
-            while self.maximum.changed().await.is_ok() {
-                let maximum = self.maximum.borrow_and_update().get();
-                self.connections.keep_at_most(maximum);
-            }
-        };
-
+    pub async fn manage_until<E>(self, ended: impl Future<Output = E>) {
         select! {
             _ = ended => {}
-            () = keep => {}
+            () = self.manage() => {}
         }
     }
 
-    /// Opens as many connections as `max_connections` allows. After a failure, it starts no more, because an
-    /// SSH server can block an address that fails repeatedly in quick succession.
-    async fn open_all(&self) {
-        let mut missing = self.maximum.borrow().get() - 1;
+    async fn manage(&self) {
+        let mut setting = self.maximum.clone();
+        let mut rule = Rule::default();
         let mut joining = FuturesUnordered::new();
-        // The first one goes alone, so that a refused key fails once and not several times.
-        let mut at_once = 1;
+        let mut seconds = interval(Duration::from_secs(1));
+        seconds.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
-            while missing > 0 && joining.len() < at_once {
-                joining.push(self.join());
-                missing -= 1;
+            let is_second_over = select! {
+                _ = seconds.tick() => true,
+                Ok(()) = setting.changed() => false,
+                Some(joined) = joining.next() => {
+                    if let Err(error) = joined {
+                        warn!("could not open an extra connection to {}: {error}", self.name);
+                    }
+                    false
+                }
+            };
+
+            let open = self.connections.count();
+            // Without this, the rule would count the extra connections of an ended primary connection as
+            // lost, and start a long wait.
+            if open == 0 {
+                return;
             }
 
-            match joining.next().await {
-                Some(Ok(())) => at_once = MAX_EXTRA_LOGINS,
-                Some(Err(error)) => {
-                    warn!(
-                        "could not open an extra connection to {}: {error}",
-                        self.name
-                    );
-                    missing = 0;
-                }
-                None => return,
+            let Some(server) = self.server.upgrade() else {
+                return;
+            };
+            let is_login_refused = server.state.lock().unwrap().refused_login().is_some();
+            let measured = Measured {
+                now: Instant::now(),
+                progress: self.connections.progress(),
+                open,
+                joining: joining.len(),
+                maximum: setting.borrow_and_update().get(),
+                is_login_refused,
+                is_second_over,
+            };
+            let wanted = rule.wanted(&mut server.extra_logins.lock().unwrap(), &measured);
+
+            // The attempts belong to one step, so they end together.
+            if open + joining.len() > wanted {
+                joining.clear();
+            }
+            self.connections.keep_at_most(wanted);
+            for _ in open + joining.len()..wanted {
+                joining.push(self.join());
             }
         }
     }
@@ -135,18 +152,5 @@ impl ExtraConnections {
             end_ssh(ssh).await;
         });
         Ok(())
-    }
-}
-
-/// Waits until the stream has waited for room during most of each of three seconds in a row.
-async fn wait_until_busy(connections: &Connections) {
-    let mut busy_seconds = 0;
-    let mut waited_before = connections.progress().waited;
-    while busy_seconds < 3 {
-        sleep(Duration::from_secs(1)).await;
-        let waited = connections.progress().waited;
-        let is_busy = waited - waited_before > Duration::from_millis(500);
-        busy_seconds = if is_busy { busy_seconds + 1 } else { 0 };
-        waited_before = waited;
     }
 }

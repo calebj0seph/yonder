@@ -37,7 +37,7 @@ mod ready;
 #[cfg(test)]
 mod tests;
 
-use extra::ExtraConnections;
+use extra::{ExtraConnections, rule::Logins};
 use ready::Ready;
 
 /// Minimum wait between a failed connection attempt and the next retry, because an SSH server can block an
@@ -45,8 +45,8 @@ use ready::Ready;
 const RETRY_DELAY: Duration = Duration::from_secs(15);
 
 /// Maximum concurrent helper logins to one server for `yonder exec` commands. Together with one login for
-/// syncs, one for a [ready connection](ready) and [`MAX_EXTRA_LOGINS`](extra::MAX_EXTRA_LOGINS), this stays
-/// below the default threshold of 10 at which an SSH server starts refusing some logins.
+/// syncs, one for a [ready connection](ready) and [`MAX_EXTRA_LOGINS`](extra::rule::MAX_EXTRA_LOGINS), this
+/// stays below the default threshold of 10 at which an SSH server starts refusing some logins.
 pub const MAX_HELPER_LOGINS: usize = 4;
 
 type Connecting<C> = BoxFuture<'static, Result<C, ConnectError>>;
@@ -114,6 +114,8 @@ struct Server {
 
     /// Signals waiting automatic flushes once a command has reached or tried this server.
     reached: watch::Sender<()>,
+
+    extra_logins: Mutex<Logins>,
 }
 
 impl Default for Server {
@@ -125,6 +127,7 @@ impl Default for Server {
             state: Default::default(),
             budget: Budget::default(),
             reached: Default::default(),
+            extra_logins: Default::default(),
         }
     }
 }
@@ -314,7 +317,7 @@ impl Servers {
             }
 
             // If the server refused authentication to the helper, a primary login would be refused too.
-            if let Some(Failure::LoginRefused(error)) = &state.helper_failure {
+            if let Some(error) = state.refused_login() {
                 return Err(error.clone());
             }
 
@@ -361,7 +364,7 @@ impl Servers {
 
     async fn log_in(
         &self,
-        server: &Server,
+        server: &Arc<Server>,
         configured: &config::Server,
         ssh: SshCommand,
         name: &ServerName,
@@ -387,6 +390,7 @@ impl Servers {
             ssh,
             dial: Arc::clone(&self.dials.extra),
             maximum: self.max_connections.subscribe(),
+            server: Arc::downgrade(server),
         };
         tokio::spawn(extra.manage_until(primary.ended()));
         Ok(primary)
@@ -421,7 +425,7 @@ impl Servers {
             }
 
             // The server can have refused another login while this one waited for its place.
-            if let Outcome::Failed(Failure::LoginRefused(error)) = &state.outcome {
+            if let Some(error) = state.refused_login() {
                 return Err(error.clone());
             }
         }
@@ -647,6 +651,19 @@ impl Servers {
 }
 
 impl State {
+    /// Returns the error of a primary or helper login that the server refused, which forbids all further
+    /// logins until the user clears it.
+    ///
+    /// A refused extra login doesn't count, because it always opens a TCP connection of its own. The others
+    /// can still work over one that the user's SSH configuration shares.
+    fn refused_login(&self) -> Option<&CliError> {
+        match (&self.outcome, &self.helper_failure) {
+            (Outcome::Failed(Failure::LoginRefused(error)), _)
+            | (_, Some(Failure::LoginRefused(error))) => Some(error),
+            _ => None,
+        }
+    }
+
     /// Resets all state tied to the previous `ssh` command, disconnecting any open primary connection.
     fn reset(&mut self, ssh: Option<SshCommand>) {
         self.disconnect();

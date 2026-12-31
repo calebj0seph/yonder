@@ -172,6 +172,16 @@ impl Connections {
         self.shared.lock().end_connection(id, Ok(()));
     }
 
+    /// Returns the number of open connections, which is 0 once the stream has ended.
+    pub fn count(&self) -> usize {
+        let state = self.shared.lock();
+        if state.end.is_some() {
+            0
+        } else {
+            state.open.len()
+        }
+    }
+
     /// Closes the newest connections until at most `count` are left.
     pub fn keep_at_most(&self, count: usize) {
         let mut state = self.shared.lock();

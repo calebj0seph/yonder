@@ -1143,10 +1143,10 @@ mod mounts {
 }
 
 /// The server's process stands still at first, so that Yonder has more to send than the line takes. The user
-/// shares SSH connections, which would leave the extra ones without a TCP connection of their own.
+/// shares SSH connections, which would leave the extra one without a TCP connection of its own.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]
-fn copies_over_several_connections_and_closes_all_of_them() {
+fn copies_over_two_connections_and_closes_both() {
     let mut client = Client::with_data_root("several");
     // Windows' `ssh.exe` can't share connections.
     if cfg!(unix) {
@@ -1157,7 +1157,8 @@ fn copies_over_several_connections_and_closes_all_of_them() {
     let copy = Copy::with_client("several", client);
     let config = copy.client.directory.path().join("yonder/config.toml");
     let servers = read(&config);
-    fs::write(&config, format!("max_connections = 4\n{servers}")).unwrap();
+    // Any speed counts as helpful after the pause below, so more could follow.
+    fs::write(&config, format!("max_connections = 2\n{servers}")).unwrap();
     copy.write("small", b"content");
     copy.expect_success();
 
@@ -1178,7 +1179,7 @@ fn copies_over_several_connections_and_closes_all_of_them() {
     let output = flushing.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
     copy.expect_equal(&[]);
-    assert_eq!(copy.client.connection_count(), login_count + 3);
+    assert_eq!(copy.client.connection_count(), login_count + 1);
 
     let servers = format!("'^yonder serve --stdio.*several-{OS}'");
     let tcp_connections = copy.client.on_server(&format!(
@@ -1186,9 +1187,9 @@ fn copies_over_several_connections_and_closes_all_of_them() {
            tr '\\0' '\\n' < /proc/$process/environ | grep ^SSH_CONNECTION=
          done | sort -u | wc -l"
     ));
-    assert_eq!(tcp_connections, "4\n");
+    assert_eq!(tcp_connections, "2\n");
 
-    // The newest process belongs to an extra connection. The others carry on without it.
+    // The newest process belongs to the extra connection. The other carries on without it.
     copy.client
         .on_server(&format!("pkill -KILL --newest -f {servers}"));
     copy.write("small", b"new content");
