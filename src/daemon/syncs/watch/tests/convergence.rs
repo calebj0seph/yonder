@@ -414,7 +414,7 @@ impl World {
 
         let servers_before = self.servers_of(sync).await;
         let created = create(base).await;
-        if created.is_ok() {
+        if created.is_ok() && (is_new || servers_before == SERVERS) {
             self.complete.insert(sync);
         }
 
