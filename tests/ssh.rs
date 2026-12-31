@@ -554,6 +554,104 @@ mod connection {
     }
 }
 
+/// Tests with an SSH configuration that shares connections. Windows' `ssh.exe` can't do that.
+#[cfg(unix)]
+mod shared_connection {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Child,
+    };
+
+    use super::*;
+
+    /// Returns a client whose `ssh` processes share connections, and the path of the socket for that.
+    fn client() -> (Client, PathBuf) {
+        let client = Client::new();
+        let socket = client.directory.path().join("shared");
+        let settings = format!("ControlMaster auto\nControlPath {}\n", socket.display());
+        (client.with_settings(settings), socket)
+    }
+
+    fn create_sync(client: &Client, name: &str) {
+        let (exit_code, document) = client.add("tester@devbox", &["--root", &format!("~/{name}")]);
+        assert_eq!(exit_code, 0, "{document:#}");
+        fs::create_dir(client.directory.path().join("my-project")).unwrap();
+        assert_eq!(client.create().0, 0);
+    }
+
+    /// Starts an `ssh` of the user.
+    fn ssh(client: &Client, arguments: &[&str]) -> Child {
+        Command::new("ssh")
+            .arg("-F")
+            .arg(client.ssh_config())
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Waits for the first line of output, which shows that the login has succeeded.
+    fn wait_for_line(child: &mut Child) {
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "started\n");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn is_never_opened_by_yonder() {
+        let (client, socket) = client();
+        create_sync(&client, "not-shared");
+        let exec = ["exec", "my-project", "--server", "devbox"];
+        let mut program = client
+            .command(&[&exec[..], &["echo started; sleep 1000"]].concat())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_line(&mut program);
+        assert!(!socket.exists(), "Yonder shares its connection");
+
+        let mut session = ssh(&client, &["tester@devbox", "echo started; cat"]);
+        wait_for_line(&mut session);
+        client.run(&["daemon", "stop"]);
+        program.wait().unwrap();
+
+        let mut input = session.stdin.take().unwrap();
+        input.write_all(b"still here").unwrap();
+        drop(input);
+        let output = session.wait_with_output().unwrap();
+        assert_eq!(output.stdout, b"still here");
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// The user can have logged in with a second factor, which Yonder can't ask for.
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn is_used_while_the_user_keeps_it_open() {
+        let (client, socket) = client();
+        let mut opened = ssh(&client, &["-N", "tester@devbox"]);
+        while !socket.exists() {
+            assert_eq!(opened.try_wait().unwrap(), None);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // No other connection can reach the server.
+        let port = client.port.clone();
+        let client = client.with_port("1");
+        create_sync(&client, "shared-by-user");
+        client.succeed(&["flush", "my-project"]);
+
+        let client = client.with_port(&port);
+        opened.kill().unwrap();
+        opened.wait().unwrap();
+        fs::write(client.directory.path().join("my-project/file"), "content").unwrap();
+        client.succeed(&["flush", "my-project"]);
+    }
+}
+
 /// Tests of logins for which the SSH server runs its own command, whatever the client asks for.
 mod forced_command {
     use super::*;

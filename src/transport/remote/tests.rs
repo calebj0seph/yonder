@@ -18,7 +18,7 @@ mod arguments {
 
         let expected = "-T -o LogLevel=INFO -o ForwardAgent=no -o ForwardX11=no \
              -o ClearAllForwardings=yes -o RemoteCommand=none -o PermitLocalCommand=no \
-             -o BatchMode=yes -o Compression=no -- user@devbox";
+             -o ControlMaster=no -o BatchMode=yes -o Compression=no -- user@devbox";
         let (remote, local) = ssh.arguments.split_last().unwrap();
         assert_eq!(local.join(" "), expected);
         assert_eq!(remote, r"yonder serve --stdio --root ~/my\ projects");

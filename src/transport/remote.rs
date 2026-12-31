@@ -106,7 +106,7 @@ fn check_text(text: &str) -> Result<(), InvalidRemotePath> {
 
 /// SSH options that stop the user's SSH configuration from breaking or weakening connections. `ssh` honours
 /// the first value it sees for each option and parses command-line flags before config files.
-const OPTIONS: [&str; 6] = [
+const OPTIONS: [&str; 7] = [
     // `INFO` makes `ssh` log every diagnostic message we inspect on failure. At `ERROR` it stays silent when
     // the server drops the connection, which looks like a pipe fault.
     "LogLevel=INFO",
@@ -118,6 +118,9 @@ const OPTIONS: [&str; 6] = [
     "RemoteCommand=none",
     // Disable `LocalCommand`, which could write to stdout and corrupt the server's hello.
     "PermitLocalCommand=no",
+    // Don't let the user's own `ssh` share our connection, because their session would then end together with
+    // it. We still use a connection that the user shares.
+    "ControlMaster=no",
 ];
 
 /// Configured `ssh` executable and its argument list.
