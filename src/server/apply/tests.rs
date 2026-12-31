@@ -122,6 +122,16 @@ impl Place {
         assert!(matches!(reason, FailureReason::Blocked(_)), "{reason:?}");
     }
 
+    /// Completes the large file that is on its way and puts it into place. Returns the paths that failed.
+    pub fn end_file(&mut self, entry: Entry) -> Result<Vec<FailedPath>, IndexError> {
+        let mut failed = self.sync.end_file(entry)?.failed;
+        let directory = self.directory();
+        let placed = self.sync.place_files(&directory, 0)?;
+        self.sync.index.set_all(&placed.confirmed)?;
+        failed.extend(placed.failed);
+        Ok(failed)
+    }
+
     /// Returns the paths in the index.
     fn indexed(&self) -> Vec<String> {
         let mut index = Index::new();
@@ -776,8 +786,8 @@ mod large_files {
             .add_to_file(&directory, &Compressed::new(b"new"))
             .unwrap();
         let entry = Entry::file(ContentId::of(b"new"));
-        let ended = place.sync.end_file(&directory, entry).unwrap();
-        assert_eq!(ended.failed, []);
+        let ended = place.end_file(entry).unwrap();
+        assert_eq!(ended, []);
         assert_eq!(place.read("file"), "new");
     }
 
@@ -803,12 +813,12 @@ mod large_files {
         }
 
         let entry = Entry::file(ContentId::of(b"new"));
-        let ended = place.sync.end_file(&directory, entry).unwrap();
-        assert_eq!(ended.failed, []);
+        let ended = place.end_file(entry).unwrap();
+        assert_eq!(ended, []);
         assert_eq!(place.read("file"), "someone's");
         assert_eq!(place.indexed(), [""; 0]);
 
-        let ended_again = place.sync.end_file(&directory, entry);
+        let ended_again = place.end_file(entry);
         assert!(ended_again.is_err());
     }
 
@@ -831,8 +841,8 @@ mod large_files {
         }
 
         let entry = Entry::file(ContentId::of(b"last"));
-        let ended = place.sync.end_file(&directory, entry).unwrap();
-        assert_eq!(ended.failed, []);
+        let ended = place.end_file(entry).unwrap();
+        assert_eq!(ended, []);
 
         assert_eq!(place.read("file"), "last");
         assert_eq!(place.sync.staging.directory.entries().unwrap().count(), 0);
@@ -853,7 +863,7 @@ mod large_files {
             .unwrap();
 
         let entry = Entry::file(ContentId::of(b"other"));
-        let failed = place.sync.end_file(&directory, entry).unwrap().failed;
+        let failed = place.end_file(entry).unwrap();
 
         assert_eq!(failed[0].path, path("file"));
         assert_eq!(place.read("file"), "old");
@@ -1072,9 +1082,9 @@ mod executable_bits {
             content: ContentId::of(b"new"),
             executable: Yes,
         };
-        let ended = place.sync.end_file(&directory, entry).unwrap();
+        let ended = place.end_file(entry).unwrap();
 
-        assert_eq!(ended.failed, []);
+        assert_eq!(ended, []);
         assert_eq!(place.mode() & 0o100, 0o100);
     }
 

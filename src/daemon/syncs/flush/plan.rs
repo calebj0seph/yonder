@@ -43,6 +43,9 @@ pub struct Plan {
 
     /// Whether the server gets all blocks of a large file, even those that its own version has.
     pub sends_whole_files: bool,
+
+    /// Whether the server puts each large file into place before the next one starts.
+    pub sends_files_alone: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -181,6 +184,7 @@ impl Plan {
             base: None,
             scan_started: scan.started,
             sends_whole_files: false,
+            sends_files_alone: false,
         }
     }
 

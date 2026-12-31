@@ -5,10 +5,11 @@ use std::io;
 use super::{
     apply::{Applied, Correction, New, apply, disk_full, failed, find_blocked},
     directory::{Counted, Place, Position, SyncDirectory},
+    finished::{FinishedFile, FinishedFiles},
     incoming::{Announced, Incoming, NotStarted},
-    index::{IndexError, Record, Seen, ServerIndex},
+    index::{IndexError, ServerIndex},
     staging::{OTHER_CONTENT, Staged, Staging},
-    system::{self, Status, is_disk_full},
+    system::{Status, is_disk_full},
 };
 use crate::{
     protocol::{
@@ -21,6 +22,7 @@ use crate::{
         index::{ContentId, Entry, Executable},
         path::WirePath,
     },
+    threads::ThreadTurn,
 };
 
 pub struct OpenSync {
@@ -30,6 +32,12 @@ pub struct OpenSync {
     pub incoming: LargeFile,
     /// Sequence number the client assigned to the latest large file.
     pub file_number: u64,
+
+    /// Files that wait for [`place_files`](Self::place_files).
+    pub finished: FinishedFiles,
+
+    /// The turn for the current group of large files, because starting threads for each file takes longer.
+    pub turn: Option<ThreadTurn>,
 
     /// Records from the last request that the index does not have yet. They only make later checks faster.
     pub confirmed: Vec<Correction>,
@@ -238,6 +246,10 @@ impl OpenSync {
         announced: Announced,
     ) -> Result<Applied, IndexError> {
         self.give_up_file();
+        if announced.size >= MIN_COMPARED && !announced.copies.is_empty() {
+            self.turn = self.turn.take().or_else(ThreadTurn::take);
+        }
+
         let path = announced.path.clone();
         let refusal = match find_blocked(directory, &self.index, &path, announced.size)? {
             Some(failure) => Some(failure),
@@ -278,6 +290,7 @@ impl OpenSync {
             old,
             &mut self.staging,
             &directory.steps,
+            self.turn.as_ref().map(|turn| &turn.pool),
         );
         match started {
             Ok(incoming) => Ok(Ok(incoming)),
@@ -325,21 +338,16 @@ impl OpenSync {
         })
     }
 
-    /// Moves the staged large file into place if it has the announced size and its content matches `entry`.
-    pub fn end_file(
-        &mut self,
-        directory: &SyncDirectory,
-        entry: Entry,
-    ) -> Result<Applied, IndexError> {
+    /// Finishes the large file if it has the announced size and its content matches `entry`. It waits in the
+    /// staging directory for [`place_files`](Self::place_files).
+    pub fn end_file(&mut self, entry: Entry) -> Result<Applied, IndexError> {
         let (checked, (path, staged)) = match self.take_incoming() {
             LargeFile::None => return Err(unexpected().into()),
             LargeFile::Refused => return Ok(Applied::default()),
-            // A power cut can still take the content of a file that was not flushed to disk, so a later
-            // comparison has to read that file.
             LargeFile::Incoming(incoming) => (incoming.check(&entry)?, incoming.into_staged()),
         };
 
-        let flushed_status = match checked {
+        let unflushed = match checked {
             Ok(status) => status,
             Err(reason) => {
                 self.staging.discard(&staged);
@@ -350,20 +358,38 @@ impl OpenSync {
             }
         };
 
-        let new = New {
-            path: path.clone(),
+        self.finished.add(FinishedFile {
+            number: self.file_number,
+            path,
             entry,
-            staged: Some(staged),
-        };
-        let mut applied = apply(directory, &self.index, &self.staging, &[], vec![new])?;
+            staged,
+            unflushed,
+        })?;
+        Ok(Applied::default())
+    }
 
-        let seen = flushed_status.and_then(|status| seen_after_move(directory, &path, &status));
-        if seen.is_some() {
-            let record = Record { entry, seen };
-            applied.confirmed.push((path, Some(record)));
+    /// Moves the finished files into place. Discards files numbered below `first`.
+    pub fn place_files(
+        &mut self,
+        directory: &SyncDirectory,
+        first: u64,
+    ) -> Result<Applied, IndexError> {
+        let turn = self.turn.take().or_else(ThreadTurn::take);
+        let pool = turn.as_ref().map(|turn| &turn.pool);
+        self.finished
+            .discard(&self.staging, |number| number < first);
+        self.finished
+            .place(directory, &self.index, &self.staging, pool)
+    }
+
+    /// Discards the large files up to `number` that are not in place yet.
+    pub fn give_up_files(&mut self, number: u64) {
+        self.turn = None;
+        if self.file_number <= number {
+            self.give_up_file();
         }
-
-        Ok(applied)
+        self.finished
+            .discard(&self.staging, |finished| finished <= number);
     }
 
     /// Discards any in-flight large file transfer (or refusal) and removes its staged file if one exists.
@@ -376,33 +402,15 @@ impl OpenSync {
         self.staging.discard(&staged);
     }
 
-    /// Returns whether a large file transfer is active, including a refused one. Closing the sync would
-    /// lose the staged file or forget the refusal.
+    /// Returns whether a large file transfer is active, including a refused one, or files wait for their
+    /// place. Closing the sync would lose the staged files or forget the refusal.
     pub fn is_receiving(&self) -> bool {
-        !matches!(self.incoming, LargeFile::None)
+        !matches!(self.incoming, LargeFile::None) || !self.finished.is_empty()
     }
 
     fn take_incoming(&mut self) -> LargeFile {
         std::mem::replace(&mut self.incoming, LargeFile::None)
     }
-}
-
-/// Returns the metadata to trust for the file just moved to `path`, or `None` if the next comparison has to
-/// read it. That is the case if another program has changed or replaced the file, or if its metadata has not
-/// settled.
-fn seen_after_move(directory: &SyncDirectory, path: &WirePath, staged: &Status) -> Option<Seen> {
-    let mut position = directory.position();
-    let place = position.find(path).ok()?;
-    let found = place.found.filter(Status::is_settled)?;
-    let seen = Seen::from(&found);
-    if seen != staged.into() {
-        return None;
-    }
-
-    // Saving the new record deletes the index's `Unplaced` entry for this move. If a power cut then undid the
-    // move, the old file would look like an edit made on the server, so the move has to be on disk first.
-    system::flush_directory(place.parent).ok()?;
-    Some(seen)
 }
 
 /// Copies the file at `from` into staging if its copied bytes match the content requested in `put`.

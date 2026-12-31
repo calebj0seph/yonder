@@ -480,17 +480,20 @@ impl Worker {
             }
 
             Request::EndFile { entry, .. } => {
-                let end = |sync: &mut OpenSync, directory: &_| sync.end_file(directory, entry);
+                let end = |sync: &mut OpenSync, _: &_| sync.end_file(entry);
                 ("receive a file for", self.change(&key, end))
             }
 
-            Request::GiveUpFile { number, .. } => {
-                if let Some(open) = &mut self.open
-                    && open.file_number == number
-                {
-                    open.give_up_file();
+            Request::PlaceFiles { first, .. } => {
+                let place = |sync: &mut OpenSync, directory: &_| sync.place_files(directory, first);
+                ("update the files in", self.change(&key, place))
+            }
+
+            Request::GiveUpFiles { number, .. } => {
+                if let Some(open) = &mut self.open {
+                    open.give_up_files(number);
                 }
-                return vec![Reply::FileGivenUp];
+                return vec![Reply::FilesGivenUp];
             }
         };
 

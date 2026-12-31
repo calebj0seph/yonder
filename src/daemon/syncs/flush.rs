@@ -463,6 +463,7 @@ impl Syncs {
                     error.message
                 );
                 reconnections += 1;
+                progress.has_reconnected = true;
             }
         };
 

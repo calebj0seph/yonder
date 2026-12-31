@@ -137,11 +137,12 @@ pub enum Request {
     ///
     /// Only one large file per sync can be in flight at a time. The next flush request that is not part of
     /// the file cancels it, as [`gives_up_file`](Self::gives_up_file) defines. Otherwise the server keeps
-    /// the staged file for the life of the connection, so a client that aborts mid-transfer sends
-    /// [`GiveUpFile`](Self::GiveUpFile).
+    /// the staged files for the life of the connection, so a client that aborts mid-transfer sends
+    /// [`GiveUpFiles`](Self::GiveUpFiles).
     StartFile {
         key: SyncKey,
-        /// Sequence number unique among large files sent on this connection.
+        /// Sequence number among the large files sent on this connection. Each file has a higher number than
+        /// the ones before it.
         number: u64,
         path: WirePath,
         size: u64,
@@ -159,13 +160,19 @@ pub enum Request {
     /// [`Reply::Changed`] once the content is stored.
     FileData { key: SyncKey, content: Compressed },
 
-    /// Moves the staged large file into place if its size and content match `entry`. The server replies
-    /// with [`Reply::Changed`].
+    /// Finishes the file if its size and content match `entry`. It waits in the staging directory for
+    /// [`PlaceFiles`](Self::PlaceFiles). The server replies with [`Reply::Changed`].
     EndFile { key: SyncKey, entry: Entry },
 
-    /// Aborts the in-flight large file with `number`. If the next flush has already started another file,
-    /// this request leaves that newer file untouched. The server replies with [`Reply::FileGivenUp`].
-    GiveUpFile { key: SyncKey, number: u64 },
+    /// Moves the finished files into place together. Files with a number below `first` are left over
+    /// from a flush that ended early, and the server discards them instead. The server replies with
+    /// [`Reply::Changed`].
+    PlaceFiles { key: SyncKey, first: u64 },
+
+    /// Discards the large files up to `number` that are not in place yet. If the next flush has already
+    /// started other files, this request leaves those untouched. The server replies with
+    /// [`Reply::FilesGivenUp`].
+    GiveUpFiles { key: SyncKey, number: u64 },
 }
 
 /// Maximum number of syncs a server keeps open concurrently for one client. Requests for other syncs wait
@@ -181,7 +188,10 @@ pub const MAX_UNANSWERED: usize = 32 * 1024 * 1024;
 /// Maximum total [`Request::weight`] in bytes of unanswered requests across all syncs combined.
 pub const MAX_ALL_UNANSWERED: usize = 64 * 1024 * 1024;
 
-/// Extra byte budget allowed for [`Request::GiveUpFile`] above both unanswered limits. Only this request can
+/// Maximum number of large files that a client may finish before it sends [`Request::PlaceFiles`].
+pub const MAX_FINISHED_FILES: usize = 64;
+
+/// Extra byte budget allowed for [`Request::GiveUpFiles`] above both unanswered limits. Only this request can
 /// free a sync slot when queued syncs have already exhausted the normal budgets.
 const GIVE_UP_ROOM: usize = 1024 * 1024;
 
@@ -190,14 +200,14 @@ impl Request {
     /// Another command can still request an index comparison in the middle of a flush.
     pub fn gives_up_file(&self) -> bool {
         match self {
-            Self::Apply { .. } | Self::StartFile { .. } => true,
+            Self::Apply { .. } | Self::StartFile { .. } | Self::PlaceFiles { .. } => true,
             Self::CompareIndex { check, .. } => {
                 !matches!(check, FileCheck::None | FileCheck::Modes)
             }
             Self::ListBlocks { .. }
             | Self::FileData { .. }
             | Self::EndFile { .. }
-            | Self::GiveUpFile { .. }
+            | Self::GiveUpFiles { .. }
             | Self::OpenRoot { .. }
             | Self::CheckOwner { .. }
             | Self::AddRelay { .. }
@@ -226,14 +236,15 @@ impl Request {
             | Self::ListBlocks { key, .. }
             | Self::FileData { key, .. }
             | Self::EndFile { key, .. }
-            | Self::GiveUpFile { key, .. } => Some(key),
+            | Self::PlaceFiles { key, .. }
+            | Self::GiveUpFiles { key, .. } => Some(key),
         }
     }
 
     /// Returns the per-sync and all-syncs unanswered byte limits that apply once this request is sent.
     pub fn limits(&self) -> [usize; 2] {
         let extra = match self {
-            Self::GiveUpFile { .. } => GIVE_UP_ROOM,
+            Self::GiveUpFiles { .. } => GIVE_UP_ROOM,
             _ => 0,
         };
 
@@ -405,8 +416,8 @@ pub enum Reply {
         overwritten: Vec<WirePath>,
     },
 
-    /// Confirms the in-flight large file has been cancelled.
-    FileGivenUp,
+    /// Confirms that the large files have been discarded.
+    FilesGivenUp,
 
     /// The request failed because the server's disk is full (for example when updating the index). Running
     /// out of space for a single file reports [`Changed`](Self::Changed) instead. Otherwise behaves like

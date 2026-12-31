@@ -18,6 +18,7 @@ use crate::{
             tests::TIME_LIMIT,
         },
     },
+    protocol::message::MAX_FINISHED_FILES,
     sync::{
         blocks::tests::{list_of, noise},
         index::ContentId,
@@ -85,6 +86,7 @@ fn send(place: &Place, answer: Option<BlockList>) -> (Sent, Received) {
                 file.content.extend(content.decompress().unwrap());
             }
             Request::EndFile { entry, .. } => received.end = Some(entry),
+            Request::PlaceFiles { first, .. } => assert_eq!(first, 1),
             request => panic!("{request:?}"),
         }
     }
@@ -273,7 +275,14 @@ fn the_questions_about_a_group_come_before_its_first_file() {
     sending.join().unwrap();
 
     let file = |number| [Step::StartFile(number), Step::FilePart, Step::EndFile];
-    let expected = [&[Step::ListBlocks; 3][..], &file(1), &file(2), &file(3)].concat();
+    let expected = [
+        &[Step::ListBlocks; 3][..],
+        &file(1),
+        &file(2),
+        &file(3),
+        &[Step::PlaceFiles],
+    ]
+    .concat();
     assert_eq!(steps, expected);
 }
 
@@ -297,7 +306,7 @@ fn a_group_has_a_limited_number_of_large_files_and_bytes() {
 
     assert_eq!(group(&[]), 0);
     assert_eq!(group(&[None; 1000]), 1000);
-    assert_eq!(group(&[Some(1); 100]), MAX_FILES);
+    assert_eq!(group(&[Some(1); 100]), MAX_FINISHED_FILES);
     assert_eq!(group(&[None, Some(FULL_SIZE - 1), None, Some(1), None]), 4);
     assert_eq!(group(&[Some(FULL_SIZE); 2]), 1);
 }

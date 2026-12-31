@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     directory::{Steps, SyncDirectory},
+    finished::FinishedFiles,
     index::{self, IndexError, ServerIndex},
     open_sync::{LargeFile, OpenSync},
     program_lock::{self, ProgramLock},
@@ -405,6 +406,8 @@ impl Records {
             index: ServerIndex::open(&self.private, &key.id)?,
             incoming: LargeFile::None,
             file_number: 0,
+            finished: FinishedFiles::default(),
+            turn: None,
             confirmed: Vec::new(),
         })
     }

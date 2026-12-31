@@ -252,6 +252,71 @@ mod joined_requests {
         }
     }
 
+    /// The client sends the small files around a large one without waiting, and large files get into place only
+    /// at the end of their group.
+    #[tokio::test]
+    async fn can_come_before_and_after_requests_for_large_files() {
+        let (root, directory, key) = with_sync().await;
+        let large = |number, path: &str, announced: &str| {
+            let start = Request::StartFile {
+                key: key.clone(),
+                number,
+                path: path.to_owned().try_into().unwrap(),
+                size: 5,
+                block_length: 8192,
+                copies: Vec::new(),
+            };
+            let data = Request::FileData {
+                key: key.clone(),
+                content: Compressed::new(b"large"),
+            };
+            let end = Request::EndFile {
+                key: key.clone(),
+                entry: Entry::file(ContentId::of(announced.as_bytes())),
+            };
+            [start, data, end]
+        };
+        let place = Request::PlaceFiles {
+            key: key.clone(),
+            first: 2,
+        };
+
+        let requests = [
+            &large(1, "left-over", "large")[..],
+            &[send_directory(&key, "a"), send(&key, "a/b", "one", "one")],
+            &large(2, "a/c", "large"),
+            &[
+                send(&key, "d", "damaged", "two"),
+                send(&key, "e", "three", "three"),
+            ],
+            &large(3, "f", "other"),
+            &[
+                send(&key, "g", "four", "four"),
+                place,
+                send(&key, "h", "five", "five"),
+            ],
+        ];
+        let replies = replies(&root, &key, requests.concat()).await;
+        let failed = replies.iter().filter_map(failed).flatten();
+        assert_eq!(failed.collect::<Vec<_>>(), ["d", "f"]);
+
+        let synced = directory.path().join("my-project");
+        let read = |name: &str| std::fs::read_to_string(synced.join(name)).ok();
+        let contents = ["a/b", "a/c", "d", "e", "f", "g", "h"].map(read);
+        let expected = [
+            Some("one"),
+            Some("large"),
+            None,
+            Some("three"),
+            None,
+            Some("four"),
+            Some("five"),
+        ];
+        assert_eq!(contents, expected.map(|content| content.map(str::to_owned)));
+        // `PlaceFiles` does not name this one.
+        assert!(!synced.join("left-over").exists());
+    }
+
     #[tokio::test]
     async fn name_an_edit_on_the_server_that_they_undid() {
         let (root, directory, key) = with_sync().await;
@@ -348,7 +413,7 @@ async fn a_deletion_of_an_older_sync_leaves_a_file_on_its_way_alone() {
     assert_eq!(answer(data), changed);
 }
 
-/// In-progress large files hold all open-sync slots needed by waiting syncs, so `GiveUpFile` must bypass the
+/// In-progress large files hold all open-sync slots needed by waiting syncs, so `GiveUpFiles` must bypass the
 /// unanswered-request limit to unblock them.
 #[tokio::test]
 async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
@@ -401,7 +466,7 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
     assert!(left < 2048, "{left}");
 
     for (number, key) in open.iter().enumerate() {
-        let give_up = Request::GiveUpFile {
+        let give_up = Request::GiveUpFiles {
             key: key.clone(),
             number: number as u64,
         };
@@ -825,6 +890,11 @@ async fn a_restored_large_file_is_reported_although_its_metadata_cannot_be_saved
         content: Compressed::new(new),
     });
 
+    answer(Request::EndFile {
+        key: key.clone(),
+        entry: Entry::file(ContentId::of(new)),
+    });
+
     // The server trusts the metadata only if the clock has moved on since the last write.
     std::thread::sleep(Duration::from_millis(20));
 
@@ -840,10 +910,7 @@ async fn a_restored_large_file_is_reported_although_its_metadata_cannot_be_saved
         }
     };
     test_moments::set(Path::new(NAME), Some(Arc::new(fill_disk)));
-    let ended = answer(Request::EndFile {
-        key,
-        entry: Entry::file(ContentId::of(new)),
-    });
+    let placed = answer(Request::PlaceFiles { key, first: 1 });
     test_moments::set(Path::new(NAME), None);
     worker.save_confirmed();
     test_moments::fail_access(&index, None);
@@ -852,7 +919,7 @@ async fn a_restored_large_file_is_reported_although_its_metadata_cannot_be_saved
         failed: Vec::new(),
         overwritten: vec![path],
     };
-    assert_eq!(ended, restored);
+    assert_eq!(placed, restored);
     assert_eq!(&std::fs::read(file).unwrap(), new);
     // The database refuses every further use after such an error.
     assert!(worker.open.is_none());
@@ -1284,18 +1351,25 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
         check: FileCheck::Changed,
     };
 
-    for next in [apply, flush] {
+    // The other large files of the same flush get into place without it.
+    let place = Request::PlaceFiles {
+        key: key.clone(),
+        first: 1,
+    };
+
+    for next in [apply, flush, place] {
         start(&mut worker);
         worker.answer(next, &|_| true);
         assert_eq!(staged(), 0);
+        assert!(!worker.open.as_ref().unwrap().is_receiving());
     }
 
     // The request for an older file can arrive after another flush has already started a new one.
     start(&mut worker);
     for (number, expected) in [(0, 1), (1, 0)] {
         let key = key.clone();
-        let given_up = worker.answer(Request::GiveUpFile { key, number }, &|_| true);
-        assert_eq!(given_up, Reply::FileGivenUp);
+        let given_up = worker.answer(Request::GiveUpFiles { key, number }, &|_| true);
+        assert_eq!(given_up, Reply::FilesGivenUp);
         assert_eq!(staged(), expected);
     }
 }

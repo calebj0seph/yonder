@@ -13,6 +13,7 @@ use super::{
     failure::MAX_FAILED,
     outgoing::Step,
     rounds::{Answers, Next, next},
+    unfinished::Unfinished,
     *,
 };
 use crate::{
@@ -1275,9 +1276,9 @@ mod unfinished_file {
                 Request::FileData { .. } => {
                     ON_START.with_borrow(|on_start| on_start.as_ref().unwrap()())
                 }
-                Request::GiveUpFile { number, .. } => {
+                Request::GiveUpFiles { number, .. } => {
                     FILES.with_borrow_mut(|files| files[1].push(*number));
-                    vec![Reply::FileGivenUp]
+                    vec![Reply::FilesGivenUp]
                 }
                 _ => vec![changed()],
             }),
@@ -1336,7 +1337,7 @@ mod unfinished_file {
         }
     }
 
-    /// Checks that the server receives `GiveUpFile` for the last started file.
+    /// Checks that the server receives `GiveUpFiles` for the last started file.
     async fn expect_given_up() {
         wait_until(|[_, given_up]| !given_up.is_empty()).await;
         FILES.with_borrow(|[started, given_up]| {
@@ -1410,6 +1411,52 @@ mod unfinished_file {
         let copy = flush.await.unwrap();
         assert_eq!(copy.error.unwrap().code, INTERRUPTED);
         expect_given_up().await;
+    }
+
+    /// The flush can end after the client has sent the whole file, and before the server moves the file.
+    #[tokio::test]
+    async fn is_given_up_until_it_is_in_its_place() {
+        let Started { syncs, flush, .. } = start_flush(|| vec![changed()]).await;
+        flush.abort();
+        let primary = syncs.servers.current(&server("devbox")).unwrap();
+        let sync = key(&syncs, "my-project").await.unwrap();
+        let key = SyncKey {
+            name: sync.name,
+            id: sync.id,
+        };
+
+        let requests = [
+            Request::StartFile {
+                key: key.clone(),
+                number: 1,
+                path: "file".to_owned().try_into().unwrap(),
+                size: 0,
+                block_length: 8192,
+                copies: Vec::new(),
+            },
+            Request::EndFile {
+                key: key.clone(),
+                entry: Entry::file(ContentId::of(b"")),
+            },
+            Request::PlaceFiles {
+                key: key.clone(),
+                first: 1,
+            },
+        ];
+        for (count, given_up) in [(1, vec![1]), (2, vec![1]), (3, vec![])] {
+            FILES.take();
+            let mut unfinished = Unfinished::new(&primary, key.clone());
+            for request in &requests[..count] {
+                unfinished.send(request.clone()).await.unwrap();
+            }
+            drop(unfinished);
+
+            // Another task gives up the files.
+            tokio::task::yield_now().await;
+            let mut last = primary.send(Request::ListSyncs).await.unwrap();
+            last.answer().await.unwrap();
+            assert_eq!(FILES.take()[1], given_up, "after {count} requests");
+        }
     }
 
     /// Windows does not let anyone move the directory while the file is open.
@@ -2005,6 +2052,52 @@ mod lost_connection {
         assert_eq!(network.login_count("devbox"), 3);
     }
 
+    /// The files of a group get into their places together, so none of them would ever arrive in a group.
+    #[tokio::test]
+    async fn makes_large_files_get_into_place_one_by_one() {
+        thread_local! {
+            /// What the client sends in each round.
+            static ROUNDS: RefCell<Vec<Vec<&'static str>>> = const { RefCell::new(Vec::new()) };
+        }
+
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        drop(syncs);
+        for file in ["a", "b"] {
+            fs::write(network.path("my-project").join(file), vec![7; 70_000]).unwrap();
+        }
+
+        let answer = |request: &Request| {
+            let step = match request {
+                Request::CompareIndex { .. } => {
+                    let round_count = ROUNDS.with_borrow_mut(|rounds| {
+                        rounds.push(Vec::new());
+                        rounds.len()
+                    });
+                    return match round_count {
+                        // Force a reconnect after the first round by reporting the root replaced.
+                        2 => vec![Reply::RootReplaced],
+                        4 => vec![Reply::Failed(Failure("enough".to_owned()))],
+                        _ => vec![Reply::IndexEnd],
+                    };
+                }
+                Request::StartFile { .. } => Some("start"),
+                Request::PlaceFiles { .. } => Some("place"),
+                _ => None,
+            };
+            ROUNDS.with_borrow_mut(|rounds| rounds.last_mut().unwrap().extend(step));
+            vec![Reply::Changed {
+                failed: Vec::new(),
+                overwritten: Vec::new(),
+            }]
+        };
+
+        network.set("devbox", Condition::Answers(answer));
+        flush(&network.syncs()).await;
+        let rounds = ROUNDS.take();
+        assert_eq!(rounds[0], ["start", "start", "place"]);
+        assert_eq!(rounds[2], ["start", "place", "start", "place"]);
+    }
+
     /// An SSH server can block an address that makes many connections.
     #[tokio::test]
     async fn ends_the_flush_when_it_happens_again_and_again() {
@@ -2133,6 +2226,165 @@ async fn a_refused_file_does_not_count_as_a_change() {
         .expect("the flush connects again for ever");
     assert_eq!(copy.error.unwrap().code, ROOT_REPLACED);
     assert_eq!(network.login_count("devbox"), 2 + MAX_RECONNECTIONS);
+}
+
+/// The server needs space for all files of a group at once, and a full disk can have enough for only one.
+mod a_group_of_large_files_that_does_not_fit {
+    use super::*;
+
+    #[derive(Default)]
+    struct Server {
+        /// Whether the disk shows that it is full only when the server puts the files into place.
+        is_full_late: bool,
+        receiving: Option<WirePath>,
+        finished: Vec<(WirePath, Entry)>,
+        placed: Vec<(WirePath, Entry)>,
+    }
+    thread_local!(static SERVER: RefCell<Server> = RefCell::default());
+
+    fn answer(server: &mut Server, request: &Request) -> Vec<Reply> {
+        let mut failed = Vec::new();
+        match request {
+            Request::CompareIndex { .. } => {
+                let index = Reply::IndexPart(server.placed.clone());
+                let has_files = !server.placed.is_empty();
+                let parts = has_files.then_some(index).into_iter();
+                return parts.chain([Reply::IndexEnd]).collect();
+            }
+            Request::StartFile { path, .. }
+                if server.finished.is_empty() || server.is_full_late =>
+            {
+                server.receiving = Some(path.clone());
+            }
+            Request::StartFile { path, .. } => failed.push(disk_full(path)),
+            // The client can send the end of a refused file before it learns of the refusal.
+            Request::EndFile { entry, .. } => {
+                let path = server.receiving.take();
+                server.finished.extend(path.map(|path| (path, *entry)));
+            }
+            Request::PlaceFiles { .. } => {
+                let others = server.finished.split_off(1);
+                failed.extend(others.iter().map(|(path, _)| disk_full(path)));
+                server.placed.append(&mut server.finished);
+            }
+            _ => {}
+        }
+        vec![Reply::Changed {
+            failed,
+            overwritten: Vec::new(),
+        }]
+    }
+
+    fn disk_full(path: &WirePath) -> change::FailedPath {
+        change::FailedPath {
+            path: path.clone(),
+            reason: FailureReason::DiskFull(Failure(String::new())),
+        }
+    }
+
+    /// Flushes five large files, and expects that all of them arrive.
+    async fn expect_all() {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        drop(syncs);
+        fs::remove_file(network.path("my-project/file")).unwrap();
+        for name in ["a", "b", "c", "d", "e"] {
+            fs::write(network.path("my-project").join(name), vec![7; 70_000]).unwrap();
+        }
+
+        network.set(
+            "devbox",
+            Condition::Answers(|request| SERVER.with_borrow_mut(|server| answer(server, request))),
+        );
+        let syncs = network.syncs();
+        expect_success(&flush(&syncs).await);
+        assert_eq!(SERVER.with_borrow(|server| server.placed.len()), 5);
+    }
+
+    #[tokio::test]
+    async fn arrives_one_by_one() {
+        expect_all().await;
+    }
+
+    /// Some file systems look for space only when the server flushes the files.
+    #[tokio::test]
+    async fn arrives_one_by_one_when_the_server_notices_it_late() {
+        SERVER.with_borrow_mut(|server| server.is_full_late = true);
+        expect_all().await;
+    }
+}
+
+/// Another round would only fill the connection, because no other file is about to free space.
+#[tokio::test]
+async fn a_large_file_without_room_is_sent_once_after_a_group_that_arrived() {
+    thread_local!(static START_COUNT: Cell<usize> = const { Cell::new(0) });
+
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    drop(syncs);
+    // The first file fills a group.
+    for (file, size) in [("a", 1_100_000), ("b", 70_000)] {
+        fs::write(network.path("my-project").join(file), vec![7; size]).unwrap();
+    }
+
+    let answer = |request: &Request| {
+        let mut failed = Vec::new();
+        match request {
+            Request::CompareIndex { .. } => return vec![Reply::IndexEnd],
+            Request::StartFile { path, .. } if path.as_str() == "b" => {
+                START_COUNT.set(START_COUNT.get() + 1);
+                failed.push(change::FailedPath {
+                    path: path.clone(),
+                    reason: FailureReason::DiskFull(Failure(String::new())),
+                });
+            }
+            _ => {}
+        }
+        vec![Reply::Changed {
+            failed,
+            overwritten: Vec::new(),
+        }]
+    };
+    network.set("devbox", Condition::Answers(answer));
+    flush(&network.syncs()).await;
+    assert_eq!(START_COUNT.get(), 1);
+}
+
+/// A flush reconnects as long as it makes progress.
+#[tokio::test]
+async fn a_large_file_in_its_place_counts_as_a_change() {
+    const LOST_COUNT: usize = 2 * MAX_RECONNECTIONS;
+    thread_local! {
+        static PLACED_COUNT: Cell<usize> = const { Cell::new(0) };
+        static IS_LOST: Cell<bool> = const { Cell::new(false) };
+    }
+
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    drop(syncs);
+    fs::write(network.path("my-project/file"), vec![7; 70_000]).unwrap();
+
+    let answer = |request: &Request| match request {
+        Request::CompareIndex { .. } if PLACED_COUNT.get() > LOST_COUNT => {
+            vec![Reply::Failed(Failure("enough".to_owned()))]
+        }
+        // Force a reconnect after each file by reporting the root replaced.
+        Request::CompareIndex { .. } if IS_LOST.take() => vec![Reply::RootReplaced],
+        Request::CompareIndex { .. } => vec![Reply::IndexEnd],
+        request => {
+            if let Request::PlaceFiles { .. } = request {
+                PLACED_COUNT.set(PLACED_COUNT.get() + 1);
+                IS_LOST.set(true);
+            }
+            vec![Reply::Changed {
+                failed: Vec::new(),
+                overwritten: Vec::new(),
+            }]
+        }
+    };
+
+    network.set("devbox", Condition::Answers(answer));
+    let syncs = network.syncs();
+    let copy = flush(&syncs).await;
+    assert_ne!(copy.error.unwrap().code, ROOT_REPLACED);
+    assert_eq!(PLACED_COUNT.get(), LOST_COUNT + 1);
 }
 
 mod places {

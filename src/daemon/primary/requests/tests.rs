@@ -393,7 +393,7 @@ mod room {
         line.send(Request::ListSyncs).await.unwrap();
     }
 
-    /// `GiveUpFile` must bypass the limit because cancelling a file transfer frees capacity for other
+    /// `GiveUpFiles` must bypass the limit because cancelling a file transfer frees capacity for other
     /// requests.
     #[tokio::test(start_paused = true)]
     async fn is_always_there_to_give_up_a_file() {
@@ -411,7 +411,7 @@ mod room {
         }
 
         for sync in ["sync-0", "other"] {
-            let give_up = Request::GiveUpFile {
+            let give_up = Request::GiveUpFiles {
                 key: key(sync),
                 number: 1,
             };
@@ -610,13 +610,13 @@ mod time_limit {
     }
 
     /// Otherwise the server would keep the abandoned staged file, and earlier queued requests can delay
-    /// sending `GiveUpFile`.
+    /// sending `GiveUpFiles`.
     #[tokio::test(start_paused = true)]
     async fn does_not_exist_for_a_file_that_is_given_up() {
         let mut line = Line::with_capacity(1);
         let _before = line.send(compare("a")).await.unwrap();
 
-        let give_up = Request::GiveUpFile {
+        let give_up = Request::GiveUpFiles {
             key: key("a"),
             number: 1,
         };
@@ -652,9 +652,9 @@ mod time_limit {
     }
 }
 
-/// Until `EndFile` arrives, the server is only staging the large file and has not changed the sync.
+/// Until `PlaceFiles` arrives, the server is only staging large files and has not changed the sync.
 #[tokio::test]
-async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
+async fn only_the_move_of_large_files_is_an_unfinished_change() {
     let line = Line::new();
     let sync = key("my-project");
 
@@ -673,21 +673,26 @@ async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
         size: 1,
     };
 
-    let give_up = Request::GiveUpFile {
+    let give_up = Request::GiveUpFiles {
         key: sync.clone(),
         number: 1,
     };
-
-    for request in [ask, start, part("my-project"), give_up] {
-        line.send(request).await.unwrap();
-    }
-    assert!(line.requests.finish_changes(&sync).await);
 
     let end = Request::EndFile {
         key: sync.clone(),
         entry: Entry::file(crate::sync::index::ContentId::of(b"")),
     };
-    line.send(end).await.unwrap();
+
+    for request in [ask, start, part("my-project"), end, give_up] {
+        line.send(request).await.unwrap();
+    }
+    assert!(line.requests.finish_changes(&sync).await);
+
+    let place = Request::PlaceFiles {
+        key: sync.clone(),
+        first: 1,
+    };
+    line.send(place).await.unwrap();
     line.requests.end("reason");
 
     assert_eq!(line.requests.unfinished_changes(), [sync].into());

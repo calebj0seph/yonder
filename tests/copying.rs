@@ -99,6 +99,7 @@ impl World {
 
         write("changed", "old");
         write("large", &"old".repeat(50_000));
+        write("also-changed-in-parts", &large("old"));
         write("changed-in-parts", &large("old"));
         write("removed/file", "old");
         write("left/file", "old");
@@ -127,6 +128,7 @@ impl World {
 
         write("changed", "new");
         write("large", &"new".repeat(50_000));
+        write("also-changed-in-parts", &large("new"));
         write("changed-in-parts", &large("new"));
         write("new/directory/file", "new");
         write("new-file", "new");
@@ -379,7 +381,7 @@ fn a_flush_reaches_the_disk_in_the_order_that_survives_a_power_cut() {
         assert!(before.is_some_and(is_index_flush), "{call} in {log}");
 
         // Parts arrive in any order, so a power cut could leave a gap in a file that has its full size.
-        if path == "changed-in-parts" {
+        if path.ends_with("changed-in-parts") {
             let flush = format!("flush {staged}");
             assert!(calls[..number].contains(&&*flush), "{call} in {log}");
         }
@@ -388,6 +390,13 @@ fn a_flush_reaches_the_disk_in_the_order_that_survives_a_power_cut() {
     for path in ["changed-in-parts", "new-file"] {
         assert!(moved.contains(&path), "{path} in {log}");
     }
+
+    // Flushing the index for each large file would take long when there are many.
+    let is_together = calls.windows(2).any(|calls| {
+        let moves = |call: &str, path| call.starts_with("move ") && call.ends_with(path);
+        moves(calls[0], "/also-changed-in-parts") && moves(calls[1], "/changed-in-parts")
+    });
+    assert!(is_together, "{log}");
 
     // A deleted file has to be gone from the disk before the index forgets it.
     let mut deleted_count = 0;

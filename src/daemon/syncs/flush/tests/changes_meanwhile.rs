@@ -77,6 +77,27 @@ async fn that_leave_out_a_file_keep_what_is_written_then() {
     }
 }
 
+/// The server has the new version of `a` completely when the patterns change, but not in its place yet.
+#[tokio::test]
+async fn that_leave_out_a_large_file_before_the_end_of_its_group_keep_the_old_one() {
+    let (network, syncs) = with_large_change(&[]).await;
+    fs::write(network.path("my-project/b"), noise(3, MANY_PARTS)).unwrap();
+
+    let is_meant = |request: &Request| {
+        let is_other = |path: &WirePath| path.as_str() == "b";
+        matches!(request, Request::StartFile { path, .. } if is_other(path))
+    };
+    let root = network.path("my-project");
+    network.before("devbox", is_meant, move || {
+        fs::write(root.join(".yonderignore"), "a\n").unwrap();
+    });
+
+    expect_success(&flush(&syncs).await);
+    let large = |file| fs::read(network.path("devbox/my-project").join(file)).unwrap();
+    assert!(large("a") == noise(1, 200_000));
+    assert!(large("b") == noise(3, MANY_PARTS));
+}
+
 /// The scan cache cannot see such a change.
 #[tokio::test]
 async fn that_keep_the_size_and_time_of_a_file_arrive() {

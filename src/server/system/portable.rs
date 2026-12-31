@@ -74,6 +74,13 @@ pub fn open_file(directory: &Dir, name: &str) -> io::Result<File> {
     Ok(directory.open(name)?.into_std())
 }
 
+pub fn flush_file(directory: &Dir, name: &str) -> io::Result<()> {
+    // Windows flushes only a file that is open for writing.
+    let mut options = OpenOptions::new();
+    options.write(true);
+    directory.open_with(name, &options)?.into_std().sync_data()
+}
+
 pub fn create_file(directory: &Dir, name: &str) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);

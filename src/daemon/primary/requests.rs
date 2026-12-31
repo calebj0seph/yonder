@@ -123,7 +123,7 @@ struct Waiting {
     /// Sync name this request targets, used to enforce per-sync unanswered limits.
     sync: Option<SyncName>,
 
-    /// Sync whose visible files this request can change (`Apply` or `EndFile`).
+    /// Sync whose visible files this request can change (`Apply` or `PlaceFiles`).
     changed_sync: Option<SyncKey>,
 
     weight: usize,
@@ -166,7 +166,7 @@ impl Requests {
     }
 
     /// Queues a request on `outgoing` once the server's unanswered limits allow it. Times out if no progress
-    /// is made within [`RESPONSE_LIMIT`], except for [`Request::GiveUpFile`], which waits indefinitely
+    /// is made within [`RESPONSE_LIMIT`], except for [`Request::GiveUpFiles`], which waits indefinitely
     /// because no caller waits for or retries it.
     pub async fn send(
         self: &Arc<Self>,
@@ -175,13 +175,13 @@ impl Requests {
     ) -> Result<Pending, CliError> {
         let sync = message.key().map(|key| key.name.clone());
         let changed_sync = match &message {
-            Request::Apply { key, .. } | Request::EndFile { key, .. } => Some(key.clone()),
+            Request::Apply { key, .. } | Request::PlaceFiles { key, .. } => Some(key.clone()),
             _ => None,
         };
 
         let weight = message.weight();
         let limits = message.limits();
-        let is_unlimited = matches!(message, Request::GiveUpFile { .. });
+        let is_unlimited = matches!(message, Request::GiveUpFiles { .. });
         let started = Instant::now();
 
         loop {

@@ -5,7 +5,7 @@ use std::{fs::File, io, sync::Arc};
 use super::{Failure, Interrupted, MAX_PART_LENGTH, PlannedPut, Sender, Step};
 use crate::{
     daemon::primary::requests::memory::Counted,
-    protocol::message::Request,
+    protocol::message::{MAX_FINISHED_FILES, Request},
     sync::{
         blocks::{
             BlockHashes, BlockList, CopiedBlocks, MIN_COMPARED, block_length, find_copied_blocks,
@@ -22,10 +22,7 @@ use crate::test_moments::{self, Moment};
 #[cfg(test)]
 mod tests;
 
-/// Maximum number of large files in one [`group_length`].
-pub const MAX_FILES: usize = 64;
-
-/// Size of the large files in bytes that fill a group.
+/// Total size of the large files that fill a group, in bytes.
 const FULL_SIZE: u64 = if cfg!(test) {
     1024 * 1024
 } else {
@@ -41,8 +38,9 @@ struct Compared {
     copies: Vec<CopiedBlocks>,
 }
 
-/// Returns how many of `puts` to send as one group. We ask the server about all files of a group at once, so
-/// that they wait for one round trip together.
+/// Returns how many of `puts` to send as one group. We ask the server about all large files of a group at
+/// once, so that they wait for one round trip together. The server also puts them into place together,
+/// because it has to flush its index to disk each time.
 pub fn group_length(puts: &[PlannedPut]) -> usize {
     let mut count = 0;
     let mut size = 0;
@@ -51,7 +49,7 @@ pub fn group_length(puts: &[PlannedPut]) -> usize {
             count += 1;
             size += seen.size;
         }
-        if count == MAX_FILES || size >= FULL_SIZE {
+        if count == MAX_FINISHED_FILES || size >= FULL_SIZE {
             return index + 1;
         }
     }
@@ -174,7 +172,7 @@ impl Sender {
         }
 
         let entry = put.entry_with(&file.metadata()?);
-        self.end_file(entry)?;
+        self.end_file(number, entry)?;
         Ok(Some(entry))
     }
 

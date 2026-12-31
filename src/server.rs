@@ -42,6 +42,7 @@ use worker::Workers;
 mod apply;
 mod check;
 mod directory;
+mod finished;
 mod incoming;
 pub(crate) mod index;
 mod lock;
@@ -614,7 +615,8 @@ impl OpenRoot {
             | Request::ListBlocks { .. }
             | Request::FileData { .. }
             | Request::EndFile { .. }
-            | Request::GiveUpFile { .. } => Reply::RootOpened,
+            | Request::PlaceFiles { .. }
+            | Request::GiveUpFiles { .. } => Reply::RootOpened,
         }
     }
 }

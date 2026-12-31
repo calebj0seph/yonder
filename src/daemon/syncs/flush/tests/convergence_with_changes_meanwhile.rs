@@ -42,7 +42,7 @@ const FILES: [(&str, bool); 6] = [
 /// Patterns the test can write to `.yonderignore`.
 const PATTERNS: [&str; 5] = ["# none\n", "z\n", "zz\n", "m/\n", "/b\nz\nm/\n"];
 
-/// Size of a large test file, large enough that the client compares its chunks with the server's copy.
+/// Size of a large test file, large enough that the client compares its blocks with the server's copy.
 const LARGE: usize = 150_000;
 
 fn is_left_out(patterns: &str, file: &str) -> bool {

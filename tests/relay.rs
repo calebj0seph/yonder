@@ -206,12 +206,16 @@ async fn a_large_file_arrives_complete_when_a_relay_dies_meanwhile() {
         key: key.clone(),
         entry: Entry::file(ContentId::of(&content)),
     };
+    let place = Request::PlaceFiles {
+        key: key.clone(),
+        first: 1,
+    };
 
     let stored = Reply::Changed {
         failed: Vec::new(),
         overwritten: Vec::new(),
     };
-    let requests = std::iter::once(start).chain(parts).chain([end]);
+    let requests = std::iter::once(start).chain(parts).chain([end, place]);
     for (number, request) in requests.enumerate() {
         if number == PART_COUNT / 2 {
             relays[1].kill().await.unwrap();

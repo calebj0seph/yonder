@@ -6,6 +6,8 @@
 
 use std::{fs::File, io, ops::Range, vec};
 
+use rayon::ThreadPool;
+
 use super::{
     directory::Steps,
     staging::{MAX_UNFLUSHED, OTHER_CONTENT, Staged, Staging},
@@ -15,7 +17,6 @@ use crate::sync::{
     blocks::{
         BlockHashes, CopiedBlocks, READ_LENGTH, block_length, map_with_buffers, missing_ranges,
         tree::{BlockHash, combine},
-        turn_for,
     },
     index::Entry,
     path::WirePath,
@@ -83,6 +84,7 @@ impl Incoming {
         old: Option<&File>,
         staging: &mut Staging,
         steps: &Steps,
+        pool: Option<&ThreadPool>,
     ) -> Result<Self, NotStarted> {
         let Announced {
             path,
@@ -119,7 +121,7 @@ impl Incoming {
             needs_flush,
         };
 
-        if let Err(error) = incoming.copy(&copies, old, staging, steps) {
+        if let Err(error) = incoming.copy(&copies, old, staging, steps, pool) {
             let (_, staged) = incoming.into_staged();
             staging.discard(&staged);
             return Err(error);
@@ -134,6 +136,7 @@ impl Incoming {
         old: Option<&File>,
         staging: &Staging,
         steps: &Steps,
+        pool: Option<&ThreadPool>,
     ) -> Result<(), NotStarted> {
         if copies.is_empty() {
             return Ok(());
@@ -152,9 +155,6 @@ impl Incoming {
             let ranges = runs.iter().map(|run| self.range(run));
             ranges.map(|range| range.end - range.start).sum()
         };
-
-        let turn = turn_for(length_of(&runs));
-        let pool = turn.as_ref().map(|turn| &turn.pool);
 
         let mut copied = Vec::new();
         let mut unflushed = 0;
@@ -236,8 +236,8 @@ impl Incoming {
         Ok(())
     }
 
-    /// Verifies that the file is complete and has the content of `entry`. Flushes it to disk if that was
-    /// announced, and then returns its status.
+    /// Verifies that the file is complete and has the content of `entry`. Returns its status if it has to be
+    /// flushed to disk before it gets into its place.
     pub fn check(&self, entry: &Entry) -> io::Result<Result<Option<Status>, &'static str>> {
         let mut hashes = [&*self.copied, &self.sent.finished].concat();
         // The blocks that arrived would combine to a hash as well.
@@ -251,15 +251,8 @@ impl Incoming {
             return Ok(Err(OTHER_CONTENT));
         }
 
-        if !self.needs_flush {
-            return Ok(Ok(None));
-        }
-
-        // Otherwise, a power cut could leave the file with its full size but without some parts in the
-        // middle, which only `yonder verify` would find.
-        let status = system::status_of_open(&self.file)?;
-        self.file.sync_data()?;
-        Ok(Ok(Some(status)))
+        let status = self.needs_flush.then(|| system::status_of_open(&self.file));
+        Ok(Ok(status.transpose()?))
     }
 
     /// Closes the open file handle and returns the path and [`Staged`] entry.

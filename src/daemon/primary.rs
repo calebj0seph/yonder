@@ -340,13 +340,13 @@ impl Primary {
 
     /// Cancels an in-flight large file transfer in the background without waiting, so a cancelled flush can
     /// call it.
-    pub fn give_up_file(&self, key: SyncKey, number: u64) {
+    pub fn give_up_files(&self, key: SyncKey, number: u64) {
         let (requests, outgoing) = (Arc::clone(&self.requests), self.outgoing.clone());
         tokio::spawn(async move {
             // Ignore errors because sending only fails once the connection has ended, which already drops the
             // transfer.
             let _ = requests
-                .send(&outgoing, Request::GiveUpFile { key, number })
+                .send(&outgoing, Request::GiveUpFiles { key, number })
                 .await;
         });
     }

@@ -5,11 +5,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{changed_blocks::MAX_FILES, *};
+use super::*;
 use crate::daemon::{
     local::LocalDirectory,
     registry::{LocalKey, Registry},
 };
+use crate::protocol::message::MAX_FINISHED_FILES;
 use crate::sync::{
     blocks::MIN_COMPARED,
     id::Id,
@@ -68,7 +69,7 @@ impl Place {
         capacity: usize,
     ) -> (Sender, Plan, Queues) {
         let (queue, outgoing) = mpsc::channel(capacity);
-        let (answers, awaited) = mpsc::channel(MAX_FILES);
+        let (answers, awaited) = mpsc::channel(MAX_FINISHED_FILES);
 
         let key = SyncKey {
             name: "my-project".to_owned().try_into().unwrap(),
@@ -294,11 +295,14 @@ fn a_file_is_sent_with_its_executable_bit() {
         let (sent, messages) = send_all(sender, plan, queues);
         assert_eq!(sent.unwrap().unread, []);
 
-        let entry = match messages.last().unwrap().request.clone() {
-            Request::Apply { changes, .. } => changes.puts[0].entry,
-            Request::EndFile { entry, .. } => entry,
-            request => panic!("{request:?}"),
-        };
+        let mut entries = messages
+            .into_iter()
+            .filter_map(|message| match message.request {
+                Request::Apply { changes, .. } => Some(changes.puts[0].entry),
+                Request::EndFile { entry, .. } => Some(entry),
+                _ => None,
+            });
+        let entry = entries.next().unwrap();
         assert_eq!(entry.executable(), Executable::Yes);
     }
 }
@@ -594,6 +598,7 @@ mod large_file {
                 Request::EndFile { entry, .. } => {
                     assert_eq!(entry, plain_file(&content));
                 }
+                Request::PlaceFiles { first, .. } => assert_eq!(first, 1),
                 request => panic!("{request:?}"),
             }
         }
@@ -601,7 +606,11 @@ mod large_file {
         assert!(received == content);
 
         let part = Step::FilePart;
-        assert_eq!(steps, [Step::StartFile(1), part, part, part, Step::EndFile]);
+        let end = [Step::EndFile, Step::PlaceFiles];
+        assert_eq!(
+            steps,
+            [&[Step::StartFile(1), part, part, part][..], &end].concat()
+        );
     }
 
     /// Otherwise the client would send the whole file over the connection for nothing.

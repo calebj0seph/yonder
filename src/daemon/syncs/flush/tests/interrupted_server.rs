@@ -12,6 +12,9 @@ type Expected = Vec<(&'static str, Option<&'static str>)>;
 /// Files moved into place by the changes in [`prepare`], in path order.
 const NEW: [&str; 5] = ["changed", "directory", "new", "new-directory/file", "z"];
 
+/// Large files that get a new version. The server moves them into place together.
+const CHANGED_TOGETHER: [&str; 2] = ["batch-1", "batch-2"];
+
 /// Creates and flushes a sync, then applies one of each kind of local change without flushing again. Each
 /// test needs a distinct `name`, because [`test_moments`] keys hooks by sync name.
 async fn prepare(name: &str) -> (Network, Arc<Syncs>) {
@@ -25,6 +28,9 @@ async fn prepare(name: &str) -> (Network, Arc<Syncs>) {
         fs::write(ours.join(file), "old").unwrap();
     }
     fs::write(ours.join("large"), "large".repeat(20_000)).unwrap();
+    for file in CHANGED_TOGETHER {
+        fs::write(ours.join(file), "old ".repeat(30_000)).unwrap();
+    }
 
     let syncs = network.syncs();
     create(&network, &syncs, name, &["devbox"]).await.unwrap();
@@ -43,6 +49,9 @@ async fn prepare(name: &str) -> (Network, Arc<Syncs>) {
     }
     for file in NEW {
         fs::write(ours.join(file), "new").unwrap();
+    }
+    for file in CHANGED_TOGETHER {
+        fs::write(ours.join(file), "new ".repeat(30_000)).unwrap();
     }
 
     #[cfg(unix)]

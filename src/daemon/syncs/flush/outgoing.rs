@@ -71,8 +71,11 @@ pub enum Step {
 
     FilePart,
 
-    /// Moves the staged large file into place, if nothing fails.
+    /// Finishes the large file in the staging directory, if nothing fails.
     EndFile,
+
+    /// Moves the finished files into place, if nothing fails.
+    PlaceFiles,
 
     /// Asks for the blocks of the server's version of a file. The [`Sender`] then waits for the answer.
     ListBlocks,
@@ -82,8 +85,8 @@ impl Step {
     /// Returns whether this request can change visible entries in the server's copy.
     pub fn changes_files(self) -> bool {
         match self {
-            Self::Change | Self::EndFile => true,
-            Self::StartFile(_) | Self::FilePart | Self::ListBlocks => false,
+            Self::Change | Self::PlaceFiles => true,
+            Self::StartFile(_) | Self::FilePart | Self::EndFile | Self::ListBlocks => false,
         }
     }
 }
@@ -140,6 +143,8 @@ pub struct Sender {
     scan_started: i128,
     /// See [`Plan::sends_whole_files`].
     sends_whole_files: bool,
+    /// See [`Plan::sends_files_alone`].
+    sends_files_alone: bool,
     queue: mpsc::Sender<Outgoing>,
     /// Threads for compressing small files, if the plan has many.
     pool: Option<ThreadPool>,
@@ -155,6 +160,8 @@ pub struct Sender {
     answers: mpsc::Receiver<Option<ServerBlocks>>,
     /// Blocks of the server's version for each changed file in the current group, as far as we know them.
     server_blocks: HashMap<WirePath, ServerBlocks>,
+    /// Number of the first finished file in the current group, until `PlaceFiles` is sent.
+    first_finished: Option<u64>,
     /// Whether a part of the current large file has been sent.
     has_sent_data: bool,
     sent: Sent,
@@ -182,6 +189,7 @@ impl Sender {
             base: None,
             scan_started: 0,
             sends_whole_files: false,
+            sends_files_alone: false,
             queue,
             pool: None,
             batch: Batch::default(),
@@ -191,6 +199,7 @@ impl Sender {
             recent_lists,
             answers,
             server_blocks: HashMap::new(),
+            first_finished: None,
             has_sent_data: false,
             sent: Sent::default(),
         }
@@ -211,6 +220,7 @@ impl Sender {
         self.base = plan.base;
         self.scan_started = plan.scan_started;
         self.sends_whole_files = plan.sends_whole_files;
+        self.sends_files_alone = plan.sends_files_alone;
         if plan.puts.len() >= MIN_PARALLEL {
             self.pool = start_threads();
         }
@@ -271,7 +281,11 @@ impl Sender {
         self.learn_server_blocks(group)?;
 
         for put in group {
-            if self.send_put(put)? {
+            let is_there = self.send_put(put)?;
+            if self.sends_files_alone {
+                self.place_files()?;
+            }
+            if is_there {
                 continue;
             }
 
@@ -282,7 +296,7 @@ impl Sender {
                 self.sent.gone.push(put.path.clone());
             }
         }
-        Ok(())
+        self.place_files()
     }
 
     /// Sends `put`, returning `false` if nothing remains at `put.path`.
@@ -610,7 +624,7 @@ impl Sender {
         }
 
         let entry = put.entry_with(&file.metadata()?);
-        self.end_file(entry)?;
+        self.end_file(number, entry)?;
         Ok(Some(entry))
     }
 
@@ -693,12 +707,25 @@ impl Sender {
         Ok(true)
     }
 
-    fn end_file(&mut self, entry: Entry) -> Result<(), Interrupted> {
+    /// Finishes the large file with this number.
+    fn end_file(&mut self, number: u64, entry: Entry) -> Result<(), Interrupted> {
+        self.first_finished.get_or_insert(number);
         let end = Request::EndFile {
             key: self.key.clone(),
             entry,
         };
         self.queue(end, Step::EndFile)
+    }
+
+    fn place_files(&mut self) -> Result<(), Interrupted> {
+        let Some(first) = self.first_finished.take() else {
+            return Ok(());
+        };
+        let place = Request::PlaceFiles {
+            key: self.key.clone(),
+            first,
+        };
+        self.queue(place, Step::PlaceFiles)
     }
 
     /// Sends everything that has been added, even if the last batch has room for more.

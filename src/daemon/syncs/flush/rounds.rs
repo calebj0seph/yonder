@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     failure::{self, MAX_FAILED},
     interruption, name_clashes,
-    outgoing::{Interrupted, Outgoing, Sender, Sent, Step, Unread, changed_blocks::MAX_FILES},
+    outgoing::{Interrupted, Outgoing, Sender, Sent, Step, Unread},
     plan::{Client, Plan},
     postponed::PostponedFiles,
     unfinished::Unfinished,
@@ -56,7 +56,7 @@ use crate::{
     ipc::flush::FailedPath,
     protocol::{
         change::{ContentSource, FailedPath as FailedPathOnServer, FailureReason, Removal},
-        message::{DirectoryId, FileCheck, Reply, Request, SyncKey},
+        message::{DirectoryId, FileCheck, MAX_FINISHED_FILES, Reply, Request, SyncKey},
     },
     sync::{
         git,
@@ -145,6 +145,9 @@ pub struct Progress {
     /// Files whose executable bit the server can only update by replacing them. Later rounds send their
     /// content even though nothing has changed them on the server.
     needs_new_file: HashSet<WirePath>,
+
+    /// Whether the flush has connected again after a lost connection.
+    pub has_reconnected: bool,
 
     /// Number of requests that applied visible changes on the server. Individual parts of a large file do
     /// not count, because a lost connection discards them.
@@ -523,6 +526,12 @@ impl Source<'_> {
         plan.base.clone_from(&progress.base);
         // A program on the server can rewrite a file so often that its blocks are never those of the list.
         plan.sends_whole_files = failures.is_last_round && failures.count > 0;
+        // Finished files that wait for the others of their group need space, and a lost connection discards
+        // them.
+        let has_lacked_space = failures.paths.values().any(|failed| {
+            matches!(failed.reason, FailureReason::DiskFull(_)) && !failed.is_lasting
+        });
+        plan.sends_files_alone = progress.has_reconnected || has_lacked_space;
         let kept = std::mem::take(&mut plan.kept);
         let unread = std::mem::take(&mut plan.unread);
 
@@ -649,7 +658,7 @@ impl Source<'_> {
         // because a message already in `queue` when the queue closes stays buffered there. The channel has
         // room for all answers of a group, because the reader thread can still be asking when the first one
         // arrives.
-        let (block_answers, awaited) = mpsc::channel(MAX_FILES);
+        let (block_answers, awaited) = mpsc::channel(MAX_FINISHED_FILES);
 
         let sender = Sender::new(
             Arc::clone(self.root),
@@ -790,23 +799,30 @@ impl Source<'_> {
                 progress.restored.extend(restored);
 
                 let has_failed = !failed.is_empty();
+                // Whether other large files take up space until they get into their places.
+                let has_others = failures.finished_count > usize::from(step == Step::PlaceFiles);
                 match (&failures.receiving, step) {
                     (_, Step::Change) if !has_failed => progress.change_count += 1,
+                    (_, Step::PlaceFiles) => {
+                        let finished_count = std::mem::take(&mut failures.finished_count);
+                        if finished_count > failed.len() {
+                            progress.change_count += 1;
+                        }
+                    }
                     (_, Step::Change) | (None, _) => {}
                     (Some(number), _) if has_failed => {
                         failures.refused.store(*number, Ordering::Relaxed);
                     }
-                    // The server accepts `EndFile` for a refused file without applying anything, so do
-                    // not count it as a change.
+                    // The server accepts `EndFile` for a refused file without keeping anything.
                     (Some(number), Step::EndFile)
                         if *number != failures.refused.load(Ordering::Relaxed) =>
                     {
-                        progress.change_count += 1;
+                        failures.finished_count += 1;
                     }
                     _ => {}
                 }
 
-                let has_added = failures.add(failed);
+                let has_added = failures.add(failed, has_others);
                 // Keep the reply's budget reservation only if we retained paths from it.
                 if progress.restored.len() > restored_before {
                     progress.memory.extend(memory);
@@ -1088,6 +1104,9 @@ struct Failures {
     /// Sequence number of the large file currently being answered by the server.
     receiving: Option<u64>,
 
+    /// Number of finished files that the server has not put into place yet.
+    finished_count: usize,
+
     is_last_round: bool,
 
     /// Whether a completed round has already offered server-side copies. Any files still missing
@@ -1134,6 +1153,7 @@ impl Failures {
         let known = [Arc::clone(&scan.index).into(), server];
         let [before, _] = std::mem::replace(&mut self.known, known);
         self.receiving = None;
+        self.finished_count = 0;
 
         // Retry if the local entry changed since the last round. On the first round `before` is empty
         // (postponed paths were already checked in `leave_out`).
@@ -1202,7 +1222,8 @@ impl Failures {
     }
 
     /// Records newly failed paths from a server reply, returning whether any new failure was added.
-    fn add(&mut self, failed: Vec<FailedPathOnServer>) -> bool {
+    /// `has_others` is whether the server had other finished files that were not in their places yet.
+    fn add(&mut self, failed: Vec<FailedPathOnServer>, has_others: bool) -> bool {
         let count_before = self.count;
         for one in failed {
             // Later requests with entries beneath a failed directory report that path again, so ignore
@@ -1212,9 +1233,10 @@ impl Failures {
             }
 
             let is_lasting = match one.reason {
-                FailureReason::Blocked(_)
-                | FailureReason::NeedsNewFile
-                | FailureReason::DiskFull(_) => true,
+                FailureReason::Blocked(_) | FailureReason::NeedsNewFile => true,
+                // The next round puts each file into place before the next one starts, which frees the space
+                // of the old version.
+                FailureReason::DiskFull(_) => !has_others,
                 FailureReason::Failed(_) => false,
             };
             self.insert(one, is_lasting);
@@ -1271,7 +1293,7 @@ impl Failures {
     fn to_read_again(&self) -> Vec<WirePath> {
         self.paths
             .iter()
-            .filter(|(_, failed)| !failed.is_lasting)
+            .filter(|(_, failed)| matches!(failed.reason, FailureReason::Failed(_)))
             .map(|(path, _)| path.clone().try_into().expect("it was a `WirePath`"))
             .collect()
     }

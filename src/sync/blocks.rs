@@ -6,6 +6,7 @@
 //!
 //! The client gets the list of the server's version from an earlier read or with `ListBlocks`. It names the
 //! blocks to copy in `StartFile`, sends the others as `FileData`, and ends the file with `EndFile`.
+//! `PlaceFiles` then moves all finished files into place.
 
 use std::{fs::File, io, iter, ops::Range, sync::Mutex};
 

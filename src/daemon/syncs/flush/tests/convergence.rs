@@ -1601,7 +1601,7 @@ impl World {
         }
 
         if let Flush::Edited(_) | Flush::Disturbed(_) = &phase.flush {
-            // Patch large files so the flush compares chunks between both sides while they change.
+            // Patch large files so the flush compares blocks between both sides while they change.
             self.reports().apply(&Edit::PatchLarge);
         }
 

@@ -27,6 +27,7 @@ use crate::{
         },
         index::ContentId,
     },
+    threads::ThreadTurn,
 };
 
 const LENGTH: usize = 8192;
@@ -68,13 +69,9 @@ fn add(place: &mut Place, content: &[u8]) -> Result<Vec<FailedPath>, IndexError>
     Ok(place.sync.add_to_file(&directory, &content)?.failed)
 }
 
-/// Ends the file as if the client had `content`.
+/// Ends the file as if the client had `content`, and puts it into place.
 fn end(place: &mut Place, content: &[u8]) -> Result<Vec<FailedPath>, IndexError> {
-    let directory = place.directory();
-    let entry = Entry::file(ContentId::of(content));
-    let ended = place.sync.end_file(&directory, entry)?;
-    place.sync.index.set_all(&ended.confirmed)?;
-    Ok(ended.failed)
+    place.end_file(Entry::file(ContentId::of(content)))
 }
 
 /// Returns the content of `new` that `copies` leave out.
@@ -331,8 +328,7 @@ mod a_client_that_breaks_the_rules {
 
         let hash_of_the_rest = BlockHash::of(&content, 0, 2 * LENGTH as u64);
         let entry = Entry::file(ContentId(hash_of_the_rest.0));
-        let directory = place.directory();
-        expect_failed(&place.sync.end_file(&directory, entry).unwrap().failed);
+        expect_failed(&place.end_file(entry).unwrap());
         assert_eq!(place.read("file"), "old");
     }
 
@@ -379,9 +375,21 @@ mod a_client_that_breaks_the_rules {
             assert_eq!(staged_count(&place), 1);
         }
 
-        place.sync.give_up_file();
+        place.sync.give_up_files(0);
         assert_eq!(staged_count(&place), 0);
     }
+}
+
+/// Another sync could not use several cores otherwise, until this one closes.
+#[test]
+fn giving_up_a_file_returns_its_threads() {
+    let mut place = with_old(b"");
+    // Other tests have the turn only for a moment.
+    while place.sync.turn.is_none() {
+        place.sync.turn = ThreadTurn::take();
+    }
+    place.sync.give_up_files(0);
+    assert!(place.sync.turn.is_none());
 }
 
 /// The space was there when the file started, and another upload has taken it.
@@ -466,6 +474,7 @@ fn copying_counts_as_progress() {
         Some(&file_with(&old)),
         &mut place.sync.staging,
         &steps,
+        None,
     );
     assert!(started.is_ok());
     assert_eq!(steps.count(), 3);

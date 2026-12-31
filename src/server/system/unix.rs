@@ -122,6 +122,12 @@ pub fn open_file(directory: &Dir, name: &str) -> io::Result<File> {
     }
 }
 
+/// Flushes the content of a file to disk. Opens it for reading only, because the user's umask can withhold the
+/// permission to write.
+pub fn flush_file(directory: &Dir, name: &str) -> io::Result<()> {
+    open_file(directory, name)?.sync_data()
+}
+
 /// Opens an existing file for writing without following symlinks.
 pub fn open_for_writing(directory: &Dir, name: &str) -> io::Result<File> {
     let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
