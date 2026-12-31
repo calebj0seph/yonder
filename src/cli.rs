@@ -146,7 +146,7 @@ Restricted logins:
 /// local directory.
 #[derive(Debug, Parser)]
 #[command(
-    version,
+    version = crate::BUILD,
     verbatim_doc_comment,
     help_template = HELP_TEMPLATE,
     before_help = ROOT_EXAMPLES,

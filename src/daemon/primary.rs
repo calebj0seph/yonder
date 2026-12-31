@@ -254,9 +254,9 @@ impl Primary {
             format!(
                 "{solution} If the data root belonged to this client, and the client has lost its \
                  list of syncs, for example because you reinstalled the system, delete \
-                 `.yonder/client.json` in the data root instead, and run the same command again. \
-                 `yonder sync list` then shows the remote copies as orphans, which you can delete. \
-                 Do not do this while another client still needs that data root."
+                 `.yonder/client.json` in the data root instead, unless another client still needs \
+                 that data root. The remote copies are orphans after that (see `yonder sync list \
+                 --help`)."
             ),
         )
     }

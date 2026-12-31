@@ -451,7 +451,12 @@ mod create {
 
         let syncs = network.syncs();
         let created = create(&network, &syncs, "my-project", &["devbox"]).await;
-        expect_error(created, "server-root-of-other-client");
+        let hint = expect_error(created, "server-root-of-other-client")
+            .hint
+            .unwrap();
+        // Until the check, the daemon repeats the remembered refusal.
+        let (before_check, _) = hint.split_once("`yonder server check devbox`").unwrap();
+        assert!(!before_check.contains("same command again"), "{hint}");
 
         // Following the error hint removes the server's client file and clears the failure immediately.
         fs::remove_file(network.path("devbox/.yonder/client.json")).unwrap();
