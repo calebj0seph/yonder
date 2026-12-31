@@ -122,7 +122,8 @@ jobs:
           for binary in binaries/yonder-*; do
             platform=${binary#binaries/yonder-}
             platform=${platform%.exe}
-            directory=yonder-$version-$platform
+            # The names have no version in them, so that `releases/latest/download/<name>` always works.
+            directory=yonder-$platform
             mkdir "$directory"
 
             cp LICENSE THIRD-PARTY-NOTICES.txt "$directory"
