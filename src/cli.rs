@@ -4,6 +4,7 @@ use std::{
     io::{self, Write},
     process::ExitCode,
     sync::OnceLock,
+    time::Duration,
 };
 
 use clap::{Args, Parser, Subcommand};
@@ -355,6 +356,8 @@ fn serve(_: &ServeArguments) -> Result<(), CliError> {
 fn block_on<T>(future: impl Future<Output = T>) -> T {
     let runtime = runtime::Builder::new_current_thread()
         .enable_all()
+        // If the system refuses a thread, Tokio queues the work for one that it has, and panics if it has none.
+        .thread_keep_alive(Duration::MAX)
         .build()
         .expect("the operating system can start an event loop");
 
