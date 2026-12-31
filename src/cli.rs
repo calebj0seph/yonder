@@ -93,12 +93,13 @@ add this at the top:
   ssh = '/path/to/ssh'
 
 On a fast network with high latency, a single SSH connection often can't use the
-full bandwidth. To let Yonder use up to 16 connections for each server, add this
-at the top (1 by default):
-  max_connections = 4
-Yonder opens the others when the first one has been too slow for a few seconds,
-and normally keeps them until it disconnects from the server. Leave this unset
-if your SSH key requires a touch on each login.
+full bandwidth. During a large transfer, Yonder therefore tries parallel SSH
+connections to the server, up to 8, and closes those that don't make it faster
+or are no longer needed. To change the maximum for all servers (1 to 16), add
+this at the top:
+  max_connections = 1
+Set this to 1 if your SSH key requires a touch on each login, or if the server
+or a firewall limits the number of logins or sessions.
 
 To make `yonder exec` start faster, keep up to 8 SSH connections open and ready
 for a server (off by default):

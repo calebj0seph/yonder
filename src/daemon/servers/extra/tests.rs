@@ -134,15 +134,8 @@ async fn expect_answers(pending: Vec<Pending>) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn opens_none_by_default() {
-    let network = Network::new(&["devbox"]);
-    let servers = Arc::new(network.servers());
-    let primary = servers.primary(&devbox(), Caller::Command).await.unwrap();
-    let session = Session {
-        network,
-        servers,
-        primary,
-    };
+async fn opens_none_with_a_maximum_of_one() {
+    let session = Session::start(1, ExtraCondition::Joins).await;
     session.send(10, FAST).await;
     assert_eq!(session.login_count(), 0);
 }

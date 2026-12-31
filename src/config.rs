@@ -67,7 +67,7 @@ impl MaxConnections {
 
 impl Default for MaxConnections {
     fn default() -> Self {
-        Self(1)
+        Self(8)
     }
 }
 

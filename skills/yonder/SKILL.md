@@ -36,6 +36,8 @@ Yonder connects to the server first, and saves it only if that works. Two things
 
 `yonder server add --help` explains the options.
 
+During a large transfer, Yonder can open up to 8 parallel SSH connections to a server. If the user's SSH key requires a touch on each login, or the server limits logins or sessions, suggest setting `max_connections = 1`, as `yonder server --help` explains.
+
 ## Create a sync
 
 Each directory needs its own sync. Before you create one, check whether the directory has a `.yonderignore` file and what it contains, because Yonder uploads everything that `.yonderignore` doesn't list, including `.git` and hidden files. **If there is no `.yonderignore`, or if it doesn't list a secret in the directory, ask the user what to leave out before you create the sync.**

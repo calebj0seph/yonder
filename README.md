@@ -7,7 +7,7 @@
 
 Yonder copies a directory from your machine to remote servers over SSH, keeps the copies up to date while you edit, and runs commands in them. You edit on your own machine, and build, test or run on another one. It's made for developers and coding agents.
 
-- **Fast.** Yonder watches the directory, and a saved change usually reaches the server within a second. When a large file changes, only the changed parts are sent.
+- **Fast.** Yonder watches the directory, and a saved change usually reaches the server within a second. When a large file changes, only the changed parts are sent. Large transfers use several SSH connections if that makes them faster.
 - **Commands run on your latest files.** Before Yonder runs a command on a server, it waits until all your changes have arrived there.
 - **Works with your SSH setup.** Yonder uses your own `ssh`, with its configuration, keys and agent. It opens no ports of its own and needs no administrator rights.
 - **Several servers.** One directory can go to more than one server at once.
