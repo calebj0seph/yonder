@@ -7,7 +7,7 @@
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Seek},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -15,9 +15,11 @@ use std::{
 };
 
 use cap_std::fs::Dir;
+use rayon::ThreadPool;
 
 use super::system::{self, Kind, Status};
 use crate::sync::{
+    blocks::{BlockList, block_length, turn_for},
     index::{ContentId, Entry},
     name::SyncName,
     path::WirePath,
@@ -259,6 +261,32 @@ pub struct Counted<'a> {
 
 impl Counted<'_> {
     pub fn hash(self) -> io::Result<ContentId> {
+        let turn = turn_for(self.file.metadata()?.len());
+        self.hash_with(turn.as_ref().map(|turn| &turn.pool))
+    }
+
+    /// Hashes the file with the threads of `pool`, or on the current thread.
+    fn hash_with(mut self, pool: Option<&ThreadPool>) -> io::Result<ContentId> {
+        if pool.is_some() {
+            let size = self.file.metadata()?.len();
+            #[cfg(test)]
+            if let Some(action) = DURING_READ.take() {
+                action();
+            }
+
+            let count_step = || {
+                self.steps.add();
+                Ok(())
+            };
+            match BlockList::read(&self.file, size, block_length(size), pool, count_step) {
+                Err(error) if error.kind() != io::ErrorKind::UnexpectedEof => return Err(error),
+                Ok((content, _)) if self.file.metadata()?.len() == size => return Ok(content),
+                // Another program has just changed the length, and we have to read everything that is there
+                // now.
+                _ => self.file.rewind()?,
+            }
+        }
+
         let mut hasher = blake3::Hasher::new();
         hasher.update_reader(self)?;
         Ok(ContentId(hasher.finalize().into()))
