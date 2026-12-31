@@ -41,6 +41,9 @@ jobs:
         run: cargo fmt --check
       - name: Check for lint warnings
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check the installation script for shell mistakes
+        if: matrix.os == 'ubuntu-26.04'
+        run: shellcheck scripts/install.sh
       - name: Run the tests
         run: cargo test --locked --no-fail-fast
       # `cargo test` skips this test, because containers usually block `io_uring` themselves. GitHub's machines

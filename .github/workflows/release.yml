@@ -140,8 +140,9 @@ jobs:
             fi
           done
 
+          cp scripts/install.sh scripts/install.ps1 archives
           cd archives
-          sha256sum yonder-* | tee SHA256SUMS
+          sha256sum install.* yonder-* | tee SHA256SUMS
       - name: Upload the archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -149,10 +150,47 @@ jobs:
           path: archives
           if-no-files-found: error
 
+  install:
+    name: Installation on ${{ matrix.os }}
+    needs: package
+    strategy:
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm, macos-26, macos-26-intel, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - &download-archives
+        name: Download the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archives
+          path: archives
+      # The release doesn't exist yet, so the scripts get the archives from the directory instead of from GitHub.
+      - name: Install Yonder with the script
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            # `Restricted` is the default execution policy of Windows, but not of GitHub's machines.
+            powershell -NoProfile -ExecutionPolicy Restricted -Command '
+              $script = Get-Content -Raw archives/install.ps1
+              $script = $script -replace "https://github.com/.*/download(?!/)", "file:///$PWD/archives"
+              if ($script -notmatch "file:///") { throw "The script would install the previous release from GitHub." }
+              Invoke-Expression $script
+
+              $path = [Environment]::GetEnvironmentVariable("Path", "User")
+              if ($path -notlike "*\Programs\yonder*") { throw "The PATH lacks Yonder." }'
+            "$LOCALAPPDATA/Programs/yonder/yonder.exe" --version
+          else
+            sed "s|https://github.com/.*/download\$|file://$PWD/archives|" archives/install.sh > install.sh
+            # Otherwise the script would install the previous release from GitHub.
+            grep -q '^  downloads=file:' install.sh
+            sh < install.sh
+            ~/.local/bin/yonder --version
+          fi
+
   # This is the only job with write access, so it runs no code from the repository or from a crate.
   release:
     name: Draft release
-    needs: package
+    needs: [package, install]
     if: github.event_name == 'push'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -161,11 +199,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download the archives
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: archives
-          path: archives
+      - *download-archives
       - name: Attest that this workflow built the archives
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
