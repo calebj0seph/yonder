@@ -1,7 +1,7 @@
 //! Automatic-flush behaviour when the server's disk only has room for smaller files.
 
 use super::*;
-use crate::sync::chunks::tests::noise;
+use crate::sync::blocks::tests::noise;
 
 /// File size larger than the server's remaining disk space.
 const LARGE: usize = 1_100_000;

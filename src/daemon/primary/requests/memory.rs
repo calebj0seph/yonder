@@ -148,7 +148,7 @@ pub fn size_of_reply(reply: &Reply) -> usize {
         Reply::IndexPart(entries) => {
             size_of_part(entries) + size_of_paths(entries.iter().map(|(path, _)| path))
         }
-        Reply::Missing(chunks) => allocated(chunks.size()),
+        Reply::Blocks(list) => list.as_ref().map_or(0, |list| allocated(list.memory())),
 
         Reply::Changed {
             failed,
@@ -158,7 +158,7 @@ pub fn size_of_reply(reply: &Reply) -> usize {
                 FailureReason::Blocked(reason)
                 | FailureReason::DiskFull(reason)
                 | FailureReason::Failed(reason) => allocated(reason.0.len()),
-                FailureReason::NoRoom | FailureReason::NeedsNewFile => 0,
+                FailureReason::NeedsNewFile => 0,
             });
 
             // A flush stores failed paths in a hash map, whose backing table can allocate room for more than

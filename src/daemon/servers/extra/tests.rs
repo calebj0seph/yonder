@@ -10,7 +10,7 @@ use crate::{
         servers::{Caller, Servers},
     },
     protocol::{change::Changes, content::Compressed, message::SyncKey},
-    sync::{chunks::tests::noise, id::Id},
+    sync::{blocks::tests::noise, id::Id},
 };
 
 struct Session {

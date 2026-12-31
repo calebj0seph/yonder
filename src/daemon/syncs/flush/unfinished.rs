@@ -7,8 +7,8 @@ use crate::{
 };
 
 /// Tracks the large file currently being sent to a server. If a flush ends mid-transfer for any reason,
-/// dropping this sends [`Request::GiveUpFile`] so the server does not keep the partial file and its recipe
-/// room for the rest of the connection.
+/// dropping this sends [`Request::GiveUpFile`] so the server does not keep the partial file
+/// for the rest of the connection.
 pub struct Unfinished<'a> {
     primary: &'a Primary,
     key: SyncKey,

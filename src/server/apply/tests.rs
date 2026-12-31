@@ -1,7 +1,5 @@
 use std::{fs, path::PathBuf, sync::Arc};
 
-use tokio::sync::Semaphore;
-
 use super::*;
 use crate::test_directory::TestDirectory;
 use crate::{
@@ -9,16 +7,17 @@ use crate::{
     protocol::{
         change::{Changes, ContentSource, Put},
         content::Compressed,
-        message::{SyncKey, Transfer},
-        recipe::MAX_CHUNKS,
+        message::SyncKey,
     },
     server::{
         check::{Learned, check},
         directory::DURING_READ,
+        incoming::Announced,
         open_sync::{LargeFile, OpenSync},
         records::Records,
     },
     sync::{
+        blocks::block_length,
         id::Id,
         index::{ContentId, Index},
     },
@@ -29,7 +28,6 @@ pub struct Place {
     /// Windows deletes the directory only after these handles are closed, so they come first.
     pub sync: OpenSync,
     records: Records,
-    pub recipe_room: Arc<Semaphore>,
     root: TestDirectory,
 }
 
@@ -41,6 +39,16 @@ pub enum Wanted<'a> {
     Directory,
 }
 use Wanted::{Directory, File};
+
+/// Announces a file of `size` bytes of which the client sends every block.
+pub fn whole(path: WirePath, size: u64) -> Announced {
+    Announced {
+        path,
+        size,
+        block_length: block_length(size),
+        copies: Vec::new(),
+    }
+}
 
 impl Place {
     pub fn new() -> Self {
@@ -57,7 +65,6 @@ impl Place {
         Self {
             sync: records.open_sync(&key).unwrap(),
             records,
-            recipe_room: Arc::new(Semaphore::new(MAX_CHUNKS)),
             root,
         }
     }
@@ -449,10 +456,10 @@ mod our_paths {
             place.expect_blocked(&[], &[("file", File(new))], "file");
             place.expect_blocked(&[], &[("file", Directory)], "file");
 
-            let (directory, room) = (place.directory(), Arc::clone(&place.recipe_room));
+            let directory = place.directory();
             let failed = place
                 .sync
-                .start_file(&directory, path("file"), 99, Transfer::whole(99), &room)
+                .start_file(&directory, whole(path("file"), 99))
                 .unwrap()
                 .failed;
             assert!(matches!(failed[0].reason, FailureReason::Blocked(_)));
@@ -729,13 +736,7 @@ mod large_files {
         let is_blocked = |name: &str, place: &mut Place| {
             let failed = place
                 .sync
-                .start_file(
-                    &directory,
-                    path(name),
-                    9,
-                    Transfer::whole(9),
-                    &place.recipe_room,
-                )
+                .start_file(&directory, whole(path(name), 9))
                 .unwrap()
                 .failed;
             let is_accepted = matches!(place.sync.incoming, LargeFile::Incoming(_));
@@ -766,13 +767,7 @@ mod large_files {
         let directory = place.directory();
         let started = place
             .sync
-            .start_file(
-                &directory,
-                path("file"),
-                3,
-                Transfer::whole(3),
-                &place.recipe_room,
-            )
+            .start_file(&directory, whole(path("file"), 3))
             .unwrap();
         assert_eq!(started.failed, []);
 
@@ -795,13 +790,7 @@ mod large_files {
         let directory = place.directory();
         let started = place
             .sync
-            .start_file(
-                &directory,
-                path("file"),
-                3,
-                Transfer::whole(3),
-                &place.recipe_room,
-            )
+            .start_file(&directory, whole(path("file"), 3))
             .unwrap();
         assert_eq!(started.failed.len(), 1);
 
@@ -831,13 +820,7 @@ mod large_files {
         for content in ["first", "last"] {
             let started = place
                 .sync
-                .start_file(
-                    &directory,
-                    path("file"),
-                    content.len() as u64,
-                    Transfer::whole(content.len() as u64),
-                    &place.recipe_room,
-                )
+                .start_file(&directory, whole(path("file"), content.len() as u64))
                 .unwrap();
             assert_eq!(started.failed, []);
 
@@ -862,13 +845,7 @@ mod large_files {
         let directory = place.directory();
         place
             .sync
-            .start_file(
-                &directory,
-                path("file"),
-                3,
-                Transfer::whole(3),
-                &place.recipe_room,
-            )
+            .start_file(&directory, whole(path("file"), 3))
             .unwrap();
         place
             .sync
@@ -1083,10 +1060,9 @@ mod executable_bits {
     fn are_set_on_a_large_file() {
         let mut place = Place::new();
         let directory = place.directory();
-        let room = Arc::clone(&place.recipe_room);
         place
             .sync
-            .start_file(&directory, path("file"), 3, Transfer::whole(3), &room)
+            .start_file(&directory, whole(path("file"), 3))
             .unwrap();
 
         let content = Compressed::new(b"new");

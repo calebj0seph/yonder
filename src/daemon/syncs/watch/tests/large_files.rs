@@ -14,18 +14,18 @@ use crate::{
         change::{FailedPath, FailureReason},
         message::{Failure, MAX_UNANSWERED, Reply},
     },
-    sync::chunks::tests::noise,
+    sync::blocks::tests::noise,
     test_moments::{self, Moment},
 };
 
-/// Large enough to trigger chunked delta transfers.
+/// Large enough to be compared by blocks.
 const LARGE: usize = 1_000_000;
 
 /// Large enough that the client waits for replies before it has sent the whole file.
 const LARGER_THAN_THE_LIMIT: usize = MAX_UNANSWERED + LARGE;
 
 #[tokio::test(start_paused = true)]
-async fn count_with_the_chunks_that_were_sent() {
+async fn count_with_the_blocks_that_were_sent() {
     let world = World::watched(&["devbox"]).await;
     let large = world.network.path("my-project/large");
     let mut content = noise(1, LARGE);
@@ -157,20 +157,20 @@ async fn are_sent_again_when_the_user_moves_what_is_blocked() {
     assert_eq!(world.on("devbox", "b/large").as_deref(), Some("content"));
 }
 
-/// Once a large file fails (disk full or server busy), edits to other files do not resend it until its retry
+/// Once a large file fails, at its start or later, edits to other files do not resend it until its retry
 /// delay elapses.
 #[tokio::test(start_paused = true)]
 async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
     thread_local! {
         /// Counts of `StartFile` requests and `Apply` requests received by the fake server.
         static COUNTS: RefCell<[usize; 2]> = const { RefCell::new([0; 2]) };
-        static FULL: RefCell<bool> = const { RefCell::new(false) };
+        static FAILS_LATER: RefCell<bool> = const { RefCell::new(false) };
     }
 
-    for is_full in [false, true] {
+    for fails_later in [false, true] {
         let world = World::watched(&["devbox"]).await;
         COUNTS.take();
-        FULL.set(is_full);
+        FAILS_LATER.set(fails_later);
 
         let answer = |request: &Request| {
             let failed = match request {
@@ -180,22 +180,23 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
                     let old_entry = crate::sync::index::Entry::file(old_content);
                     return vec![Reply::IndexPart(vec![(path, old_entry)]), Reply::IndexEnd];
                 }
+                Request::ListBlocks { .. } => return vec![Reply::Blocks(None)],
                 Request::Apply { .. } => {
                     COUNTS.with_borrow_mut(|counts| counts[1] += 1);
                     Vec::new()
                 }
                 Request::StartFile { path, .. } => {
                     COUNTS.with_borrow_mut(|counts| counts[0] += 1);
-                    if FULL.with_borrow(|is_full| *is_full) {
+                    if FAILS_LATER.with_borrow(|fails_later| *fails_later) {
                         Vec::new()
                     } else {
                         vec![FailedPath {
                             path: path.clone(),
-                            reason: FailureReason::NoRoom,
+                            reason: FailureReason::DiskFull(Failure("full".to_owned())),
                         }]
                     }
                 }
-                Request::FileData { .. } if FULL.with_borrow(|is_full| *is_full) => {
+                Request::FileData { .. } if FAILS_LATER.with_borrow(|fails_later| *fails_later) => {
                     vec![FailedPath {
                         path: "large".to_owned().try_into().unwrap(),
                         reason: FailureReason::DiskFull(Failure("full".to_owned())),
@@ -219,11 +220,7 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
 
         let [start_count, apply_count] = COUNTS.with_borrow(|counts| *counts);
         assert_eq!(start_count, 1);
-        let code = if is_full {
-            "server-disk-full"
-        } else {
-            "server-busy"
-        };
+        let code = "server-disk-full";
         assert_eq!(world.automatic().await.unwrap().error.unwrap().code, code);
 
         for number in 0..3 {
@@ -232,7 +229,7 @@ async fn that_failed_are_not_tried_again_for_a_change_of_another_file() {
         }
 
         let [start_count, apply_count_now] = COUNTS.with_borrow(|counts| *counts);
-        assert_eq!(start_count, 1, "while the disk is full: {is_full}");
+        assert_eq!(start_count, 1, "it fails later: {fails_later}");
         assert!(apply_count_now >= apply_count + 3);
         assert_eq!(world.automatic().await.unwrap().error.unwrap().code, code);
 

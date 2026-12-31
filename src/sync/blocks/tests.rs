@@ -4,8 +4,16 @@ use std::{
 };
 
 use super::*;
-pub use crate::sync::chunks::tests::noise;
 use crate::threads::start_threads;
+
+/// Returns deterministic pseudo-random bytes for `seed`.
+pub fn noise(seed: u64, length: usize) -> Vec<u8> {
+    let mut noise = vec![0; length];
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&seed.to_le_bytes());
+    hasher.finalize_xof().fill(&mut noise);
+    noise
+}
 
 pub fn file_with(content: &[u8]) -> File {
     let mut file = tempfile::tempfile().unwrap();
@@ -19,6 +27,13 @@ pub fn list_of(content: &[u8], block_length: u64) -> BlockList {
     BlockList::read(&file_with(content), size, block_length, None, || Ok(()))
         .unwrap()
         .1
+}
+
+impl BlockList {
+    /// Removes the last block, which makes the list invalid.
+    pub fn cut(&mut self) {
+        self.blocks.pop();
+    }
 }
 
 #[test]

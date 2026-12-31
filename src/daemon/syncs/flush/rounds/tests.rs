@@ -52,7 +52,8 @@ fn a_large_file_counts_as_sent_from_its_first_content() {
         number: 1,
         path: path.to_owned().try_into().unwrap(),
         size: 1,
-        transfer: crate::protocol::message::Transfer::whole(1),
+        block_length: 8192,
+        copies: Vec::new(),
     };
 
     let part = Request::FileData {

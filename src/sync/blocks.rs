@@ -3,6 +3,9 @@
 //! A [`BlockList`] describes one version. With the list of the version that a server has, the client can tell
 //! which blocks the server can copy from there, and sends only the others. A list is only a hint, because the
 //! server checks the hash of the whole file at the end.
+//!
+//! The client gets the list of the server's version from an earlier read or with `ListBlocks`. It names the
+//! blocks to copy in `StartFile`, sends the others as `FileData`, and ends the file with `EndFile`.
 
 use std::{fs::File, io, iter, ops::Range, sync::Mutex};
 
@@ -10,7 +13,7 @@ use rayon::ThreadPool;
 use serde::{Deserialize, Serialize};
 
 use super::{index::ContentId, positional::read_exact_at};
-use crate::threads::{MIN_PARALLEL, map_all};
+use crate::threads::{MIN_PARALLEL, ThreadTurn, map_all};
 use checksum::Checksum;
 use tree::{BlockHash, BlockHasher};
 
@@ -161,11 +164,10 @@ impl BlockList {
         self.block_length
     }
 
-    /// Returns whether `content` is the block with this number, or the last block.
-    pub fn has_block(&self, number: u32, content: &[u8]) -> bool {
-        let hash = BlockHash::of(content, u64::from(number) * self.block_length, self.size);
+    /// Returns whether the block with this number has this hash.
+    pub fn has(&self, number: u64, hash: &BlockHash) -> bool {
         let block = self.blocks.get(number as usize);
-        block.is_some_and(|block| block.hash == short(&hash))
+        block.is_some_and(|block| block.hash == short(hash))
     }
 
     /// Returns whether the numbers fit together, which a list from a server might not.
@@ -188,6 +190,11 @@ impl Block {
             hash: short(hash),
         }
     }
+}
+
+/// Takes the turn to use several threads if that is worth it for a file of `size` bytes.
+pub fn turn_for(size: u64) -> Option<ThreadTurn> {
+    (size >= MIN_PARALLEL_SIZE).then(ThreadTurn::take).flatten()
 }
 
 /// Calls `work` with each of `items` like [`map_all`], and lends it a buffer of `length` bytes with arbitrary

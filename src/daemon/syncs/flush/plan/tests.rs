@@ -223,3 +223,27 @@ fn keeps_a_file_that_the_server_also_has_under_a_name_that_stays() {
     let expected = ["x", "X"].map(|name| Removal::Forget(path(name)));
     assert_eq!(plan.removals, expected);
 }
+
+/// The client would otherwise compare its file with a version that the server no longer has.
+#[test]
+fn the_index_does_not_tell_the_content_of_a_file_that_was_modified_on_the_server() {
+    let client = scan(index(&[
+        ("changed", "new"),
+        ("drifted", "new"),
+        ("other", "new"),
+    ]));
+    let server = index(&[("changed", "old"), ("drifted", "old"), ("other/", "")]);
+    let drifted = BTreeSet::from([path("drifted")]);
+
+    let plan = Plan::new(&client, &server, &drifted, &Now::default());
+    let contents: Vec<_> = plan
+        .puts
+        .iter()
+        .map(|put| (put.path.as_str(), put.server_content))
+        .collect();
+    let old = Some(ContentId::of(b"old"));
+    assert_eq!(
+        contents,
+        [("changed", old), ("drifted", None), ("other", None)]
+    );
+}

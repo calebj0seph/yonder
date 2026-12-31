@@ -3,8 +3,8 @@
 //! Each side chooses the request IDs it sends, and each reply repeats its request's ID so several requests
 //! can be in flight concurrently. The server handles requests for the same sync sequentially in the order
 //! received, while replies to requests for different syncs or without a sync can arrive out of order.
-//! Multi-part replies occur only for [`Request::CompareIndex`] and [`Request::AddToRecipe`], and
-//! [`Reply::Working`] can precede the final reply to any request about a sync.
+//! Multi-part replies occur only for [`Request::CompareIndex`], and [`Reply::Working`] can precede the final
+//! reply to any request about a sync.
 //!
 //! From the first release onwards, bump [`PROTOCOL_VERSION`](super::hello::PROTOCOL_VERSION) for every
 //! change here. A side that receives an unrecognised message closes the connection.
@@ -14,11 +14,10 @@ use serde::{Deserialize, Serialize};
 use super::{
     change::{Changes, ContentSource, FailedPath, Removal, at_most_max_changes},
     content::Compressed,
-    recipe::{Chunk, ChunkSet},
 };
 use crate::{
     sync::{
-        blocks::{CopiedBlocks, block_length},
+        blocks::{BlockList, CopiedBlocks},
         id::Id,
         index::{Digest, Entry},
         name::SyncName,
@@ -121,6 +120,14 @@ pub enum Request {
         changes: Changes,
     },
 
+    /// Asks for the blocks of the server's version of a large file, which the client wants to replace with a
+    /// version of `size` bytes. The server replies with [`Reply::Blocks`].
+    ListBlocks {
+        key: SyncKey,
+        path: WirePath,
+        size: u64,
+    },
+
     /// Starts transferring a file that is too large for [`Apply`](Self::Apply). The server replies with
     /// [`Reply::Changed`], listing `path` in `failed` immediately if it refuses the file (for example
     /// because something is in the way). If the server runs out of disk space later, the reply to that
@@ -138,17 +145,18 @@ pub enum Request {
         number: u64,
         path: WirePath,
         size: u64,
-        transfer: Transfer,
+
+        /// Length of all blocks except the last. It is a power of two, and at least as long as
+        /// [`block_length`](crate::sync::blocks::block_length) returns for the file.
+        block_length: u64,
+
+        /// Blocks that the server copies from its own version of the file, in order. If that version does not
+        /// have the content, the hash of the whole file does not match.
+        copies: Vec<CopiedBlocks>,
     },
 
-    /// Appends chunks to the active file's recipe for [`Transfer::Missing`]. The server replies with
-    /// [`Reply::Changed`]. Once the chunks' lengths sum to the file's size, the server reuses matching chunks
-    /// from its own existing file at that path and sends [`Reply::Missing`] before [`Reply::Changed`] if any
-    /// chunks are still needed.
-    AddToRecipe { key: SyncKey, chunks: Vec<Chunk> },
-
-    /// Sends the next part of the file, or the next chunks the server requested, in order and each as a
-    /// whole chunk. The server replies with [`Reply::Changed`] once the content is stored.
+    /// Sends the next part of the file, without the blocks that the server copies. The server replies with
+    /// [`Reply::Changed`] once the content is stored.
     FileData { key: SyncKey, content: Compressed },
 
     /// Moves the staged large file into place if its size and content match `entry`. The server replies
@@ -186,7 +194,7 @@ impl Request {
             Self::CompareIndex { check, .. } => {
                 !matches!(check, FileCheck::None | FileCheck::Modes)
             }
-            Self::AddToRecipe { .. }
+            Self::ListBlocks { .. }
             | Self::FileData { .. }
             | Self::EndFile { .. }
             | Self::GiveUpFile { .. }
@@ -215,7 +223,7 @@ impl Request {
             | Self::CompareIndex { key, .. }
             | Self::Apply { key, .. }
             | Self::StartFile { key, .. }
-            | Self::AddToRecipe { key, .. }
+            | Self::ListBlocks { key, .. }
             | Self::FileData { key, .. }
             | Self::EndFile { key, .. }
             | Self::GiveUpFile { key, .. } => Some(key),
@@ -237,7 +245,6 @@ impl Request {
     pub fn weight(&self) -> usize {
         const BYTES_PER_REQUEST: usize = 1024;
         const BYTES_PER_PATH: usize = 128;
-        const BYTES_PER_CHUNK: usize = 40;
         const BYTES_PER_COPY: usize = 16;
         // Less than a path takes up, because a frame can hold 500,000 short paths and has to stay within
         // `MAX_UNANSWERED` on its own.
@@ -263,50 +270,15 @@ impl Request {
                 let lengths = skipped.iter().map(|path| path.as_str().len());
                 skipped.len() * BYTES_PER_SKIPPED_PATH + lengths.sum::<usize>()
             }
-            Self::StartFile { path, transfer, .. } => {
-                let copy_count = match transfer {
-                    Transfer::Blocks { copies, .. } => copies.len(),
-                    Transfer::Missing { .. } => 0,
-                };
-                path_weight(path) + copy_count * BYTES_PER_COPY
+            Self::ListBlocks { path, .. } => path_weight(path),
+            Self::StartFile { path, copies, .. } => {
+                path_weight(path) + copies.len() * BYTES_PER_COPY
             }
-            Self::AddToRecipe { chunks, .. } => chunks.len() * BYTES_PER_CHUNK,
             Self::FileData { content, .. } => content.compressed_length(),
             _ => 0,
         };
 
         BYTES_PER_REQUEST + content
-    }
-}
-
-/// How the content of a large file is transferred to the server.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Transfer {
-    /// The server copies these blocks from its own version of the file, and the client sends all others in
-    /// sequence. If the server's version does not have the content, the hash of the whole file does not
-    /// match.
-    Blocks {
-        /// Length of all blocks except the last. At least as long as [`block_length`] returns for the file.
-        block_length: u64,
-        copies: Vec<CopiedBlocks>,
-    },
-
-    /// The client sends a recipe, then only the chunks missing from the server's existing file. The server
-    /// reserves recipe space up front and refuses the file if all active sync recipes together would exceed
-    /// [`MAX_CHUNKS`](super::recipe::MAX_CHUNKS).
-    Missing {
-        /// Maximum number of chunks the recipe will contain.
-        chunk_count: u32,
-    },
-}
-
-impl Transfer {
-    /// The client sends every block of a file of `size` bytes.
-    pub fn whole(size: u64) -> Self {
-        Self::Blocks {
-            block_length: block_length(size),
-            copies: Vec::new(),
-        }
     }
 }
 
@@ -420,9 +392,9 @@ pub enum Reply {
     /// can also follow one or more [`IndexPart`](Self::IndexPart) replies.
     IndexLost(Failure),
 
-    /// Non-empty set of recipe chunks the server still needs. A chunk that appears several times in the
-    /// recipe is marked only at its first position. [`Changed`](Self::Changed) follows.
-    Missing(ChunkSet),
+    /// The blocks of the server's version of a file, or `None` if Yonder does not own a file at the path or
+    /// cannot read it.
+    Blocks(Option<BlockList>),
 
     /// The server applied the requested file changes except for the paths in `failed`.
     Changed {

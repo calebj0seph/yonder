@@ -23,7 +23,6 @@ use crate::{
         frame::Frame,
         hello::{HelloError, Refusal, ServerDetails, greet_client, refuse_client},
         message::{Failure, Reply, Request},
-        recipe::MAX_CHUNKS,
     },
     sync::id::Id,
     transport::{
@@ -41,7 +40,6 @@ use system::is_disk_full;
 use worker::Workers;
 
 mod apply;
-mod assembly;
 mod check;
 mod directory;
 mod incoming;
@@ -116,8 +114,6 @@ type Working = mpsc::Sender<Infallible>;
 struct OpenRoot {
     records: Records,
     client: Id,
-    /// Shared permit budget for recipe chunks across all syncs, limiting the memory they use.
-    recipe_room: Arc<Semaphore>,
     relays: Arc<Relays>,
     _lock: RootLock,
     /// Must stay last so Rust drops `_lock` and the other fields before `_working` signals completion.
@@ -574,7 +570,6 @@ async fn open_root(
         let opened = OpenRoot {
             records: Records::open(&root)?,
             client,
-            recipe_room: Arc::new(Semaphore::new(MAX_CHUNKS)),
             relays,
             _lock: lock,
             _working: working,
@@ -616,7 +611,7 @@ impl OpenRoot {
             | Request::CompareIndex { .. }
             | Request::Apply { .. }
             | Request::StartFile { .. }
-            | Request::AddToRecipe { .. }
+            | Request::ListBlocks { .. }
             | Request::FileData { .. }
             | Request::EndFile { .. }
             | Request::GiveUpFile { .. } => Reply::RootOpened,

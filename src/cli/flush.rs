@@ -75,8 +75,6 @@ Error codes:
   server-file-changing   Something on the server modifies or deletes a file as
                          soon as Yonder restores it (6)
   server-disk-full       The server's disk is full (6)
-  server-busy            Too many large files are being sent to the server at
-                         the same time (6)
   executable-bits-unclear
                          Every file is on the server, but Yonder cannot read
                          git's index locally, so some executable bits may be

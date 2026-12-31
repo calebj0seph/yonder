@@ -22,7 +22,7 @@ use crate::{
         frame::FrameCodec,
         message::{Failure, Reply, Request},
     },
-    sync::chunks::tests::noise,
+    sync::blocks::tests::noise,
     transport::{
         error::ConnectError,
         link::{LinkError, QUEUE_LENGTH, SILENCE_LIMIT, link},

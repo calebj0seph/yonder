@@ -109,10 +109,6 @@ pub enum FailureReason {
     /// The server's disk is full.
     DiskFull(Failure),
 
-    /// Other large files' recipes currently use the server's recipe budget. Space becomes available again
-    /// once those transfers finish.
-    NoRoom,
-
     /// Setting the executable bit requires replacing the file, because the existing file belongs to another
     /// user, has another hard link or cannot be read. A user-initiated flush sends the file's content after
     /// receiving this.
@@ -129,7 +125,7 @@ impl FailureReason {
             Self::Blocked(text) | Self::DiskFull(text) | Self::Failed(text) => {
                 *text = String::new().into();
             }
-            Self::NoRoom | Self::NeedsNewFile => {}
+            Self::NeedsNewFile => {}
         }
     }
 }

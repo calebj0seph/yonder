@@ -40,6 +40,9 @@ pub struct Plan {
 
     /// When the scan started, in nanoseconds since 1970.
     pub scan_started: i128,
+
+    /// Whether the server gets all blocks of a large file, even those that its own version has.
+    pub sends_whole_files: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,6 +56,10 @@ pub struct PlannedPut {
 
     /// Whether the server already has the file's content at `path`, so only its executable bit differs.
     pub has_content: bool,
+
+    /// Content of the file that the server has at `path` according to its index, or `None` if we don't know
+    /// it for sure.
+    pub server_content: Option<ContentId>,
 
     /// File metadata recorded by the scan for a large file that is sent individually.
     pub seen: Option<Stat>,
@@ -153,6 +160,12 @@ impl Plan {
                     replaces_file: server_entry.is_some_and(|known| *known != Entry::Directory),
                     has_content: !drifted.contains(path)
                         && server_entry.is_some_and(|known| known.has_content_of(&entry)),
+                    server_content: match server_entry {
+                        Some(Entry::File { content, .. }) if !drifted.contains(path) => {
+                            Some(*content)
+                        }
+                        _ => None,
+                    },
                     seen: scan.large.get(path).copied(),
                     copied_from: None,
                 }
@@ -167,6 +180,7 @@ impl Plan {
             unread,
             base: None,
             scan_started: scan.started,
+            sends_whole_files: false,
         }
     }
 

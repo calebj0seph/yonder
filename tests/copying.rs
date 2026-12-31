@@ -249,7 +249,7 @@ impl Drop for World {
     }
 }
 
-/// Builds a file large enough for chunked transfer where only the middle differs between versions.
+/// Builds a file large enough to be compared by blocks, of which only the middle differs between versions.
 fn large(version: &str) -> String {
     let lines = |numbers: Range<u32>| -> String {
         numbers.map(|number| format!("line {number}\n")).collect()

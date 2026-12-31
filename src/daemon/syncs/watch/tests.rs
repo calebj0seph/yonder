@@ -643,7 +643,7 @@ mod commands {
         // Write more files than can be in flight without a reply, so sending is still in progress.
         for number in 0..250 {
             let file = world.network.path(&format!("my-project/{number}"));
-            let content = crate::sync::chunks::tests::noise(number, MAX_UNANSWERED / 200);
+            let content = crate::sync::blocks::tests::noise(number, MAX_UNANSWERED / 200);
             fs::write(file, content).unwrap();
         }
 

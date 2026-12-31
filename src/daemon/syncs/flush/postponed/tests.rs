@@ -3,13 +3,13 @@ use tokio::time::sleep;
 use super::*;
 use crate::{
     daemon::syncs::watch::{FIRST_RETRY, LAST_RETRY},
-    protocol::change::FailureReason,
+    protocol::{change::FailureReason, message::Failure},
 };
 
 fn failed() -> PostponedFiles {
     let failed = FailedPath {
         path: "large".to_owned().try_into().unwrap(),
-        reason: FailureReason::NoRoom,
+        reason: FailureReason::DiskFull(Failure(String::new())),
     };
 
     PostponedFiles {

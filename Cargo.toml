@@ -19,7 +19,6 @@ blake3 = "1.8.9"
 cap-std = "4.0.3"
 clap = { version = "4.6", features = ["derive"] }
 etcetera = "0.11"
-fastcdc = "5.0.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "sink"] }
 getrandom = { version = "0.4.4", features = ["std"] }
 notify = { version = "9.0.1", default-features = false }

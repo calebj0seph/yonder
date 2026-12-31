@@ -60,8 +60,8 @@ fn covers(directory: &WirePath, path: &WirePath) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Test file contents. Some share the same length, the large ones share most of their chunks, and the last
-/// one repeats its chunks.
+/// Test file contents. Some share the same length, the large ones share most of their blocks, and the last
+/// one repeats its content.
 static CONTENTS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     let large = (0..20_000)
         .map(|number| format!("line {number}\n"))
@@ -79,7 +79,7 @@ static CONTENTS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Minimum size of a test file that both sides compare chunk by chunk.
+/// Minimum size of a test file that both sides compare block by block.
 const LARGE: u64 = 100_000;
 
 /// An action a user, build or other program can perform in a directory. Actions that do not match what is
@@ -217,7 +217,7 @@ const QUIET: Flush = Flush::Locked {
     is_known: false,
 };
 
-/// Returns all files under `root` at or above [`LARGE`], which both sides compare chunk by chunk.
+/// Returns all files under `root` at or above [`LARGE`], which both sides compare block by block.
 fn large_files(root: &Path) -> Vec<PathBuf> {
     let mut large = Vec::new();
     let mut directories = vec![root.to_owned()];

@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     protocol::{
         hello::{ClientDetails, Role, greet_server},
-        message::{SyncKey, Transfer},
+        message::SyncKey,
     },
     test_directory::TestDirectory,
     transport::{link::SILENCE_LIMIT, stream::tests::no_connections},
@@ -821,7 +821,8 @@ async fn a_new_connection_deletes_the_files_that_an_earlier_one_left() {
         number: 1,
         path: "file".to_owned().try_into().unwrap(),
         size: 100,
-        transfer: Transfer::whole(100),
+        block_length: 8192,
+        copies: Vec::new(),
     };
     first.request(start).await;
 

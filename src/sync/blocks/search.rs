@@ -10,6 +10,7 @@ use rayon::ThreadPool;
 
 use super::{
     BlockList, CopiedBlocks, checksum::Checksum, map_with_buffers, missing_ranges, read_exact_at,
+    tree::BlockHash,
 };
 
 #[cfg(test)]
@@ -75,7 +76,11 @@ pub fn find_copied_blocks(
             let content = &mut buffer[..(segment.end - segment.start) as usize];
             read_exact_at(file, content, segment.start)?;
 
-            let found = lookup.search(content, |number, content| old.has_block(number, content));
+            let found = lookup.search(content, |number, content| {
+                let number = u64::from(number);
+                let hash = BlockHash::of(content, number * old.block_length, old.size);
+                old.has(number, &hash)
+            });
             let shared = found.into_iter().map(|(offset, number)| Shared {
                 to: segment.start + offset as u64,
                 from: u64::from(number) * old.block_length,

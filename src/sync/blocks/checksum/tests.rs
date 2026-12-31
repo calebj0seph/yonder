@@ -1,5 +1,5 @@
 use super::*;
-use crate::sync::chunks::tests::noise;
+use crate::sync::blocks::tests::noise;
 
 #[test]
 fn a_checksum_has_the_sums_that_the_fields_describe() {

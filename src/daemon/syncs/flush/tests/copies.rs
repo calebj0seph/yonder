@@ -1,7 +1,7 @@
 //! Tests of files that the server copies from another path so the client does not send them again.
 
 use super::*;
-use crate::{server::staging::ROOM, sync::chunks::tests::noise};
+use crate::{server::staging::ROOM, sync::blocks::tests::noise};
 
 /// Sizes of a small and a large file.
 const SIZES: [usize; 2] = [30_000, 100_000];

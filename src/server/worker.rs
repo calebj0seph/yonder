@@ -23,6 +23,7 @@ use super::{
     apply::Applied,
     check::{Learned, check, show_modes},
     directory::{Steps, SyncDirectory},
+    incoming::Announced,
     index::IndexError,
     open_sync::OpenSync,
     records::Deletion,
@@ -33,7 +34,6 @@ use crate::{
         change::{Changes, FailedPath, Removal},
         frame::Frame,
         message::{Failure, FileCheck, MAX_OPEN_SYNCS, Reply, Request, SyncKey},
-        recipe::ChunkSet,
     },
     sync::{id::Id, index::Digest, name::SyncName, path::WirePath},
 };
@@ -448,30 +448,29 @@ impl Worker {
                 ("update the files in", self.change(&key, change))
             }
 
+            Request::ListBlocks { path, size, .. } => {
+                ("read a file in", self.list_blocks(&key, &path, size))
+            }
+
             Request::StartFile {
                 number,
                 path,
                 size,
-                transfer,
+                block_length,
+                copies,
                 ..
             } => {
-                let room = Arc::clone(&self.root.recipe_room);
+                let announced = Announced {
+                    path,
+                    size,
+                    block_length,
+                    copies,
+                };
                 let start = |sync: &mut OpenSync, directory: &_| {
                     sync.file_number = number;
-                    sync.start_file(directory, path, size, transfer, &room)
+                    sync.start_file(directory, announced)
                 };
                 ("receive a file for", self.change(&key, start))
-            }
-
-            Request::AddToRecipe { chunks, .. } => {
-                let add = |sync: &mut OpenSync, directory: &_| {
-                    let (missing, applied) = sync.add_to_recipe(directory, &chunks)?;
-                    if missing != ChunkSet::default() {
-                        send(Reply::Missing(missing));
-                    }
-                    Ok(applied)
-                };
-                ("receive a file for", self.change(&key, add))
             }
 
             Request::FileData { content, .. } => {
@@ -631,6 +630,19 @@ impl Worker {
         if open.index.set_all(&confirmed).is_err() {
             self.close();
         }
+    }
+
+    fn list_blocks(
+        &mut self,
+        key: &SyncKey,
+        path: &WirePath,
+        size: u64,
+    ) -> Result<Reply, IndexError> {
+        let root = Arc::clone(&self.root);
+        let steps = Arc::clone(&self.steps);
+        let sync = self.open(key)?;
+        let directory = root.records.directory(key, &steps)?;
+        Ok(Reply::Blocks(sync.list_blocks(&directory, path, size)?))
     }
 
     /// Runs a file-changing request and replies with any failed and overwritten paths.

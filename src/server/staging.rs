@@ -6,7 +6,7 @@
 use std::{
     collections::HashSet,
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Write},
 };
 
 use cap_std::fs::Dir;
@@ -46,8 +46,8 @@ pub const OTHER_CONTENT: &str = "the content does not match what the client anno
 /// Maximum buffer size in bytes held in memory while copying a file into staging.
 const COPY_BUFFER: u64 = 256 * 1024;
 
-/// Bytes of a file assembled from parts that may wait to be written to disk. Without a limit, the final flush
-/// on a slow disk could take so long that the client gives up waiting for the reply.
+/// Bytes of a large file that may wait to be written to disk. Without a limit, the final flush on a slow disk
+/// could take so long that the client gives up waiting for the reply.
 pub const MAX_UNFLUSHED: u64 = 64 * 1024 * 1024;
 
 /// Staging directory for one sync.
@@ -227,20 +227,6 @@ impl Staging {
     pub fn write(&self, file: &mut File, part: &[u8]) -> io::Result<()> {
         self.check_room(part.len() as u64)?;
         file.write_all(part)
-    }
-
-    /// Writes a part of a file at `offset`. The parts can be written in any order. Flushes to disk whenever a
-    /// part crosses a multiple of [`MAX_UNFLUSHED`] in the file.
-    pub fn write_at(&self, file: &mut File, offset: u64, part: &[u8]) -> io::Result<()> {
-        file.seek(SeekFrom::Start(offset))?;
-        self.write(file, part)?;
-
-        let end = offset + part.len() as u64;
-        if offset / MAX_UNFLUSHED != end / MAX_UNFLUSHED {
-            file.sync_data()?;
-        }
-
-        Ok(())
     }
 
     /// Returns a `StorageFull` error if writing `size` bytes would leave less than [`RESERVE`] bytes free.

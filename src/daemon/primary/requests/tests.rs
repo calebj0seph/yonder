@@ -139,11 +139,7 @@ mod answer {
     /// Otherwise a misbehaving server could send empty parts indefinitely.
     #[tokio::test]
     async fn with_an_empty_part_is_refused() {
-        for empty in [
-            Reply::IndexPart(Vec::new()),
-            Reply::Drifted(Vec::new()),
-            Reply::Missing(ChunkSet::default()),
-        ] {
+        for empty in [Reply::IndexPart(Vec::new()), Reply::Drifted(Vec::new())] {
             let line = Line::new();
             let mut request = line.send(compare("a")).await.unwrap();
             line.reply(&request, empty);
@@ -160,22 +156,11 @@ mod answer {
             check: FileCheck::None,
         };
 
-        let recipe = Request::AddToRecipe {
-            key: key("a"),
-            chunks: Vec::new(),
-        };
-
-        let mut chunks = ChunkSet::default();
-        chunks.insert(0);
         let drifted = Reply::Drifted(paths());
         let index = Reply::IndexPart(many_files(1).into_iter().collect());
-        let missing = Reply::Missing(chunks);
 
         for (request, parts) in [
             (without_check, vec![drifted.clone()]),
-            (compare("a"), vec![missing.clone()]),
-            (recipe.clone(), vec![index.clone()]),
-            (recipe, vec![missing.clone(), missing]),
             (part("a"), vec![drifted]),
             (Request::DeleteSync(key("a")), vec![index]),
         ] {
@@ -678,12 +663,14 @@ async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
         number: 1,
         path: "file".to_owned().try_into().unwrap(),
         size: 1,
-        transfer: crate::protocol::message::Transfer::whole(1),
+        block_length: 8192,
+        copies: Vec::new(),
     };
 
-    let recipe = Request::AddToRecipe {
+    let ask = Request::ListBlocks {
         key: sync.clone(),
-        chunks: Vec::new(),
+        path: "file".to_owned().try_into().unwrap(),
+        size: 1,
     };
 
     let give_up = Request::GiveUpFile {
@@ -691,7 +678,7 @@ async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
         number: 1,
     };
 
-    for request in [start, recipe, part("my-project"), give_up] {
+    for request in [ask, start, part("my-project"), give_up] {
         line.send(request).await.unwrap();
     }
     assert!(line.requests.finish_changes(&sync).await);

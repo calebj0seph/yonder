@@ -1,16 +1,10 @@
 //! Open state for a sync receiving changes and large files from a client.
 
-use std::{
-    io::{self, Read},
-    sync::Arc,
-};
-
-use tokio::sync::Semaphore;
+use std::io;
 
 use super::{
     apply::{Applied, Correction, New, apply, disk_full, failed, find_blocked},
-    assembly::{Assembly, Recipe},
-    directory::{Position, SyncDirectory},
+    directory::{Counted, Place, Position, SyncDirectory},
     incoming::{Announced, Incoming, NotStarted},
     index::{IndexError, Record, Seen, ServerIndex},
     staging::{OTHER_CONTENT, Staged, Staging},
@@ -18,13 +12,12 @@ use super::{
 };
 use crate::{
     protocol::{
-        change::{Changes, ContentSource, FailedPath, FailureReason, Put},
+        change::{Changes, ContentSource, FailedPath, Put},
         content::Compressed,
-        message::{SyncKey, Transfer},
-        recipe::{Chunk, ChunkSet, MAX_CHUNKS},
+        message::SyncKey,
     },
     sync::{
-        blocks::MIN_COMPARED,
+        blocks::{BlockList, MIN_COMPARED, block_length, turn_for},
         index::{ContentId, Entry, Executable},
         path::WirePath,
     },
@@ -46,18 +39,12 @@ pub struct OpenSync {
 pub enum LargeFile {
     None,
 
-    /// Refused because something is in the way or there is no room for the recipe or content. The client may
+    /// Refused because something is in the way or there is no room for the content. The client may
     /// already have sent further parts before learning of the refusal.
     Refused,
 
     /// The client is sending the blocks that the server cannot copy.
     Incoming(Box<Incoming>),
-
-    /// The client is still sending the recipe.
-    Recipe(Box<Recipe>),
-
-    /// The client is sending the chunks missing on the server.
-    Assembly(Box<Assembly>),
 }
 
 impl OpenSync {
@@ -205,58 +192,65 @@ impl OpenSync {
         Err(error)
     }
 
-    /// Starts receiving a large file unless something blocks its path or there is no room for its recipe or
-    /// content. `recipe_room` is the chunk permit pool shared by all active recipes across syncs.
+    /// Returns the blocks of the file at `path`, to be compared with a version of `size` bytes. Returns
+    /// `None` if Yonder does not own a file there or cannot read it.
+    pub fn list_blocks(
+        &self,
+        directory: &SyncDirectory,
+        path: &WirePath,
+        size: u64,
+    ) -> Result<Option<BlockList>, IndexError> {
+        let mut position = directory.position();
+        let place = position.find(path).ok();
+        let Some((old, status)) = self.open_ours(place.as_ref(), path)? else {
+            return Ok(None);
+        };
+
+        let turn = turn_for(status.size);
+        let pool = turn.as_ref().map(|turn| &turn.pool);
+        let count_step = || {
+            directory.steps.add();
+            Ok(())
+        };
+        // Both versions need blocks of the same length.
+        let block_length = block_length(size.max(status.size));
+        let read = BlockList::read(&old.file, status.size, block_length, pool, count_step);
+        Ok(read.ok().map(|(_, list)| list))
+    }
+
+    /// Opens the file at `path` if it can be read and Yonder owns it. The client may not learn anything about
+    /// the content of other files, even whether a block has a certain hash.
+    fn open_ours<'a>(
+        &self,
+        place: Option<&'a Place<'_>>,
+        path: &WirePath,
+    ) -> Result<Option<(Counted<'a>, Status)>, IndexError> {
+        let record = self.index.get(path)?;
+        let is_ours = record.is_some_and(|record| matches!(record.entry, Entry::File { .. }));
+        let place = place.filter(|place| is_ours && !place.is_mount_point);
+        Ok(place.and_then(|place| place.open_file(path.name()).ok()?))
+    }
+
+    /// Starts receiving a large file unless something blocks its path or there is no room for its content.
     pub fn start_file(
         &mut self,
         directory: &SyncDirectory,
-        path: WirePath,
-        size: u64,
-        transfer: Transfer,
-        recipe_room: &Arc<Semaphore>,
+        announced: Announced,
     ) -> Result<Applied, IndexError> {
         self.give_up_file();
-        let mut refusal = find_blocked(directory, &self.index, &path, size)?;
-
-        self.incoming = match transfer {
-            _ if refusal.is_some() => LargeFile::Refused,
-            Transfer::Blocks {
-                block_length,
-                copies,
-            } => {
-                let announced = Announced {
-                    path: path.clone(),
-                    size,
-                    block_length,
-                    copies,
-                };
-                match self.start_incoming(directory, announced)? {
-                    Ok(incoming) => LargeFile::Incoming(Box::new(incoming)),
-                    Err(failure) => {
-                        refusal = Some(failure);
-                        LargeFile::Refused
-                    }
+        let path = announced.path.clone();
+        let refusal = match find_blocked(directory, &self.index, &path, announced.size)? {
+            Some(failure) => Some(failure),
+            None => match self.start_incoming(directory, announced)? {
+                Ok(incoming) => {
+                    self.incoming = LargeFile::Incoming(Box::new(incoming));
+                    return Ok(Applied::default());
                 }
-            }
-
-            Transfer::Missing { chunk_count } => {
-                if chunk_count as usize > MAX_CHUNKS {
-                    return Err(io::Error::other("the client announced too many chunks").into());
-                }
-
-                match Arc::clone(recipe_room).try_acquire_many_owned(chunk_count) {
-                    Ok(room) => LargeFile::Recipe(Box::new(Recipe::new(path, size, room))),
-                    Err(_) => {
-                        refusal = Some(FailedPath {
-                            path,
-                            reason: FailureReason::NoRoom,
-                        });
-                        LargeFile::Refused
-                    }
-                }
-            }
+                Err(failure) => Some(failure),
+            },
         };
 
+        self.incoming = LargeFile::Refused;
         Ok(Applied {
             failed: refusal.into_iter().collect(),
             ..Applied::default()
@@ -271,22 +265,13 @@ impl OpenSync {
         announced: Announced,
     ) -> Result<Result<Incoming, FailedPath>, IndexError> {
         let path = announced.path.clone();
-        // Whether the hash of the new file matches reveals the content of the existing file, so only copy
-        // from a file Yonder owns.
-        let record = self.index.get(&path)?;
-        let is_ours = record.is_some_and(|record| matches!(record.entry, Entry::File { .. }));
-
         let mut position = directory.position();
-        let place = position.find(&path);
-        let old_file = place
-            .as_ref()
-            .ok()
-            .filter(|_| is_ours)
-            .and_then(|place| place.open_file(path.name()).ok()?);
+        let place = position.find(&path).ok();
+        let old = self.open_ours(place.as_ref(), &path)?;
+        let old = old.as_ref().map(|(old, _)| &old.file);
 
         // A new file, or one that is quick to send again, is only read by the next comparison instead.
-        let needs_flush = is_ours && announced.size >= MIN_COMPARED;
-        let old = old_file.as_ref().map(|(old, _)| &old.file);
+        let needs_flush = old.is_some() && announced.size >= MIN_COMPARED;
         let started = Incoming::start(
             announced,
             needs_flush,
@@ -304,54 +289,6 @@ impl OpenSync {
         }
     }
 
-    /// Appends `chunks` to the active large file's recipe. Once the recipe is complete, reuses matching
-    /// chunks from any existing Yonder-owned file at that path and returns the chunks still missing.
-    pub fn add_to_recipe(
-        &mut self,
-        directory: &SyncDirectory,
-        chunks: &[Chunk],
-    ) -> Result<(ChunkSet, Applied), IndexError> {
-        let mut recipe = match self.take_incoming() {
-            LargeFile::Recipe(recipe) => recipe,
-            LargeFile::Refused => {
-                self.incoming = LargeFile::Refused;
-                return Ok(Default::default());
-            }
-            _ => return Err(unexpected().into()),
-        };
-
-        recipe.add(chunks)?;
-        if !recipe.is_complete() {
-            self.incoming = LargeFile::Recipe(recipe);
-            return Ok(Default::default());
-        }
-
-        let path = recipe.path.clone();
-        // Reporting missing chunks reveals the existing file's content, so only reuse a file Yonder owns.
-        let record = self.index.get(&path)?;
-        let is_ours = record.is_some_and(|record| matches!(record.entry, Entry::File { .. }));
-
-        let mut position = directory.position();
-        let place = position.find(&path);
-        // If no readable Yonder-owned file exists at this path, every chunk is missing.
-        let old_file = place
-            .as_ref()
-            .ok()
-            .filter(|_| is_ours)
-            .and_then(|place| place.open_file(path.name()).ok()?);
-
-        // Cap reads at the initial size because another program could append faster than we read.
-        let old_content = old_file.map(|(file, status)| file.take(status.size));
-
-        match Assembly::start(*recipe, old_content, &mut self.staging, &directory.steps) {
-            Ok((assembly, missing)) => {
-                self.incoming = LargeFile::Assembly(Box::new(assembly));
-                Ok((missing, Applied::default()))
-            }
-            Err(error) => Ok((ChunkSet::default(), self.refuse(&path, error)?)),
-        }
-    }
-
     pub fn add_to_file(
         &mut self,
         directory: &SyncDirectory,
@@ -360,15 +297,11 @@ impl OpenSync {
         let part = content.decompress().map_err(io::Error::other)?;
 
         let (path, added) = match &mut self.incoming {
-            LargeFile::None | LargeFile::Recipe(_) => return Err(unexpected().into()),
+            LargeFile::None => return Err(unexpected().into()),
             LargeFile::Refused => return Ok(Applied::default()),
             LargeFile::Incoming(incoming) => (
                 incoming.path.clone(),
                 incoming.add(&part, &self.staging, &directory.steps),
-            ),
-            LargeFile::Assembly(assembly) => (
-                assembly.path.clone(),
-                assembly.add(&part, &self.staging, &directory.steps),
             ),
         };
 
@@ -399,17 +332,11 @@ impl OpenSync {
         entry: Entry,
     ) -> Result<Applied, IndexError> {
         let (checked, (path, staged)) = match self.take_incoming() {
-            LargeFile::None | LargeFile::Recipe(_) => return Err(unexpected().into()),
+            LargeFile::None => return Err(unexpected().into()),
             LargeFile::Refused => return Ok(Applied::default()),
             // A power cut can still take the content of a file that was not flushed to disk, so a later
             // comparison has to read that file.
             LargeFile::Incoming(incoming) => (incoming.check(&entry)?, incoming.into_staged()),
-            LargeFile::Assembly(assembly) => (
-                assembly
-                    .check(&entry, &self.staging, &directory.steps)?
-                    .map(Some),
-                assembly.into_staged(),
-            ),
         };
 
         let flushed_status = match checked {
@@ -442,9 +369,8 @@ impl OpenSync {
     /// Discards any in-flight large file transfer (or refusal) and removes its staged file if one exists.
     pub fn give_up_file(&mut self) {
         let (_, staged) = match self.take_incoming() {
-            LargeFile::None | LargeFile::Refused | LargeFile::Recipe(_) => return,
+            LargeFile::None | LargeFile::Refused => return,
             LargeFile::Incoming(incoming) => incoming.into_staged(),
-            LargeFile::Assembly(assembly) => assembly.into_staged(),
         };
 
         self.staging.discard(&staged);

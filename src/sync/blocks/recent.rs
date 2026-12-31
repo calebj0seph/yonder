@@ -39,6 +39,7 @@ struct Recent {
 ///
 /// A server can claim to have any content. If we used the list of another sync, the missing question would
 /// tell the server that the user has that content there.
+#[derive(Clone)]
 pub struct SyncLists {
     sync: Id,
     all: RecentLists,

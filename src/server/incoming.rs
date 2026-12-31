@@ -11,18 +11,15 @@ use super::{
     staging::{MAX_UNFLUSHED, OTHER_CONTENT, Staged, Staging},
     system::{self, Status},
 };
-use crate::{
-    sync::{
-        blocks::{
-            BlockHashes, CopiedBlocks, MIN_PARALLEL_SIZE, READ_LENGTH, block_length,
-            map_with_buffers,
-            tree::{BlockHash, combine},
-        },
-        index::Entry,
-        path::WirePath,
-        positional::{read_exact_at, write_all_at},
+use crate::sync::{
+    blocks::{
+        BlockHashes, CopiedBlocks, READ_LENGTH, block_length, map_with_buffers, missing_ranges,
+        tree::{BlockHash, combine},
+        turn_for,
     },
-    threads::ThreadTurn,
+    index::Entry,
+    path::WirePath,
+    positional::{read_exact_at, write_all_at},
 };
 
 #[cfg(test)]
@@ -104,11 +101,9 @@ impl Incoming {
             return Err(io::Error::other("the client announced blocks of a wrong length").into());
         }
 
-        let block_count = size.div_ceil(length);
-        let missing: Vec<_> = find_missing(&copies, block_count)?
-            .into_iter()
-            .map(|blocks| blocks.start * length..size.min(blocks.end * length))
-            .collect();
+        let missing = missing_ranges(&copies, size, length).ok_or_else(|| {
+            io::Error::other("the client sent blocks to copy that do not fit the file")
+        })?;
 
         let (file, staged) = staging.create(size)?;
         let mut incoming = Self {
@@ -158,8 +153,7 @@ impl Incoming {
             ranges.map(|range| range.end - range.start).sum()
         };
 
-        let is_parallel = length_of(&runs) >= MIN_PARALLEL_SIZE;
-        let turn = is_parallel.then(ThreadTurn::take).flatten();
+        let turn = turn_for(length_of(&runs));
         let pool = turn.as_ref().map(|turn| &turn.pool);
 
         let mut copied = Vec::new();
@@ -272,31 +266,6 @@ impl Incoming {
     pub fn into_staged(self) -> (WirePath, Staged) {
         (self.path, self.staged)
     }
-}
-
-/// Returns the blocks that `copies` leave out of a file with `block_count` blocks. A client can send
-/// anything, so this fails if the copies are not in order or do not fit into the file.
-fn find_missing(copies: &[CopiedBlocks], block_count: u64) -> io::Result<Vec<Range<u64>>> {
-    let mut missing = Vec::new();
-    let mut next = 0;
-    for copy in copies {
-        let first = u64::from(copy.first);
-        let end = first + u64::from(copy.count);
-        if first < next || copy.count == 0 || end > block_count {
-            let message = "the client sent blocks to copy that do not fit the file";
-            return Err(io::Error::other(message));
-        }
-
-        if first > next {
-            missing.push(next..first);
-        }
-        next = end;
-    }
-
-    if next < block_count {
-        missing.push(next..block_count);
-    }
-    Ok(missing)
 }
 
 /// Divides `copy` into runs of at most `run_blocks` blocks, which are `run_length` bytes long.

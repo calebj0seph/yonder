@@ -5,12 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::*;
+use super::{changed_blocks::MAX_FILES, *};
 use crate::daemon::{
     local::LocalDirectory,
     registry::{LocalKey, Registry},
 };
 use crate::sync::{
+    blocks::MIN_COMPARED,
     id::Id,
     ignore::{self, IgnoreFileError},
     source::tests::plain_file,
@@ -22,12 +23,13 @@ use crate::test_symlink::symlink;
 pub struct Place {
     directory: TestDirectory,
     refused: Arc<AtomicU64>,
+    pub recent_lists: SyncLists,
 }
 
-/// Receiver for outgoing requests and sender for missing-chunk replies paired with a [`Sender`].
+/// Receiver for outgoing requests and sender for the answers about blocks, paired with a [`Sender`].
 pub struct Queues {
     pub outgoing: mpsc::Receiver<Outgoing>,
-    pub missing: mpsc::Sender<Counted<ChunkSet>>,
+    pub answers: mpsc::Sender<Option<ServerBlocks>>,
 }
 
 impl Place {
@@ -38,6 +40,7 @@ impl Place {
         Self {
             directory,
             refused: Arc::default(),
+            recent_lists: SyncLists::unshared(),
         }
     }
 
@@ -65,7 +68,7 @@ impl Place {
         capacity: usize,
     ) -> (Sender, Plan, Queues) {
         let (queue, outgoing) = mpsc::channel(capacity);
-        let (missing, awaited) = mpsc::channel(1);
+        let (answers, awaited) = mpsc::channel(MAX_FILES);
 
         let key = SyncKey {
             name: "my-project".to_owned().try_into().unwrap(),
@@ -93,6 +96,7 @@ impl Place {
             queue,
             Arc::default(),
             Arc::clone(&self.refused),
+            self.recent_lists.clone(),
             awaited,
         );
 
@@ -109,6 +113,7 @@ impl Place {
                 entry: seen.map_or(entry, |_| plain_file(&content)),
                 replaces_file: are_known,
                 has_content: false,
+                server_content: None,
                 seen,
                 copied_from: None,
             }
@@ -120,7 +125,7 @@ impl Place {
             ..Plan::default()
         };
 
-        (sender, plan, Queues { outgoing, missing })
+        (sender, plan, Queues { outgoing, answers })
     }
 
     /// Sends `files` as existing server files whose content differed at scan time, running `change` before
@@ -284,8 +289,8 @@ fn a_file_is_sent_with_its_executable_bit() {
             *executable = scanned.executable();
         }
 
-        // Tell the sender that the server needs no chunks when comparing a large file.
-        queues.missing.try_send(ChunkSet::default().into()).unwrap();
+        // The answer about the blocks of a large file.
+        queues.answers.try_send(None).unwrap();
         let (sent, messages) = send_all(sender, plan, queues);
         assert_eq!(sent.unwrap().unread, []);
 

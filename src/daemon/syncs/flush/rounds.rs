@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     failure::{self, MAX_FAILED},
     interruption, name_clashes,
-    outgoing::{Interrupted, Outgoing, Sender, Sent, Step, Unread},
+    outgoing::{Interrupted, Outgoing, Sender, Sent, Step, Unread, changed_blocks::MAX_FILES},
     plan::{Client, Plan},
     postponed::PostponedFiles,
     unfinished::Unfinished,
@@ -177,8 +177,8 @@ pub struct SentContent {
     /// Each path appears once for every time it was sent.
     pub paths: Vec<String>,
 
-    /// Compressed bytes sent to the server. Chunks the server reuses from its existing copy of a large
-    /// file are not counted.
+    /// Compressed bytes sent to the server. Blocks that the server copies from its version of a large file
+    /// are not counted.
     pub bytes: u64,
 
     /// Path of the most recently announced large file, held until a data part or `EndFile` is sent.
@@ -317,6 +317,7 @@ pub async fn run(
         progress.failed.clear();
         progress.more_failed = 0;
 
+        failures.is_last_round = round == MAX_ROUNDS;
         let done = source
             .run_round(primary, &scanned, index, drifted, &mut failures, progress)
             .await?;
@@ -501,6 +502,10 @@ impl Source<'_> {
 
         for put in &mut plan.puts {
             put.has_content &= !progress.needs_new_file.contains(&put.path);
+            if failures.count > 0 {
+                // The server may have refused a file because its version is not the one in its index.
+                put.server_content = None;
+            }
             if failures.has_copied || progress.base.is_some() {
                 put.copied_from = None;
             }
@@ -516,6 +521,8 @@ impl Source<'_> {
         }
 
         plan.base.clone_from(&progress.base);
+        // A program on the server can rewrite a file so often that its blocks are never those of the list.
+        plan.sends_whole_files = failures.is_last_round && failures.count > 0;
         let kept = std::mem::take(&mut plan.kept);
         let unread = std::mem::take(&mut plan.unread);
 
@@ -582,6 +589,12 @@ impl Source<'_> {
         let comparison = primary.start_comparison(self.key(), digest, check).await?;
         self.take_answers(answers, failures, progress).await?;
 
+        let refused = failures.to_read_again();
+        if !refused.is_empty() {
+            let forgotten = self.syncs.forget_scanned(self.sync, refused).await;
+            forgotten.map_err(|error| scan_failed(self.name, self.sync, &error))?;
+        }
+
         let refused = failures
             .to_postpone()
             .into_iter()
@@ -632,9 +645,11 @@ impl Source<'_> {
     ) -> Result<(Sent, Answers), CliError> {
         let (queue, mut outgoing) = mpsc::channel(QUEUE_LENGTH);
 
-        // Dropping `missing` on error unblocks the reader thread. It cannot travel inside `queue`, because
-        // a message already in `queue` when the queue closes stays buffered there.
-        let (missing, awaited) = mpsc::channel(1);
+        // Dropping `block_answers` on error unblocks the reader thread. It cannot travel inside `queue`,
+        // because a message already in `queue` when the queue closes stays buffered there. The channel has
+        // room for all answers of a group, because the reader thread can still be asking when the first one
+        // arrives.
+        let (block_answers, awaited) = mpsc::channel(MAX_FILES);
 
         let sender = Sender::new(
             Arc::clone(self.root),
@@ -644,6 +659,7 @@ impl Source<'_> {
             queue,
             Arc::clone(&primary.last_file),
             Arc::clone(&failures.refused),
+            self.syncs.recent_lists.of(&self.sync.id),
             awaited,
         );
 
@@ -668,16 +684,17 @@ impl Source<'_> {
                             answers.push_back((step, unfinished.send(request).await?));
                             progress.sent.add(content);
                         }
+                        Next::Answer(Step::ListBlocks, Reply::Blocks(list), answer) => {
+                            let memory = answer.last.expect("every last reply has a reservation");
+                            let list = list.map(|list| Counted::new(Arc::new(list), memory));
+                            // Ignore send errors if the reader thread has already exited.
+                            let _ = block_answers.send(list).await;
+                        }
                         Next::Answer(step, reply, answer) => {
                             if let Err(error) =
                                 self.take_answer(step, reply, answer.last, failures, progress)
                             {
                                 return Ok(ControlFlow::Break(Some(error)));
-                            }
-
-                            if step == Step::EndRecipe {
-                                // Ignore send errors if the reader thread has already exited.
-                                let _ = missing.send(answer.missing).await;
                             }
                         }
                         Next::Refused(error) => return Ok(ControlFlow::Break(Some(error))),
@@ -704,7 +721,7 @@ impl Source<'_> {
                     ControlFlow::Continue(()) => {}
                     ControlFlow::Break(None) => break,
                     ControlFlow::Break(Some(error)) => {
-                        // Closing the receiver stops the reader thread at the next chunk or request.
+                        // Closing the receiver stops the reader thread at the next read or request.
                         outgoing.close();
 
                         // Drain pending answers so we record any server-side edits we already overwrote.
@@ -717,7 +734,7 @@ impl Source<'_> {
             Ok(answers)
         };
 
-        // Returning on error drops `outgoing` and `missing`, stopping the reader thread.
+        // Returning on error drops `outgoing` and `block_answers`, stopping the reader thread.
         tokio::try_join!(read, send)
     }
 
@@ -767,7 +784,7 @@ impl Source<'_> {
             Reply::Changed {
                 failed,
                 overwritten,
-            } => {
+            } if step != Step::ListBlocks => {
                 let restored = overwritten.into_iter().filter(|path| failures.knows(path));
                 let restored_before = progress.restored.len();
                 progress.restored.extend(restored);
@@ -799,6 +816,8 @@ impl Source<'_> {
 
                 Ok(())
             }
+            // Nobody waits for the blocks any more.
+            Reply::Blocks(_) if step == Step::ListBlocks => Ok(()),
             Reply::IndexLost(reason) => Err(index_lost(self.name, &reason)),
             reply => Err(unexpected(&reply)),
         }
@@ -1035,7 +1054,7 @@ struct Failed {
     reason: FailureReason,
 
     /// Whether another round of this flush cannot fix the failure. A blocking entry needs user action,
-    /// and disk space or recipe room only frees up when other files or flushes finish.
+    /// and disk space only frees up when other files or flushes finish.
     is_lasting: bool,
 }
 
@@ -1068,6 +1087,8 @@ struct Failures {
 
     /// Sequence number of the large file currently being answered by the server.
     receiving: Option<u64>,
+
+    is_last_round: bool,
 
     /// Whether a completed round has already offered server-side copies. Any files still missing
     /// afterwards are sent normally.
@@ -1193,7 +1214,6 @@ impl Failures {
             let is_lasting = match one.reason {
                 FailureReason::Blocked(_)
                 | FailureReason::NeedsNewFile
-                | FailureReason::NoRoom
                 | FailureReason::DiskFull(_) => true,
                 FailureReason::Failed(_) => false,
             };
@@ -1243,6 +1263,16 @@ impl Failures {
                 path: path.clone().try_into().expect("it was a `WirePath`"),
                 reason: failed.reason.clone(),
             })
+            .collect()
+    }
+
+    /// Returns the paths that the next round tries again. The server can have refused a file whose content is
+    /// not what the scan saw, although its size and modification time are.
+    fn to_read_again(&self) -> Vec<WirePath> {
+        self.paths
+            .iter()
+            .filter(|(_, failed)| !failed.is_lasting)
+            .map(|(path, _)| path.clone().try_into().expect("it was a `WirePath`"))
             .collect()
     }
 

@@ -2,6 +2,7 @@
 
 use std::{
     io::{Seek, SeekFrom, Write},
+    ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
 };
@@ -9,7 +10,7 @@ use std::{
 use super::*;
 use crate::{
     daemon::local::LocalDirectory,
-    sync::{chunks::tests::noise, scan::Reads},
+    sync::{blocks::tests::noise, scan::Reads},
     test_moments,
 };
 
@@ -33,10 +34,16 @@ async fn with_large_change(files: &[&str]) -> (Network, Arc<Syncs>) {
     (network, syncs)
 }
 
-/// Runs `action` while the recipe for `a` is in flight. The client reads nothing until the server replies.
-fn during_large_change(network: &Network, action: impl FnOnce(PathBuf) + Send + 'static) {
+/// Runs `action` while the client asks about the blocks of `a`. It reads nothing until the server replies.
+fn during_large_change(
+    network: &Network,
+    syncs: &Syncs,
+    action: impl FnOnce(PathBuf) + Send + 'static,
+) {
+    // The client would not ask about a version that it has read recently.
+    syncs.recent_lists.clear();
     let root = network.path("my-project");
-    let is_meant = |request: &Request| matches!(request, Request::AddToRecipe { .. });
+    let is_meant = |request: &Request| matches!(request, Request::ListBlocks { .. });
     network.before("devbox", is_meant, move || action(root));
 }
 
@@ -57,7 +64,7 @@ async fn that_leave_out_a_file_keep_what_is_written_then() {
         let (network, syncs) = with_large_change(&["z"]).await;
         fs::write(network.path("my-project/z"), "new").unwrap();
 
-        during_large_change(&network, |root| {
+        during_large_change(&network, &syncs, |root| {
             fs::write(root.join(".yonderignore"), "z\n").unwrap();
             fs::write(root.join("z"), SECRET).unwrap();
         });
@@ -68,6 +75,78 @@ async fn that_leave_out_a_file_keep_what_is_written_then() {
         let large = fs::read(network.path("devbox/my-project/a")).unwrap();
         assert!(large == noise(2, 200_000));
     }
+}
+
+/// The scan cache cannot see such a change.
+#[tokio::test]
+async fn that_keep_the_size_and_time_of_a_file_arrive() {
+    const BLOCK: Range<usize> = 19 * 8192..20 * 8192;
+    let old = noise(2, 200_000);
+
+    // The client does not know the content of the first block, so it sees the change when it reads the block.
+    // The server has the second one elsewhere, and only the hash of the whole file differs from the scan.
+    for block in [&noise(3, BLOCK.len()), &old[..BLOCK.len()]] {
+        let (network, syncs) = with_large_change(&[]).await;
+        let file = network.path("my-project/a");
+        fs::write(&file, &old).unwrap();
+        expect_success(&flush(&syncs).await);
+
+        // The insertion moves the rest of the file, so the client reads that part again to compare it.
+        let mut inserted = old.clone();
+        inserted.splice(50_000..50_000, *b"insertion");
+        fs::write(&file, &inserted).unwrap();
+        let modified = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let set_time = move |file: &Path| {
+            let file = fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+        set_time(&file);
+
+        let mut changed = inserted;
+        changed[BLOCK].copy_from_slice(block);
+        let content = changed.clone();
+        during_large_change(&network, &syncs, move |root| {
+            fs::write(root.join("a"), content).unwrap();
+            set_time(&root.join("a"));
+        });
+
+        expect_success(&flush(&syncs).await);
+        assert!(fs::read(network.path("devbox/my-project/a")).unwrap() == changed);
+    }
+}
+
+/// Changes `a` in each of the next `count` rounds after the client has asked about the server's blocks.
+fn change_in_each_round(network: Arc<Network>, syncs: Arc<Syncs>, count: u8) {
+    if count == 0 {
+        return;
+    }
+
+    let (during, asking) = (Arc::clone(&network), Arc::clone(&syncs));
+    during_large_change(&during, &asking, move |root| {
+        let mut content = noise(1, 200_000);
+        content[0] ^= count;
+        fs::write(root.join("a"), content).unwrap();
+        change_in_each_round(network, syncs, count - 1);
+    });
+}
+
+/// Only a change on the server makes the last round send the whole file.
+#[tokio::test]
+async fn that_use_up_all_rounds_but_the_last_still_send_only_the_changed_blocks() {
+    let (network, syncs) = with_large_change(&[]).await;
+    let mut content = noise(1, 200_000);
+    content[0] ^= 200;
+    fs::write(network.path("my-project/a"), content).unwrap();
+
+    let network = Arc::new(network);
+    change_in_each_round(Arc::clone(&network), Arc::clone(&syncs), 2);
+    let transferred_before = network.transferred("devbox");
+    expect_success(&flush(&syncs).await);
+    assert!(network.transferred("devbox") - transferred_before < 50_000);
+
+    let mut expected = noise(1, 200_000);
+    expected[0] ^= 1;
+    assert!(fs::read(network.path("devbox/my-project/a")).unwrap() == expected);
 }
 
 /// Windows matches a directory or file under any capitalisation, whereas an ignore pattern matches only one.
@@ -92,7 +171,7 @@ async fn that_only_change_the_capitalisation_give_away_nothing_that_is_left_out(
         fs::write(network.path("my-project/a"), noise(3, 200_000)).unwrap();
         fs::write(network.path("my-project/export/deep/z"), "new").unwrap();
 
-        during_large_change(&network, move |root| {
+        during_large_change(&network, &syncs, move |root| {
             fs::rename(root.join(old), root.join(new)).unwrap();
             fs::write(root.join("export/deep/z"), SECRET).unwrap();
         });
@@ -112,7 +191,7 @@ async fn that_remove_the_ignore_file_end_the_flush() {
         fs::write(network.path("my-project/.yonderignore"), "z\n").unwrap();
         fs::write(network.path("my-project/z"), SECRET).unwrap();
 
-        during_large_change(&network, |root| {
+        during_large_change(&network, &syncs, |root| {
             fs::remove_file(root.join(".yonderignore")).unwrap();
         });
 
@@ -131,7 +210,7 @@ async fn that_add_an_ignore_file_for_a_moment_end_the_flush_after_another_scan()
 
         let runtime = tokio::runtime::Handle::current();
         let others = Arc::clone(&syncs);
-        during_large_change(&network, move |root| {
+        during_large_change(&network, &syncs, move |root| {
             fs::write(root.join(".yonderignore"), "z\n").unwrap();
             fs::write(root.join("z"), SECRET).unwrap();
 
@@ -162,7 +241,7 @@ async fn that_add_an_ignore_file_for_a_moment_end_the_flush_that_has_seen_it() {
 
         let network = Arc::new(network);
         let later = Arc::clone(&network);
-        during_large_change(&network, move |root| {
+        during_large_change(&network, &syncs, move |root| {
             fs::write(root.join(".yonderignore"), "z\n").unwrap();
             fs::write(root.join("z"), SECRET).unwrap();
 
@@ -431,9 +510,9 @@ async fn that_never_end_are_reported_after_an_upload_in_each_round() {
 }
 
 /// Deletes `z` during the upload of `a` in each round, and changes both files again at the end of the round.
-fn lose_file_in_each_round(network: Arc<Network>, rounds: Arc<AtomicUsize>) {
-    let during = Arc::clone(&network);
-    during_large_change(&during, move |root| {
+fn lose_file_in_each_round(network: Arc<Network>, syncs: Arc<Syncs>, rounds: Arc<AtomicUsize>) {
+    let (during, asking) = (Arc::clone(&network), Arc::clone(&syncs));
+    during_large_change(&during, &asking, move |root| {
         fs::remove_file(root.join("z")).unwrap();
         let round = rounds.fetch_add(1, Ordering::Relaxed) + 1;
 
@@ -442,7 +521,7 @@ fn lose_file_in_each_round(network: Arc<Network>, rounds: Arc<AtomicUsize>) {
         network.before("devbox", is_end, move || {
             fs::write(root.join("a"), noise(2 + round as u64, 200_000)).unwrap();
             fs::write(root.join("z"), "new".repeat(round)).unwrap();
-            lose_file_in_each_round(next, rounds);
+            lose_file_in_each_round(next, syncs, rounds);
         });
     });
 }
@@ -454,7 +533,11 @@ async fn that_lose_a_file_in_each_round_are_reported() {
 
     let network = Arc::new(network);
     let rounds = Arc::new(AtomicUsize::new(0));
-    lose_file_in_each_round(Arc::clone(&network), Arc::clone(&rounds));
+    lose_file_in_each_round(
+        Arc::clone(&network),
+        Arc::clone(&syncs),
+        Arc::clone(&rounds),
+    );
     let copy = flush(&syncs).await;
     network.cancel_before("devbox");
 
@@ -468,7 +551,9 @@ async fn that_lose_a_file_in_each_round_are_reported() {
 async fn that_delete_a_file_before_it_is_sent_delete_it_on_the_server() {
     let (network, syncs) = with_large_change(&["z"]).await;
     fs::write(network.path("my-project/z"), "new").unwrap();
-    during_large_change(&network, |root| fs::remove_file(root.join("z")).unwrap());
+    during_large_change(&network, &syncs, |root| {
+        fs::remove_file(root.join("z")).unwrap()
+    });
 
     let copy = flush(&syncs).await;
     let changes = expect_success(&copy);
@@ -553,7 +638,7 @@ mod with_only_a_new_executable_bit {
         make_executable(&network, "z");
         fs::write(network.path("devbox/my-project/z"), "theirs").unwrap();
 
-        during_large_change(&network, |root| {
+        during_large_change(&network, &syncs, |root| {
             fs::write(root.join(".yonderignore"), "other\n").unwrap();
         });
 

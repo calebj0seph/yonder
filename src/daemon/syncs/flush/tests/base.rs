@@ -12,7 +12,7 @@ use crate::{
         watcher::{Notice, WatchError},
     },
     ipc::sync::NewSync,
-    sync::chunks::tests::noise,
+    sync::blocks::tests::noise,
 };
 
 const COUNT: usize = 40;

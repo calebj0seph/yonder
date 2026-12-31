@@ -4,10 +4,7 @@ use proptest::{collection::vec, prelude::*};
 
 use super::*;
 use crate::{
-    sync::{
-        blocks::tests::{file_with, list_of},
-        chunks::tests::noise,
-    },
+    sync::blocks::tests::{file_with, list_of, noise},
     threads::start_threads,
 };
 

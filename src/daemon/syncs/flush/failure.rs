@@ -52,13 +52,6 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
             Some(reason),
             DISK_FULL_HINT.to_owned(),
         ),
-        FailureReason::NoRoom => (
-            "server-busy",
-            "too many large files are being sent to the server at the same time",
-            None,
-            "Wait for the other flushes to this server to finish, then run the command again."
-                .to_owned(),
-        ),
         FailureReason::NeedsNewFile => (
             EXECUTABLE_BIT_NOT_SET,
             "setting the executable bit requires replacing the file on the server",

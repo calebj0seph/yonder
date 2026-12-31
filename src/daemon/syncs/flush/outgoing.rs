@@ -1,11 +1,11 @@
 //! Reading local files for a flush and packing them into outgoing requests.
 //!
 //! This runs on its own thread, which gets others to compress many small files. Because the queue to the
-//! connection is short, only a limited number of messages and small files and at most one file's recipe stay
-//! in memory, however large the files are.
+//! connection is short, only a limited number of messages and small files and the block lists of one group of
+//! files stay in memory, however large the files are.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read, Seek},
     sync::{
@@ -20,16 +20,14 @@ use tokio::sync::mpsc;
 use super::plan::{CopySource, Plan, PlannedPut};
 use crate::{
     daemon::local::OpenDirectory,
-    daemon::primary::requests::memory::Counted,
     daemon::syncs::scan::Seen,
     protocol::{
         change::{Changes, ContentSource, MAX_CHANGES, MAX_PATHS_LENGTH, Put, Removal},
         content::{Compressed, MAX_CONTENT_LENGTH},
-        message::{Request, SyncKey, Transfer},
-        recipe::ChunkSet,
+        message::{Request, SyncKey},
     },
     sync::{
-        blocks::MIN_COMPARED,
+        blocks::{CopiedBlocks, block_length, recent::SyncLists},
         ignore::IgnoreFile,
         index::{ContentId, Entry, Executable},
         path::WirePath,
@@ -39,12 +37,12 @@ use crate::{
     threads::{MIN_PARALLEL, map_all, start_threads},
 };
 
-use parts::{Reading, Recipe};
+use changed_blocks::{ServerBlocks, group_length};
 
 #[cfg(test)]
 use crate::test_moments::{self, Moment};
 
-mod parts;
+pub mod changed_blocks;
 #[cfg(test)]
 pub mod tests;
 
@@ -76,9 +74,8 @@ pub enum Step {
     /// Moves the staged large file into place, if nothing fails.
     EndFile,
 
-    /// Completes a large file's recipe. The [`Sender`] then waits for the server to report which chunks it
-    /// needs.
-    EndRecipe,
+    /// Asks for the blocks of the server's version of a file. The [`Sender`] then waits for the answer.
+    ListBlocks,
 }
 
 impl Step {
@@ -86,7 +83,7 @@ impl Step {
     pub fn changes_files(self) -> bool {
         match self {
             Self::Change | Self::EndFile => true,
-            Self::StartFile(_) | Self::FilePart | Self::EndRecipe => false,
+            Self::StartFile(_) | Self::FilePart | Self::ListBlocks => false,
         }
     }
 }
@@ -141,6 +138,8 @@ pub struct Sender {
     base: Option<SyncKey>,
     /// See [`Plan::scan_started`].
     scan_started: i128,
+    /// See [`Plan::sends_whole_files`].
+    sends_whole_files: bool,
     queue: mpsc::Sender<Outgoing>,
     /// Threads for compressing small files, if the plan has many.
     pool: Option<ThreadPool>,
@@ -151,8 +150,11 @@ pub struct Sender {
     last_file: Arc<AtomicU64>,
     /// Sequence number of the last large file refused by the server, so we stop sending its parts.
     refused: Arc<AtomicU64>,
-    /// Receives the missing-chunk set from the server once for each completed recipe.
-    missing: mpsc::Receiver<Counted<ChunkSet>>,
+    recent_lists: SyncLists,
+    /// Receives the answer to each `ListBlocks` request, or `None` if the server has no such file.
+    answers: mpsc::Receiver<Option<ServerBlocks>>,
+    /// Blocks of the server's version for each changed file in the current group, as far as we know them.
+    server_blocks: HashMap<WirePath, ServerBlocks>,
     /// Whether a part of the current large file has been sent.
     has_sent_data: bool,
     sent: Sent,
@@ -168,7 +170,8 @@ impl Sender {
         queue: mpsc::Sender<Outgoing>,
         last_file: Arc<AtomicU64>,
         refused: Arc<AtomicU64>,
-        missing: mpsc::Receiver<Counted<ChunkSet>>,
+        recent_lists: SyncLists,
+        answers: mpsc::Receiver<Option<ServerBlocks>>,
     ) -> Self {
         Self {
             opener: Opener::new(root.handle()),
@@ -178,13 +181,16 @@ impl Sender {
             key,
             base: None,
             scan_started: 0,
+            sends_whole_files: false,
             queue,
             pool: None,
             batch: Batch::default(),
             full_batches: Vec::new(),
             last_file,
             refused,
-            missing,
+            recent_lists,
+            answers,
+            server_blocks: HashMap::new(),
             has_sent_data: false,
             sent: Sent::default(),
         }
@@ -204,6 +210,7 @@ impl Sender {
     fn send_all(&mut self, plan: Plan) -> Result<(), Interrupted> {
         self.base = plan.base;
         self.scan_started = plan.scan_started;
+        self.sends_whole_files = plan.sends_whole_files;
         if plan.puts.len() >= MIN_PARALLEL {
             self.pool = start_threads();
         }
@@ -243,7 +250,27 @@ impl Sender {
     }
 
     fn send_puts(&mut self, puts: Vec<PlannedPut>) -> Result<(), Interrupted> {
-        for put in &puts {
+        let mut rest = &*puts;
+        while !rest.is_empty() {
+            let (group, later) = rest.split_at(group_length(rest));
+            self.send_puts_together(group)?;
+            rest = later;
+        }
+
+        // Check `unread` as well as `gone`, because Windows refuses access to a directory that was
+        // deleted while open.
+        let is_incomplete = !self.sent.gone.is_empty() || !self.sent.unread.is_empty();
+        if is_incomplete && !self.root.is_in_place() {
+            return Err(Interrupted::RootMissing);
+        }
+
+        self.send_batch()
+    }
+
+    fn send_puts_together(&mut self, group: &[PlannedPut]) -> Result<(), Interrupted> {
+        self.learn_server_blocks(group)?;
+
+        for put in group {
             if self.send_put(put)? {
                 continue;
             }
@@ -255,15 +282,7 @@ impl Sender {
                 self.sent.gone.push(put.path.clone());
             }
         }
-
-        // Check `unread` as well as `gone`, because Windows refuses access to a directory that was
-        // deleted while open.
-        let is_incomplete = !self.sent.gone.is_empty() || !self.sent.unread.is_empty();
-        if is_incomplete && !self.root.is_in_place() {
-            return Err(Interrupted::RootMissing);
-        }
-
-        self.send_batch()
+        Ok(())
     }
 
     /// Sends `put`, returning `false` if nothing remains at `put.path`.
@@ -541,19 +560,11 @@ impl Sender {
         // Close cached parent handles because reading the whole file can take a long time.
         self.opener.close();
 
-        if put.replaces_file && seen.size >= MIN_COMPARED {
-            let is_wanted = || !self.queue.is_closed();
-            match Recipe::read(put, &mut file, seen.size, is_wanted)? {
-                Reading::Complete(recipe) => {
-                    return self.send_parts(put, &mut file, seen.size, &recipe);
-                }
-                Reading::Changed => return Ok(None),
-                Reading::TooMany => file.rewind()?,
-            }
-        }
-
-        // Verify the hash locally when metadata changed, to avoid sending content that no longer matches.
-        if now != seen {
+        let theirs = self.server_blocks.remove(&put.path);
+        // Verify the hash locally when metadata changed, to avoid sending content that no longer matches. When
+        // a file has only grown, `send_blocks` checks each block that it sends.
+        let is_longer = now.size > seen.size;
+        if now != seen && !(theirs.is_some() && is_longer) {
             let mut hasher = blake3::Hasher::new();
             self.read_parts(&mut file, seen.size, |_, part| {
                 hasher.update(part);
@@ -566,18 +577,21 @@ impl Sender {
             file.rewind()?;
         }
 
-        self.send_whole(put, &mut file, seen.size)
+        match theirs {
+            Some(theirs) => self.send_blocks(put, &file, &theirs),
+            None => self.send_whole(put, &mut file, seen.size),
+        }
     }
 
-    /// Sends the first `size` bytes of a large file without a recipe. Returns the entry if the file was sent
-    /// or the server refused it, or `None` if the file changed or moved.
+    /// Sends all of the first `size` bytes of a large file. Returns the entry if the file was sent or the
+    /// server refused it, or `None` if the file changed or moved.
     fn send_whole(
         &mut self,
         put: &PlannedPut,
         file: &mut fs::File,
         size: u64,
     ) -> Result<Option<Entry>, Failure> {
-        let number = self.start_file(put, size, Transfer::whole(size))?;
+        let number = self.start_file(put, size, block_length(size), Vec::new())?;
 
         let mut hasher = blake3::Hasher::new();
         let handle = file.try_clone()?;
@@ -617,6 +631,9 @@ impl Sender {
             let limit = remaining.min(MAX_PART_LENGTH as u64);
             let mut part = Vec::with_capacity(limit as usize);
             file.by_ref().take(limit).read_to_end(&mut part)?;
+            #[cfg(test)]
+            test_moments::reach(self.root.path(), Moment::FileRead);
+
             if (part.len() as u64) < limit || !use_part(self, &part)? {
                 return Ok(false);
             }
@@ -632,7 +649,8 @@ impl Sender {
         &mut self,
         put: &PlannedPut,
         size: u64,
-        transfer: Transfer,
+        block_length: u64,
+        copies: Vec<CopiedBlocks>,
     ) -> Result<u64, Interrupted> {
         // Flush pending batches so parent directories exist on the server before starting the file.
         self.send_batch()?;
@@ -643,7 +661,8 @@ impl Sender {
             number,
             path: put.path.clone(),
             size,
-            transfer,
+            block_length,
+            copies,
         };
         self.queue(start, Step::StartFile(number))?;
         Ok(number)

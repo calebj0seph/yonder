@@ -17,11 +17,10 @@ use crate::{
     protocol::{
         frame::Frame,
         message::{DirectoryId, FileCheck, Reply, Request, SyncKey},
-        recipe::ChunkSet,
     },
     sync::{index::Entry, name::SyncName, path::WirePath},
 };
-use memory::{Budget, Counted, MAX_MEMORY, MIB, Parts, Reserved, size_of_reply};
+use memory::{Budget, MAX_MEMORY, MIB, Parts, Reserved, size_of_reply};
 
 pub mod memory;
 #[cfg(test)]
@@ -50,8 +49,6 @@ pub struct Answer {
     pub other_modes: Parts<WirePath>,
     /// Batches of entries from [`Reply::IndexPart`] replies.
     pub index: Parts<(WirePath, Entry)>,
-    /// Chunk set from [`Reply::Missing`].
-    pub missing: Counted<ChunkSet>,
     /// Budget reservation for the final reply, for callers that retain data from it.
     pub last: Option<Reserved>,
 }
@@ -62,7 +59,6 @@ enum Expected {
     Nothing,
     Index,
     DriftedOrIndex,
-    Missing,
 }
 
 impl Expected {
@@ -73,7 +69,6 @@ impl Expected {
                 ..
             } => Self::Index,
             Request::CompareIndex { .. } => Self::DriftedOrIndex,
-            Request::AddToRecipe { .. } => Self::Missing,
             _ => Self::Nothing,
         }
     }
@@ -276,11 +271,9 @@ impl Requests {
         let no_room = || self.no_room();
         let is_expected = match message {
             Reply::Working => true,
-            Reply::Compares(_)
-            | Reply::Drifted(_)
-            | Reply::OtherModes(_)
-            | Reply::IndexPart(_)
-            | Reply::Missing(_) => request.add(message, &self.budget, no_room),
+            Reply::Compares(_) | Reply::Drifted(_) | Reply::OtherModes(_) | Reply::IndexPart(_) => {
+                request.add(message, &self.budget, no_room)
+            }
             last => {
                 request.finish(last, &self.budget, no_room);
                 open.waiting.remove(&request_id);
@@ -470,10 +463,6 @@ impl Waiting {
             (Reply::IndexPart(entries), Expected::Index | Expected::DriftedOrIndex) => {
                 !entries.is_empty()
             }
-            (Reply::Missing(chunks), Expected::Missing) => {
-                self.expected = Expected::Nothing;
-                chunks.size() > 0
-            }
             _ => false,
         };
         if !is_expected {
@@ -494,7 +483,6 @@ impl Waiting {
             Reply::Drifted(paths) => answer.drifted.push((paths, memory)),
             Reply::OtherModes(paths) => answer.other_modes.push((paths, memory)),
             Reply::IndexPart(entries) => answer.index.push((entries, memory)),
-            Reply::Missing(chunks) => answer.missing = Counted::new(chunks, memory),
             _ => unreachable!("the others are the last reply"),
         }
 

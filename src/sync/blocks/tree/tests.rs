@@ -1,5 +1,5 @@
 use super::*;
-use crate::sync::chunks::tests::noise;
+use crate::sync::blocks::tests::noise;
 
 fn hash_blocks(content: &[u8], block_length: usize) -> Vec<BlockHash> {
     let size = content.len() as u64;

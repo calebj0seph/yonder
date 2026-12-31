@@ -13,7 +13,7 @@ use yonder::{
         content::{Compressed, MAX_CONTENT_LENGTH},
         frame::Frame,
         hello::{ClientDetails, Greeting, Role, ServerDetails, greet_server},
-        message::{Message, Reply, Request, SyncKey, Transfer},
+        message::{Message, Reply, Request, SyncKey},
     },
     sync::{
         id::Id,
@@ -195,7 +195,8 @@ async fn a_large_file_arrives_complete_when_a_relay_dies_meanwhile() {
         number: 1,
         path: "file".to_owned().try_into().unwrap(),
         size: content.len() as u64,
-        transfer: Transfer::whole(content.len() as u64),
+        block_length: 8192,
+        copies: Vec::new(),
     };
     let parts = content.chunks(MAX_CONTENT_LENGTH).map(|part| {
         let (key, content) = (key.clone(), Compressed::new(part));

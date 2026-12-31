@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     protocol::{change::MAX_CHANGES, frame::MAX_FRAME_LENGTH},
-    sync::{index::ContentId, scan::Reason},
+    sync::scan::Reason,
 };
 
 #[test]
@@ -27,25 +27,6 @@ fn keeps_only_the_start_of_a_long_reason_from_the_other_side() {
     assert_eq!(received.0, "ä".repeat(MAX_EXPLANATION_LENGTH));
 }
 
-/// A client could otherwise fill the server's memory with recipes that seem small.
-#[test]
-fn a_recipe_weighs_at_least_what_it_takes_up() {
-    let chunk = Chunk {
-        content: ContentId([7; 32]),
-        length: u32::MAX,
-    };
-    let recipe = Request::AddToRecipe {
-        key: SyncKey {
-            name: "my-project".to_owned().try_into().unwrap(),
-            id: Id::random(),
-        },
-        chunks: vec![chunk; 1000],
-    };
-
-    let encoded = postcard::to_stdvec(&recipe).unwrap();
-    assert!(recipe.weight() >= encoded.len());
-}
-
 /// A server keeps the requests that it has not answered in memory.
 #[test]
 fn the_start_of_a_large_file_weighs_at_least_as_much_as_its_copies() {
@@ -62,10 +43,8 @@ fn the_start_of_a_large_file_weighs_at_least_as_much_as_its_copies() {
         number: 1,
         path: "file".to_owned().try_into().unwrap(),
         size: 1,
-        transfer: Transfer::Blocks {
-            block_length: 8192,
-            copies: vec![copy; 1000],
-        },
+        block_length: 8192,
+        copies: vec![copy; 1000],
     };
     assert!(start.weight() >= 1000 * size_of::<CopiedBlocks>());
 }
@@ -87,7 +66,8 @@ fn the_start_of_a_large_file_weighs_at_least_as_much_as_its_path() {
         number: 1,
         path: long_path.clone(),
         size: 1,
-        transfer: Transfer::whole(1),
+        block_length: 8192,
+        copies: Vec::new(),
     };
     assert!(start.weight() >= long_path.as_str().len());
 }
