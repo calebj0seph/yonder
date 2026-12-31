@@ -678,7 +678,7 @@ async fn only_the_end_of_a_large_file_is_an_unfinished_change() {
         number: 1,
         path: "file".to_owned().try_into().unwrap(),
         size: 1,
-        transfer: crate::protocol::message::Transfer::Whole,
+        transfer: crate::protocol::message::Transfer::whole(1),
     };
 
     let recipe = Request::AddToRecipe {

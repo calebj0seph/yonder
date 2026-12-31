@@ -324,7 +324,7 @@ async fn a_deletion_of_an_older_sync_leaves_a_file_on_its_way_alone() {
         number: 1,
         path: "file".to_owned().try_into().unwrap(),
         size: content.len() as u64,
-        transfer: Transfer::Whole,
+        transfer: Transfer::whole(content.len() as u64),
     };
     let changed = Reply::Changed {
         failed: Vec::new(),
@@ -373,7 +373,7 @@ async fn files_can_be_given_up_when_waiting_syncs_have_taken_all_room() {
             number: number as u64,
             path: "file".to_owned().try_into().unwrap(),
             size: 3,
-            transfer: Transfer::Whole,
+            transfer: Transfer::whole(3),
         };
 
         workers.send(&key.name, frame(0, start)).unwrap();
@@ -492,7 +492,7 @@ mod life {
             number: 1,
             path: "file".to_owned().try_into().unwrap(),
             size: 3,
-            transfer: Transfer::Whole,
+            transfer: Transfer::whole(3),
         };
         workers.send(&keys[0].name, frame(0, start)).unwrap();
         received.recv().await.unwrap();
@@ -527,7 +527,7 @@ mod life {
             number: 1,
             path: "file".to_owned().try_into().unwrap(),
             size: 3,
-            transfer: Transfer::Whole,
+            transfer: Transfer::whole(3),
         };
         let data = Request::FileData {
             key: keys[0].clone(),
@@ -545,7 +545,7 @@ mod life {
     /// The client can have sent the rest of the file before learning that `StartFile` was refused.
     #[tokio::test(start_paused = true)]
     async fn goes_on_while_the_rest_of_a_refused_file_is_on_its_way() {
-        for transfer in [Transfer::Whole, Transfer::Missing { chunk_count: 1 }] {
+        for transfer in [Transfer::whole(3), Transfer::Missing { chunk_count: 1 }] {
             let (mut workers, keys, mut received, directory) = with_syncs(MAX_OPEN_SYNCS + 8).await;
             std::fs::write(directory.path().join("sync-0/file"), "someone's").unwrap();
 
@@ -554,7 +554,7 @@ mod life {
                 number: 1,
                 path: "file".to_owned().try_into().unwrap(),
                 size: 3,
-                transfer,
+                transfer: transfer.clone(),
             };
             workers.send(&keys[0].name, frame(0, start)).unwrap();
             let refused = received.recv().await.unwrap().message;
@@ -567,7 +567,7 @@ mod life {
 
             let key = keys[0].clone();
             let rest = match transfer {
-                Transfer::Whole => Request::FileData {
+                Transfer::Blocks { .. } => Request::FileData {
                     key,
                     content: Compressed::new(b"new"),
                 },
@@ -1255,7 +1255,7 @@ async fn a_large_file_without_an_end_takes_up_no_space_after_the_next_change() {
             number: 1,
             path: "large".to_owned().try_into().unwrap(),
             size: 1_000_000,
-            transfer: Transfer::Whole,
+            transfer: Transfer::whole(1_000_000),
         };
         worker.answer(start, &|_| true);
     };

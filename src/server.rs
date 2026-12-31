@@ -44,6 +44,7 @@ mod apply;
 mod assembly;
 mod check;
 mod directory;
+mod incoming;
 pub(crate) mod index;
 mod lock;
 mod open_sync;

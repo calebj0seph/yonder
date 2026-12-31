@@ -18,6 +18,7 @@ use super::{
 };
 use crate::{
     sync::{
+        blocks::{CopiedBlocks, block_length},
         id::Id,
         index::{Digest, Entry},
         name::SyncName,
@@ -237,6 +238,7 @@ impl Request {
         const BYTES_PER_REQUEST: usize = 1024;
         const BYTES_PER_PATH: usize = 128;
         const BYTES_PER_CHUNK: usize = 40;
+        const BYTES_PER_COPY: usize = 16;
         // Less than a path takes up, because a frame can hold 500,000 short paths and has to stay within
         // `MAX_UNANSWERED` on its own.
         const BYTES_PER_SKIPPED_PATH: usize = 12;
@@ -261,7 +263,13 @@ impl Request {
                 let lengths = skipped.iter().map(|path| path.as_str().len());
                 skipped.len() * BYTES_PER_SKIPPED_PATH + lengths.sum::<usize>()
             }
-            Self::StartFile { path, .. } => path_weight(path),
+            Self::StartFile { path, transfer, .. } => {
+                let copy_count = match transfer {
+                    Transfer::Blocks { copies, .. } => copies.len(),
+                    Transfer::Missing { .. } => 0,
+                };
+                path_weight(path) + copy_count * BYTES_PER_COPY
+            }
             Self::AddToRecipe { chunks, .. } => chunks.len() * BYTES_PER_CHUNK,
             Self::FileData { content, .. } => content.compressed_length(),
             _ => 0,
@@ -272,10 +280,16 @@ impl Request {
 }
 
 /// How the content of a large file is transferred to the server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Transfer {
-    /// The client sends the entire file in sequence.
-    Whole,
+    /// The server copies these blocks from its own version of the file, and the client sends all others in
+    /// sequence. If the server's version does not have the content, the hash of the whole file does not
+    /// match.
+    Blocks {
+        /// Length of all blocks except the last. At least as long as [`block_length`] returns for the file.
+        block_length: u64,
+        copies: Vec<CopiedBlocks>,
+    },
 
     /// The client sends a recipe, then only the chunks missing from the server's existing file. The server
     /// reserves recipe space up front and refuses the file if all active sync recipes together would exceed
@@ -284,6 +298,16 @@ pub enum Transfer {
         /// Maximum number of chunks the recipe will contain.
         chunk_count: u32,
     },
+}
+
+impl Transfer {
+    /// The client sends every block of a file of `size` bytes.
+    pub fn whole(size: u64) -> Self {
+        Self::Blocks {
+            block_length: block_length(size),
+            copies: Vec::new(),
+        }
+    }
 }
 
 /// How thoroughly the server checks files on disk against its index during [`Request::CompareIndex`].

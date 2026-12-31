@@ -11,8 +11,9 @@ use super::{
     apply::{Applied, Correction, New, apply, disk_full, failed, find_blocked},
     assembly::{Assembly, Recipe},
     directory::{Position, SyncDirectory},
+    incoming::{Announced, Incoming, NotStarted},
     index::{IndexError, Record, Seen, ServerIndex},
-    staging::{Incoming, OTHER_CONTENT, Staged, Staging},
+    staging::{OTHER_CONTENT, Staged, Staging},
     system::{self, Status, is_disk_full},
 };
 use crate::{
@@ -23,6 +24,7 @@ use crate::{
         recipe::{Chunk, ChunkSet, MAX_CHUNKS},
     },
     sync::{
+        blocks::MIN_COMPARED,
         index::{ContentId, Entry, Executable},
         path::WirePath,
     },
@@ -48,7 +50,8 @@ pub enum LargeFile {
     /// already have sent further parts before learning of the refusal.
     Refused,
 
-    Whole(Box<Incoming>),
+    /// The client is sending the blocks that the server cannot copy.
+    Incoming(Box<Incoming>),
 
     /// The client is still sending the recipe.
     Recipe(Box<Recipe>),
@@ -217,13 +220,24 @@ impl OpenSync {
 
         self.incoming = match transfer {
             _ if refusal.is_some() => LargeFile::Refused,
-            Transfer::Whole => match self.staging.receive(path.clone(), size) {
-                Ok(incoming) => LargeFile::Whole(Box::new(incoming)),
-                Err(error) => {
-                    refusal = Some(disk_full(&path, &error).ok_or(error)?);
-                    LargeFile::Refused
+            Transfer::Blocks {
+                block_length,
+                copies,
+            } => {
+                let announced = Announced {
+                    path: path.clone(),
+                    size,
+                    block_length,
+                    copies,
+                };
+                match self.start_incoming(directory, announced)? {
+                    Ok(incoming) => LargeFile::Incoming(Box::new(incoming)),
+                    Err(failure) => {
+                        refusal = Some(failure);
+                        LargeFile::Refused
+                    }
                 }
-            },
+            }
 
             Transfer::Missing { chunk_count } => {
                 if chunk_count as usize > MAX_CHUNKS {
@@ -247,6 +261,47 @@ impl OpenSync {
             failed: refusal.into_iter().collect(),
             ..Applied::default()
         })
+    }
+
+    /// Starts a file whose copied blocks come from the file at the same path. Returns the failure when only
+    /// this file is affected.
+    fn start_incoming(
+        &mut self,
+        directory: &SyncDirectory,
+        announced: Announced,
+    ) -> Result<Result<Incoming, FailedPath>, IndexError> {
+        let path = announced.path.clone();
+        // Whether the hash of the new file matches reveals the content of the existing file, so only copy
+        // from a file Yonder owns.
+        let record = self.index.get(&path)?;
+        let is_ours = record.is_some_and(|record| matches!(record.entry, Entry::File { .. }));
+
+        let mut position = directory.position();
+        let place = position.find(&path);
+        let old_file = place
+            .as_ref()
+            .ok()
+            .filter(|_| is_ours)
+            .and_then(|place| place.open_file(path.name()).ok()?);
+
+        // A new file, or one that is quick to send again, is only read by the next comparison instead.
+        let needs_flush = is_ours && announced.size >= MIN_COMPARED;
+        let old = old_file.as_ref().map(|(old, _)| &old.file);
+        let started = Incoming::start(
+            announced,
+            needs_flush,
+            old,
+            &mut self.staging,
+            &directory.steps,
+        );
+        match started {
+            Ok(incoming) => Ok(Ok(incoming)),
+            Err(NotStarted::OtherVersion) => {
+                let reason = "the server's version of the file has changed";
+                Ok(Err(failed(&path, reason.to_owned())))
+            }
+            Err(NotStarted::Failed(error)) => Ok(Err(disk_full(&path, &error).ok_or(error)?)),
+        }
     }
 
     /// Appends `chunks` to the active large file's recipe. Once the recipe is complete, reuses matching
@@ -307,9 +362,10 @@ impl OpenSync {
         let (path, added) = match &mut self.incoming {
             LargeFile::None | LargeFile::Recipe(_) => return Err(unexpected().into()),
             LargeFile::Refused => return Ok(Applied::default()),
-            LargeFile::Whole(incoming) => {
-                (incoming.path.clone(), incoming.add(&part, &self.staging))
-            }
+            LargeFile::Incoming(incoming) => (
+                incoming.path.clone(),
+                incoming.add(&part, &self.staging, &directory.steps),
+            ),
             LargeFile::Assembly(assembly) => (
                 assembly.path.clone(),
                 assembly.add(&part, &self.staging, &directory.steps),
@@ -345,12 +401,9 @@ impl OpenSync {
         let (checked, (path, staged)) = match self.take_incoming() {
             LargeFile::None | LargeFile::Recipe(_) => return Err(unexpected().into()),
             LargeFile::Refused => return Ok(Applied::default()),
-            // Only an assembled file has been flushed to disk. A power cut can still take the content of a
-            // file that arrived as a whole, so a later comparison has to read that file.
-            LargeFile::Whole(incoming) => (
-                incoming.check(&entry).map(|()| None),
-                incoming.into_staged(),
-            ),
+            // A power cut can still take the content of a file that was not flushed to disk, so a later
+            // comparison has to read that file.
+            LargeFile::Incoming(incoming) => (incoming.check(&entry)?, incoming.into_staged()),
             LargeFile::Assembly(assembly) => (
                 assembly
                     .check(&entry, &self.staging, &directory.steps)?
@@ -390,7 +443,7 @@ impl OpenSync {
     pub fn give_up_file(&mut self) {
         let (_, staged) = match self.take_incoming() {
             LargeFile::None | LargeFile::Refused | LargeFile::Recipe(_) => return,
-            LargeFile::Whole(incoming) => incoming.into_staged(),
+            LargeFile::Incoming(incoming) => incoming.into_staged(),
             LargeFile::Assembly(assembly) => assembly.into_staged(),
         };
 

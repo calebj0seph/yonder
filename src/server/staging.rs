@@ -19,16 +19,12 @@ use super::{
 use crate::sync::{
     id::Id,
     index::{ContentId, Entry},
-    path::WirePath,
 };
 
 #[cfg(test)]
 use crate::test_moments::{self, Moment};
 #[cfg(test)]
 use std::path::Path;
-
-#[cfg(test)]
-mod tests;
 
 /// Subdirectory inside `.yonder` containing one staging directory per sync.
 const DIRECTORY: &str = "staging";
@@ -52,7 +48,7 @@ const COPY_BUFFER: u64 = 256 * 1024;
 
 /// Bytes of a file assembled from parts that may wait to be written to disk. Without a limit, the final flush
 /// on a slow disk could take so long that the client gives up waiting for the reply.
-const MAX_UNFLUSHED: u64 = 64 * 1024 * 1024;
+pub const MAX_UNFLUSHED: u64 = 64 * 1024 * 1024;
 
 /// Staging directory for one sync.
 pub struct Staging {
@@ -218,18 +214,6 @@ impl Staging {
         let _ = self.directory.remove_file(&staged.name);
     }
 
-    /// Starts staging a large file that arrives sequentially in parts.
-    pub fn receive(&mut self, path: WirePath, size: u64) -> io::Result<Incoming> {
-        let (file, staged) = self.create(size)?;
-        Ok(Incoming {
-            path,
-            file,
-            hasher: blake3::Hasher::new(),
-            missing: size,
-            staged,
-        })
-    }
-
     /// Creates an empty staged file expected to grow to `size` bytes.
     pub fn create(&mut self, size: u64) -> io::Result<(File, Staged)> {
         self.check_room(size)?;
@@ -278,49 +262,6 @@ impl Staging {
     fn next_name(&mut self) -> String {
         self.count += 1;
         format!("{}-{}", self.prefix, self.count)
-    }
-}
-
-/// A large file arriving sequentially as a single stream of parts.
-pub struct Incoming {
-    pub path: WirePath,
-    file: File,
-    hasher: blake3::Hasher,
-    /// Number of bytes still expected from the client.
-    missing: u64,
-    staged: Staged,
-}
-
-impl Incoming {
-    /// Appends `part` to the staged file, failing if it would exceed the size the client announced.
-    pub fn add(&mut self, part: &[u8], staging: &Staging) -> io::Result<()> {
-        let Some(missing) = self.missing.checked_sub(part.len() as u64) else {
-            return Err(io::Error::other("the client sent more than it announced"));
-        };
-
-        staging.write(&mut self.file, part)?;
-        self.hasher.update(part);
-        self.missing = missing;
-        Ok(())
-    }
-
-    /// Verifies that all announced bytes arrived and that the content hash matches `entry`.
-    pub fn check(&self, entry: &Entry) -> Result<(), &'static str> {
-        if self.missing > 0 {
-            return Err("the client did not send the complete file");
-        }
-
-        let content = ContentId(self.hasher.finalize().into());
-        if !entry.has_content_of(&Entry::file(content)) {
-            return Err(OTHER_CONTENT);
-        }
-
-        Ok(())
-    }
-
-    /// Closes the open file handle and returns the path and [`Staged`] entry.
-    pub fn into_staged(self) -> (WirePath, Staged) {
-        (self.path, self.staged)
     }
 }
 

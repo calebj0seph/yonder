@@ -821,7 +821,7 @@ async fn a_new_connection_deletes_the_files_that_an_earlier_one_left() {
         number: 1,
         path: "file".to_owned().try_into().unwrap(),
         size: 100,
-        transfer: Transfer::Whole,
+        transfer: Transfer::whole(100),
     };
     first.request(start).await;
 

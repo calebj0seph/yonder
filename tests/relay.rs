@@ -195,7 +195,7 @@ async fn a_large_file_arrives_complete_when_a_relay_dies_meanwhile() {
         number: 1,
         path: "file".to_owned().try_into().unwrap(),
         size: content.len() as u64,
-        transfer: Transfer::Whole,
+        transfer: Transfer::whole(content.len() as u64),
     };
     let parts = content.chunks(MAX_CONTENT_LENGTH).map(|part| {
         let (key, content) = (key.clone(), Compressed::new(part));

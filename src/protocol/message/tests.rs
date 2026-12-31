@@ -46,6 +46,30 @@ fn a_recipe_weighs_at_least_what_it_takes_up() {
     assert!(recipe.weight() >= encoded.len());
 }
 
+/// A server keeps the requests that it has not answered in memory.
+#[test]
+fn the_start_of_a_large_file_weighs_at_least_as_much_as_its_copies() {
+    let copy = CopiedBlocks {
+        first: 0,
+        count: 1,
+        from: 0,
+    };
+    let start = Request::StartFile {
+        key: SyncKey {
+            name: "my-project".to_owned().try_into().unwrap(),
+            id: Id::random(),
+        },
+        number: 1,
+        path: "file".to_owned().try_into().unwrap(),
+        size: 1,
+        transfer: Transfer::Blocks {
+            block_length: 8192,
+            copies: vec![copy; 1000],
+        },
+    };
+    assert!(start.weight() >= 1000 * size_of::<CopiedBlocks>());
+}
+
 #[test]
 fn the_start_of_a_large_file_weighs_at_least_as_much_as_its_path() {
     let long_path: WirePath = "a/"
@@ -63,7 +87,7 @@ fn the_start_of_a_large_file_weighs_at_least_as_much_as_its_path() {
         number: 1,
         path: long_path.clone(),
         size: 1,
-        transfer: Transfer::Whole,
+        transfer: Transfer::whole(1),
     };
     assert!(start.weight() >= long_path.as_str().len());
 }

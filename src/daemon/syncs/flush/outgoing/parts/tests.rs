@@ -183,7 +183,7 @@ fn a_file_with_too_many_chunks_is_sent_whole() {
     file.set_len(size as u64).unwrap();
 
     let (_, received) = send(&place, |_, _| panic!("the server gets no recipe"));
-    assert_eq!(received.transfers, [Transfer::Whole]);
+    assert_eq!(received.transfers, [Transfer::whole(size as u64)]);
     assert_eq!(received.content.len(), size);
 }
 

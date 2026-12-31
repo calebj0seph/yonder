@@ -559,7 +559,7 @@ mod metadata_after_the_move {
         let room = Arc::clone(&place.recipe_room);
         let size = NEW.len() as u64;
         let sync = &mut place.sync;
-        sync.start_file(&directory, path("file"), size, Transfer::Whole, &room)
+        sync.start_file(&directory, path("file"), size, Transfer::whole(size), &room)
             .unwrap();
         add(&mut place, NEW.as_bytes()).unwrap();
         sleep(STEP);

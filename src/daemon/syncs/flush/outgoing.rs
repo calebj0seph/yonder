@@ -577,7 +577,7 @@ impl Sender {
         file: &mut fs::File,
         size: u64,
     ) -> Result<Option<Entry>, Failure> {
-        let number = self.start_file(put, size, Transfer::Whole)?;
+        let number = self.start_file(put, size, Transfer::whole(size))?;
 
         let mut hasher = blake3::Hasher::new();
         let handle = file.try_clone()?;
