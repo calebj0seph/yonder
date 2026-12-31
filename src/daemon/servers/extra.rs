@@ -61,8 +61,7 @@ pub struct ExtraConnections {
 }
 
 impl ExtraConnections {
-    /// Opens and closes extra connections as the [rule](rule) decides, until the primary connection has
-    /// `ended`.
+    /// Opens and closes extra connections as the [rule] decides, until the primary connection has `ended`.
     ///
     /// When the primary connection ends, the extra ones close too, and each `ssh` ends within about a second.
     /// When the runtime ends, each `ssh` is killed.
