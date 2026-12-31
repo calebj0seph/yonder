@@ -1,8 +1,8 @@
 //! Advice messages for starting a sync.
 //!
 //! Deleting a watched sync's local directory also deletes its server copies, including files that exist
-//! only on the servers. A user who chose `--no-watch` must therefore never be told to start watching, so
-//! every such message comes from here.
+//! only on the servers, unless the sync has `--keep-remote`. A user who chose `--no-watch` must therefore
+//! never be told to start watching, so every such message comes from here.
 
 use crate::sync::name::SyncName;
 
@@ -20,7 +20,7 @@ pub fn how_to_start(name: &SyncName) -> String {
     format!(
         "Start the sync with `{}`, or with `{}` if you only want commands to copy changes. While Yonder \
          watches the sync, deleting its local directory also deletes the sync on every server, including \
-         files that exist only on the servers.",
+         files that exist only on the servers, unless the sync has `--keep-remote`.",
         start_command(name, true),
         start_command(name, false)
     )

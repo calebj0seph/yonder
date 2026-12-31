@@ -8,8 +8,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 
+use super::schedule::PAUSE;
 use crate::{
     daemon::watcher::{Change, ChangeKind, Notice, WatchError},
     sync::{
@@ -38,6 +42,9 @@ struct State {
     /// Incremented whenever the ignore patterns may have changed, so a scan started earlier does not install
     /// stale patterns.
     patterns_version: u64,
+
+    /// When something was last reported as removed, including ignored paths.
+    last_removal: Option<Instant>,
 }
 
 /// Active watch state for a sync's local directory.
@@ -110,6 +117,8 @@ impl Changes {
             Notice::Lost => {
                 let mut state = self.state.lock().unwrap();
                 state.forget_patterns();
+                // Deleting a large directory can cause more reports than the system keeps.
+                state.last_removal = Some(Instant::now());
                 self.add();
                 Need::Lost
             }
@@ -123,6 +132,9 @@ impl Changes {
     /// Counts a reported change unless it can be ruled out as irrelevant to the servers.
     fn report_change(&self, change: &Change) {
         let mut state = self.state.lock().unwrap();
+        if change.kind == ChangeKind::Removed {
+            state.last_removal = Some(Instant::now());
+        }
 
         // The old ignore patterns may have filtered out a recent `NewDirectory` report, leaving its watch
         // pending.
@@ -180,6 +192,13 @@ impl Changes {
             .lock()
             .unwrap()
             .need(Need::Ended(WatchError::RootGone));
+    }
+
+    /// Returns when the [`PAUSE`] after the last removal ends, or `None` if it has ended. Until then, the user
+    /// may be deleting the whole local directory, one file after the other.
+    pub fn removals_settle_at(&self) -> Option<Instant> {
+        let settled = self.state.lock().unwrap().last_removal? + PAUSE;
+        (settled > Instant::now()).then_some(settled)
     }
 
     /// Increments the change count for an unspecified change.

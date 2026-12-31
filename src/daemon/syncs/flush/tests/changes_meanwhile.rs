@@ -430,6 +430,52 @@ async fn that_never_end_are_reported_after_an_upload_in_each_round() {
     assert_eq!(uploads, 3);
 }
 
+/// Deletes `z` during the upload of `a` in each round, and changes both files again at the end of the round.
+fn lose_file_in_each_round(network: Arc<Network>, rounds: Arc<AtomicUsize>) {
+    let during = Arc::clone(&network);
+    during_large_change(&during, move |root| {
+        fs::remove_file(root.join("z")).unwrap();
+        let round = rounds.fetch_add(1, Ordering::Relaxed) + 1;
+
+        let is_end = |request: &Request| matches!(request, Request::CompareIndex { .. });
+        let next = Arc::clone(&network);
+        network.before("devbox", is_end, move || {
+            fs::write(root.join("a"), noise(2 + round as u64, 200_000)).unwrap();
+            fs::write(root.join("z"), "new".repeat(round)).unwrap();
+            lose_file_in_each_round(next, rounds);
+        });
+    });
+}
+
+#[tokio::test]
+async fn that_lose_a_file_in_each_round_are_reported() {
+    let (network, syncs) = with_large_change(&["z"]).await;
+    fs::write(network.path("my-project/z"), "new").unwrap();
+
+    let network = Arc::new(network);
+    let rounds = Arc::new(AtomicUsize::new(0));
+    lose_file_in_each_round(Arc::clone(&network), Arc::clone(&rounds));
+    let copy = flush(&syncs).await;
+    network.cancel_before("devbox");
+
+    let hint = "Try again when nothing is writing to that path";
+    expect_failure(&copy, "file-changing", 6, hint);
+    assert_eq!(rounds.load(Ordering::Relaxed), 3);
+    assert_eq!(on_server(&network, "z").as_deref(), Some("old"));
+}
+
+#[tokio::test]
+async fn that_delete_a_file_before_it_is_sent_delete_it_on_the_server() {
+    let (network, syncs) = with_large_change(&["z"]).await;
+    fs::write(network.path("my-project/z"), "new").unwrap();
+    during_large_change(&network, |root| fs::remove_file(root.join("z")).unwrap());
+
+    let copy = flush(&syncs).await;
+    let changes = expect_success(&copy);
+    assert_eq!(changes.removed.paths, ["z"]);
+    assert_eq!(on_server(&network, "z"), None);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Replacement {
     Nothing,

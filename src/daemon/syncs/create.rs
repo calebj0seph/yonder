@@ -51,13 +51,15 @@ impl Syncs {
     /// When `base` and `skipped` are given, each server that creates the sync directory first copies
     /// whatever Yonder did not put into the base, excluding the paths in `skipped`.
     ///
-    /// A sync whose local directory was recently deleted does not keep its name or path occupied.
+    /// A sync whose local directory was recently deleted does not keep its name or path occupied, unless it
+    /// has `keeps_remote`.
     pub(super) async fn create(self: &Arc<Self>, new: NewSync) -> Result<Creation, CliError> {
         let NewSync {
             name,
             directory,
             servers,
             is_watched,
+            keeps_remote,
             base,
             skipped,
         } = new;
@@ -82,7 +84,7 @@ impl Syncs {
 
         let state = SyncState::started(is_watched);
         let (key, registered) = self
-            .register(name, directory, servers.clone(), state, base)
+            .register(name, directory, servers.clone(), state, keeps_remote, base)
             .await?;
 
         let is_new = matches!(registered, Registered::New(_));
@@ -106,6 +108,10 @@ impl Syncs {
 
         self.update_watch(&key).await;
         let left_out = created?;
+        // A command that failed changes nothing about an existing sync.
+        if keeps_remote {
+            self.set_keeps_remote(&key, true).await?;
+        }
         self.watching(&key.id).await;
 
         // A slow server must not hold up flushes to the other servers.
@@ -337,6 +343,7 @@ impl Syncs {
         path: PathBuf,
         servers: BTreeSet<ServerName>,
         state: SyncState,
+        keeps_remote: bool,
         base: Option<BTreeMap<ServerName, SyncKey>>,
     ) -> Result<(LocalKey, Registered), CliError> {
         let shown_path = escape_controls(&path.display().to_string());
@@ -410,7 +417,13 @@ impl Syncs {
                 }
 
                 if !existing.directory.is_in_place() {
-                    return Err(directory_missing(&name, existing, &directory, state));
+                    return Err(directory_missing(
+                        &name,
+                        existing,
+                        &directory,
+                        state,
+                        keeps_remote,
+                    ));
                 }
 
                 return Err(sync_exists(&name, existing, is_same_directory));
@@ -428,6 +441,7 @@ impl Syncs {
                     .collect(),
                 direction: Direction::ClientToServer,
                 state,
+                keeps_remote,
                 unseen: Default::default(),
             };
 
@@ -544,8 +558,10 @@ fn directory_missing(
     existing: &Sync,
     directory: &LocalDirectory,
     state: SyncState,
+    keeps_remote: bool,
 ) -> CliError {
     let mut wanted = existing.clone();
+    wanted.keeps_remote |= keeps_remote;
     if state == SyncState::StartedWithoutWatching {
         wanted.state = state;
     }

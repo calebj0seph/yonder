@@ -22,6 +22,7 @@ fn report(differences: Option<DifferentPaths>) -> SyncReport {
         directory: Some("/work/my-project".to_owned()),
         direction: Some(Direction::ClientToServer),
         watching: Some(Watching::Off),
+        keeps_remote: Some(true),
         local_files: Some(LocalFiles {
             count: 12,
             size: 1_250_000,
@@ -60,6 +61,7 @@ fn names_some_files_of_each_kind() {
         "my-project
   directory    /work/my-project
   watched      no
+  keep remote  yes
   files        12 (1.2 MB)
   ignore file  .yonderignore
 

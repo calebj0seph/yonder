@@ -48,6 +48,7 @@ pub async fn create(
             directory: path,
             servers,
             is_watched: false,
+            keeps_remote: false,
             base: None,
             skipped: None,
         })
@@ -124,6 +125,7 @@ mod create {
                     directory: path,
                     servers,
                     is_watched: false,
+                    keeps_remote: false,
                     base: None,
                     skipped: None,
                 })
@@ -155,6 +157,7 @@ mod create {
                 directory: network.path("my-feature"),
                 servers,
                 is_watched: false,
+                keeps_remote: false,
                 base: Some(base),
                 skipped: Some(Vec::new()),
             })
@@ -189,6 +192,7 @@ mod create {
                     directory: path,
                     servers,
                     is_watched: false,
+                    keeps_remote: false,
                     base: None,
                     skipped: None,
                 })
@@ -256,6 +260,7 @@ mod create {
                 directory: inside,
                 servers,
                 is_watched: false,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -279,6 +284,7 @@ mod create {
                     directory: path,
                     servers,
                     is_watched: true,
+                    keeps_remote: false,
                     base: None,
                     skipped: None,
                 })
@@ -321,6 +327,7 @@ mod create {
                 directory: outer.join("inner"),
                 servers,
                 is_watched: false,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -703,7 +710,7 @@ mod stop {
         let stopped = [("my-project", "devbox", State::Stopped)];
         assert_eq!(states(&syncs.list().await.unwrap()), stopped);
 
-        syncs.start(&name("my-project"), false).await.unwrap();
+        syncs.start(&name("my-project"), false, None).await.unwrap();
         let started = [("my-project", "devbox", State::Connected)];
         assert_eq!(states(&syncs.list().await.unwrap()), started);
     }
@@ -801,6 +808,7 @@ async fn only_a_rename_moves_a_sync_to_another_directory() {
                 directory: path,
                 servers,
                 is_watched: false,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -830,7 +838,7 @@ mod start {
             .unwrap();
         replace_directory(&network);
 
-        let started = syncs.start(&name("my-project"), false).await;
+        let started = syncs.start(&name("my-project"), false, None).await;
         expect_error(started, "local-root-missing");
     }
 
@@ -849,7 +857,7 @@ mod start {
         let verified = syncs.verify(&sync, BTreeSet::new()).await;
         let by_state = expect_error(verified, "local-root-missing");
         syncs.stop(&sync).await.unwrap();
-        let by_request = expect_error(syncs.start(&sync, false).await, "local-root-missing");
+        let by_request = expect_error(syncs.start(&sync, false, None).await, "local-root-missing");
 
         for error in [by_state, by_request] {
             let hint = error.hint.unwrap();
@@ -882,6 +890,7 @@ mod start {
                 directory: outer.join("inner"),
                 servers,
                 is_watched: false,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -890,7 +899,7 @@ mod start {
 
         let set_mode = |mode| fs::set_permissions(&outer, fs::Permissions::from_mode(mode));
         set_mode(0o000).unwrap();
-        let started = syncs.start(&name("inner"), true).await;
+        let started = syncs.start(&name("inner"), true, None).await;
         set_mode(0o700).unwrap();
         expect_error(started, "local-root-missing");
 

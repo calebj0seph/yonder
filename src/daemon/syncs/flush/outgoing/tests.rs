@@ -280,22 +280,23 @@ fn a_file_whose_content_the_server_has_is_not_read() {
 }
 
 #[test]
-fn a_file_that_is_gone_is_removed() {
+fn a_file_that_is_gone_stays_until_the_next_scan() {
     let place = Place::new();
     place.write("b", b"");
 
     let (sent, messages) = place.send(&["a", "b"], || {});
-    assert_eq!(sent.unwrap().gone, [path("a")]);
+    assert_eq!(sent.unwrap().unread, [(path("a"), Unread::Changing)]);
 
-    let [first, last] = changes(messages).try_into().unwrap();
-    assert_eq!(first.puts.len(), 1);
-    assert_eq!(last.removals, [Removal::Remove(path("a"))]);
+    let [changes] = changes(messages).try_into().unwrap();
+    assert_eq!(changes.puts.len(), 1);
+    assert_eq!(changes.removals, []);
 }
 
 #[test]
 fn a_directory_that_is_gone_is_not_sent() {
     let place = Place::new();
-    let (sent, messages) = place.send_as(Entry::Directory, &["a"], || {});
+    let (sender, plan, queues) = place.sender(Entry::Directory, &["a"], false, 1000);
+    let (sent, messages) = send_all(sender, plan, queues);
     assert_eq!(sent.unwrap().gone, [path("a")]);
 
     let changes = changes(messages);
@@ -454,7 +455,7 @@ fn a_file_in_a_directory_that_was_moved_is_not_sent() {
     });
     test_moments::set(&known, None);
 
-    assert_eq!(sent.unwrap().gone, [path("d/2")]);
+    assert_eq!(sent.unwrap().unread, [(path("d/2"), Unread::Changing)]);
 
     for changes in changes(messages) {
         let content = changes.contents.decompress().unwrap();

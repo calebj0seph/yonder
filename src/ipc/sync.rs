@@ -48,7 +48,13 @@ pub enum SyncRequest {
     Stop { name: SyncName },
 
     /// Returns [`Started`], even when a server cannot be reached.
-    Start { name: SyncName, is_watched: bool },
+    Start {
+        name: SyncName,
+        is_watched: bool,
+        /// Whether the remote copies stay when the watched directory is deleted, or `None` to leave that as
+        /// it is.
+        keeps_remote: Option<bool>,
+    },
 
     /// Returns a [`Deletion`].
     Delete {
@@ -97,6 +103,10 @@ pub struct NewSync {
     /// watched sync at the same path, passing `false` is rejected. It is accepted if the sync is
     /// stopped, unwatched or renamed, or if `is_watched` is `true`.
     pub is_watched: bool,
+
+    /// Whether the remote copies stay when the watched directory is deleted. For an existing sync, `true`
+    /// turns this on, and `false` leaves it as it is.
+    pub keeps_remote: bool,
 
     /// Existing sync whose server copies can supply files that both syncs share.
     pub base: Option<SyncName>,
@@ -196,6 +206,9 @@ pub struct SyncReport {
     pub direction: Option<Direction>,
     /// `None` in the same cases as `direction`.
     pub watching: Option<Watching>,
+    /// Whether the remote copies stay when the watched directory is deleted. `None` in the same cases as
+    /// `direction`.
+    pub keeps_remote: Option<bool>,
     /// `None` unless the request was [`SyncRequest::Status`] and the local directory exists in place.
     pub local_files: Option<LocalFiles>,
     pub servers: Vec<ServerReport>,

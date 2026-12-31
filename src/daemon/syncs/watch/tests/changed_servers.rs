@@ -48,6 +48,7 @@ async fn create_after_rename(
             directory,
             servers,
             is_watched,
+            keeps_remote: false,
             base: None,
             skipped: None,
         })
@@ -462,6 +463,7 @@ mod addition {
                 directory,
                 servers,
                 is_watched: true,
+                keeps_remote: false,
                 base,
                 skipped: None,
             })
@@ -506,6 +508,7 @@ mod addition {
                 directory: renamed,
                 servers,
                 is_watched: false,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -649,6 +652,7 @@ mod rename {
                 directory: renamed,
                 servers,
                 is_watched: false,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             });

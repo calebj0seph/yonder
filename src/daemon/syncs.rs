@@ -147,7 +147,11 @@ impl Syncs {
             }
 
             SyncRequest::Stop { name } => json!(self.stop(&name).await),
-            SyncRequest::Start { name, is_watched } => json!(self.start(&name, is_watched).await),
+            SyncRequest::Start {
+                name,
+                is_watched,
+                keeps_remote,
+            } => json!(self.start(&name, is_watched, keeps_remote).await),
 
             SyncRequest::Delete {
                 name,
@@ -206,6 +210,7 @@ impl Syncs {
         self: &Arc<Self>,
         name: &SyncName,
         is_watched: bool,
+        keeps_remote: Option<bool>,
     ) -> Result<Started, CliError> {
         let deadline = Instant::now() + INTERRUPTION_LIMIT;
         let key = self.find(name).await?;
@@ -216,10 +221,18 @@ impl Syncs {
         let state = SyncState::started(is_watched);
         let directory = sync.directory.clone();
         if !blocking(move || directory.is_in_place()).await {
-            return Err(self.root_missing(name, &Sync { state, ..sync }));
+            let wanted = Sync {
+                state,
+                keeps_remote: sync.keeps_remote || keeps_remote == Some(true),
+                ..sync
+            };
+            return Err(self.root_missing(name, &wanted));
         }
 
         self.set_state(&key, state).await?;
+        if let Some(keeps_remote) = keeps_remote {
+            self.set_keeps_remote(&key, keeps_remote).await?;
+        }
         self.update_watch(&key).await;
         let watching = self.watching(&key.id).await;
 
@@ -362,7 +375,7 @@ impl Syncs {
 
     /// Returns the error for a sync whose local directory is no longer in place.
     fn root_missing(&self, name: &SyncName, sync: &Sync) -> CliError {
-        if self.turns.of(&sync.id).root.is_deleted() {
+        if !sync.keeps_remote && self.turns.of(&sync.id).root.is_deleted() {
             return deleted_with_directory(name, &sync.directory);
         }
 
@@ -392,6 +405,16 @@ impl Syncs {
         self.change(move |content| {
             if let Some(sync) = content.sync_mut(&key) {
                 sync.state = state;
+            }
+        })
+        .await
+    }
+
+    async fn set_keeps_remote(&self, key: &LocalKey, keeps_remote: bool) -> Result<(), CliError> {
+        let key = key.clone();
+        self.change(move |content| {
+            if let Some(sync) = content.sync_mut(&key) {
+                sync.keeps_remote = keeps_remote;
             }
         })
         .await
@@ -556,13 +579,18 @@ fn server_options(sync: &Sync) -> String {
 }
 
 /// Returns the options that make `yonder sync create` keep the sync's servers, with `--no-watch` if the sync
-/// runs without watching.
+/// runs without watching, and `--keep-remote` if the sync has it.
 fn creation_options(sync: &Sync) -> String {
     let option = match sync.state {
         SyncState::StartedWithoutWatching => " --no-watch",
         SyncState::Started | SyncState::Stopped => "",
     };
-    server_options(sync) + option
+    let keep_remote = if sync.keeps_remote {
+        " --keep-remote"
+    } else {
+        ""
+    };
+    server_options(sync) + option + keep_remote
 }
 
 fn deleted_with_directory(name: &SyncName, directory: &LocalDirectory) -> CliError {

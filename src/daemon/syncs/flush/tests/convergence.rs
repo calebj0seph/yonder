@@ -802,6 +802,7 @@ impl World {
                 directory: network.path("my-project"),
                 servers: [server("devbox")].into(),
                 is_watched: true,
+                keeps_remote: false,
                 base: Some(name("base")),
                 skipped: None,
             })

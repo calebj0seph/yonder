@@ -467,7 +467,7 @@ impl World {
         }
 
         if is_watched {
-            syncs.start(&name("my-project"), true).await.unwrap();
+            syncs.start(&name("my-project"), true, None).await.unwrap();
             sleep(Duration::from_secs(20)).await;
         }
 

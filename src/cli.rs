@@ -49,8 +49,8 @@ Examples:
   yonder sync list
 
 When you delete the local directory of a sync, Yonder also deletes its remote
-copies (the sync's directories on the servers), unless automatic copying is off.
-See `yonder sync create --help`.";
+copies (the sync's directories on the servers), unless automatic copying is off
+or the sync has `--keep-remote`. See `yonder sync create --help`.";
 
 const ROOT_HELP: &str = "\
 Yonder copies changes automatically in the background. Bringing the servers up

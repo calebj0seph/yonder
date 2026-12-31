@@ -82,6 +82,7 @@ impl Daemon {
             directory: self.network.path("my-project"),
             servers,
             is_watched: false,
+            keeps_remote: false,
         }))
         .await;
     }
@@ -96,6 +97,7 @@ impl Daemon {
         self.ask(SyncRequest::Start {
             name: name(),
             is_watched: false,
+            keeps_remote: None,
         })
         .await;
     }
@@ -983,6 +985,7 @@ mod watched_sync {
             self.ask(SyncRequest::Start {
                 name: name(),
                 is_watched: true,
+                keeps_remote: None,
             })
             .await;
             sleep(SOON).await;

@@ -32,6 +32,7 @@ pub fn report(state: State, watching: Watching, error: Option<CliError>) -> Sync
         directory: Some("/work/my-project".to_owned()),
         direction: None,
         watching: Some(watching),
+        keeps_remote: Some(true),
         local_files: None,
         servers: vec![server],
     }
@@ -76,6 +77,7 @@ my-project  devbox  connected  yes      1 min ago             /work/my-project";
                 "directory": "/work/my-project",
                 "direction": null,
                 "watching": { "state": "on" },
+                "keeps_remote": true,
                 "local_files": null,
                 "servers": [{
                     "server": "devbox",

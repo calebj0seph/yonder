@@ -92,7 +92,7 @@ pub struct Sent {
     /// scan.
     pub newer: Vec<(WirePath, Entry)>,
 
-    /// Paths where the entry disappeared on the client before it could be sent.
+    /// New entries that disappeared on the client before they could be sent.
     pub gone: Vec<WirePath>,
 
     pub unread: Vec<(WirePath, Unread)>,
@@ -215,27 +215,24 @@ impl Sender {
     }
 
     fn send_puts(&mut self, puts: Vec<PlannedPut>) -> Result<(), Interrupted> {
-        let mut gone = Vec::new();
         for put in puts {
-            if !self.send_put(&put)? {
-                gone.push(put);
+            if self.send_put(&put)? {
+                continue;
+            }
+
+            if put.replaces_file {
+                // The file can be back in a moment, so the next round decides whether to delete it.
+                self.report_unread(&put, Unread::Changing);
+            } else {
+                self.sent.gone.push(put.path);
             }
         }
 
         // Check `unread` as well as `gone`, because Windows refuses access to a directory that was
         // deleted while open.
-        let is_incomplete = !gone.is_empty() || !self.sent.unread.is_empty();
+        let is_incomplete = !self.sent.gone.is_empty() || !self.sent.unread.is_empty();
         if is_incomplete && !self.root.is_in_place() {
             return Err(Interrupted::RootMissing);
-        }
-
-        self.send_batch()?;
-
-        for put in gone.into_iter().rev() {
-            if put.replaces_file {
-                self.remove(Removal::Remove(put.path.clone()))?;
-            }
-            self.sent.gone.push(put.path);
         }
 
         self.send_batch()

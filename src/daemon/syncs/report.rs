@@ -154,6 +154,7 @@ impl Syncs {
             directory: Some(directory.display_path()),
             direction: None,
             watching: None,
+            keeps_remote: None,
             local_files: None,
             servers: servers.collect(),
         }
@@ -214,6 +215,7 @@ pub(super) fn report_with(
         directory: Some(sync.directory.display_path()),
         direction: Some(sync.direction),
         watching: Some(watching),
+        keeps_remote: Some(sync.keeps_remote),
         local_files: None,
         servers: servers.collect(),
     }
@@ -280,6 +282,7 @@ fn orphans(answers: &Answers, known: [&KnownCopies; 2]) -> Vec<SyncReport> {
                 directory: None,
                 direction: None,
                 watching: None,
+                keeps_remote: None,
                 local_files: None,
                 servers: vec![ServerReport {
                     server: server.clone(),

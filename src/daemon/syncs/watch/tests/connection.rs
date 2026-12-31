@@ -202,7 +202,11 @@ async fn opens_after_a_start_that_follows_a_restart() {
         fs::write(world.network.path("my-project/file"), "new").unwrap();
         world.network.set("devbox", condition);
 
-        let started = world.syncs.start(&name("my-project"), true).await.unwrap();
+        let started = world
+            .syncs
+            .start(&name("my-project"), true, None)
+            .await
+            .unwrap();
         assert_eq!(started.watching, Watching::On);
 
         if let Condition::Down = condition {
@@ -603,6 +607,7 @@ mod lost_by_an_idle_sync {
                     directory,
                     servers,
                     is_watched: true,
+                    keeps_remote: false,
                     base: None,
                     skipped: None,
                 })

@@ -61,6 +61,7 @@ impl Place {
                 directory,
                 servers,
                 is_watched,
+                keeps_remote: false,
                 base: Some(name(base)),
                 skipped: None,
             })
@@ -202,7 +203,11 @@ async fn goes_on_with_the_base_after_an_interruption() {
     place.create(&["devbox"], "my-project", true).await.unwrap();
     stopped.await.unwrap();
 
-    place.syncs.start(&name("my-feature"), true).await.unwrap();
+    place
+        .syncs
+        .start(&name("my-feature"), true, None)
+        .await
+        .unwrap();
     sleep(Duration::from_secs(30)).await;
 
     place.expect_equal("devbox");
@@ -317,7 +322,11 @@ async fn an_automatic_flush_leaves_edits_on_the_server_alone() {
 
         if restarts {
             place.syncs = place.network.syncs();
-            place.syncs.start(&name("my-feature"), true).await.unwrap();
+            place
+                .syncs
+                .start(&name("my-feature"), true, None)
+                .await
+                .unwrap();
         } else {
             let watchers = &place.network.watchers;
             watchers.report_in("my-feature", || Notice::Lost);
@@ -470,7 +479,11 @@ mod creation {
     #[tokio::test(start_paused = true)]
     async fn refuses_a_base_whose_directory_was_deleted() {
         let mut place = Place::new(&["devbox"]).await;
-        place.syncs.start(&name("my-project"), true).await.unwrap();
+        place
+            .syncs
+            .start(&name("my-project"), true, None)
+            .await
+            .unwrap();
         fs::remove_dir_all(place.network.path("my-project")).unwrap();
 
         for moment in 0..3 {

@@ -215,7 +215,11 @@ async fn is_not_accepted_for_a_stopped_sync() {
     let refused = world.go_on_without_ignore_file().await;
     assert_eq!(refused.unwrap_err().code, "sync-stopped");
 
-    world.syncs.start(&name("my-project"), true).await.unwrap();
+    world
+        .syncs
+        .start(&name("my-project"), true, None)
+        .await
+        .unwrap();
     sleep(HOUR).await;
     assert_eq!(world.on("devbox", "secret"), None);
     expect_gone(&world.flush().await);
@@ -420,7 +424,11 @@ async fn is_missed_after_it_was_unusable() {
     assert_eq!(error.code, "ignore-file-unusable");
 
     fs::remove_file(&ignore_file).unwrap();
-    world.syncs.start(&name("my-project"), true).await.unwrap();
+    world
+        .syncs
+        .start(&name("my-project"), true, None)
+        .await
+        .unwrap();
     sleep(HOUR).await;
     assert_eq!(world.on("devbox", "secret"), None);
 }
@@ -473,7 +481,11 @@ async fn is_missed_after_it_could_not_be_noted_at_first() {
             world.stop().await;
             world.restart().await;
             fs::remove_file(world.network.path("my-project/.yonderignore")).unwrap();
-            world.syncs.start(&name("my-project"), true).await.unwrap();
+            world
+                .syncs
+                .start(&name("my-project"), true, None)
+                .await
+                .unwrap();
         } else {
             fs::remove_file(world.network.path("my-project/.yonderignore")).unwrap();
         }
@@ -541,7 +553,11 @@ mod is_missed_without_a_server {
         lose_server(&world).await;
         write_files(&world);
 
-        world.syncs.start(&name("my-project"), true).await.unwrap();
+        world
+            .syncs
+            .start(&name("my-project"), true, None)
+            .await
+            .unwrap();
         remove(&world);
         report_removal(&world);
         expect_missed(&world).await;
@@ -646,7 +662,11 @@ async fn is_missed_after_a_stop_during_the_first_scan() {
 
     world.restart().await;
     fs::remove_file(root.join(".yonderignore")).unwrap();
-    world.syncs.start(&name("my-project"), true).await.unwrap();
+    world
+        .syncs
+        .start(&name("my-project"), true, None)
+        .await
+        .unwrap();
     sleep(HOUR).await;
 
     for on in ["buildbox", "devbox"] {

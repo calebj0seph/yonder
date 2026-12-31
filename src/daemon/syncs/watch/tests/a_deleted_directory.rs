@@ -218,7 +218,7 @@ mod deletes_the_sync {
                 let (syncs, name) = (&world.syncs, name(SYNC));
                 match command {
                     "create" => world.create(&["devbox"], true).await.err(),
-                    "start" => syncs.start(&name, true).await.err(),
+                    "start" => syncs.start(&name, true, None).await.err(),
                     "status" => syncs.status(name).await.err(),
                     _ => syncs.verify(&name, BTreeSet::new()).await.err(),
                 }
@@ -422,7 +422,7 @@ mod keeps_the_sync {
             if is_stopped {
                 world.stop().await;
             } else {
-                world.syncs.start(&name(SYNC), false).await.unwrap();
+                world.syncs.start(&name(SYNC), false, None).await.unwrap();
             }
 
             delete_directory(&world);
@@ -463,6 +463,383 @@ mod keeps_the_sync {
         world.report().await;
         sleep(HOUR).await;
         expect_kept(&world);
+    }
+}
+
+/// The user can keep the remote copies of a watched sync with `keeps_remote`.
+mod keeps_the_sync_with_keeps_remote {
+    use super::*;
+
+    async fn keeping(servers: &[&str]) -> World {
+        let world = World::watched(servers).await;
+        start(&world, Some(true)).await;
+        world
+    }
+
+    async fn start(world: &World, keeps_remote: Option<bool>) {
+        let name = name(SYNC);
+        let started = world.syncs.start(&name, true, keeps_remote).await;
+        assert_eq!(started.unwrap().watching, Watching::On);
+        sleep(SOON).await;
+    }
+
+    async fn create(world: &World, directory: &str) -> Result<Creation, CliError> {
+        create_on(world, directory, &["devbox"]).await
+    }
+
+    async fn create_on(
+        world: &World,
+        directory: &str,
+        servers: &[&str],
+    ) -> Result<Creation, CliError> {
+        let servers = servers.iter().map(|name| server(name)).collect();
+        let directory = world.network.path(directory);
+        world
+            .syncs
+            .create(NewSync {
+                name: name(SYNC),
+                directory,
+                servers,
+                is_watched: true,
+                keeps_remote: true,
+                base: None,
+                skipped: None,
+            })
+            .await
+    }
+
+    #[track_caller]
+    fn expect_kept(world: &World) {
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn on_every_server() {
+        let world = keeping(&["buildbox", "devbox"]).await;
+        take_away(&world, "devbox").await;
+        delete_and_report(&world);
+        sleep(HOUR).await;
+
+        world.network.set("devbox", Condition::Up);
+        let report = world.report().await;
+        let missing = State::LocalRootMissing;
+        assert_eq!(
+            states(&report),
+            [("buildbox", missing), ("devbox", missing)]
+        );
+        let Some(Watching::Failed { error }) = report.watching else {
+            panic!("{report:?}");
+        };
+        assert!(error.hint.unwrap().contains("`yonder sync delete"));
+
+        sleep(HOUR).await;
+        expect_kept(&world);
+        assert!(has_copy(&world, "buildbox"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_the_daemon_restarts_before_any_report() {
+        let mut world = keeping(&["devbox"]).await;
+        delete_directory(&world);
+        world.syncs.store_deletions().await.unwrap();
+        world.stop_watching().await;
+
+        world.restart().await;
+        world.report().await;
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_a_command_stops_the_watch_right_after_it() {
+        let world = keeping(&["devbox"]).await;
+        delete_directory(&world);
+        world.stop().await;
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    /// The old watch still runs while the server is slow to answer.
+    #[tokio::test(start_paused = true)]
+    async fn when_the_directory_is_deleted_while_a_creation_turns_it_on() {
+        let world = World::watched(&["devbox"]).await;
+        let root = world.network.path(SYNC);
+        let is_creation = |request: &Request| matches!(request, Request::CreateSync(_));
+        world.network.before("devbox", is_creation, move || {
+            fs::remove_dir_all(root).unwrap();
+        });
+
+        create(&world, SYNC).await.unwrap();
+        assert_eq!(world.report().await.keeps_remote, Some(true));
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    /// The command fails, but the sync stays and is watched, because one server has it.
+    #[tokio::test(start_paused = true)]
+    async fn when_only_one_server_accepts_the_new_sync() {
+        let world = World::new(&["buildbox", "devbox"]);
+        fs::create_dir(world.network.path("buildbox/my-project")).unwrap();
+        let created = create_on(&world, SYNC, &["buildbox", "devbox"]).await;
+        expect_error(created, "server-directory-exists");
+        sleep(SOON).await;
+
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn but_a_failed_creation_does_not_turn_it_on() {
+        let world = World::new(&["buildbox", "devbox"]);
+        world.create(&["devbox"], true).await.unwrap();
+        world.network.set("buildbox", Condition::Down);
+
+        let created = create_on(&world, SYNC, &["buildbox", "devbox"]).await;
+        expect_error(created, "server-unreachable");
+        assert_eq!(world.report().await.keeps_remote, Some(false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn and_names_it_in_the_advice_after_a_rename() {
+        let world = World::watched(&["devbox"]).await;
+        let other = world.network.path("other");
+        fs::create_dir(&other).unwrap();
+        fs::rename(world.network.path(SYNC), world.network.path("moved")).unwrap();
+
+        let started = world.syncs.start(&name(SYNC), true, Some(true)).await;
+        let created = create(&world, "other").await;
+        for error in [started.err(), created.err()] {
+            let hint = error.unwrap().hint.unwrap();
+            assert!(hint.contains("--server devbox --keep-remote`"), "{hint}");
+        }
+    }
+
+    /// Copying the new directory would delete everything in the copy that the new one lacks.
+    #[tokio::test(start_paused = true)]
+    async fn when_an_empty_directory_takes_its_place() {
+        let world = keeping(&["devbox"]).await;
+        delete_and_report(&world);
+        fs::create_dir(world.network.path(SYNC)).unwrap();
+        sleep(HOUR).await;
+        expect_kept(&world);
+
+        let error = world.flush().await.error.unwrap();
+        assert_eq!(error.code, "local-root-missing");
+        expect_kept(&world);
+    }
+
+    /// Deletes 100 files one by one without a pause, which takes longer than [`schedule::LONGEST_WAIT`].
+    async fn delete_slowly(world: &World, report: impl Fn(&str)) {
+        let root = world.network.path(SYNC);
+        for name in (0..100).map(|number| number.to_string()) {
+            fs::remove_file(root.join(&name)).unwrap();
+            report(&name);
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn keeping_100_files() -> World {
+        let world = keeping(&["devbox"]).await;
+        for name in 0..100 {
+            world.edit(&name.to_string(), "content");
+        }
+        sleep(SOON).await;
+        world
+    }
+
+    #[track_caller]
+    fn expect_100_files(world: &World) {
+        let count = (0..100)
+            .filter(|name| world.on("devbox", &name.to_string()).is_some())
+            .count();
+        assert_eq!(count, 100);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_all_files_after_a_slow_deletion() {
+        let world = keeping_100_files().await;
+        let watchers = &world.network.watchers;
+        delete_slowly(&world, |name| {
+            watchers.report_change(name, ChangeKind::Removed);
+        })
+        .await;
+
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        expect_100_files(&world);
+        expect_kept(&world);
+    }
+
+    /// Windows drops reports when there are too many at once.
+    #[tokio::test(start_paused = true)]
+    async fn with_all_files_after_a_slow_deletion_whose_reports_were_lost() {
+        let world = keeping_100_files().await;
+        let watchers = &world.network.watchers;
+        delete_slowly(&world, |_| watchers.report(|| Notice::Lost)).await;
+
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        expect_100_files(&world);
+    }
+
+    /// The flush of an earlier edit is about to compare the files when the deletion starts.
+    #[tokio::test(start_paused = true)]
+    async fn with_all_files_when_a_flush_has_just_started() {
+        let world = keeping_100_files().await;
+        world.network.set_delay("devbox", Duration::from_secs(8));
+        world.network.cut("devbox").await;
+        world.edit("file", "new");
+        // The flush now waits for the connection.
+        sleep(Duration::from_secs(5)).await;
+
+        let watchers = &world.network.watchers;
+        delete_slowly(&world, |name| {
+            watchers.report_change(name, ChangeKind::Removed);
+        })
+        .await;
+
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        expect_100_files(&world);
+    }
+
+    /// The flush has found an edited file, and the file is gone when the flush wants to send it.
+    #[tokio::test(start_paused = true)]
+    async fn with_a_file_that_was_about_to_be_sent() {
+        let world = keeping(&["devbox"]).await;
+        let file = world.network.path("my-project/file");
+        let is_comparison = |request: &Request| matches!(request, Request::CompareIndex { .. });
+        world.network.before("devbox", is_comparison, move || {
+            fs::remove_file(file).unwrap();
+        });
+
+        // A new connection starts with a comparison.
+        world.network.cut("devbox").await;
+        world.edit("file", "new");
+        for _ in 0..100 {
+            sleep(Duration::from_millis(200)).await;
+            let watchers = &world.network.watchers;
+            watchers.report_change("file", ChangeKind::Removed);
+        }
+
+        assert!(!world.network.path("my-project/file").exists());
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn but_not_a_single_deleted_file() {
+        let world = keeping(&["devbox"]).await;
+        fs::remove_file(world.network.path("my-project/file")).unwrap();
+        let watchers = &world.network.watchers;
+        watchers.report_change("file", ChangeKind::Removed);
+        sleep(SOON).await;
+        assert!(has_copy(&world, "devbox"));
+        assert_eq!(world.on("devbox", "file"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn until_the_user_deletes_it() {
+        let world = keeping(&["devbox"]).await;
+        delete_and_report(&world);
+        sleep(SOON).await;
+
+        world.syncs.delete(name(SYNC), false, true).await.unwrap();
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_start_that_does_not_name_the_option() {
+        let world = keeping(&["devbox"]).await;
+        world.stop().await;
+        start(&world, None).await;
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn until_a_start_turns_it_off() {
+        let world = keeping(&["devbox"]).await;
+        start(&world, Some(false)).await;
+        delete_and_report(&world);
+        sleep(SOON).await;
+        assert!(!has_copy(&world, "devbox"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_it_was_created_so() {
+        let world = World::new(&["devbox"]);
+        create(&world, SYNC).await.unwrap();
+        sleep(SOON).await;
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_it_was_created_so_again_after_a_rename() {
+        let world = World::watched(&["devbox"]).await;
+        let moved = world.network.path("moved");
+        fs::rename(world.network.path(SYNC), &moved).unwrap();
+        create(&world, "moved").await.unwrap();
+        sleep(SOON).await;
+
+        fs::remove_dir_all(moved).unwrap();
+        world.report().await;
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_a_repeated_creation_turns_it_on() {
+        let world = World::watched(&["devbox"]).await;
+        create(&world, SYNC).await.unwrap();
+        sleep(SOON).await;
+
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    async fn keeping_with_ignored_file() -> World {
+        let world = keeping(&["devbox"]).await;
+        world.edit(".yonderignore", "ignored\n");
+        sleep(SOON).await;
+        world
+    }
+
+    /// Reports the removal of an ignored file every 200 ms for 10 seconds.
+    async fn remove_ignored_files(world: &World) {
+        for _ in 0..50 {
+            let watchers = &world.network.watchers;
+            watchers.report_change("ignored", ChangeKind::Removed);
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// `rm -r` can delete the files that Yonder copies first, and then a large directory that is ignored.
+    #[tokio::test(start_paused = true)]
+    async fn with_a_file_that_is_deleted_before_ignored_ones() {
+        let world = keeping_with_ignored_file().await;
+        fs::remove_file(world.network.path("my-project/file")).unwrap();
+        let watchers = &world.network.watchers;
+        watchers.report_change("file", ChangeKind::Removed);
+        remove_ignored_files(&world).await;
+
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        expect_kept(&world);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn and_copies_an_edit_while_a_build_removes_ignored_files() {
+        let world = keeping_with_ignored_file().await;
+        world.edit("file", "new");
+        remove_ignored_files(&world).await;
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
     }
 }
 
@@ -817,6 +1194,7 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
                 directory,
                 servers,
                 is_watched: true,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -843,6 +1221,7 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
                 directory: other,
                 servers,
                 is_watched: true,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -962,6 +1341,7 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
                 directory: other,
                 servers,
                 is_watched: true,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -1011,6 +1391,7 @@ mod seen_by_a_real_watcher {
                 directory: root,
                 servers,
                 is_watched: true,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })

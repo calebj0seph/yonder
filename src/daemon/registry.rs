@@ -93,6 +93,9 @@ pub struct Sync {
     pub direction: Direction,
     pub state: SyncState,
 
+    /// Whether the remote copies stay when the local directory is deleted while it is watched.
+    pub keeps_remote: bool,
+
     /// Whether a `.yonderignore` file has been seen in the local directory. If it disappears later, Yonder
     /// stops copying until the file returns or `yonder flush --without-ignore-file` clears this flag.
     pub has_seen_ignore_file: bool,

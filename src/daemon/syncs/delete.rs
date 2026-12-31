@@ -357,11 +357,19 @@ impl Syncs {
         Ok(())
     }
 
-    /// Returns whether the sync's local directory was deleted while it was watched.
+    /// Returns whether the sync's local directory was deleted while it was watched, and its remote copies have
+    /// to go too. A deletion in a sync with `keeps_remote` counts as a rename, which keeps the sync.
     pub(super) async fn is_directory_deleted(&self, sync: &Id) -> bool {
         let Some(turns) = self.turns.find(sync) else {
             return false;
         };
+
+        let registry = self.registry.lock().await;
+        let mut syncs = registry.syncs().values();
+        if syncs.any(|one| one.id == *sync && one.keeps_remote) {
+            return false;
+        }
+        drop(registry);
 
         blocking(move || turns.root.is_deleted()).await
     }

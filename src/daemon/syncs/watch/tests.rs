@@ -74,6 +74,7 @@ impl World {
                 directory,
                 servers,
                 is_watched,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -260,7 +261,7 @@ mod changes {
         world.syncs.stop(&name("my-project")).await.unwrap();
         fs::write(world.network.path("my-project/file"), "new").unwrap();
 
-        let started = world.syncs.start(&name("my-project"), true).await;
+        let started = world.syncs.start(&name("my-project"), true, None).await;
         assert_eq!(started.unwrap().watching, Watching::On);
         sleep(SOON).await;
         assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
@@ -327,7 +328,11 @@ mod changes {
         assert_eq!(world.on("devbox", "file"), None);
         assert!(world.flush().await.up_to_date);
 
-        world.syncs.start(&name("my-project"), true).await.unwrap();
+        world
+            .syncs
+            .start(&name("my-project"), true, None)
+            .await
+            .unwrap();
         world.edit("file", "new");
         sleep(SOON).await;
         assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
@@ -686,7 +691,7 @@ mod commands {
             let unfinished = if is_stopped {
                 world.stop().await
             } else {
-                let started = world.syncs.start(&name("my-project"), false).await;
+                let started = world.syncs.start(&name("my-project"), false, None).await;
                 started.unwrap().unfinished_servers
             };
 
@@ -812,7 +817,7 @@ mod commands {
     #[tokio::test(start_paused = true)]
     async fn do_not_start_an_ended_watch_when_they_are_repeated() {
         let world = World::watched(&["devbox"]).await;
-        let started = world.syncs.start(&name("my-project"), false).await;
+        let started = world.syncs.start(&name("my-project"), false, None).await;
         assert_eq!(started.unwrap().watching, Watching::Off);
 
         for is_watched in [false, true] {
@@ -832,7 +837,11 @@ mod watch {
         world.restart().await;
         assert_eq!(world.report().await.watching, Some(Watching::On));
 
-        world.syncs.start(&name("my-project"), false).await.unwrap();
+        world
+            .syncs
+            .start(&name("my-project"), false, None)
+            .await
+            .unwrap();
         world.restart().await;
         assert_eq!(world.report().await.watching, Some(Watching::Off));
         assert_eq!(world.report().await.servers[0].state, State::Connected);
@@ -888,7 +897,7 @@ mod watch {
         world.create(&["devbox"], true).await.unwrap();
 
         world.network.watchers.set_error(None);
-        let started = world.syncs.start(&name("my-project"), true).await;
+        let started = world.syncs.start(&name("my-project"), true, None).await;
         assert_eq!(started.unwrap().watching, Watching::On);
     }
 
@@ -998,6 +1007,7 @@ mod watch {
                 directory: renamed.clone(),
                 servers,
                 is_watched: true,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -1045,6 +1055,7 @@ mod watch {
                 directory: renamed,
                 servers,
                 is_watched: true,
+                keeps_remote: false,
                 base: None,
                 skipped: None,
             })
@@ -1096,6 +1107,7 @@ async fn a_line_break_in_the_name_of_the_directory_ends_no_line_of_a_message() {
             directory: root,
             servers,
             is_watched: true,
+            keeps_remote: false,
             base: None,
             skipped: None,
         })
@@ -1358,7 +1370,7 @@ async fn a_failed_watch_copies_nothing() {
         if is_stopped {
             world.stop().await;
             fs::write(world.network.path("my-project/file"), "new").unwrap();
-            let started = world.syncs.start(&name("my-project"), true).await;
+            let started = world.syncs.start(&name("my-project"), true, None).await;
             let watching = started.unwrap().watching;
             assert!(matches!(watching, Watching::Failed { .. }));
         } else {

@@ -1,7 +1,7 @@
 //! Tests that watched syncs reach their servers without a command regardless of prior connection faults or
 //! commands, that stopped syncs stay unchanged on servers, and that a server copy is deleted when, and only
 //! when, the user deletes the sync itself, removes the server from the sync, or deletes the local directory
-//! of a watched sync.
+//! of a watched sync without `keeps_remote`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,10 +63,12 @@ enum Step {
     LoseDirectory(&'static str, &'static str),
 
     /// Creates a sync, optionally using the other sync as its base (even if that base is stopped, deleted
-    /// or missing).
-    Create(&'static str, bool, bool),
+    /// or missing), with or without `keeps_remote`.
+    Create(&'static str, bool, bool, bool),
 
-    Start(&'static str, bool),
+    /// Starts a sync, optionally changing its `keeps_remote`.
+    Start(&'static str, bool, Option<bool>),
+
     Stop(&'static str),
 
     /// Writes a file, then stops the sync while an automatic flush is sending it.
@@ -78,8 +80,9 @@ enum Step {
     RemoveServer(&'static str, &'static str),
 
     /// Deletes a sync's local directory, then recreates both the directory and the sync after the given
-    /// delay. The watcher reports either the directory's removal or only the removal of a file inside it.
-    DeleteDirectory(&'static str, bool, Duration),
+    /// delay, the sync with or without `keeps_remote`. The watcher reports the removal of a file inside the
+    /// directory, and may also report that of the directory.
+    DeleteDirectory(&'static str, bool, Duration, bool),
 
     /// Temporarily renames a sync's local directory away for the given duration.
     RenameDirectory(&'static str, bool, Duration),
@@ -165,15 +168,18 @@ fn step() -> impl Strategy<Value = Step> {
         6 => edit.prop_map(|(sync, file, content)| Step::Edit(sync, file, content)),
         2 => sync().prop_map(Step::Replace),
         1 => (sync(), on()).prop_map(|(sync, on)| Step::LoseDirectory(sync, on)),
-        2 => (sync(), is_watched(), any::<bool>())
-            .prop_map(|(sync, watched, has_base)| Step::Create(sync, watched, has_base)),
-        2 => (sync(), is_watched()).prop_map(|(sync, watched)| Step::Start(sync, watched)),
+        2 => (sync(), is_watched(), any::<bool>(), any::<bool>())
+            .prop_map(|(sync, watched, has_base, keeps)| Step::Create(sync, watched, has_base, keeps)),
+        2 => (sync(), is_watched(), any::<Option<bool>>())
+            .prop_map(|(sync, watched, keeps)| Step::Start(sync, watched, keeps)),
         2 => sync().prop_map(Step::Stop),
         2 => (sync(), any::<u8>()).prop_map(|(sync, content)| Step::StopFlush(sync, content)),
         1 => sync().prop_map(Step::Delete),
         2 => (sync(), on()).prop_map(|(sync, on)| Step::RemoveServer(sync, on)),
-        3 => (sync(), any::<bool>(), absence())
-            .prop_map(|(sync, is_reported, time)| Step::DeleteDirectory(sync, is_reported, time)),
+        3 => (sync(), any::<bool>(), absence(), any::<bool>())
+            .prop_map(|(sync, is_reported, time, keeps)| {
+                Step::DeleteDirectory(sync, is_reported, time, keeps)
+            }),
         1 => (sync(), any::<bool>(), absence())
             .prop_map(|(sync, is_reported, time)| Step::RenameDirectory(sync, is_reported, time)),
         2 => (sync(), on()).prop_map(|(sync, on)| Step::Flush(sync, on)),
@@ -276,8 +282,8 @@ impl World {
             deleted: BTreeSet::new(),
         };
 
-        for sync in SYNCS {
-            world.create(sync, true, false).await;
+        for (sync, keeps_remote) in SYNCS.into_iter().zip([false, true]) {
+            world.create(sync, true, false, keeps_remote).await;
         }
 
         world
@@ -365,7 +371,13 @@ impl World {
         }
     }
 
-    async fn create(&mut self, sync: &'static str, is_watched: bool, has_base: bool) {
+    async fn create(
+        &mut self,
+        sync: &'static str,
+        is_watched: bool,
+        has_base: bool,
+        keeps_remote: bool,
+    ) {
         self.release(sync);
         let is_new = self.state(sync).await.is_none();
 
@@ -388,6 +400,7 @@ impl World {
                 directory,
                 servers,
                 is_watched,
+                keeps_remote,
                 base,
                 skipped: None,
             })
@@ -435,8 +448,10 @@ impl World {
 
     /// Recreates `sync` with its current watch state, if it still exists.
     async fn create_again(&mut self, sync: &'static str) {
-        if let Some(state) = self.state(sync).await {
-            self.create(sync, state == SyncState::Started, false).await;
+        if let Some(ours) = self.sync(sync).await {
+            let is_watched = ours.state == SyncState::Started;
+            self.create(sync, is_watched, false, ours.keeps_remote)
+                .await;
         }
     }
 
@@ -550,22 +565,53 @@ impl World {
         }
     }
 
-    async fn delete_directory(&mut self, sync: &'static str, is_reported: bool, time: Duration) {
+    async fn delete_directory(
+        &mut self,
+        sync: &'static str,
+        is_reported: bool,
+        time: Duration,
+        keeps_remote: bool,
+    ) {
         let is_watched = self.is_watched(sync).await;
         if !is_watched && self.state(sync).await == Some(SyncState::Started) {
             // The directory was temporarily moved away recently and its watch is not active yet.
             return;
         }
 
+        let ours = self.sync(sync).await;
+        let takes_copies = is_watched && !ours.is_some_and(|ours| ours.keeps_remote);
+        // No step deletes this file on the client, so no earlier flush can be about to delete it.
+        let has_nested = |world: &Self, on| world.copy(sync, on).contains_key(NESTED);
+        let mut with_nested = Vec::new();
+        for on in SERVERS {
+            // The server may still have to delete an older copy.
+            if self.has_copy(sync, on).await && has_nested(self, on) {
+                with_nested.push(on);
+            }
+        }
+
         let root = self.network.path(sync);
+        if is_watched && !takes_copies {
+            // Deleting a large directory takes longer than an automatic flush waits for a pause.
+            let started = Instant::now();
+            while started.elapsed() < 2 * schedule::LONGEST_WAIT {
+                let _ = fs::remove_file(root.join(NESTED));
+                self.report_missing(sync, false);
+                sleep(schedule::PAUSE / 2).await;
+            }
+        }
+
         // A scan may briefly hold a file open, preventing Windows from removing the directory immediately.
         while root.exists() {
             let _ = fs::remove_dir_all(&root);
         }
 
-        self.report_missing(sync, is_reported);
+        self.report_missing(sync, false);
+        if is_reported {
+            self.report_missing(sync, true);
+        }
 
-        if is_watched {
+        if takes_copies {
             let key = key(&self.syncs, sync).await.unwrap();
             let ours = self.syncs.registered(&key).await.unwrap();
             let copies = SERVERS.into_iter().filter_map(|on| {
@@ -578,16 +624,21 @@ impl World {
         }
 
         sleep(time).await;
-        if !is_watched {
-            // Unwatched syncs must keep their server copies when the local directory is deleted, which
-            // `check` verifies.
+        if !takes_copies {
+            // `check` verifies that the server copies are still there.
             self.check();
+            for on in with_nested {
+                assert!(
+                    has_nested(self, on),
+                    "{on} lost a file of {sync} with its directory"
+                );
+            }
             self.delete(sync).await;
         }
 
         fill(&root);
         self.without_patterns.remove(sync);
-        self.create(sync, true, false).await;
+        self.create(sync, true, false, keeps_remote).await;
     }
 
     async fn rename_directory(&mut self, sync: &'static str, is_reported: bool, time: Duration) {
@@ -865,10 +916,13 @@ impl World {
         }
     }
 
-    async fn start(&mut self, sync: &'static str, is_watched: bool) {
+    async fn start(&mut self, sync: &'static str, is_watched: bool, keeps_remote: Option<bool>) {
         self.release(sync);
         let servers = self.servers_of(sync).await;
-        let started = self.syncs.start(&name(sync), is_watched).await;
+        let started = self
+            .syncs
+            .start(&name(sync), is_watched, keeps_remote)
+            .await;
         if is_watched && started.is_ok() {
             self.tried.extend(servers);
         }
@@ -946,10 +1000,12 @@ impl World {
             Step::Edit(sync, file, content) => self.edit(sync, file, content),
             Step::Replace(sync) => self.replace(sync),
             Step::LoseDirectory(sync, on) => self.lose_directory(sync, on).await,
-            Step::Create(sync, is_watched, has_base) => {
-                self.create(sync, is_watched, has_base).await;
+            Step::Create(sync, is_watched, has_base, keeps_remote) => {
+                self.create(sync, is_watched, has_base, keeps_remote).await;
             }
-            Step::Start(sync, is_watched) => self.start(sync, is_watched).await,
+            Step::Start(sync, is_watched, keeps_remote) => {
+                self.start(sync, is_watched, keeps_remote).await;
+            }
             Step::StopFlush(sync, content) => {
                 self.edit(sync, FILES[0], Some(content));
                 sleep(schedule::PAUSE + Duration::from_millis(100)).await;
@@ -958,8 +1014,9 @@ impl World {
             Step::Stop(sync) => self.stop(sync).await,
             Step::Delete(sync) => self.delete(sync).await,
             Step::RemoveServer(sync, on) => self.remove_server(sync, on).await,
-            Step::DeleteDirectory(sync, is_reported, time) => {
-                self.delete_directory(sync, is_reported, time).await;
+            Step::DeleteDirectory(sync, is_reported, time, keeps_remote) => {
+                self.delete_directory(sync, is_reported, time, keeps_remote)
+                    .await;
             }
             Step::RenameDirectory(sync, is_reported, time) => {
                 self.rename_directory(sync, is_reported, time).await;
@@ -1135,7 +1192,13 @@ impl World {
         // Only `sync create` can make the copy.
         let has_copy = self.has_copy(sync, on).await;
 
-        if is_allowed && has_copy && self.state(sync).await == Some(SyncState::Started) {
+        // A sync with `keeps_remote` can outlast its directory, and must not copy the one that took its place.
+        let is_copying = self
+            .sync(sync)
+            .await
+            .is_some_and(|ours| ours.state == SyncState::Started && ours.directory.is_in_place());
+
+        if is_allowed && has_copy && is_copying {
             assert_eq!(self.copy(sync, on), self.files(sync), "{sync} on {on}");
         }
     }

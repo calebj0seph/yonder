@@ -18,7 +18,11 @@ use std::{
     time::Duration,
 };
 
-use tokio::{select, sync::mpsc, time::sleep};
+use tokio::{
+    select,
+    sync::mpsc,
+    time::{sleep, sleep_until},
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -476,6 +480,24 @@ impl Source<'_> {
             plan
         })
         .await;
+
+        let changes = &self.syncs.turns.of(&self.sync.id).changes;
+        let would_delete = plan
+            .removals
+            .iter()
+            .any(|removal| matches!(removal, Removal::Remove(_)));
+        if self.caller.is_automatic()
+            && self.sync.keeps_remote
+            && would_delete
+            && let Some(settled) = changes.removals_settle_at()
+        {
+            // The user may be deleting the whole directory, and the server has to keep its files then.
+            select! {
+                () = sleep_until(settled) => {}
+                () = self.gives_way() => {}
+            }
+            return Err(interruption());
+        }
 
         for put in &mut plan.puts {
             put.has_content &= !progress.needs_new_file.contains(&put.path);

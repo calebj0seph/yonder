@@ -28,6 +28,7 @@ fn add_sync_called(registry: &mut Registry, name: &str) -> io::Result<LocalKey> 
         servers: BTreeMap::from([("devbox".to_owned().try_into().unwrap(), Id::random())]),
         direction: Direction::ClientToServer,
         state: SyncState::Started,
+        keeps_remote: false,
         has_seen_ignore_file: false,
         base: BTreeMap::new(),
         unseen: BTreeMap::new(),

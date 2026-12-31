@@ -50,8 +50,8 @@ What this changes on the servers:
   - Moving the directory to another drive counts as deleting it.
   - Renaming the directory, moving it on the same drive, or moving it to the
     recycle bin does not count.
-  - Nothing is deleted with `--no-watch`, while the sync is stopped, or while
-    the daemon (Yonder's background process) is not running.
+  - Nothing is deleted with `--keep-remote` or `--no-watch`, while the sync is
+    stopped, or while the daemon (Yonder's background process) is not running.
   - If a server is unreachable, Yonder deletes the remote copy there later.
   If you change a file on a server that Yonder copied there, the change is not
   kept. Yonder replaces the file when it changes locally, and `yonder flush` and
@@ -68,6 +68,7 @@ create` again:
     removes a server)
   - with the new path, the same `--name` and the same servers, after renaming
     the directory
+  - with `--keep-remote`, to turn that on for an existing sync
 
 Using `--base`:
   Every server for the new sync must already have the base sync, which is never
@@ -159,8 +160,9 @@ WATCHED (whether Yonder copies changes automatically):
 LAST AUTOMATIC FLUSH shows when Yonder last copied changes automatically, or
 checked and found nothing new.
 
-With `--json`, `local_files` and `differences` are null, because only
-`yonder sync status` compares files.
+With `--json`, `keeps_remote` is true for a sync with `--keep-remote`.
+`local_files` and `differences` are null, because only `yonder sync status`
+compares files.
 
 Error codes (in addition to those of `yonder flush` and `yonder server check`):
   executable-bit-not-set  Only a new file on the server can get the executable
@@ -229,7 +231,8 @@ Releasing directory handles:
 const START_EXAMPLES: &str = "\
 Examples:
   yonder sync start my-project
-  yonder sync start my-project --no-watch";
+  yonder sync start my-project --no-watch
+  yonder sync start my-project --keep-remote";
 
 const START_HELP: &str = "\
 Error codes:
@@ -377,6 +380,11 @@ pub struct CreateArguments {
     #[command(flatten)]
     watch: WatchArgument,
 
+    /// Keep the remote copies when the local directory is
+    /// deleted
+    #[arg(long, verbatim_doc_comment)]
+    keep_remote: bool,
+
     /// Reuse matching files from this existing sync on
     /// the server instead of uploading them again
     #[arg(long, verbatim_doc_comment, value_name = "SYNC", value_parser = parse::<SyncName>)]
@@ -401,6 +409,13 @@ pub struct StartArguments {
     sync: NameArgument,
     #[command(flatten)]
     watch: WatchArgument,
+
+    /// Keep the remote copies when the local directory is
+    /// deleted. With `=false`, they are deleted too.
+    /// Without this option, the setting stays as it is
+    #[arg(long, verbatim_doc_comment, value_name = "BOOL", num_args = 0..=1, require_equals = true,
+        default_missing_value = "true", hide_possible_values = true)]
+    keep_remote: Option<bool>,
 }
 
 #[derive(Debug, Args)]
@@ -491,10 +506,12 @@ pub async fn execute(command: SyncCommand) -> Result<Output, CliError> {
         SyncCommand::Start(StartArguments {
             sync: NameArgument { name },
             watch,
+            keep_remote,
         }) => {
             let request = SyncRequest::Start {
                 name: name.clone(),
                 is_watched: !watch.no_watch,
+                keeps_remote: keep_remote,
             };
             let started: Started = ask(request).await?;
             Ok(started_output(&name, &started))
@@ -537,6 +554,7 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
         directory,
         servers: arguments.servers.into_iter().collect(),
         is_watched,
+        keeps_remote: arguments.keep_remote,
         base: arguments.base.clone(),
         skipped: arguments.with_untracked.then_some(arguments.skip_untracked),
     });

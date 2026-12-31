@@ -56,6 +56,8 @@ yonder sync create . --name my-feature --server devbox --base my-project --with-
 yonder sync create . --server devbox
 ```
 
+**If the copy has to outlive the source,** for example because a worktree will be removed before anybody has fetched the results, add `--keep-remote`. Without it, deleting the source also deletes the copy. For a sync that exists already, run the same `yonder sync create` again with `--keep-remote`. `yonder sync start my-project --keep-remote` turns it on too, but also turns automatic copying on, unless you add `--no-watch`.
+
 If `.yonderignore` disappears later, Yonder stops copying until the file is back. `yonder flush my-project --without-ignore-file` tells Yonder to continue without it and uploads everything that it excluded to every server of the sync, so ask the user before you run that.
 
 ## Run a command
@@ -104,6 +106,7 @@ Before each `yonder exec` runs, Yonder copies your latest changes from the sourc
 ## Before you delete, move or rename the source
 
 - **Deleting the source while Yonder is watching it also deletes the sync and its copy on every server, including files that exist only on the server.** Removing a worktree and moving the source to another drive count as deleting it. If a copy holds results that nobody has fetched, ask the user first.
+- **With `--keep-remote`, the copy stays when you delete the source,** and `yonder sync list` shows `local-root-missing`. Yonder doesn't copy a new directory at the same path. Create a sync with another path and name for it, and delete the old one with `yonder sync delete` when nobody needs its copy any more.
 - **After you rename the source, or move it on the same drive, Yonder stops copying.** To continue, run `yonder sync create` with the new path, the same `--name` and the same servers, and with `--no-watch` if the sync had that option.
 
 `yonder sync delete my-project --yes` deletes a sync and its copies, and leaves the source alone. Ask the user before you run it, unless they told you to.

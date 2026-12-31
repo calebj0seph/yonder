@@ -114,6 +114,7 @@ async fn finishes_a_request_of_a_command_that_has_gone() {
         base: None,
         skipped: None,
         is_watched: false,
+        keeps_remote: false,
         name: "my-project".to_owned().try_into().unwrap(),
         directory: network.path("devbox"),
         servers: network.config().servers.into_keys().collect(),
@@ -161,6 +162,7 @@ async fn with_strange_server(answer: fn(&protocol::Request) -> Vec<Reply>) -> Ne
         base: None,
         skipped: None,
         is_watched: false,
+        keeps_remote: false,
         name: my_project(),
         directory: network.path("my-project"),
         servers: network.config().servers.into_keys().collect(),
@@ -216,6 +218,7 @@ async fn a_flush_whose_command_has_gone_gives_way_to_other_commands() {
     let start = || SyncRequest::Start {
         name: my_project(),
         is_watched: false,
+        keeps_remote: None,
     };
     let delete = || SyncRequest::Delete {
         name: my_project(),
@@ -293,6 +296,7 @@ async fn what_a_flush_restored_is_known_after_its_command_has_gone() {
         base: None,
         skipped: None,
         is_watched: false,
+        keeps_remote: false,
         name: my_project(),
         directory: network.path("my-project"),
         servers: network.config().servers.into_keys().collect(),

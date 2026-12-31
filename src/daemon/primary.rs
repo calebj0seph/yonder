@@ -437,7 +437,7 @@ pub fn index_lost(name: &SyncName, reason: &Failure) -> CliError {
             "If someone moved `.yonder/indexes` in the data root on the server, move it back. \
              Otherwise copy any files you need off every server, delete the sync with `yonder \
              sync delete {name}` (which also deletes its remote copies), and create the sync \
-             again, with `--no-watch` if it had that option."
+             again, with `--no-watch` and `--keep-remote` if it had them."
         ),
     )
 }

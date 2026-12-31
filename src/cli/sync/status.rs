@@ -26,6 +26,11 @@ pub fn status_text(sync: &SyncReport) -> String {
         watched_text(sync.watching.as_ref()),
     );
 
+    if let Some(keeps_remote) = sync.keeps_remote {
+        let answer = if keeps_remote { "yes" } else { "no" };
+        text += &format!("\n  keep remote  {answer}");
+    }
+
     if let Some(files) = &sync.local_files {
         let ignore_file = if files.has_ignore_file {
             ".yonderignore"
