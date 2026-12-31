@@ -594,6 +594,7 @@ impl Worker {
             overwritten,
             corrections,
             unused,
+            confirmed,
         } = change(sync, &directory)?;
         sync.index.set_all(&corrections)?;
 
@@ -602,6 +603,12 @@ impl Worker {
 
         for staged in &unused {
             sync.staging.discard(staged);
+        }
+
+        // The files are in place, so the client has to learn what we overwrote even if saving these records
+        // fails (for example on a full disk). Close the index then so the next request reopens it.
+        if sync.index.set_all(&confirmed).is_err() {
+            self.close();
         }
 
         Ok(Reply::Changed {

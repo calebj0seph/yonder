@@ -57,6 +57,16 @@ pub struct Status {
 }
 
 impl Status {
+    /// Returns whether the next edit of the file is sure to change `modified`, unless a program sets that
+    /// time itself. The same metadata then means the same content.
+    ///
+    /// An edit sets `modified` to the time of the file system's clock, which can move in steps of up to a
+    /// second. If `changed` is later than `modified`, the clock has already passed `modified`. If both are
+    /// equal, or `modified` is in the future, an edit can still get the same time and go unnoticed.
+    pub fn is_settled(&self) -> bool {
+        self.changed > self.modified
+    }
+
     /// Returns whether the entry's executable state satisfies `wanted`.
     pub fn is_executable_as(&self, wanted: Executable) -> bool {
         self.is_executable.is_none_or(|is| fits(is, wanted))

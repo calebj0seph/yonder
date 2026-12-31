@@ -15,7 +15,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::{
     directory::{Counted, Steps},
     staging::{OTHER_CONTENT, Staged, Staging},
-    system,
+    system::{self, Status},
 };
 use crate::{
     protocol::recipe::{Chunk, ChunkSet},
@@ -168,13 +168,15 @@ impl Assembly {
     }
 
     /// Verifies that the assembled file has the content hash in `entry`, then flushes the file to disk.
+    /// Returns the file's status from before the hashing, so that an edit during the hashing shows.
     pub fn check(
         &self,
         entry: &Entry,
         staging: &Staging,
         steps: &Steps,
-    ) -> io::Result<Result<(), &'static str>> {
+    ) -> io::Result<Result<Status, &'static str>> {
         let file = system::open_file(&staging.directory, &self.staged.name)?;
+        let status = system::status_of_open(&file)?;
         let content = Counted { file, steps }.hash()?;
         if !entry.has_content_of(&Entry::file(content)) {
             return Ok(Err(OTHER_CONTENT));
@@ -183,7 +185,7 @@ impl Assembly {
         // Otherwise, a power cut could leave the file with its full size but without some parts in the
         // middle, which only `yonder verify` would find.
         self.file.sync_data()?;
-        Ok(Ok(()))
+        Ok(Ok(status))
     }
 
     /// Closes the open file handle and returns the path and [`Staged`] entry.

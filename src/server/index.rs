@@ -235,6 +235,9 @@ impl ServerIndex {
         &self,
         change: impl FnOnce(&mut Entries<'_>) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
+        #[cfg(test)]
+        test_moments::fail_if_requested(&self.place)?;
+
         let unusable = |error| unusable(&self.place, error);
         let transaction = begin_write(&self.database).map_err(unusable)?;
 

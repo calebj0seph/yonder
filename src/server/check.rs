@@ -81,7 +81,10 @@ pub fn check(
         let found = look(&mut position, &path, &record, reads_all)?;
         match found {
             Found::Same(seen) => {
-                let seen = seen.filter(|seen| seen.modified < settled_before);
+                // Metadata that is already trusted stays trusted, even if the file was modified after
+                // `settled_before`.
+                let seen = seen
+                    .filter(|seen| Some(*seen) == record.seen || seen.modified < settled_before);
                 if seen != record.seen {
                     learned
                         .confirmed

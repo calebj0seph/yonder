@@ -621,11 +621,11 @@ async fn that_cannot_look_for_a_missed_file_keep_it_on_the_server() {
         let is_compare = |request: &Request| matches!(request, Request::CompareIndex { .. });
         network.before("devbox", is_compare, move || {
             fs::write(ours, "content").unwrap();
-            test_moments::fail_looks(FILE, Some(test_moments::TOO_MANY_OPEN_FILES));
+            test_moments::fail_access(FILE, Some(test_moments::TOO_MANY_OPEN_FILES));
         });
 
         let copy = flush_as(&syncs, caller).await;
-        test_moments::fail_looks(FILE, None);
+        test_moments::fail_access(FILE, None);
         assert_eq!(on_server(&network, FILE).as_deref(), Some("content"));
         expect_failure(&copy, "file-unreadable", 6, "");
         expect_success(&flush_as(&syncs, caller).await);
@@ -652,11 +652,11 @@ async fn that_cannot_look_for_a_replaced_directory_keep_it_on_the_server() {
         fs::write(&ours, "a file").unwrap();
         let is_compare = |request: &Request| matches!(request, Request::CompareIndex { .. });
         network.before("devbox", is_compare, || {
-            test_moments::fail_looks(DIRECTORY, Some(test_moments::TOO_MANY_OPEN_FILES));
+            test_moments::fail_access(DIRECTORY, Some(test_moments::TOO_MANY_OPEN_FILES));
         });
 
         let copy = flush_as(&syncs, caller).await;
-        test_moments::fail_looks(DIRECTORY, None);
+        test_moments::fail_access(DIRECTORY, None);
         let inside = format!("{DIRECTORY}/x");
         assert_eq!(on_server(&network, &inside).as_deref(), Some("content"));
         expect_failure(&copy, "file-unreadable", 6, "");
@@ -724,7 +724,7 @@ async fn that_lose_a_network_drive_keep_the_file_on_the_server() {
             command_connection(&syncs).await;
             fs::write(&ours, "newer").unwrap();
 
-            let lose = || test_moments::fail_looks(FILE, Some(ERROR_BAD_NETPATH));
+            let lose = || test_moments::fail_access(FILE, Some(ERROR_BAD_NETPATH));
             if is_lost_before_the_scan {
                 lose();
             } else {
@@ -734,7 +734,7 @@ async fn that_lose_a_network_drive_keep_the_file_on_the_server() {
             }
 
             let copy = flush_as(&syncs, caller).await;
-            test_moments::fail_looks(FILE, None);
+            test_moments::fail_access(FILE, None);
             assert_eq!(on_server(&network, FILE).as_deref(), Some("old"));
             expect_failure(&copy, "file-unreadable", 6, "");
 

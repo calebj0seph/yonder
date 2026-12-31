@@ -62,11 +62,13 @@ fn add(place: &mut Place, content: &[u8]) -> Result<(), IndexError> {
     place.sync.add_to_file(&directory, &content).map(drop)
 }
 
-/// Finishes `file` with `content`'s hash and returns whether it was placed without per-path failures.
+/// Finishes `file` with `content`'s hash and saves what this has confirmed, as a worker does. Returns whether
+/// the file was placed without per-path failures.
 fn end(place: &mut Place, content: &[u8]) -> Result<bool, IndexError> {
     let entry = Entry::file(ContentId::of(content));
     let directory = place.directory();
     let ended = place.sync.end_file(&directory, entry)?;
+    place.sync.index.set_all(&ended.confirmed)?;
     Ok(ended.failed.is_empty())
 }
 
@@ -412,5 +414,157 @@ mod a_client_that_breaks_the_rules {
         start(&mut place, u64::from(length), &[chunk(length)]).unwrap();
 
         assert!(add(&mut place, &[0; MAX_CONTENT_LENGTH]).is_err());
+    }
+}
+
+/// Windows reports no change time, so no file is trusted right after its move there.
+#[cfg(has_server)]
+mod metadata_after_the_move {
+    use std::{
+        path::Path,
+        thread::{self, sleep},
+        time::{Duration, SystemTime},
+    };
+
+    use super::*;
+    use crate::{
+        server::{
+            check::{Learned, check},
+            system::{self, Status},
+        },
+        test_moments,
+    };
+
+    /// Longer than a step of the clock on the file systems where we run the tests.
+    const STEP: Duration = Duration::from_millis(20);
+
+    const NEW: &str = "new content";
+    const EDITED: &str = "NEW CONTENT";
+
+    /// Returns a place with the staged file for `file` complete, but not moved yet.
+    fn with_staged() -> Place {
+        let mut place = with_old(b"old content");
+        let (recipe, _) = split(NEW.as_bytes());
+        start(&mut place, NEW.len() as u64, &recipe).unwrap();
+        add(&mut place, NEW.as_bytes()).unwrap();
+        place
+    }
+
+    /// Replaces `file` with [`NEW`], and calls `before_move` with the staged file.
+    fn replaced(before_move: impl FnOnce(&File)) -> Place {
+        let mut place = with_staged();
+        let staging = &place.sync.staging;
+        let [name] = &*staging.names().unwrap().into_iter().collect::<Vec<_>>() else {
+            panic!("one file is staged");
+        };
+        before_move(&system::open_for_writing(&staging.directory, name).unwrap());
+        assert!(end(&mut place, NEW.as_bytes()).unwrap());
+        place
+    }
+
+    fn status(place: &Place) -> Status {
+        let directory = place.directory().directory;
+        system::status(&directory, "file").unwrap().unwrap()
+    }
+
+    fn is_trusted(place: &Place) -> bool {
+        let record = place.sync.index.get(&path("file")).unwrap().unwrap();
+        record.seen.is_some()
+    }
+
+    fn system_time(nanoseconds: i128) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_nanos(nanoseconds as u64)
+    }
+
+    /// Edits `file` and gives it the modification time `modified`.
+    fn edit(place: &Place, modified: SystemTime) {
+        fs::write(place.path("file"), EDITED).unwrap();
+        let file = File::options().write(true).open(place.path("file"));
+        file.unwrap().set_modified(modified).unwrap();
+    }
+
+    /// Compares `file` with the index as a flush does, and keeps what this has confirmed.
+    fn has_drifted(place: &Place) -> bool {
+        let mut has_drifted = false;
+        let mut learned = Learned::default();
+        let index = &place.sync.index;
+        check(&place.directory(), index, false, &mut learned, |_| {
+            has_drifted = true;
+            true
+        })
+        .unwrap();
+        index.set_all(&learned.confirmed).unwrap();
+        has_drifted
+    }
+
+    #[test]
+    fn stays_trusted_after_a_comparison() {
+        let place = replaced(|_| sleep(STEP));
+        assert!(is_trusted(&place));
+        assert!(!has_drifted(&place));
+        assert!(is_trusted(&place));
+    }
+
+    #[test]
+    fn shows_an_edit_in_the_same_step_of_the_clock_as_the_move() {
+        let place = replaced(|_| sleep(STEP));
+        assert!(is_trusted(&place));
+
+        edit(&place, system_time(status(&place).changed));
+        assert!(has_drifted(&place));
+    }
+
+    /// The clock can reach that time, and an edit then leaves the modification time as it is.
+    #[test]
+    fn is_not_trusted_with_a_modification_time_in_the_future() {
+        let future = SystemTime::now() + Duration::from_secs(60 * 60);
+        let place = replaced(|file| file.set_modified(future).unwrap());
+        assert!(!is_trusted(&place));
+
+        edit(&place, future);
+        assert!(has_drifted(&place));
+    }
+
+    /// Another program can edit the file right after the move, before the server looks at it again.
+    #[test]
+    fn is_not_trusted_after_an_edit_right_after_the_move() {
+        let mut place = with_staged();
+        sleep(STEP);
+
+        let file = place.path("file");
+        let this_test = thread::current().id();
+        let edit = move |_| {
+            // Other tests reach this moment as well, and this one also reaches it before the move.
+            if thread::current().id() == this_test && fs::read_to_string(&file).unwrap() == NEW {
+                fs::write(&file, EDITED).unwrap();
+                sleep(STEP);
+                // Moves the change time on, so that only the new modification time gives the edit away.
+                fs::set_permissions(&file, fs::metadata(&file).unwrap().permissions()).unwrap();
+            }
+        };
+        test_moments::set(Path::new("my-project"), Some(Arc::new(edit)));
+        assert!(end(&mut place, NEW.as_bytes()).unwrap());
+        test_moments::set(Path::new("my-project"), None);
+
+        assert!(status(&place).is_settled());
+        assert!(!is_trusted(&place));
+        assert!(has_drifted(&place));
+    }
+
+    /// A power cut can still take the content of such a file, so a later comparison has to read it.
+    #[test]
+    fn is_not_trusted_for_a_file_that_arrived_as_a_whole() {
+        let mut place = with_old(b"old content");
+        let directory = place.directory();
+        let room = Arc::clone(&place.recipe_room);
+        let size = NEW.len() as u64;
+        let sync = &mut place.sync;
+        sync.start_file(&directory, path("file"), size, Transfer::Whole, &room)
+            .unwrap();
+        add(&mut place, NEW.as_bytes()).unwrap();
+        sleep(STEP);
+        assert!(end(&mut place, NEW.as_bytes()).unwrap());
+        assert!(status(&place).is_settled());
+        assert!(!is_trusted(&place));
     }
 }

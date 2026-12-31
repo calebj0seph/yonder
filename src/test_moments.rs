@@ -42,21 +42,22 @@ pub fn reach(directory: &Path, moment: Moment) {
 /// The operating system's error when this process may not open more files.
 pub const TOO_MANY_OPEN_FILES: i32 = if cfg!(windows) { 4 } else { 24 };
 
-/// Operating system errors for looks at a path. All tests share them, so a test needs a path of its own.
-static FAILED_LOOKS: Mutex<BTreeMap<String, i32>> = Mutex::new(BTreeMap::new());
+/// Operating system errors for access to a path. All tests share them, so a test needs a path of its own.
+static FAILED_ACCESS: Mutex<BTreeMap<String, i32>> = Mutex::new(BTreeMap::new());
 
-/// Makes each look at `path` in a synced directory fail with `error`, or lets them succeed again.
-pub fn fail_looks(path: &str, error: Option<i32>) {
-    let mut failed = FAILED_LOOKS.lock().unwrap();
+/// Makes each look at `path` in a synced directory fail with `error`, or lets them succeed again. For the
+/// path of a server index inside `.yonder`, this applies to each change of the index.
+pub fn fail_access(path: &str, error: Option<i32>) {
+    let mut failed = FAILED_ACCESS.lock().unwrap();
     match error {
         Some(error) => failed.insert(path.to_owned(), error),
         None => failed.remove(path),
     };
 }
 
-/// Returns the error that a test wants for looks at `path`, if any.
+/// Returns the error that a test wants for access to `path`, if any.
 pub fn fail_if_requested(path: &str) -> std::io::Result<()> {
-    match FAILED_LOOKS.lock().unwrap().get(path) {
+    match FAILED_ACCESS.lock().unwrap().get(path) {
         Some(error) => Err(std::io::Error::from_raw_os_error(*error)),
         None => Ok(()),
     }

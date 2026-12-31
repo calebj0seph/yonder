@@ -11,9 +11,9 @@ use super::{
     apply::{Applied, New, apply, disk_full, failed, find_blocked},
     assembly::{Assembly, Recipe},
     directory::{Position, SyncDirectory},
-    index::{IndexError, ServerIndex},
+    index::{IndexError, Record, Seen, ServerIndex},
     staging::{Incoming, OTHER_CONTENT, Staged, Staging},
-    system::is_disk_full,
+    system::{self, Status, is_disk_full},
 };
 use crate::{
     protocol::{
@@ -336,27 +336,45 @@ impl OpenSync {
         let (checked, (path, staged)) = match self.take_incoming() {
             LargeFile::None | LargeFile::Recipe(_) => return Err(unexpected().into()),
             LargeFile::Refused => return Ok(Applied::default()),
-            LargeFile::Whole(incoming) => (incoming.check(&entry), incoming.into_staged()),
+            // Only an assembled file has been flushed to disk. A power cut can still take the content of a
+            // file that arrived as a whole, so a later comparison has to read that file.
+            LargeFile::Whole(incoming) => (
+                incoming.check(&entry).map(|()| None),
+                incoming.into_staged(),
+            ),
             LargeFile::Assembly(assembly) => (
-                assembly.check(&entry, &self.staging, &directory.steps)?,
+                assembly
+                    .check(&entry, &self.staging, &directory.steps)?
+                    .map(Some),
                 assembly.into_staged(),
             ),
         };
 
-        if let Err(reason) = checked {
-            self.staging.discard(&staged);
-            return Ok(Applied {
-                failed: vec![failed(&path, reason.to_owned())],
-                ..Applied::default()
-            });
-        }
+        let flushed_status = match checked {
+            Ok(status) => status,
+            Err(reason) => {
+                self.staging.discard(&staged);
+                return Ok(Applied {
+                    failed: vec![failed(&path, reason.to_owned())],
+                    ..Applied::default()
+                });
+            }
+        };
 
         let new = New {
-            path,
+            path: path.clone(),
             entry,
             staged: Some(staged),
         };
-        apply(directory, &self.index, &self.staging, &[], vec![new])
+        let mut applied = apply(directory, &self.index, &self.staging, &[], vec![new])?;
+
+        let seen = flushed_status.and_then(|status| seen_after_move(directory, &path, &status));
+        if seen.is_some() {
+            let record = Record { entry, seen };
+            applied.confirmed.push((path, Some(record)));
+        }
+
+        Ok(applied)
     }
 
     /// Discards any in-flight large file transfer (or refusal) and removes its staged file if one exists.
@@ -379,6 +397,24 @@ impl OpenSync {
     fn take_incoming(&mut self) -> LargeFile {
         std::mem::replace(&mut self.incoming, LargeFile::None)
     }
+}
+
+/// Returns the metadata to trust for the file just moved to `path`, or `None` if the next comparison has to
+/// read it. That is the case if another program has changed or replaced the file, or if its metadata has not
+/// settled.
+fn seen_after_move(directory: &SyncDirectory, path: &WirePath, staged: &Status) -> Option<Seen> {
+    let mut position = directory.position();
+    let place = position.find(path).ok()?;
+    let found = place.found.filter(Status::is_settled)?;
+    let seen = Seen::from(&found);
+    if seen != staged.into() {
+        return None;
+    }
+
+    // Saving the new record deletes the index's `Unplaced` entry for this move. If a power cut then undid the
+    // move, the old file would look like an edit made on the server, so the move has to be on disk first.
+    system::flush_directory(place.parent).ok()?;
+    Some(seen)
 }
 
 /// Copies the file at `from` into staging if its copied bytes match the content requested in `put`.

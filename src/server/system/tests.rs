@@ -224,3 +224,15 @@ fn names_that_share_a_file_are_equal_when_folded() {
         }
     }
 }
+
+/// An edit within the same step of the clock gets the same modification time.
+#[test]
+fn metadata_is_not_settled_while_both_times_are_equal() {
+    let (handle, _directory) = place();
+    let status = status(&handle, "one").unwrap().unwrap();
+    let equal = Status {
+        changed: status.modified,
+        ..status
+    };
+    assert!(!equal.is_settled());
+}

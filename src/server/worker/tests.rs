@@ -621,6 +621,84 @@ async fn after_an_error_a_file_without_its_place_has_no_record() {
     assert_eq!(index.get(&path).unwrap(), None);
 }
 
+/// The disk can be full once the file is in its place. Windows reports no change time, so the server saves
+/// no metadata after the move there.
+#[cfg(has_server)]
+#[tokio::test]
+async fn a_restored_large_file_is_reported_although_its_metadata_cannot_be_saved() {
+    use std::path::Path;
+
+    use crate::test_moments;
+
+    const NAME: &str = "metadata-not-saved";
+
+    let (root, directory) = root().await;
+    let key = named(NAME);
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
+
+    let path: WirePath = "file".to_owned().try_into().unwrap();
+    let old = Record::unread(Entry::file(ContentId::of(b"old")));
+    let sync = root.records.open_sync(&key).unwrap();
+    sync.index.set_all(&[(path.clone(), Some(old))]).unwrap();
+    drop(sync);
+
+    let file = directory.path().join(NAME).join("file");
+    std::fs::write(&file, "edited on the server").unwrap();
+
+    let new = b"new";
+    let mut worker = Worker::new(root);
+    let mut answer = |request| worker.answer(request, &|_| true);
+    answer(Request::StartFile {
+        key: key.clone(),
+        number: 1,
+        path: path.clone(),
+        size: new.len() as u64,
+        transfer: Transfer::Missing { chunk_count: 1 },
+    });
+    answer(Request::AddToRecipe {
+        key: key.clone(),
+        chunks: vec![Chunk::of(new)],
+    });
+    answer(Request::FileData {
+        key: key.clone(),
+        content: Compressed::new(new),
+    });
+
+    // The server trusts the metadata only if the clock has moved on since the last write.
+    std::thread::sleep(Duration::from_millis(20));
+
+    let index = format!("indexes/{}.redb", key.id.as_str());
+    let fill_disk = {
+        let index = index.clone();
+        move |moment| {
+            // The index has the new file by now.
+            if moment == Moment::Between {
+                let disk_full = rustix::io::Errno::NOSPC.raw_os_error();
+                test_moments::fail_access(&index, Some(disk_full));
+            }
+        }
+    };
+    test_moments::set(Path::new(NAME), Some(Arc::new(fill_disk)));
+    let ended = answer(Request::EndFile {
+        key,
+        entry: Entry::file(ContentId::of(new)),
+    });
+    test_moments::set(Path::new(NAME), None);
+    test_moments::fail_access(&index, None);
+
+    let restored = Reply::Changed {
+        failed: Vec::new(),
+        overwritten: vec![path],
+    };
+    assert_eq!(ended, restored);
+    assert_eq!(std::fs::read(file).unwrap(), new);
+    // The database refuses every further use after such an error.
+    assert!(worker.open.is_none());
+}
+
 /// A client that connects again waits only for the lock, and nobody else can open the index before it is
 /// closed.
 #[tokio::test]

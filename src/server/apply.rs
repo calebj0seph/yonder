@@ -93,6 +93,10 @@ pub struct Applied {
     /// Staged files for the paths in `corrections`. Their presence in the staging directory tells recovery
     /// that the moves failed, so these files must stay until the index has the corrections.
     pub unused: Vec<Staged>,
+
+    /// Records with `seen` metadata for files that are in place. They only speed up future checks, so the
+    /// change is complete without them.
+    pub confirmed: Vec<Correction>,
 }
 
 /// A path paired with the index record to restore, or `None` to remove the path's record.
@@ -279,6 +283,7 @@ pub fn apply(
         overwritten,
         corrections,
         unused,
+        confirmed: Vec::new(),
     })
 }
 
