@@ -4,10 +4,10 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use tokio::select;
+use tokio::{select, time::sleep};
 use tokio_util::sync::CancellationToken;
 
 use super::{Syncs, blocking, registry_unavailable};
@@ -24,11 +24,14 @@ use crate::{
         index::{Digest, Entry, Index},
         name::SyncName,
         path::WirePath,
-        scan::{Reads, Root, Scan, ScanError, Threads, forget_in_cache},
+        scan::{Openers, Reads, Root, Scan, ScanError, Threads, forget_in_cache},
         source::is_not_found,
     },
     transport::escape_controls,
 };
+
+#[cfg(all(test, windows))]
+mod tests;
 
 /// A completed scan paired with derived data shared across commands (index digest, change count and git
 /// findings), whose computation scales with the number of files.
@@ -53,6 +56,9 @@ pub struct LastScan {
 /// Error code when `.yonderignore` is missing after previously existing, preventing Yonder from copying
 /// files it used to exclude.
 pub const IGNORE_FILE_GONE: &str = "ignore-file-gone";
+
+/// How often we close the directories of a scan's idle threads.
+const CLOSE_INTERVAL: Duration = Duration::from_millis(100);
 
 impl Syncs {
     /// Scans a sync's local directory for a command, returning `None` if the directory is no longer in place.
@@ -129,6 +135,9 @@ impl Syncs {
         let stop = CancellationToken::new();
         let _stops_when_dropped = stop.clone().drop_guard();
 
+        let openers = Arc::new(Openers::default());
+        tokio::spawn(close_idle_until_dropped(Arc::downgrade(&openers)));
+
         let scanning = blocking(move || {
             let started = Instant::now();
             let changes = turns.changes.start_scan();
@@ -149,6 +158,7 @@ impl Syncs {
                 reads,
                 threads,
                 &stop,
+                &openers,
                 || seen.read_ignore_file(&root),
             );
 
@@ -221,6 +231,19 @@ impl Syncs {
 
     pub(super) fn cache(&self, sync: &Sync) -> PathBuf {
         self.caches.join(format!("{}.redb", sync.id.as_str()))
+    }
+}
+
+/// Closes the directories of a scan's idle threads at every [`CLOSE_INTERVAL`] until the scan drops `openers`.
+///
+/// This has a task of its own, because a cancelled scan keeps running while a read waits for a network drive.
+async fn close_idle_until_dropped(openers: Weak<Openers>) {
+    loop {
+        sleep(CLOSE_INTERVAL).await;
+        let Some(openers) = openers.upgrade() else {
+            return;
+        };
+        blocking(move || openers.close_idle()).await;
     }
 }
 

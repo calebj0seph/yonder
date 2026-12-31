@@ -1,6 +1,4 @@
 use std::path::PathBuf;
-#[cfg(windows)]
-use std::time::Instant;
 
 use super::*;
 use crate::{
@@ -22,9 +20,15 @@ pub fn scan_directory(
         handle: &handle,
         path,
     };
-    Scan::run(root, cache, reads, threads, stop, || {
-        read_ignore_file(&handle)
-    })
+    Scan::run(
+        root,
+        cache,
+        reads,
+        threads,
+        stop,
+        &Openers::default(),
+        || read_ignore_file(&handle),
+    )
 }
 
 fn read_ignore_file(root: &Arc<Dir>) -> Result<Option<IgnoreFile>, ScanError> {
@@ -364,6 +368,7 @@ mod repeated {
             patterns: None,
             reads: Reads::Changed,
             stop: &CancellationToken::new(),
+            openers: &Openers::default(),
         };
 
         let Some(Found::File { path, known }) =
@@ -612,6 +617,7 @@ mod a_directory_that_a_link_replaces {
             reads: Reads::Changed,
             threads: Threads::One,
             stop: &CancellationToken::new(),
+            openers: &Openers::default(),
         };
 
         let found = walk.visit(
@@ -678,6 +684,7 @@ mod changing_patterns {
                     Reads::Changed,
                     Threads::Many,
                     &stop,
+                    &Openers::default(),
                 );
 
                 if let Some(content) = contents.next() {
@@ -743,6 +750,7 @@ mod incomplete_listing {
             patterns,
             reads: Reads::Changed,
             stop: &CancellationToken::new(),
+            openers: &Openers::default(),
         };
 
         let started = SystemTime::now();
@@ -878,20 +886,10 @@ fn closes_only_the_directories_of_idle_threads() {
     let rename = |name: &str| fs::rename(place.root().join(name), place.root().join("renamed"));
     rename("idle").unwrap_err();
 
-    let started = Instant::now();
-    thread::scope(|scope| {
-        let _busy = openers[0].lock().unwrap();
-        let all = Mutex::new(openers.to_vec());
-        let (_ends, end) = mpsc::channel();
-        scope.spawn(move || close_idle(&all, end));
+    let _busy = openers[0].lock().unwrap();
+    Openers(Mutex::new(openers.to_vec())).close_idle();
 
-        while let Err(error) = rename("idle") {
-            assert!(started.elapsed() < Duration::from_secs(30), "{error}");
-            thread::yield_now();
-        }
-
-        // `busy` is earlier in the list than `idle`, so `close_idle` has already passed over `busy`.
-        fs::rename(place.root().join("renamed"), place.root().join("idle")).unwrap();
-        rename("busy").unwrap_err();
-    });
+    rename("idle").unwrap();
+    fs::rename(place.root().join("renamed"), place.root().join("idle")).unwrap();
+    rename("busy").unwrap_err();
 }

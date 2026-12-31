@@ -671,7 +671,7 @@ fn open_relay(extra: &Extra, has_panicked: &Arc<AtomicBool>) -> OpenRelay {
     let has_panicked = Arc::clone(has_panicked);
     let condition = extra.condition;
     let relays = Arc::clone(&extra.relays);
-    Arc::new(move |_, name, place| {
+    Arc::new(move |_, name| {
         if condition == ExtraCondition::AddingFails {
             return Err(io::ErrorKind::NotFound.into());
         }
@@ -680,7 +680,7 @@ fn open_relay(extra: &Extra, has_panicked: &Arc<AtomicBool>) -> OpenRelay {
             has_panicked.store(true, Ordering::Relaxed);
             panic!("no relay waits under this name");
         };
-        Ok((connection, place))
+        Ok(connection)
     })
 }
 

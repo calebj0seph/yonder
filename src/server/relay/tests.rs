@@ -1,16 +1,14 @@
 use std::{
     io::{Read, Write},
-    sync::{Arc, mpsc},
+    sync::mpsc,
     time::SystemTime,
 };
 
-use cap_std::fs::OpenOptions;
 use rustix::fs::{AtFlags, Timespec, Timestamps, utimensat};
 use tokio::{
     io::{AsyncReadExt, DuplexStream, duplex, split},
-    sync::Semaphore,
     task::JoinHandle,
-    time::{advance, pause, sleep},
+    time::{advance, pause},
 };
 
 use super::*;
@@ -18,15 +16,6 @@ use crate::test_directory::TestDirectory;
 
 /// Longest wait for a relay that does come.
 const LIMIT: Duration = Duration::from_secs(5);
-
-/// Room for a single relay.
-fn places() -> Arc<Semaphore> {
-    Arc::new(Semaphore::new(1))
-}
-
-fn only_place(places: &Arc<Semaphore>) -> OwnedSemaphorePermit {
-    Arc::clone(places).try_acquire_owned().unwrap()
-}
 
 /// A data root with the pipes of one relay.
 struct Place {
@@ -53,9 +42,8 @@ impl Place {
     /// Opens the first process's ends.
     async fn open(&self) -> io::Result<Ends> {
         let (private, name) = (self.private(), self.name.clone());
-        let opened =
-            spawn_blocking(move || open_first_ends(&private, &name, only_place(&places()), LIMIT));
-        opened.await.unwrap().map(|(ends, _)| ends)
+        let opened = spawn_blocking(move || open_first_ends(&private, &name, LIMIT));
+        opened.await.unwrap()
     }
 
     fn private(&self) -> Dir {
@@ -71,10 +59,16 @@ impl Place {
 /// Runs an asynchronous test with a time limit. The test gets its own thread, because a runtime can't end
 /// while one of its threads waits for a pipe.
 fn run(test: impl Future<Output = ()> + Send + 'static) {
+    run_with_threads(512, test);
+}
+
+/// Like [`run`], with at most `max_count` threads for blocking work.
+fn run_with_threads(max_count: usize, test: impl Future<Output = ()> + Send + 'static) {
     let (finished, result) = mpsc::channel();
     thread::spawn(move || {
         let mut runtime = tokio::runtime::Builder::new_current_thread();
-        runtime.enable_time().build().unwrap().block_on(test);
+        let runtime = runtime.enable_time().max_blocking_threads(max_count);
+        runtime.build().unwrap().block_on(test);
         let _ = finished.send(());
     });
 
@@ -136,44 +130,27 @@ fn ends_when_its_client_leaves() {
     });
 }
 
-/// The thread that waits for the relay stays, so the relay has to keep its place. Otherwise a client could
-/// leave behind any number of threads.
+/// The system can refuse more threads, so none may wait for a relay that does not come.
 #[test]
-fn gives_up_a_relay_that_ends_between_its_two_opens_but_not_its_place() {
-    run(async {
+fn a_relay_that_ends_between_its_two_opens_leaves_no_thread_behind() {
+    run_with_threads(1, async {
         let place = Place::new();
         let pipes = place.private().open_dir(DIRECTORY).unwrap();
         let path = down(&place.name);
         thread::spawn(move || drop(pipes.open(path)));
 
-        let places = places();
         let limit = Duration::from_millis(200);
-        let (private, name) = (place.private(), &place.name);
-        let opened = open_first_ends(&private, name, only_place(&places), limit);
+        let opened = open_first_ends(&place.private(), &place.name, limit);
         assert_eq!(opened.err().unwrap().kind(), io::ErrorKind::TimedOut);
-        assert_eq!(places.available_permits(), 0);
-
-        let path = format!("{DIRECTORY}/{}", up(name));
-        private
-            .open_with(path, OpenOptions::new().write(true))
-            .unwrap();
-        while places.available_permits() == 0 {
-            sleep(Duration::from_millis(1)).await;
-        }
+        spawn_blocking(|| ()).await.unwrap();
     });
 }
 
 #[test]
 fn opens_nothing_under_an_unknown_name() {
     let place = Place::new();
-    let error = open_first_ends(
-        &place.private(),
-        &Id::random(),
-        only_place(&places()),
-        LIMIT,
-    )
-    .err()
-    .unwrap();
+    let opened = open_first_ends(&place.private(), &Id::random(), LIMIT);
+    let error = opened.err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
 }
 

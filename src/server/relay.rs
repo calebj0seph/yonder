@@ -10,9 +10,7 @@
 
 use std::{
     fs::File,
-    io,
-    sync::mpsc,
-    thread,
+    io, thread,
     time::{Duration, Instant},
 };
 
@@ -23,7 +21,6 @@ use rustix::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, copy_buf},
-    sync::OwnedSemaphorePermit,
     task::spawn_blocking,
     time::timeout,
 };
@@ -98,42 +95,51 @@ fn remove_old_pipes(directory: &Dir) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens the first process's ends of a relay's pipes, waiting up to `limit` for each of the relay's ends.
-/// `place` is the relay's place among the connections of the client, and comes back with the ends.
-pub fn open_first_ends(
-    private: &Dir,
-    name: &Id,
-    place: OwnedSemaphorePermit,
-    limit: Duration,
-) -> io::Result<(Ends, OwnedSemaphorePermit)> {
+/// Opens the first process's ends of a relay's pipes, waiting up to `limit` for the relay.
+pub fn open_first_ends(private: &Dir, name: &Id, limit: Duration) -> io::Result<Ends> {
     let directory = private.open_dir(DIRECTORY)?;
     let deadline = Instant::now() + limit;
+    let wait = || {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut);
+        }
+        thread::sleep(RETRY_INTERVAL);
+        Ok(())
+    };
 
     // Without waiting, this open succeeds only once the relay is opening the other end.
-    let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let flags = OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let writer = loop {
-        match openat(&directory, down(name), flags, Mode::empty()) {
-            Err(Errno::NXIO) if Instant::now() < deadline => thread::sleep(RETRY_INTERVAL),
+        match openat(
+            &directory,
+            down(name),
+            flags | OFlags::WRONLY,
+            Mode::empty(),
+        ) {
+            Err(Errno::NXIO) => wait()?,
             opened => break opened?,
         }
     };
-    fcntl_setfl(&writer, OFlags::empty())?;
 
-    // The relay opens its end of this pipe next, but it can end before that. Nothing cancels this open, so
-    // its thread can wait until the process ends. The thread keeps the place, because the number of places
-    // then limits the number of such threads.
-    let path = up(name);
-    let (opened, reader) = mpsc::channel();
-    thread::spawn(move || opened.send((directory.open(path), place)));
-    let (reader, place) = reader
-        .recv_timeout(limit)
-        .map_err(|_| io::ErrorKind::TimedOut)?;
+    // The relay can end before it opens its end of this pipe. An open that waits for the relay could then not
+    // be cancelled. This one does not wait, but before the relay has opened its end, reading would look like
+    // the end of the connection. The relay deletes the name when it has opened both of its ends.
+    let reader = openat(&directory, up(name), flags | OFlags::RDONLY, Mode::empty())?;
+    loop {
+        match directory.symlink_metadata(up(name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            found => found?,
+        };
+        wait()?;
+    }
 
-    let ends = Ends {
-        reader: reader?.into_std(),
+    for end in [&reader, &writer] {
+        fcntl_setfl(end, OFlags::empty())?;
+    }
+    Ok(Ends {
+        reader: reader.into(),
         writer: writer.into(),
-    };
-    Ok((ends, place))
+    })
 }
 
 /// Opens a relay's ends of its pipes, waiting for the first process, and deletes their names.
@@ -145,6 +151,7 @@ fn open_relay_ends(root: &str, name: &Id) -> io::Result<Ends> {
     let reader = directory.open(down(name))?.into_std();
     let writer = system::open_for_writing(&directory, &up(name))?;
 
+    // The first process waits until `<name>.up` is gone.
     directory.remove_file(up(name))?;
     directory.remove_file(down(name))?;
     Ok(Ends { reader, writer })

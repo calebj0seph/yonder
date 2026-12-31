@@ -7,7 +7,7 @@ use std::{convert::Infallible, io, path::Path, sync::Arc, time::Duration};
 use cap_std::fs::Dir;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Semaphore, mpsc},
     task::{JoinSet, spawn_blocking},
     time::timeout,
 };
@@ -125,25 +125,14 @@ struct OpenRoot {
 
 /// Opens the connection that a relay carries, by the name of its pipes in the `.yonder` directory. Tests wire
 /// this to connections in memory.
-///
-/// The permit is the relay's place among the connections of the client. It comes back with the connection,
-/// and whatever still waits for the relay after a failure keeps it.
-pub type OpenRelay = Arc<
-    dyn Fn(
-            &Dir,
-            &Id,
-            OwnedSemaphorePermit,
-        ) -> io::Result<(stream::Connection, OwnedSemaphorePermit)>
-        + Send
-        + Sync,
->;
+pub type OpenRelay = Arc<dyn Fn(&Dir, &Id) -> io::Result<stream::Connection> + Send + Sync>;
 
 /// Returns the function that opens the pipes to a relay.
 #[cfg(has_server)]
 pub fn open_relay_pipes() -> OpenRelay {
-    Arc::new(|private, name, place| {
-        let (ends, place) = relay::open_first_ends(private, name, place, relay::OPEN_TIME_LIMIT)?;
-        Ok((ends.into_connection(), place))
+    Arc::new(|private, name| {
+        let ends = relay::open_first_ends(private, name, relay::OPEN_TIME_LIMIT)?;
+        Ok(ends.into_connection())
     })
 }
 
@@ -167,7 +156,7 @@ impl Relays {
     fn add(&self, private: &Dir, name: &Id) -> io::Result<()> {
         let place = Arc::clone(&self.places).try_acquire_owned();
         let place = place.map_err(|_| io::Error::other("the client has too many connections"))?;
-        let (connection, place) = (self.open)(private, name, place)?;
+        let connection = (self.open)(private, name)?;
 
         let id = self.connections.add(connection);
         let closed = self.connections.closed(id);

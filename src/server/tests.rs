@@ -35,7 +35,7 @@ pub fn server_details(root: &Path, boot_id: Option<&str>) -> ServerDetails {
 }
 
 fn no_relays() -> OpenRelay {
-    Arc::new(|_, _, _| Err(io::ErrorKind::NotFound.into()))
+    Arc::new(|_, _| Err(io::ErrorKind::NotFound.into()))
 }
 
 /// Relays for a data root that no connection serves.

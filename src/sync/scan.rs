@@ -8,10 +8,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        mpsc::{self, RecvTimeoutError},
-    },
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, SystemTime},
 };
@@ -207,17 +204,20 @@ enum Found {
 
 impl Scan {
     /// Scans `root`, using and updating the scan cache at `cache`. Stops early if `stop` is cancelled.
-    /// `read_ignore_file` reads the current `.yonderignore` or aborts the scan with an error.
+    /// `read_ignore_file` reads the current `.yonderignore` or aborts the scan with an error. Through
+    /// `openers`, the caller can close the directories of idle threads while the scan runs.
     pub fn run(
         root: Root<'_>,
         cache: &Path,
         reads: Reads,
         threads: Threads,
         stop: &CancellationToken,
+        openers: &Openers,
         read_ignore_file: impl Fn() -> Result<Option<IgnoreFile>, ScanError>,
     ) -> Result<Self, ScanError> {
         Self::with_stable_patterns(read_ignore_file, |ignore_file| {
-            let scan = Self::with_patterns(root, cache, ignore_file, reads, threads, stop)?;
+            let scan =
+                Self::with_patterns(root, cache, ignore_file, reads, threads, stop, openers)?;
             #[cfg(test)]
             test_moments::reach(root.path, Moment::Between);
             Ok(scan)
@@ -231,6 +231,7 @@ impl Scan {
         reads: Reads,
         threads: Threads,
         stop: &CancellationToken,
+        openers: &Openers,
     ) -> Result<Self, ScanError> {
         let patterns = ignore_file
             .as_ref()
@@ -244,6 +245,7 @@ impl Scan {
             reads,
             threads,
             stop,
+            openers,
         };
         let files = walk.repeat_until_complete(cache)?;
 
@@ -337,6 +339,7 @@ struct Walk<'a> {
     reads: Reads,
     threads: Threads,
     stop: &'a CancellationToken,
+    openers: &'a Openers,
 }
 
 impl Walk<'_> {
@@ -516,41 +519,37 @@ impl Walk<'_> {
             walk.threads(1);
         }
 
-        let openers = Mutex::new(Vec::new());
-        thread::scope(|scope| {
-            let (_ends_with_walk, end) = mpsc::channel();
-            scope.spawn(|| close_idle(&openers, end));
+        walk.build_parallel().run(|| {
+            let sender = sender.clone();
+            let opener = Arc::new(Mutex::new(Opener::new(self.directory.handle)));
+            self.openers.0.lock().unwrap().push(Arc::clone(&opener));
 
-            walk.build_parallel().run(|| {
-                let sender = sender.clone();
-                let opener = Arc::new(Mutex::new(Opener::new(self.directory.handle)));
-                openers.lock().unwrap().push(Arc::clone(&opener));
+            Box::new(move |entry| {
+                if self.stop.is_cancelled() {
+                    return WalkState::Quit;
+                }
 
-                Box::new(move |entry| {
-                    if self.stop.is_cancelled() {
-                        return WalkState::Quit;
-                    }
+                let found = match entry {
+                    // The root.
+                    Ok(entry) if entry.depth() == 0 => return WalkState::Continue,
+                    Ok(entry) => self.visit(&entry, cache, &mut opener.lock().unwrap()),
+                    Err(error) => describe_error(self.root, &error),
+                };
 
-                    let found = match entry {
-                        // The root.
-                        Ok(entry) if entry.depth() == 0 => return WalkState::Continue,
-                        Ok(entry) => self.visit(&entry, cache, &mut opener.lock().unwrap()),
-                        Err(error) => describe_error(self.root, &error),
-                    };
+                let is_entered = matches!(found, Some(Found::Directory(_)));
+                if let Some(found) = found {
+                    sender.send(found).expect("the receiver outlives the walk");
+                }
 
-                    let is_entered = matches!(found, Some(Found::Directory(_)));
-                    if let Some(found) = found {
-                        sender.send(found).expect("the receiver outlives the walk");
-                    }
-
-                    if is_entered {
-                        WalkState::Continue
-                    } else {
-                        WalkState::Skip
-                    }
-                })
-            });
+                if is_entered {
+                    WalkState::Continue
+                } else {
+                    WalkState::Skip
+                }
+            })
         });
+        // On Windows, nobody could rename the directories that stay open.
+        self.openers.0.lock().unwrap().clear();
 
         drop(sender);
         receiver
@@ -689,16 +688,18 @@ impl Walk<'_> {
     }
 }
 
-/// Periodically closes cached directory handles of idle walker threads until the walk finishes.
-///
-/// Idle threads stay alive until the whole walk ends, which can take minutes while another thread reads a
-/// large file. On Windows, any open directory handle prevents renaming its ancestor directories.
-fn close_idle(openers: &Mutex<Vec<Arc<Mutex<Opener>>>>, end: mpsc::Receiver<()>) {
-    const INTERVAL: Duration = Duration::from_millis(100);
+/// The openers of a scan's threads.
+#[derive(Default)]
+pub struct Openers(Mutex<Vec<Arc<Mutex<Opener>>>>);
 
-    while end.recv_timeout(INTERVAL) == Err(RecvTimeoutError::Timeout) {
-        for opener in &*openers.lock().unwrap() {
-            // Active threads hold their opener lock.
+impl Openers {
+    /// Closes the directories that idle threads of the scan keep open.
+    ///
+    /// A thread without work waits for the end of the walk, which can take minutes while another thread reads
+    /// large files. On Windows, any open directory handle prevents renaming its ancestor directories.
+    pub fn close_idle(&self) {
+        for opener in &*self.0.lock().unwrap() {
+            // A thread holds the lock of its opener while it visits an entry.
             if let Ok(mut opener) = opener.try_lock() {
                 opener.close();
             }
