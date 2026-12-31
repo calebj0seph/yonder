@@ -24,7 +24,7 @@ use crate::{
         index::{Digest, Entry, Index},
         name::SyncName,
         path::WirePath,
-        scan::{Openers, Reads, Root, Scan, ScanError, Threads, forget_in_cache},
+        scan::{Caches, Openers, Reads, Root, Scan, ScanError, Threads, forget_in_cache},
         source::is_not_found,
     },
     transport::escape_controls,
@@ -130,6 +130,7 @@ impl Syncs {
         let own_directories = self.own_directories.clone();
         let directory = sync.directory.clone();
         let cache = self.cache(sync);
+        let recent_lists = self.recent_lists.of(&sync.id);
         let seen = self.seen(name, sync);
 
         let stop = CancellationToken::new();
@@ -154,7 +155,10 @@ impl Syncs {
                     handle: root.handle(),
                     path: root.path(),
                 },
-                &cache,
+                Caches {
+                    files: &cache,
+                    recent_lists: &recent_lists,
+                },
                 reads,
                 threads,
                 &stop,

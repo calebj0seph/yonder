@@ -28,7 +28,7 @@ use crate::{
     error::{CliError, SERVER_NOT_FOUND},
     ipc::sync::{Started, Stopped, SyncRequest, UnavailableServer},
     protocol::message::{RecordState, ServerSync},
-    sync::{id::Id, name::SyncName},
+    sync::{blocks::recent::RecentLists, id::Id, name::SyncName},
 };
 use flush::INTERRUPTION_LIMIT;
 use owed::Attempts;
@@ -78,6 +78,8 @@ pub struct Syncs {
     /// Lets one automatic flush at a time scan a directory.
     automatic_scans: Semaphore,
 
+    pub(super) recent_lists: RecentLists,
+
     /// Active `yonder exec` commands and waiting flushes, notified when a sync is stopped or deleted.
     commands: Commands,
 }
@@ -114,6 +116,7 @@ impl Syncs {
             attempts: Attempts::default(),
             deleted_directories: Mutex::default(),
             automatic_scans: Semaphore::new(1),
+            recent_lists: RecentLists::default(),
             commands: Commands::default(),
         }
     }

@@ -6,7 +6,10 @@ use std::{
 
 use super::*;
 use crate::{
-    sync::source::tests::plain_file,
+    sync::{
+        blocks::{MIN_PARALLEL_SIZE, tests::noise},
+        source::tests::plain_file,
+    },
     test_directory::{TestDirectory, link_directory, open},
     test_symlink::symlink,
 };
@@ -21,6 +24,20 @@ pub fn scan_directory(
     threads: Threads,
     stop: &CancellationToken,
 ) -> Result<Scan, ScanError> {
+    let caches = Caches {
+        files: cache,
+        recent_lists: &SyncLists::unshared(),
+    };
+    scan_with_caches(path, caches, reads, threads, stop)
+}
+
+fn scan_with_caches(
+    path: &Path,
+    caches: Caches<'_>,
+    reads: Reads,
+    threads: Threads,
+    stop: &CancellationToken,
+) -> Result<Scan, ScanError> {
     let handle = open(path);
     let root = Root {
         handle: &handle,
@@ -28,7 +45,7 @@ pub fn scan_directory(
     };
     Scan::run(
         root,
-        cache,
+        caches,
         reads,
         threads,
         stop,
@@ -96,6 +113,7 @@ fn with_walk<T>(place: &Place, patterns: Option<&Patterns>, run: impl FnOnce(&Wa
         threads: Threads::Many,
         stop: &CancellationToken::new(),
         openers: &Openers::default(),
+        recent_lists: &SyncLists::unshared(),
     };
     run(&walk)
 }
@@ -282,7 +300,12 @@ mod repeated {
             fs::write(place.root().join("file"), &content).unwrap();
             let hash = |size: usize| {
                 let file = File::open(place.root().join("file")).unwrap();
-                let mut file = Stoppable { file, stop: &stop };
+                let mut file = Stoppable {
+                    file,
+                    stop: &stop,
+                    recent_lists: &SyncLists::unshared(),
+                    pool: None,
+                };
                 let found = file.hash_start(size as u64).unwrap();
                 found.map(|(content, _)| content)
             };
@@ -449,14 +472,19 @@ mod a_file_that_changes_while_it_is_read {
     use super::*;
     use std::io::Write;
 
-    /// Scans `log` (initially `"old"`), calling `change` with its path each time the scan finishes reading
-    /// it.
+    /// Contents that a scan reads in different ways.
+    fn old_contents() -> [Vec<u8>; 2] {
+        [b"old".to_vec(), noise(1, MIN_PARALLEL_SIZE as usize + 1)]
+    }
+
+    /// Scans `log` (initially `old`), calling `change` with its path each time the scan finishes reading it.
     fn scan_while_changing(
+        old: &[u8],
         change: impl Fn(&Path) + Send + std::marker::Sync + 'static,
     ) -> (Place, Scan) {
         let place = Place::new(&[]);
-        place.write("log", "old");
         let log = place.root().join("log");
+        fs::write(&log, old).unwrap();
 
         let change = move |moment| {
             if moment == Moment::FileRead {
@@ -479,32 +507,76 @@ mod a_file_that_changes_while_it_is_read {
     /// Another program may append to a log file continuously.
     #[test]
     fn counts_as_it_was_at_the_start_when_it_only_grows() {
-        let (place, scan) = scan_while_changing(append);
-        let content = |scan: &Scan| scan.index[&path("log")];
-        assert!(content(&scan).has_content_of(&Entry::file(ContentId::of(b"old"))));
-        assert_eq!(left_out(&scan), []);
+        for old in old_contents() {
+            let (place, scan) = scan_while_changing(&old, append);
+            let content = |scan: &Scan| scan.index[&path("log")];
+            assert!(content(&scan).has_content_of(&Entry::file(ContentId::of(&old))));
+            assert_eq!(left_out(&scan), []);
 
-        // The next scan does not mistake it for the same file.
-        let now = fs::read(place.root().join("log")).unwrap();
-        assert!(content(&place.scan()).has_content_of(&Entry::file(ContentId::of(&now))));
+            // The next scan does not mistake it for the same file.
+            let now = fs::read(place.root().join("log")).unwrap();
+            assert!(content(&place.scan()).has_content_of(&Entry::file(ContentId::of(&now))));
+        }
     }
 
     #[test]
     fn is_left_out_when_its_start_changes() {
         let rewrite = |content: &'static str| move |file: &Path| fs::write(file, content).unwrap();
 
-        let count = std::sync::atomic::AtomicU8::new(0);
-        let rewrite_and_grow = move |file: &Path| {
-            let number = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            fs::write(file, format!("{number}ld and more")).unwrap();
+        let rewrite_and_grow = |file: &Path| {
+            let mut content = fs::read(file).unwrap();
+            content[0] ^= 1;
+            content.push(0);
+            fs::write(file, content).unwrap();
         };
 
-        for (_, scan) in [
-            scan_while_changing(rewrite("ol")),
-            scan_while_changing(rewrite("other")),
-            scan_while_changing(rewrite_and_grow),
-        ] {
-            assert_eq!(left_out(&scan), [("log", Reason::Changing)]);
+        for old in old_contents() {
+            for (_, scan) in [
+                scan_while_changing(&old, rewrite("ol")),
+                scan_while_changing(&old, rewrite("other")),
+                scan_while_changing(&old, rewrite_and_grow),
+            ] {
+                assert_eq!(left_out(&scan), [("log", Reason::Changing)]);
+            }
+        }
+    }
+}
+
+mod large_files {
+    use super::*;
+    use crate::sync::blocks::{block_length, tests::list_of};
+
+    #[test]
+    fn are_the_same_however_many_threads_read_them() {
+        let place = Place::new(&["file"]);
+        let sizes = [MIN_COMPARED, MIN_PARALLEL_SIZE]
+            .into_iter()
+            .flat_map(|limit| [limit - 1, limit, limit + 1]);
+        let contents: Vec<_> = sizes.map(|size| noise(size, size as usize)).collect();
+        for content in &contents {
+            let name = content.len().to_string();
+            fs::create_dir(place.root().join(&name)).unwrap();
+            fs::write(place.root().join(&name).join(&name), content).unwrap();
+        }
+
+        for threads in [Threads::One, Threads::Many] {
+            let caches = Caches {
+                files: &place.cache(),
+                recent_lists: &SyncLists::unshared(),
+            };
+            let stop = CancellationToken::new();
+            let scan = scan_with_caches(&place.root(), caches, Reads::All, threads, &stop).unwrap();
+            assert_eq!(files(&scan).len(), contents.len() + 1);
+
+            for content in &contents {
+                let size = content.len() as u64;
+                let entry = scan.index[&path(&format!("{size}/{size}"))];
+                assert_eq!(entry, plain_file(content));
+
+                let list = caches.recent_lists.get(&ContentId::of(content));
+                let expected = (size >= MIN_COMPARED).then(|| list_of(content, block_length(size)));
+                assert_eq!(list.as_deref(), expected.as_ref());
+            }
         }
     }
 }
@@ -762,7 +834,10 @@ mod changing_patterns {
                 let stop = CancellationToken::new();
                 let scan = Scan::with_patterns(
                     root,
-                    &place.cache(),
+                    Caches {
+                        files: &place.cache(),
+                        recent_lists: &SyncLists::unshared(),
+                    },
                     ignore_file,
                     Reads::Changed,
                     Threads::Many,
@@ -831,7 +906,10 @@ mod failure {
 
         let scan = Scan::run(
             root,
-            &place.cache(),
+            Caches {
+                files: &place.cache(),
+                recent_lists: &SyncLists::unshared(),
+            },
             Reads::Changed,
             Threads::Many,
             &CancellationToken::new(),

@@ -36,6 +36,8 @@ pub struct Visited<'a> {
 pub struct UnreadFile {
     pub path: WirePath,
     pub is_symlink: bool,
+    /// Size when the walk listed the file, in bytes.
+    pub size: u64,
 }
 
 /// What the walk has found out about an entry.
@@ -164,6 +166,7 @@ impl Walk<'_> {
         };
 
         let is_symlink = kind == Kind::Symlink;
+        let mut size = 0;
         if is_symlink || kind == Kind::File {
             let (stat, executable) = match entry.metadata() {
                 Ok(metadata) => metadata,
@@ -172,6 +175,7 @@ impl Walk<'_> {
             if let Some(file) = find_unchanged(cached, name, is_symlink, stat, executable) {
                 return Some(Found::Unchanged(file));
             }
+            size = stat.size;
         }
 
         let path = match WirePath::try_from(join(directory, name)) {
@@ -180,7 +184,11 @@ impl Walk<'_> {
         };
         match kind {
             Kind::Directory => Some(Found::Directory(path)),
-            Kind::File | Kind::Symlink => Some(Found::Unread(UnreadFile { path, is_symlink })),
+            Kind::File | Kind::Symlink => Some(Found::Unread(UnreadFile {
+                path,
+                is_symlink,
+                size,
+            })),
             Kind::Special => {
                 let message = "a socket, named pipe or device".to_owned();
                 leave_out(Reason::SpecialFile, message)

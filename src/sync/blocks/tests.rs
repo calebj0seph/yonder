@@ -4,7 +4,8 @@ use std::{
 };
 
 use super::*;
-use crate::{sync::chunks::tests::noise, threads::start_threads};
+pub use crate::sync::chunks::tests::noise;
+use crate::threads::start_threads;
 
 pub fn file_with(content: &[u8]) -> File {
     let mut file = tempfile::tempfile().unwrap();

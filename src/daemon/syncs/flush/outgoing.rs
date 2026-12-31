@@ -29,6 +29,7 @@ use crate::{
         recipe::ChunkSet,
     },
     sync::{
+        blocks::MIN_COMPARED,
         ignore::IgnoreFile,
         index::{ContentId, Entry, Executable},
         path::WirePath,
@@ -46,10 +47,6 @@ use crate::test_moments::{self, Moment};
 mod parts;
 #[cfg(test)]
 pub mod tests;
-
-/// Minimum file size for asking the server which chunks of a changed file it already has. That check
-/// takes a round trip, in which a smaller file often finishes arriving anyway.
-const MIN_COMPARED_FILE: u64 = if cfg!(test) { 96 * 1024 } else { 1024 * 1024 };
 
 /// Maximum length of a part of a large file, in bytes. A flush that has to stop does so between two parts.
 const MAX_PART_LENGTH: usize = 256 * 1024;
@@ -544,7 +541,7 @@ impl Sender {
         // Close cached parent handles because reading the whole file can take a long time.
         self.opener.close();
 
-        if put.replaces_file && seen.size >= MIN_COMPARED_FILE {
+        if put.replaces_file && seen.size >= MIN_COMPARED {
             let is_wanted = || !self.queue.is_closed();
             match Recipe::read(put, &mut file, seen.size, is_wanted)? {
                 Reading::Complete(recipe) => {

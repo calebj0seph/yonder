@@ -261,7 +261,7 @@ fn many_files_are_sent_in_order_with_their_content() {
 #[test]
 fn a_file_is_sent_with_its_executable_bit() {
     let place = Place::new();
-    for size in [10, MAX_SMALL_FILE + 1, MIN_COMPARED_FILE] {
+    for size in [10, MAX_SMALL_FILE + 1, MIN_COMPARED] {
         place.write("a", &vec![0; size as usize]);
         #[cfg(unix)]
         {

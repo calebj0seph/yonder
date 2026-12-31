@@ -10,17 +10,25 @@ use rayon::ThreadPool;
 use serde::{Deserialize, Serialize};
 
 use super::{index::ContentId, positional::read_exact_at};
-use crate::threads::map_all;
+use crate::threads::{MIN_PARALLEL, map_all};
 use checksum::Checksum;
 use tree::{BlockHash, BlockHasher};
 
 pub use search::find_copied_blocks;
 
 mod checksum;
+pub mod recent;
 mod search;
 #[cfg(test)]
 pub mod tests;
 pub mod tree;
+
+/// Smallest file whose versions we compare. Asking a server about its version takes a round trip, in which a
+/// smaller file often finishes arriving anyway.
+pub const MIN_COMPARED: u64 = if cfg!(test) { 96 * 1024 } else { 1024 * 1024 };
+
+/// Smallest file that is worth reading with several threads, in bytes.
+pub const MIN_PARALLEL_SIZE: u64 = MIN_PARALLEL as u64 * READ_LENGTH;
 
 const MIN_BLOCK_LENGTH: u64 = 8 * 1024;
 

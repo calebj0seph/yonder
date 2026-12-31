@@ -4,8 +4,9 @@
 //!
 //! 1. It lists every directory. A file keeps its content from the [`cache`] if it still has the same size and
 //!    modification time.
-//! 2. It reads all other files. The cache does not get a file so new that a later edit might not change its
-//!    modification time, so the next scan reads it again.
+//! 2. It reads all other files, and the largest ones last, one at a time with all threads. The cache does not
+//!    get a file so new that a later edit might not change its modification time, so the next scan reads it
+//!    again.
 //! 3. It lists each directory again that can have changed since step 1, because the first listing can have
 //!    [missed] an entry. If it has, the scan starts over.
 //!
@@ -30,13 +31,14 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    blocks::{MIN_COMPARED, MIN_PARALLEL_SIZE, recent::SyncLists},
     compare::Absence,
     ignore::{IgnoreFile, IgnoreFileError, Patterns},
     index::{ContentId, Entry, Index},
     path::WirePath,
     source::{self, Kind, Link, Opened, Opener, Stat, nanoseconds},
 };
-use crate::threads::{map_all, start_threads};
+use crate::threads::{ThreadTurn, map_all, start_threads};
 pub use cache::forget_in_cache;
 use cache::{Cache, CachedFile, Known};
 use walk::{UnreadFile, Visited, checked_path, join};
@@ -82,6 +84,14 @@ pub enum Threads {
     One,
     /// Several threads, or a single one if the system refuses more.
     Many,
+}
+
+/// What earlier scans have found out about files.
+#[derive(Clone, Copy)]
+pub struct Caches<'a> {
+    /// Path of the scan [`cache`].
+    pub files: &'a Path,
+    pub recent_lists: &'a SyncLists,
 }
 
 /// Snapshot of the files and directories in a synced directory at one moment.
@@ -206,12 +216,12 @@ pub enum ScanError {
 }
 
 impl Scan {
-    /// Scans `root`, using and updating the scan cache at `cache`. Stops early if `stop` is cancelled.
+    /// Scans `root`, using and updating `caches`. Stops early if `stop` is cancelled.
     /// `read_ignore_file` reads the current `.yonderignore` or aborts the scan with an error. Through
     /// `openers`, the caller can close the directories of idle threads while the scan runs.
     pub fn run(
         root: Root<'_>,
-        cache: &Path,
+        caches: Caches<'_>,
         reads: Reads,
         threads: Threads,
         stop: &CancellationToken,
@@ -220,7 +230,7 @@ impl Scan {
     ) -> Result<Self, ScanError> {
         Self::with_stable_patterns(read_ignore_file, |ignore_file| {
             let scan =
-                Self::with_patterns(root, cache, ignore_file, reads, threads, stop, openers)?;
+                Self::with_patterns(root, caches, ignore_file, reads, threads, stop, openers)?;
             #[cfg(test)]
             test_moments::reach(root.path, Moment::Between);
             Ok(scan)
@@ -229,7 +239,7 @@ impl Scan {
 
     fn with_patterns(
         root: Root<'_>,
-        cache: &Path,
+        caches: Caches<'_>,
         ignore_file: Option<IgnoreFile>,
         reads: Reads,
         threads: Threads,
@@ -250,8 +260,9 @@ impl Scan {
             threads,
             stop,
             openers,
+            recent_lists: caches.recent_lists,
         };
-        let files = walk.repeat_until_complete(cache)?;
+        let files = walk.repeat_until_complete(caches.files)?;
 
         Ok(Self {
             started,
@@ -391,6 +402,7 @@ struct Walk<'a> {
     threads: Threads,
     stop: &'a CancellationToken,
     openers: &'a Openers,
+    recent_lists: &'a SyncLists,
 }
 
 impl Walk<'_> {
@@ -556,19 +568,27 @@ impl Walk<'_> {
             .collect();
         *self.openers.0.lock().unwrap() = openers.clone();
 
-        let unread: Vec<_> = directories
+        let (large, others): (Vec<_>, Vec<_>) = directories
             .iter_mut()
             .enumerate()
             .flat_map(|(number, directory)| {
                 let unread = std::mem::take(&mut directory.unread);
                 unread.into_iter().map(move |file| (number, file))
             })
-            .collect();
+            .partition(|(_, file)| file.size >= MIN_PARALLEL_SIZE);
 
-        let read: Vec<_> = map_all(pool, unread, |(number, file), thread| {
+        let read_file = |(number, file), thread: usize, pool| {
             let mut opener = openers[thread].lock().unwrap();
-            Some((number, self.read_file(&mut opener, file)?))
-        });
+            Some((number, self.read_file(&mut opener, file, pool)?))
+        };
+        let mut read: Vec<_> = map_all(pool, others, |file, thread| read_file(file, thread, None));
+
+        if !large.is_empty() {
+            // The user waits for a saved file to arrive, so even a background scan uses several threads here.
+            let turn = ThreadTurn::take();
+            let pool = turn.as_ref().map(|turn| &turn.pool).or(pool);
+            read.extend(large.into_iter().map(|file| read_file(file, 0, pool)));
+        }
 
         // On Windows, nobody could rename the directories that stay open.
         self.openers.0.lock().unwrap().clear();
@@ -586,13 +606,16 @@ impl Walk<'_> {
     fn read_file(
         &self,
         opener: &mut Opener,
-        UnreadFile { path, is_symlink }: UnreadFile,
+        UnreadFile {
+            path, is_symlink, ..
+        }: UnreadFile,
+        pool: Option<&ThreadPool>,
     ) -> Option<Result<CachedFile, LeftOut>> {
         if self.stop.is_cancelled() {
             return None;
         }
 
-        let (reason, message) = match self.read(opener, &path, is_symlink) {
+        let (reason, message) = match self.read(opener, &path, is_symlink, pool) {
             Ok(Ok(known)) => {
                 return Some(Ok(CachedFile {
                     name: path.name().into(),
@@ -622,6 +645,7 @@ impl Walk<'_> {
         opener: &mut Opener,
         path: &WirePath,
         is_symlink: bool,
+        pool: Option<&ThreadPool>,
     ) -> io::Result<Result<Known, (Reason, &'static str)>> {
         if is_symlink {
             return Ok(match opener.read_link(path)? {
@@ -647,6 +671,8 @@ impl Walk<'_> {
         let mut file = Stoppable {
             file,
             stop: self.stop,
+            recent_lists: self.recent_lists,
+            pool,
         };
         let content = file.hash_start(stat.size)?;
         #[cfg(test)]
@@ -696,12 +722,27 @@ impl Openers {
 struct Stoppable<'a> {
     file: File,
     stop: &'a CancellationToken,
+    recent_lists: &'a SyncLists,
+    /// Threads for a large file.
+    pool: Option<&'a ThreadPool>,
 }
 
 impl Stoppable<'_> {
-    /// Hashes the next `size` bytes, and returns the hash and whether they are a symlink's target (always
-    /// `false` except on Windows). Returns `None` if EOF is reached before `size` bytes.
+    /// Hashes the first `size` bytes of a file that is at its start, and returns the hash and whether they
+    /// are a symlink's target (always `false` except on Windows). Returns `None` if EOF is reached before
+    /// `size` bytes.
     fn hash_start(&mut self, size: u64) -> io::Result<Option<(ContentId, bool)>> {
+        if size >= MIN_COMPARED {
+            let read = self
+                .recent_lists
+                .read(&self.file, size, self.pool, self.stop);
+            return match read {
+                Ok(content) => Ok(Some((content, false))),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+                Err(error) => Err(error),
+            };
+        }
+
         // Empty if the content is too long for a target, or if nobody asks for it.
         let mut possible_target = Vec::new();
         if cfg!(windows) && size <= MAX_TARGET_LENGTH {
