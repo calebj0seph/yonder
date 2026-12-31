@@ -286,9 +286,9 @@ Error codes:
 pub enum SyncCommand {
     /// Create a sync to copy a directory to one or more servers
     ///
-    /// Yonder copies the directory to each server, then copies each change about a
-    /// second after you save it. On a server, the remote copy is a directory named
-    /// after the sync, such as `~/yonder/my-project`.
+    /// Yonder copies the directory to each server, then watches it and copies each
+    /// change, usually within a second. On a server, the remote copy is a directory
+    /// named after the sync, such as `~/yonder/my-project`.
     #[command(
         verbatim_doc_comment,
         help_template = HELP_TEMPLATE,
