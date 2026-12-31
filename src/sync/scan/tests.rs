@@ -35,6 +35,13 @@ fn read_ignore_file(root: &Arc<Dir>) -> Result<Option<IgnoreFile>, ScanError> {
     crate::sync::ignore::read(root, || Ok(()))
 }
 
+/// Returns the entry for `path` in the listing of its directory.
+fn listed(path: &Path) -> ListedEntry {
+    let mut entries = fs::read_dir(path.parent().unwrap()).unwrap();
+    let entry = entries.find(|entry| entry.as_ref().unwrap().path() == path);
+    ListedEntry::new(&entry.unwrap().unwrap()).unwrap()
+}
+
 /// A synced directory with a cache next to it.
 struct Place(TestDirectory);
 
@@ -117,19 +124,23 @@ mod index {
     #[test]
     fn has_every_file_and_directory() {
         let place = Place::new(&["file", "nested/directory/file"]);
-        let scan = place.scan();
-
         let file = |file: &str| (path(file), plain_file(file.as_bytes()));
-        let expected = [
+        let expected = Index::from([
             file("file"),
             (path("nested"), Entry::Directory),
             (path("nested/directory"), Entry::Directory),
             file("nested/directory/file"),
-        ];
+        ]);
 
-        assert_eq!(*scan.index, Index::from(expected));
-        assert_eq!(scan.size, 25);
-        assert_eq!(scan.left_out, []);
+        for threads in [Threads::One, Threads::Many] {
+            let stop = CancellationToken::new();
+            let scan =
+                scan_directory(&place.root(), &place.cache(), Reads::All, threads, &stop).unwrap();
+
+            assert_eq!(*scan.index, expected);
+            assert_eq!(scan.size, 25);
+            assert_eq!(scan.left_out, []);
+        }
     }
 
     #[test]
@@ -341,12 +352,7 @@ mod repeated {
         let place = Place::new(&[]);
         write_old(&place, "old");
 
-        let mut walk = WalkBuilder::new(place.root()).build();
-        let listed = walk
-            .find(|entry| entry.as_ref().unwrap().depth() == 1)
-            .unwrap()
-            .unwrap();
-        listed.metadata().unwrap();
+        let listed = listed(&place.root().join("file"));
 
         place.write("file", "other");
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000);
@@ -563,6 +569,22 @@ mod left_out {
         assert_eq!(absence(&scan, "socket"), Absence::Gone);
     }
 
+    #[test]
+    fn reports_no_directory_that_disappears_before_it_is_listed() {
+        let place = Place::new(&["gone/file"]);
+        let gone = place.root().join("gone");
+        let remove = move |_| {
+            let _ = fs::remove_dir_all(&gone);
+        };
+
+        test_moments::set(&place.root(), Some(Arc::new(remove)));
+        let scan = place.scan();
+        test_moments::set(&place.root(), None);
+
+        assert_eq!(files(&scan), [""; 0]);
+        assert_eq!(left_out(&scan), []);
+    }
+
     /// `root` bypasses permission checks, so skip this test when running as root.
     #[cfg(unix)]
     #[test]
@@ -597,13 +619,7 @@ mod a_directory_that_a_link_replaces {
         let root = place.root();
         let directory = root.join("directory");
 
-        let mut entries = WalkBuilder::new(&root).standard_filters(false).build();
-        let listed = entries.find_map(|entry| {
-            let entry = entry.unwrap();
-            (entry.path() == directory.join("a")).then_some(entry)
-        });
-        drop(entries);
-
+        let listed = listed(&directory.join("a"));
         fs::rename(&directory, root.join("old")).unwrap();
         link_directory(target, &directory);
 
@@ -621,7 +637,7 @@ mod a_directory_that_a_link_replaces {
         };
 
         let found = walk.visit(
-            &listed.unwrap(),
+            &listed,
             &Cache::open(&place.cache()),
             &mut Opener::new(&open(&root)),
         );
@@ -725,6 +741,42 @@ mod failure {
 
         let error = place.try_scan().err().unwrap();
         assert!(matches!(error, ScanError::IgnoreFile(_)));
+    }
+
+    /// Otherwise, every file would look deleted. `root` bypasses permission checks, so skip this test when
+    /// running as root.
+    #[cfg(unix)]
+    #[test]
+    fn comes_from_a_root_that_can_no_longer_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+
+        let place = Place::new(&["file"]);
+        let path = place.root();
+        let set_mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+        let root = Root {
+            handle: &open(&path),
+            path: &path,
+        };
+
+        let scan = Scan::run(
+            root,
+            &place.cache(),
+            Reads::Changed,
+            Threads::Many,
+            &CancellationToken::new(),
+            &Openers::default(),
+            || {
+                set_mode(0o300).unwrap();
+                Ok(None)
+            },
+        );
+        set_mode(0o700).unwrap();
+
+        assert!(matches!(scan, Err(ScanError::Root(_))));
     }
 }
 
@@ -868,7 +920,11 @@ fn ends_when_nobody_waits_for_it() {
     let stop = CancellationToken::new();
     stop.cancel();
 
+    let fail = |_| panic!("the scan visited a file");
+    test_moments::set(&place.root(), Some(Arc::new(fail)));
     let scan = place.scan_with(Reads::Changed, &stop);
+    test_moments::set(&place.root(), None);
+
     assert!(matches!(scan, Err(ScanError::Stopped)));
 }
 

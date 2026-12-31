@@ -14,7 +14,7 @@ use std::{
 };
 
 use cap_std::fs::Dir;
-use ignore::{DirEntry, WalkBuilder, WalkState};
+use rayon::ThreadPool;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -27,9 +27,11 @@ use super::{
 };
 pub use cache::forget_in_cache;
 use cache::{Cache, Known};
+use walk::{ListedEntry, start_threads, visit_all};
 
 mod cache;
 mod listing;
+mod walk;
 
 #[cfg(test)]
 use crate::test_moments::{self, Moment};
@@ -65,7 +67,7 @@ pub enum Reads {
 pub enum Threads {
     /// A single thread, for background scans that nobody is waiting on.
     One,
-    /// As many threads as the machine can run concurrently.
+    /// Several threads, or a single one if the system refuses more.
     Many,
 }
 
@@ -148,12 +150,12 @@ pub struct Root<'a> {
 
 impl Root<'_> {
     /// Returns a path that refers directly to the open directory handle regardless of what now sits at
-    /// `self.path`, because the directory walker requires a path.
+    /// `self.path`, because the walk lists directories by path.
     #[cfg(target_os = "linux")]
     fn place(&self) -> PathBuf {
         use std::os::fd::AsRawFd;
 
-        // The trailing `.` resolves the `/proc/self/fd` symlink so the walker sees a directory.
+        // The trailing `.` resolves the `/proc/self/fd` symlink so the walk sees a directory.
         format!("/proc/self/fd/{}/.", self.handle.as_raw_fd()).into()
     }
 
@@ -185,7 +187,7 @@ pub enum ScanError {
     Stopped,
 }
 
-/// Result sent by a walker thread for a single path.
+/// Result sent by the walk for a single path.
 enum Found {
     File {
         path: WirePath,
@@ -512,65 +514,90 @@ impl Walk<'_> {
     fn start(&self, cache: &Cache) -> mpsc::Receiver<Found> {
         let (sender, receiver) = mpsc::channel();
 
-        let mut walk = WalkBuilder::new(self.root);
-        // Disable the walker's built-in filters (such as `.gitignore` and hidden files), which are not ours.
-        walk.standard_filters(false);
-        if self.threads == Threads::One {
-            walk.threads(1);
-        }
+        let pool = match self.threads {
+            Threads::One => None,
+            Threads::Many => start_threads(),
+        };
+        let thread_count = pool.as_ref().map_or(1, ThreadPool::current_num_threads);
+        let openers: Vec<_> = (0..thread_count)
+            .map(|_| Arc::new(Mutex::new(Opener::new(self.directory.handle))))
+            .collect();
+        *self.openers.0.lock().unwrap() = openers.clone();
 
-        walk.build_parallel().run(|| {
-            let sender = sender.clone();
-            let opener = Arc::new(Mutex::new(Opener::new(self.directory.handle)));
-            self.openers.0.lock().unwrap().push(Arc::clone(&opener));
+        // Returns the entries of `entry` if it is a directory to sync.
+        let visit_and_list = |entry: ListedEntry, thread: usize| {
+            if self.stop.is_cancelled() {
+                return Vec::new();
+            }
 
-            Box::new(move |entry| {
-                if self.stop.is_cancelled() {
-                    return WalkState::Quit;
-                }
+            let found = self.visit(&entry, cache, &mut openers[thread].lock().unwrap());
+            let is_entered = matches!(found, Some(Found::Directory(_)));
+            if let Some(found) = found {
+                sender.send(found).expect("the receiver outlives the walk");
+            }
 
-                let found = match entry {
-                    // The root.
-                    Ok(entry) if entry.depth() == 0 => return WalkState::Continue,
-                    Ok(entry) => self.visit(&entry, cache, &mut opener.lock().unwrap()),
-                    Err(error) => describe_error(self.root, &error),
-                };
+            if is_entered {
+                self.list(&entry.path, &sender)
+            } else {
+                Vec::new()
+            }
+        };
 
-                let is_entered = matches!(found, Some(Found::Directory(_)));
-                if let Some(found) = found {
-                    sender.send(found).expect("the receiver outlives the walk");
-                }
+        let entries = self.list(self.root, &sender);
+        visit_all(pool.as_ref(), entries, visit_and_list);
 
-                if is_entered {
-                    WalkState::Continue
-                } else {
-                    WalkState::Skip
-                }
-            })
-        });
         // On Windows, nobody could rename the directories that stay open.
         self.openers.0.lock().unwrap().clear();
 
-        drop(sender);
         receiver
     }
 
-    /// Inspects a directory entry, returning `None` if `.yonderignore` excludes it or it disappeared in the
-    /// meantime.
-    fn visit(&self, entry: &DirEntry, cache: &Cache, opener: &mut Opener) -> Option<Found> {
+    /// Lists `directory` without the entries that `.yonderignore` excludes, sending a [`Found`] for each error.
+    fn list(&self, directory: &Path, sender: &mpsc::Sender<Found>) -> Vec<ListedEntry> {
+        let send_error = |path: &Path, error: io::Error| {
+            if let Some(found) = describe_error(self.root, path, error) {
+                sender.send(found).expect("the receiver outlives the walk");
+            }
+        };
+
+        let mut listed = Vec::new();
+        let mut list = || -> io::Result<()> {
+            for entry in fs::read_dir(directory)? {
+                if self.stop.is_cancelled() {
+                    break;
+                }
+
+                let entry = entry?;
+                match ListedEntry::new(&entry) {
+                    // Handing an excluded entry to another thread would take longer than this check.
+                    Ok(entry) if self.is_excluded(&entry) => {}
+                    Ok(entry) => listed.push(entry),
+                    Err(error) => send_error(&entry.path(), error),
+                }
+            }
+            Ok(())
+        };
+
+        if let Err(error) = list() {
+            send_error(directory, error);
+        }
+        listed
+    }
+
+    fn is_excluded(&self, entry: &ListedEntry) -> bool {
+        let path = relative(self.root, &entry.path);
+        self.patterns
+            .is_some_and(|patterns| patterns.leaves_out_entry(path, entry.kind.is_dir()))
+    }
+
+    /// Inspects a directory entry, returning `None` if it disappeared in the meantime.
+    fn visit(&self, entry: &ListedEntry, cache: &Cache, opener: &mut Opener) -> Option<Found> {
         #[cfg(test)]
         test_moments::reach(self.directory.path, Moment::Between);
 
-        let relative = relative(self.root, entry.path());
+        let relative = relative(self.root, &entry.path);
         let text = wire_text(relative);
-        let kind = entry.file_type().expect("only standard input has no type");
-
-        if self
-            .patterns
-            .is_some_and(|patterns| patterns.leaves_out_entry(relative, kind.is_dir()))
-        {
-            return None;
-        }
+        let kind = entry.kind;
 
         let left_out = |reason, message: &str| {
             Some(Found::LeftOut(LeftOut {
@@ -598,10 +625,9 @@ impl Walk<'_> {
             return left_out(Reason::SpecialFile, message);
         }
 
-        // On Windows this metadata comes directly from the directory listing.
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
-            Err(error) => return describe_error(self.root, &error),
+            Err(error) => return describe_error(self.root, &entry.path, error),
         };
 
         let known = Stat::of(&metadata).and_then(|stat| {
@@ -745,36 +771,22 @@ impl Read for Stoppable<'_> {
     }
 }
 
-/// Converts a walker error into a [`Found`] item, returning `None` if a path below `root` disappeared in the
+/// Converts an error at `path` into a [`Found`] item, returning `None` if a path below `root` disappeared in the
 /// meantime.
-fn describe_error(root: &Path, error: &ignore::Error) -> Option<Found> {
-    let io_error = error.io_error();
-    // Use the underlying I/O error message when available, because `ignore::Error` repeats the path.
-    let message = io_error.map_or_else(|| error.to_string(), io::Error::to_string);
+fn describe_error(root: &Path, path: &Path, error: io::Error) -> Option<Found> {
+    if path == root {
+        return Some(Found::Failed(error));
+    }
 
-    let Some(path) = path_of(error).filter(|path| *path != root) else {
-        let kind = io_error.map_or(io::ErrorKind::Other, io::Error::kind);
-        return Some(Found::Failed(io::Error::new(kind, message)));
-    };
-
-    if io_error.is_some_and(source::is_not_found) {
+    if source::is_not_found(&error) {
         return None;
     }
 
     Some(Found::LeftOut(LeftOut {
         path: wire_text(relative(root, path)),
         reason: Reason::Unreadable,
-        message,
+        message: error.to_string(),
     }))
-}
-
-/// Extracts the path associated with a walker error, if any.
-fn path_of(error: &ignore::Error) -> Option<&Path> {
-    match error {
-        ignore::Error::WithPath { path, .. } => Some(path),
-        ignore::Error::WithDepth { err, .. } => path_of(err),
-        _ => None,
-    }
 }
 
 fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {
