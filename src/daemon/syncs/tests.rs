@@ -757,7 +757,7 @@ mod stop {
             let devbox = server("devbox");
             let has_started = || {
                 let primary = syncs.servers.current(&devbox);
-                primary.is_some_and(|primary| !primary.unfinished_changes().is_empty())
+                primary.is_some_and(|primary| !primary.requests.unfinished_changes().is_empty())
             };
             while !has_started() {
                 tokio::time::sleep(Duration::from_millis(10)).await;

@@ -68,7 +68,8 @@ pub struct Primary {
     /// Sub-limit restricting how many of `flush_places` automatic flushes can hold concurrently.
     automatic_places: Semaphore,
     outgoing: mpsc::Sender<Frame<Request>>,
-    requests: Arc<Requests>,
+    /// The requests sent over this connection. Holding them does not keep the connection open.
+    pub requests: Arc<Requests>,
 }
 
 /// A server's index for a sync. Counts towards the server's memory budget unless shared from the client's
@@ -146,17 +147,6 @@ impl Primary {
 
     pub fn is_open(&self) -> bool {
         self.requests.is_open()
-    }
-
-    /// Returns the syncs for which the server can still change files.
-    pub fn unfinished_changes(&self) -> BTreeSet<SyncKey> {
-        self.requests.unfinished_changes()
-    }
-
-    /// Waits until the server has replied to every in-flight change for `sync`. Returns `false` if the
-    /// connection ends first.
-    pub async fn finish_changes(&self, sync: &SyncKey) -> bool {
-        self.requests.finish_changes(sync).await
     }
 
     /// Returns a future that resolves with the closing error once the connection ends, without keeping the

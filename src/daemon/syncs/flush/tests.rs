@@ -1362,7 +1362,7 @@ async fn an_interrupted_flush_ends_after_the_answers() {
     });
 
     let primary = syncs.servers.current(&server("devbox")).unwrap();
-    while primary.unfinished_changes().is_empty() {
+    while primary.requests.unfinished_changes().is_empty() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
@@ -1370,7 +1370,7 @@ async fn an_interrupted_flush_ends_after_the_answers() {
     let _turn = syncs.turn(&key.id).await;
     let copy = interrupted.await.expect("the flush panicked");
     assert_eq!(copy.error.unwrap().code, INTERRUPTED);
-    assert_eq!(primary.unfinished_changes(), BTreeSet::new());
+    assert_eq!(primary.requests.unfinished_changes(), BTreeSet::new());
 }
 
 /// A server can hang while working, or send `Reply::Working` indefinitely on purpose.

@@ -1,7 +1,7 @@
 //! The servers, with one primary connection to each.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
     time::Duration,
@@ -15,7 +15,10 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
-    primary::{Primary, requests::memory::Budget},
+    primary::{
+        Primary,
+        requests::{Requests, memory::Budget},
+    },
     registry::{OwedDeletion, Registry},
     syncs::{blocking, registry_unavailable},
 };
@@ -150,13 +153,10 @@ struct State {
     /// Most recent failed helper login. The primary connection in `outcome` can remain open meanwhile.
     helper_failure: Option<Failure>,
 
-    /// Syncs that still had unacknowledged file changes when an earlier connection ended. The server can keep
-    /// applying those changes until a new connection opens and locks the data root.
-    unfinished: BTreeSet<SyncKey>,
-
-    /// Whether this daemon has opened the data root on this server. Until it has, changes from an earlier
-    /// daemon can still be running on the server.
-    has_connected: bool,
+    /// The requests of the connections over which the server can still change files, empty until the first
+    /// connection. A running flush can keep using a connection that is no longer in `outcome`, and the server
+    /// can keep applying the changes of an ended one until a new connection locks the data root.
+    connections: Vec<Arc<Requests>>,
 }
 
 /// Kind of caller requesting a server connection.
@@ -321,7 +321,7 @@ impl Servers {
                 return Err(error.clone());
             }
 
-            state.disconnect();
+            state.outcome = Outcome::NotTried;
             is_first_command
         };
 
@@ -343,14 +343,15 @@ impl Servers {
 
         {
             let mut state = server.state.lock().unwrap();
-            // The user can have removed the server meanwhile.
+            if let Ok(primary) = &result {
+                // Acquiring the data root lock proves the server has finished handling any earlier connection
+                // to that data root. A connection that is still open leads to a different data root.
+                state.connections.retain(|requests| requests.is_open());
+                state.connections.push(Arc::clone(&primary.requests));
+            }
+
+            // The user can have removed the server meanwhile. The caller still uses the connection then.
             if state.ssh.as_ref() == Some(&ssh) {
-                if result.is_ok() {
-                    // Acquiring the data root lock proves the server has finished handling any earlier
-                    // connection.
-                    state.unfinished.clear();
-                    state.has_connected = true;
-                }
                 state.outcome = outcome;
             }
         }
@@ -473,7 +474,7 @@ impl Servers {
         if let Outcome::Connected(primary) = &state.outcome
             && std::ptr::eq(old.as_ptr(), Arc::as_ptr(primary))
         {
-            state.disconnect();
+            state.outcome = Outcome::NotTried;
         }
     }
 
@@ -514,28 +515,33 @@ impl Servers {
         sync: &SyncKey,
         deadline: Instant,
     ) -> bool {
-        let open_primary = {
-            let server = self.server(name);
-            let state = server.state.lock().unwrap();
-            match &state.outcome {
-                Outcome::Connected(primary) if primary.is_open() => Some(Arc::clone(primary)),
-                Outcome::Connected(primary) if primary.unfinished_changes().contains(sync) => None,
-                _ if state.has_connected && !state.unfinished.contains(sync) => return true,
-                _ => None,
-            }
-        };
+        let connections = self.server(name).state.lock().unwrap().connections.clone();
+        let (open, ended): (Vec<_>, Vec<_>) =
+            connections.iter().partition(|requests| requests.is_open());
+        // Until the first connection, changes from an earlier daemon can still be running on the server.
+        let must_connect = connections.is_empty()
+            || ended
+                .iter()
+                .any(|requests| requests.unfinished_changes().contains(sync));
 
         let finished = async {
-            let primary = match open_primary {
-                Some(primary) => primary,
-                // Only one connection can hold the data root lock at a time, so connecting proves any earlier
-                // connection has ended.
-                None => match self.primary(name, Caller::Viewer).await {
-                    Ok(primary) => primary,
-                    Err(_) => return false,
-                },
-            };
-            primary.finish_changes(sync).await
+            for requests in open {
+                if !requests.finish_changes(sync).await {
+                    // A new connection can lead to another machine, so it would prove nothing.
+                    return false;
+                }
+            }
+
+            if !must_connect {
+                return true;
+            }
+
+            // Only one connection can hold the lock of a data root, so connecting proves that earlier
+            // connections to the same data root have ended.
+            match self.primary(name, Caller::Viewer).await {
+                Ok(primary) => primary.requests.finish_changes(sync).await,
+                Err(_) => false,
+            }
         };
 
         timeout_at(deadline, finished).await.unwrap_or(false)
@@ -666,19 +672,11 @@ impl State {
 
     /// Resets all state tied to the previous `ssh` command, disconnecting any open primary connection.
     fn reset(&mut self, ssh: Option<SshCommand>) {
-        self.disconnect();
+        self.outcome = Outcome::NotTried;
         self.ssh = ssh;
         self.is_used = false;
         self.ready = Ready::default();
         self.helper_failure = None;
-    }
-
-    /// Drops the cached primary connection (recording its unfinished syncs) so it does not keep the data root
-    /// locked.
-    fn disconnect(&mut self) {
-        if let Outcome::Connected(primary) = std::mem::take(&mut self.outcome) {
-            self.unfinished.extend(primary.unfinished_changes());
-        }
     }
 }
 

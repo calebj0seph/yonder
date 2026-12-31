@@ -683,19 +683,21 @@ mod commands {
         world
     }
 
+    /// Runs `sync stop` or `sync start --no-watch`, and returns the servers that can still change files.
+    async fn end_watching(world: &World, is_stopped: bool) -> Vec<ServerName> {
+        if is_stopped {
+            world.stop().await
+        } else {
+            let started = world.syncs.start(&name("my-project"), false, None).await;
+            started.unwrap().unfinished_servers
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn that_stop_a_sync_wait_for_a_change_on_a_slow_line() {
         for is_stopped in [true, false] {
             let world = with_delay(Duration::from_secs(8)).await;
-
-            let unfinished = if is_stopped {
-                world.stop().await
-            } else {
-                let started = world.syncs.start(&name("my-project"), false, None).await;
-                started.unwrap().unfinished_servers
-            };
-
-            assert_eq!(unfinished, []);
+            assert_eq!(end_watching(&world, is_stopped).await, []);
             assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
         }
     }
@@ -712,6 +714,93 @@ mod commands {
         sleep(HOUR).await;
         assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
         assert_eq!(world.stop().await, []);
+    }
+
+    /// A running flush keeps using its connection when the configuration leads to another machine.
+    #[tokio::test(start_paused = true)]
+    async fn that_stop_a_sync_say_when_a_change_can_still_arrive_on_the_former_server() {
+        for is_stopped in [true, false] {
+            let mut world = World::new(&["devbox", "spare"]);
+            world.create(&["devbox"], true).await.unwrap();
+            sleep(SOON).await;
+            // The first flush of a daemon sends no change before the server has compared the files.
+            world.restart().await;
+            world.syncs.list().await.unwrap();
+
+            world.edit_unnoticed();
+            let changes = world.network.change_count("devbox");
+            world.network.set_delay("devbox", Duration::from_secs(5));
+            let change_and_end = async {
+                sleep(Duration::from_secs(1)).await;
+                // The flush is still comparing, so it sends the change after the server has changed.
+                world.network.set_delay("devbox", Duration::from_secs(70));
+                let config = "[servers.devbox]\ndestination = \"spare\"\nroot = \"/srv/yonder\"\n";
+                fs::write(world.network.config_path(), config).unwrap();
+                world.syncs.server_changed(&server("devbox")).await.unwrap();
+                world.syncs.list().await.unwrap();
+
+                sleep(Duration::from_secs(10)).await;
+                end_watching(&world, is_stopped).await
+            };
+
+            let cut = async {
+                // The flush has given up by then, and `spare` can't tell what `devbox` still changes.
+                sleep(Duration::from_secs(68)).await;
+                world.network.cut("devbox").await;
+            };
+
+            let (flushed, unfinished, ()) = tokio::join!(world.flush(), change_and_end, cut);
+            assert_eq!(flushed.error.unwrap().code, "server-not-responding");
+            assert_eq!(world.network.change_count("devbox"), changes + 1);
+            assert_eq!(unfinished, [server("devbox")], "is_stopped: {is_stopped}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn that_stop_a_sync_name_a_server_that_was_removed_during_the_login() {
+        let world = World::watched(&["devbox"]).await;
+        world.network.cut("devbox").await;
+        world.edit_unnoticed();
+        world.network.set_delay("devbox", Duration::from_secs(5));
+
+        let remove_and_stop = async {
+            sleep(Duration::from_secs(1)).await;
+            world.network.configure(&[]);
+            world.syncs.list().await.unwrap();
+            sleep(Duration::from_secs(10)).await;
+            world.stop().await
+        };
+        let slow_down_and_cut = async {
+            // The flush has logged in and is comparing, so it sends the change after this.
+            sleep(Duration::from_secs(7)).await;
+            world.network.set_delay("devbox", Duration::from_secs(70));
+            // The flush has given up by then.
+            sleep(Duration::from_secs(65)).await;
+            world.network.cut("devbox").await;
+        };
+
+        let changes = world.network.change_count("devbox");
+        let (flushed, unfinished, ()) =
+            tokio::join!(world.flush(), remove_and_stop, slow_down_and_cut);
+        assert_eq!(flushed.error.unwrap().code, "server-not-responding");
+        assert_eq!(world.network.change_count("devbox"), changes + 1);
+        assert_eq!(unfinished, [server("devbox")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn that_stop_a_sync_do_not_log_in_again_when_the_connection_breaks_meanwhile() {
+        let world = with_delay(Duration::from_secs(70)).await;
+        sleep(Duration::from_secs(30)).await;
+        let logins = world.network.login_count("devbox");
+
+        let cut = async {
+            // The flush has given up by then.
+            sleep(Duration::from_secs(35)).await;
+            world.network.cut("devbox").await;
+        };
+        let (unfinished, ()) = tokio::join!(world.stop(), cut);
+        assert_eq!(unfinished, [server("devbox")]);
+        assert_eq!(world.network.login_count("devbox"), logins);
     }
 
     /// After a restart, the new daemon does not know whether the previous daemon left changes in flight.
@@ -752,6 +841,10 @@ mod commands {
         // Only one connection at a time has the data root open.
         world.network.set("devbox", Condition::Up);
         sleep(schedule::FIRST_RETRY).await;
+        assert_eq!(world.stop().await, []);
+
+        world.network.set("devbox", Condition::Down);
+        world.network.cut("devbox").await;
         assert_eq!(world.stop().await, []);
     }
 
