@@ -19,6 +19,10 @@ mod tests;
 /// Error code for a refused SSH login, which is not retried until the user clears it with a command.
 pub const LOGIN_REFUSED: &str = "server-auth-failed";
 
+/// Hint for a data root that a newer version of Yonder has used.
+pub const NEWER_VERSION_HINT: &str =
+    "Use that version or a newer one, on this machine and on the server.";
+
 /// Reason connecting to a server failed.
 ///
 /// [`LoginFailed`](Self::LoginFailed) is permanent: an SSH server can block every client at an address after
@@ -78,9 +82,8 @@ impl ConnectError {
             Self::VersionMismatch(_) | Self::UnknownMessage(_) => "server-version-mismatch",
             Self::Refused(Refusal::KernelTooOld(_)) => "server-kernel-too-old",
             Self::Refused(Refusal::SandboxUnavailable(_)) => "server-sandbox-unavailable",
-            Self::Refused(Refusal::RootUnusable(_)) | Self::UnusablePath(_) => {
-                "server-root-unusable"
-            }
+            Self::Refused(Refusal::RootUnusable(_) | Refusal::RootTooNew(_))
+            | Self::UnusablePath(_) => "server-root-unusable",
             Self::RootMismatch { .. } => "server-root-mismatch",
             Self::Start { .. }
             | Self::UnknownHostKey(_)
@@ -146,6 +149,9 @@ impl ConnectError {
                 "Fix the directory on the server, or choose a different directory with `root` in \
                  the configuration file or `--root` when adding the server."
                     .to_owned()
+            }
+            Self::Refused(Refusal::RootTooNew(_)) => {
+                NEWER_VERSION_HINT.to_owned()
             }
             Self::UnusablePath(_) => {
                 "Rename the directory on the server, or use a different data root or user."

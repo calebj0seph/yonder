@@ -67,20 +67,38 @@ fn asks_for_a_name_when_the_directory_has_an_unsuitable_one() {
     assert_eq!(exit_code, 2);
 }
 
+/// Checks that Yonder leaves a list of syncs with this content alone, and returns the error.
+#[track_caller]
+fn expect_unusable_list(user: &User, content: &str) -> Value {
+    let path = user.state_directory().join("syncs.json");
+    fs::write(&path, content).unwrap();
+
+    let (exit_code, document) = run(user, &["sync", "list"]);
+    assert_eq!(document["error"]["code"], "state-unavailable", "{document}");
+    assert_eq!(exit_code, 1);
+    assert_eq!(fs::read_to_string(path).unwrap(), content);
+    document["error"].clone()
+}
+
 #[test]
 fn does_not_start_with_a_damaged_list_of_syncs() {
     let user = user();
     user.run("status");
-    let path = user.state_directory().join("syncs.json");
-    fs::write(&path, "{").unwrap();
-
-    expect_error(&user, &["sync", "list"], "daemon-start-failed", 7);
+    let error = expect_unusable_list(&user, "{");
+    assert!(error["message"].to_string().contains("syncs.json"));
     assert!(user.log().contains("syncs.json"));
+}
 
-    // This is the command that the error suggests.
-    let (_, document) = run(&user, &["daemon", "run"]);
-    assert!(document["error"]["hint"].is_string(), "{document}");
-    assert_eq!(fs::read_to_string(path).unwrap(), "{");
+#[test]
+fn does_not_start_with_a_list_of_syncs_from_a_newer_version() {
+    let user = user();
+    user.run("status");
+    let error = expect_unusable_list(&user, r#"{"format": 2}"#);
+
+    let message = error["message"].to_string();
+    assert!(message.contains("newer version of Yonder"), "{message}");
+    let hint = error["hint"].to_string();
+    assert!(hint.contains("that version or a newer one"), "{hint}");
 }
 
 mod server_removal {
@@ -93,6 +111,7 @@ mod server_removal {
         let path = user.state_directory().join("syncs.json");
         let id = "0123456789abcdef0123456789abcdef";
         let registry = serde_json::json!({
+            "format": 1,
             "client": id,
             "syncs": {},
             "owed_deletions": [{

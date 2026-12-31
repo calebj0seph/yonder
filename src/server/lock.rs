@@ -67,7 +67,7 @@ impl RootLock {
         }
     }
 
-    /// Acquires the lock on `.yonder/lock` without waiting, recording this process's ID in the file.
+    /// Acquires the lock on `.yonder/lock` without waiting.
     fn try_take(root: &Path) -> Result<Self, LockError> {
         let directory = root.join(".yonder");
         let path = directory.join("lock");
@@ -97,12 +97,16 @@ impl RootLock {
             Err(TryLockError::Error(error)) => return Err(io_error(error)),
         }
 
+        Ok(Self { file })
+    }
+
+    /// Records this process's ID in the file, for the error of a client that waits for the lock in vain.
+    pub fn record_process(&mut self) {
         // This fails on a full disk, which must not keep a client from connecting, because the client may be
         // about to delete something.
-        let _ = file
+        let _ = self
+            .file
             .set_len(0)
-            .and_then(|()| write!(file, "{}", std::process::id()));
-
-        Ok(Self { file })
+            .and_then(|()| write!(self.file, "{}", std::process::id()));
     }
 }

@@ -93,6 +93,7 @@ mod create {
 
         root.create(&key("first")).unwrap();
         assert_eq!(root.records.client().unwrap(), Some(root.client.clone()));
+        assert_eq!(fs::read(root.path(".yonder/format")).unwrap(), b"1");
     }
 
     /// Without this, another client could take the data root and delete its syncs as orphans.

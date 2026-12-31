@@ -29,7 +29,10 @@ use super::{
     tree, untracked,
 };
 use crate::{
-    protocol::message::{CreationRefusal, RecordState, ServerSync, SyncKey},
+    protocol::{
+        hello::Refusal,
+        message::{CreationRefusal, RecordState, ServerSync, SyncKey},
+    },
     sync::{id::Id, name::SyncName, path::WirePath, scan::LeftOut},
 };
 
@@ -38,6 +41,13 @@ mod tests;
 
 /// File in `.yonder` recording the ID of the client that owns the data root.
 const CLIENT_FILE: &str = "client";
+
+/// File in `.yonder` holding the [`FORMAT`] with which the data root was claimed.
+const FORMAT_FILE: &str = "format";
+
+/// Version of everything that the server stores in `.yonder`. After the first release, raise it whenever an
+/// older version of Yonder would misread or damage the new files.
+const FORMAT: u32 = 1;
 
 /// Maximum time to wait for `yonder exec` programs in a sync directory to exit. The `yonder exec` helper
 /// takes slightly over 5 seconds to stop a program that ignores `SIGTERM`.
@@ -71,6 +81,30 @@ pub struct Records {
     claiming: Mutex<()>,
     /// `<data root>/.yonder/syncs`.
     syncs: Dir,
+}
+
+/// Refuses a data root whose files have a format that we don't know. Call this before opening or changing
+/// anything else in `.yonder`, which can be missing.
+pub fn check_format(root: &Path) -> Result<(), Refusal> {
+    let read_format = || {
+        let private = match Dir::open_ambient_dir(root, ambient_authority())?.open_dir(".yonder") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            private => private?,
+        };
+        let advice = "If no newer version of Yonder has used this data root, replace the content of \
+                      that file with `1`";
+        read(&private, FORMAT_FILE, advice)
+    };
+
+    let format = read_format().map_err(|error| Refusal::RootUnusable(error.to_string()))?;
+    match format {
+        None | Some(FORMAT) => Ok(()),
+        Some(format) => Err(Refusal::RootTooNew(format!(
+            "a newer version of Yonder has used the data root `{}` (its files have format {format}, \
+             and this version only knows format {FORMAT})",
+            root.display()
+        ))),
+    }
 }
 
 impl Records {
@@ -413,6 +447,8 @@ impl Records {
     fn claim(&self, client: &Id) -> io::Result<()> {
         let _claiming = self.claiming.lock().unwrap();
         if self.client()?.is_none() {
+            // Write the format first, so that no claimed data root lacks it after an interruption.
+            write(&self.private, FORMAT_FILE, &FORMAT)?;
             write(&self.private, CLIENT_FILE, client)?;
         }
         Ok(())

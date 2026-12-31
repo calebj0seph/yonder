@@ -213,6 +213,40 @@ fn belong_to_the_client_that_created_them() {
     assert_eq!(exit_code, 4);
 }
 
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn stay_untouched_after_a_newer_version_has_used_the_data_root() {
+    let client = Client::with_data_root("newer");
+    fs::write(client.directory.path().join("my-project/file"), "old").unwrap();
+    assert_eq!(client.create().0, 0);
+    client.succeed(&["flush", "my-project"]);
+    client.succeed(&["daemon", "stop"]);
+
+    fs::write(client.directory.path().join("my-project/file"), "new").unwrap();
+    client.on_server(&format!("printf 2 > ~/newer-{OS}/.yonder/format"));
+    let state =
+        format!("cd ~/newer-{OS} && find . | sort && find . -type f -exec cksum {{}} + | sort");
+    let before = client.on_server(&state);
+
+    let expect_refusal = |error: &Value| {
+        assert_eq!(error["code"], "server-root-unusable", "{error:#}");
+        let message = error["message"].to_string();
+        assert!(message.contains("newer version of Yonder"), "{message}");
+        let hint = error["hint"].to_string();
+        assert!(hint.contains("that version or a newer one"), "{hint}");
+    };
+
+    for command in [&["server", "check", "devbox"][..], &["flush", "my-project"]] {
+        let (exit_code, document) = client.json(command);
+        expect_refusal(&document["error"]);
+        assert_eq!(exit_code, 4);
+    }
+    expect_refusal(&client.expect_exec_failure(&["true"]));
+    expect_refusal(&client.succeed(&["sync", "list"])["unavailable_servers"][0]);
+
+    assert_eq!(client.on_server(&state), before);
+}
+
 /// The `ssh` that connects to the jump host does not get our options, and would ask about the key
 /// until the time limit.
 #[test]

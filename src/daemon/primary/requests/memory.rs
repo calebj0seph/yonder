@@ -182,9 +182,10 @@ pub fn size_of_reply(reply: &Reply) -> usize {
                 .map(|one| allocated(one.path.len()) + allocated(one.message.len()));
             size_of_list(left_out) + texts.sum::<usize>()
         }
-        Reply::IndexLost(reason) | Reply::DiskFull(reason) | Reply::Failed(reason) => {
-            allocated(reason.0.len())
-        }
+        Reply::RootTooNew(reason)
+        | Reply::IndexLost(reason)
+        | Reply::DiskFull(reason)
+        | Reply::Failed(reason) => allocated(reason.0.len()),
         Reply::RootOpened
         | Reply::RootLocked { .. }
         | Reply::RootOfOtherClient

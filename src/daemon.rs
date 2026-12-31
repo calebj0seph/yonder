@@ -57,7 +57,10 @@ pub enum DaemonError {
     #[error("the daemon stopped before answering")]
     Stopped,
     #[error("could not read the list of syncs in `{}`: {source}", .path.display())]
-    Registry { path: PathBuf, source: io::Error },
+    Registry {
+        path: PathBuf,
+        source: registry::OpenError,
+    },
     #[error(transparent)]
     Config(#[from] ConfigError),
 }

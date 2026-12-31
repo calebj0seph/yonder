@@ -45,7 +45,7 @@ impl Client {
 
     /// Runs a command expected to fail inside Yonder (exit code 255) and returns its JSON error.
     #[track_caller]
-    fn expect_exec_failure(&self, command: &[&str]) -> Value {
+    pub fn expect_exec_failure(&self, command: &[&str]) -> Value {
         let output = self.run(&[&EXEC[..], &["--json", "--"], command].concat());
         assert_eq!(output.stdout, b"");
         exec_error(&output)

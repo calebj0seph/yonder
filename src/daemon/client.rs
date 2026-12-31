@@ -6,7 +6,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use serde::de::DeserializeOwned;
 
-use super::{DaemonError, directory::StateDirectory, launch};
+use super::{DaemonError, directory::StateDirectory, launch, registry::Registry};
 use crate::{
     error::CliError,
     ipc::{
@@ -85,7 +85,7 @@ pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), Daem
             return Err(DaemonError::NotAnswering);
         }
 
-        if needs_launch(&mut launched)? {
+        if needs_launch(&mut launched, directory)? {
             let (process, stays_in_job) =
                 launch::launch(directory.path()).map_err(DaemonError::Start)?;
             launched = Some(process);
@@ -98,7 +98,10 @@ pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), Daem
 
 /// Returns whether to launch a daemon process, because we have not launched one yet or the last one exited
 /// with status 0.
-fn needs_launch(launched: &mut Option<Child>) -> Result<bool, DaemonError> {
+fn needs_launch(
+    launched: &mut Option<Child>,
+    directory: &StateDirectory,
+) -> Result<bool, DaemonError> {
     let Some(process) = launched else {
         return Ok(true);
     };
@@ -107,6 +110,12 @@ fn needs_launch(launched: &mut Option<Child>) -> Result<bool, DaemonError> {
         None => Ok(false),
         Some(0) => Ok(true),
         Some(code) => {
+            // The daemon has no way to tell us its error, so look for the one that the user has to act on.
+            let path = directory.registry();
+            if let Err(source) = Registry::open(path.clone()) {
+                return Err(DaemonError::Registry { path, source });
+            }
+
             let message = format!("the process exited with code {code}");
             Err(DaemonError::Start(io::Error::other(message)))
         }

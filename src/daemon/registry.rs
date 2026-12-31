@@ -25,6 +25,30 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+/// Version of the file's structure. After the first release, raise it whenever an older version of Yonder would
+/// misread the file or lose something from it.
+const FORMAT: u32 = 1;
+
+/// The part of the file that every version of Yonder can read.
+#[derive(Deserialize)]
+struct Header {
+    format: u32,
+}
+
+/// Reason the registry could not be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("the file is damaged: {0}")]
+    Damaged(#[from] serde_json::Error),
+    #[error(
+        "a newer version of Yonder has used this file (it has format {0}, and this version only knows \
+         format {FORMAT})"
+    )]
+    TooNew(u32),
+}
+
 pub struct Registry {
     path: PathBuf,
     content: Content,
@@ -44,6 +68,9 @@ impl Sightings {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Content {
+    /// Always [`FORMAT`]. Comes first so that people who open the file see it.
+    format: u32,
+
     /// Identifies this client to servers. Must persist across daemon restarts because each data root belongs
     /// to one client.
     client: Id,
@@ -218,17 +245,24 @@ impl SyncState {
 }
 
 impl Registry {
-    /// Loads the registry from `path`. A missing file starts an empty registry with a new client ID, and
-    /// invalid JSON returns [`io::ErrorKind::InvalidData`].
-    pub fn open(path: PathBuf) -> io::Result<Self> {
+    /// Loads the registry from `path` without writing anything. A missing file starts an empty registry with a
+    /// new client ID.
+    pub fn open(path: PathBuf) -> Result<Self, OpenError> {
         let content = match fs::read(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Content {
+                format: FORMAT,
                 client: Id::random(),
                 syncs: Syncs::new(),
                 owed_deletions: Vec::new(),
             },
-            bytes => serde_json::from_slice(&bytes?)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+            bytes => {
+                let bytes = bytes?;
+                let Header { format } = serde_json::from_slice(&bytes)?;
+                if format != FORMAT {
+                    return Err(OpenError::TooNew(format));
+                }
+                serde_json::from_slice(&bytes)?
+            }
         };
 
         Ok(Self {

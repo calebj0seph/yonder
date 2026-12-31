@@ -330,6 +330,10 @@ pub enum Reply {
     /// The syncs in the data root belong to a different client.
     RootOfOtherClient,
 
+    /// A newer version of Yonder has used the data root while this server waited for the lock. Before that, the
+    /// server reports it as [`Refusal::RootTooNew`](super::hello::Refusal::RootTooNew).
+    RootTooNew(Failure),
+
     /// Someone deleted or replaced the data root after the client opened it, so the server did not perform
     /// the request and closes the connection after this reply. A new connection uses whichever directory is
     /// at that path now.

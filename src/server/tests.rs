@@ -216,6 +216,28 @@ mod connection {
 
 #[cfg(has_server)]
 #[test]
+fn leaves_a_data_root_of_a_newer_version_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = data_root();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let private = root.path().join(".yonder");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::write(private.join("format"), "2").unwrap();
+
+    let path = root.path().to_str().unwrap().to_owned();
+    let refusal = prepare(&path.try_into().unwrap(), false).unwrap_err();
+    assert!(matches!(refusal, Refusal::RootTooNew(_)), "{refusal}");
+
+    let left: Vec<_> = std::fs::read_dir(&private)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["format"]);
+}
+
+#[cfg(has_server)]
+#[test]
 fn only_a_kernel_without_mount_ids_is_too_old() {
     use rustix::io::Errno;
 
@@ -658,6 +680,37 @@ mod root_lock {
 
         let error = next.served.await.unwrap().unwrap_err();
         assert!(matches!(error, ServeError::Lock(LockError::Held { .. })));
+    }
+
+    /// Otherwise an older server would damage the files, and mark them with its own format.
+    #[tokio::test(start_paused = true)]
+    async fn is_useless_when_a_newer_version_has_used_the_data_root_meanwhile() {
+        let root = data_root();
+        let mut holder = Client::connect(&root).await;
+        assert_eq!(holder.open_root().await, Reply::RootOpened);
+        let mut next = Client::connect(&root).await;
+        next.ask_for_root().await;
+        sleep(Duration::from_secs(1)).await;
+
+        let private = root.path().join(".yonder");
+        std::fs::write(private.join("format"), "2").unwrap();
+        // Windows does not let anyone change files that the holder has open.
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(private.join("syncs")).unwrap();
+            std::fs::write(private.join("lock"), "newer").unwrap();
+        }
+        holder.stop.notify_one();
+        holder.end().await.unwrap_err();
+
+        let reply = next.receive().await;
+        assert!(matches!(reply, Reply::RootTooNew(_)), "{reply:?}");
+        assert_eq!(std::fs::read(private.join("format")).unwrap(), b"2");
+        #[cfg(unix)]
+        {
+            assert!(!private.join("syncs").exists());
+            assert_eq!(std::fs::read(private.join("lock")).unwrap(), b"newer");
+        }
     }
 
     #[tokio::test(start_paused = true)]

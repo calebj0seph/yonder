@@ -118,6 +118,24 @@ async fn large_indexes_of_several_syncs_arrive_at_the_same_time() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_data_root_of_a_newer_version_has_the_same_error_as_before_the_connection() {
+    let (primary, mut server) = Server::connect();
+    let answer = async {
+        let request = server.requests.recv().await.unwrap();
+        let reason = Failure("a newer version of Yonder has used it".to_owned());
+        server
+            .reply(request.request_id, Reply::RootTooNew(reason))
+            .await;
+    };
+
+    let (opened, ()) = tokio::join!(primary.open_root(Id::random()), answer);
+    let error = opened.unwrap_err();
+    assert_eq!(error.code, "server-root-unusable");
+    assert!(error.message.contains("newer version"), "{error:?}");
+    assert!(error.hint.unwrap().contains("that version or a newer one"));
+}
+
 /// Without closing the connection, a misbehaving server could keep sending unwanted parts.
 #[tokio::test(start_paused = true)]
 async fn an_unexpected_part_closes_the_connection() {

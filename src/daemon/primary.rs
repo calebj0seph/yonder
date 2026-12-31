@@ -24,7 +24,7 @@ use crate::{
         path::WirePath,
         scan::LeftOut,
     },
-    transport::{Connection, end_ssh},
+    transport::{Connection, end_ssh, error::NEWER_VERSION_HINT},
 };
 pub use requests::{
     ANSWER_TOO_LARGE, Answer, CONNECTION_LOST, Pending, RESPONSE_LIMIT, ROOT_REPLACED,
@@ -222,6 +222,13 @@ impl Primary {
                  root only if that other Yonder installation is gone for good, or was on this \
                  machine before its list of syncs was lost."
                     .to_owned(),
+            )),
+
+            Reply::RootTooNew(reason) => Err(CliError::new(
+                "server-root-unusable",
+                UNAVAILABLE,
+                format!("the server refused the data root. {}", reason.quoted()),
+                NEWER_VERSION_HINT.to_owned(),
             )),
 
             reply => Err(unexpected(&reply)),

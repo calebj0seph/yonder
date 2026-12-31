@@ -217,6 +217,8 @@ fn prepare_root(root: &DataRoot) -> Result<(ServerDetails, File), Refusal> {
     // Every request that changes files needs mount IDs, so refuse a server that cannot report them.
     system::mount_id(&handle, "").map_err(|error| without_mount_id(&path, error))?;
 
+    records::check_format(Path::new(&path))?;
+
     let ignores_case = system::detect_ignored_case(Path::new(&path)).map_err(|source| {
         let path = path.clone().into();
         Refusal::RootUnusable(root::RootError::Io { path, source }.to_string())
@@ -523,6 +525,9 @@ fn root_not_opened(error: &ServeError) -> Reply {
             process_id: *process_id,
         },
         ServeError::OtherClient => Reply::RootOfOtherClient,
+        ServeError::Refused(Refusal::RootTooNew(reason)) => {
+            Reply::RootTooNew(Failure(reason.clone()))
+        }
         ServeError::Lock(LockError::Io { source, .. }) | ServeError::Records(source)
             if is_disk_full(source) =>
         {
@@ -538,13 +543,17 @@ async fn open_root(
     relays: &Arc<Relays>,
     working: &Working,
 ) -> Result<OpenRoot, ServeError> {
-    let lock = RootLock::take(root).await?;
+    let mut lock = RootLock::take(root).await?;
     let (root, relays, working) = (root.to_owned(), Arc::clone(relays), working.clone());
 
     // Disk work here can be slow, so run it off the async runtime to keep answering pings. The task holds
     // `_lock` until it finishes so that if the connection ends in the meantime, clearing staging cannot
     // delete files from the next connection.
     let opening = spawn_blocking(move || {
+        // A newer version can have used the data root during the wait, so check before writing anything.
+        records::check_format(&root)?;
+        lock.record_process();
+
         let opened = OpenRoot {
             records: Records::open(&root)?,
             client,

@@ -56,6 +56,26 @@ fn does_not_replace_a_damaged_file() {
 }
 
 #[test]
+fn starts_with_its_format() {
+    let (_directory, mut registry) = registry();
+    add_sync(&mut registry).unwrap();
+    let content = fs::read_to_string(&registry.path).unwrap();
+    assert!(content.starts_with("{\n  \"format\": 1,"), "{content}");
+}
+
+/// A newer version can have changed everything apart from the number.
+#[test]
+fn does_not_replace_a_file_of_a_newer_version() {
+    let (_directory, registry) = registry();
+    let newer = r#"{"format": 2, "syncs": []}"#;
+    fs::write(&registry.path, newer).unwrap();
+
+    let opened = Registry::open(registry.path.clone());
+    assert!(matches!(opened, Err(OpenError::TooNew(2))));
+    assert_eq!(fs::read_to_string(&registry.path).unwrap(), newer);
+}
+
+#[test]
 fn stays_the_same_when_the_disk_fails() {
     let (directory, mut registry) = registry();
     std::fs::remove_dir_all(directory.path()).unwrap();

@@ -588,6 +588,14 @@ mod refusal {
     }
 
     #[tokio::test]
+    async fn refuses_a_data_root_of_a_newer_version() {
+        let root = Root::new();
+        fs::write(root.path(".yonder/format"), "2").unwrap();
+        expect_refusal(&root, root.start(&["true"]), "newer version of Yonder").await;
+        assert!(!root.path(".yonder/programs").exists());
+    }
+
+    #[tokio::test]
     async fn refuses_another_sync_with_the_name() {
         let root = Root::new();
         let mut start = root.start(&["true"]);

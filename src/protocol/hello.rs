@@ -111,6 +111,9 @@ pub enum Refusal {
     SandboxUnavailable(String),
     #[error("{0}")]
     RootUnusable(String),
+    /// A newer version of Yonder has used the data root.
+    #[error("{0}")]
+    RootTooNew(String),
 }
 
 /// Result of a completed hello exchange with a peer running the same protocol version.

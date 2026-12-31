@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{
     config::ConfigError,
-    daemon::DaemonError,
+    daemon::{DaemonError, registry::OpenError},
     server::ServeError,
     transport::{destination::Destination, error::ConnectError},
 };
@@ -125,7 +125,17 @@ impl From<DaemonError> for CliError {
 
         let (code, hint) = match error {
             DaemonError::Config(error) => return error.into(),
-            DaemonError::Registry { source, .. } if source.kind() == io::ErrorKind::InvalidData => {
+            DaemonError::Registry {
+                source: OpenError::TooNew(_),
+                ..
+            } => {
+                let hint = "Use that version or a newer one, on this machine and on every server.";
+                return Self::new("state-unavailable", 1, message, hint.to_owned());
+            }
+            DaemonError::Registry {
+                source: OpenError::Damaged(_),
+                ..
+            } => {
                 let hint = "Fix the file, or restore a backup of it. Do not delete it, because \
                             Yonder would lose its list of syncs, and their servers would then \
                             refuse to sync with this machine.";
