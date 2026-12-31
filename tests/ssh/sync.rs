@@ -201,16 +201,34 @@ fn report_the_files_that_differ_until_the_index_is_lost() {
 #[ignore = "needs tests/ssh/run.sh"]
 fn belong_to_the_client_that_created_them() {
     let first = Client::with_data_root("owned");
+    // Adding a server doesn't claim the data root.
+    let other = Client::with_data_root("owned");
     assert_eq!(first.create().0, 0);
+    first.succeed(&["server", "check", "devbox"]);
+
+    let expect_refusals = || {
+        let new = Client::new();
+        let root = format!("~/owned-{OS}");
+        let (_, added) = new.add("tester@devbox", &["--root", &root]);
+        assert_eq!(new.server_names(), Vec::<String>::new());
+        let hint = added["error"]["hint"].to_string();
+        assert!(hint.contains(r#"`--root \"~/yonder-second\"`"#), "{hint}");
+
+        let (_, checked) = other.json(&["server", "check", "devbox"]);
+        let (exit_code, created) = other.create();
+        assert_eq!(exit_code, 4);
+        for document in [added, checked, created] {
+            let code = &document["error"]["code"];
+            assert_eq!(code, "server-root-of-other-client", "{document:#}");
+        }
+    };
+
+    expect_refusals();
+    first.succeed(&["daemon", "stop"]);
+    expect_refusals();
 
     let removed = first.succeed(&["server", "remove", "devbox"]);
     assert_eq!(removed["syncs"], serde_json::json!(["my-project"]));
-
-    let other = Client::with_data_root("owned");
-    let (exit_code, document) = other.create();
-    let code = &document["error"]["code"];
-    assert_eq!(code, "server-root-of-other-client", "{document:#}");
-    assert_eq!(exit_code, 4);
 }
 
 #[test]

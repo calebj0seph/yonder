@@ -13,11 +13,16 @@ use serde_json::{Value, json};
 use super::{HELP_TEMPLATE, Output, parse, sync::ask, table::table};
 use crate::{
     config::{self, Config, Server, ServerName},
-    daemon::{self, directory::StateDirectory},
+    daemon::{
+        self, DaemonError,
+        directory::StateDirectory,
+        primary::{ANOTHER_ROOT, Primary, requests::memory::Budget},
+        registry::Registry,
+    },
     error::{CliError, MISSING_SERVER_ADVICE},
     ipc::sync::SyncRequest,
     protocol::hello::{PROTOCOL_VERSION, ServerDetails},
-    sync::name::SyncName,
+    sync::{id::Id, name::SyncName},
     transport::{
         self,
         destination::Destination,
@@ -36,10 +41,14 @@ warning: Yonder runs without a sandbox on this server, because a command on the
 server passes `--no-sandbox`. A bug in Yonder could access everything the user
 account on the server can reach.";
 
+/// How to choose another data root for a server that is being added.
+const ANOTHER_ROOT_OPTION: &str = "Choose a different data root for this machine with `--root`, such as \
+                                   `--root \"~/yonder-second\"`.";
+
 const ADD_EXAMPLES: &str = "\
 Examples:
   yonder server add devbox user@devbox.example.com
-  yonder server add devbox devbox --root \"~/yonder-laptop\"
+  yonder server add devbox devbox --root \"~/yonder-second\"
   yonder server add devbox devbox --remote-command \"~/bin/yonder\"";
 
 const CHECK_EXAMPLES: &str = "\
@@ -52,20 +61,24 @@ prevents Yonder on the server from modifying files outside the data root,
 starting programs or opening network connections.
 
 Error codes (exit code 4):
-  server-auth-failed          The SSH server refused the login. Do not retry
-                              unchanged
-  server-binary-missing       The server could not find the `yonder` command
-  server-version-mismatch     This machine and the server run different builds
-                              of Yonder
-  server-output-corrupt       Unexpected output, such as from a startup file,
-                              appeared before Yonder's first message
-  server-kernel-too-old       The server runs a Linux kernel older than 5.8
-  server-sandbox-unavailable  The server cannot provide the sandbox
-  server-root-unusable        The server cannot use the data root, or refused it
-  server-root-mismatch        The server uses a different data root than
-                              configured
-  server-unreachable          Any other failure, with the last lines printed by
-                              `ssh`";
+  server-auth-failed           The SSH server refused the login. Do not retry
+                               unchanged
+  server-binary-missing        The server could not find the `yonder` command
+  server-version-mismatch      This machine and the server run different builds
+                               of Yonder
+  server-output-corrupt        Unexpected output, such as from a startup file,
+                               appeared before Yonder's first message
+  server-kernel-too-old        The server runs a Linux kernel older than 5.8
+  server-sandbox-unavailable   The server cannot provide the sandbox
+  server-root-unusable         The server cannot use the data root, or refused
+                               it
+  server-root-mismatch         The server uses a different data root than
+                               configured
+  server-root-of-other-client  The data root belongs to another machine or user
+  server-root-locked           Only from other commands: another connection is
+                               using the data root
+  server-unreachable           Any other failure, with the last lines printed by
+                               `ssh`";
 
 const REMOVE_EXAMPLES: &str = "\
 Examples:
@@ -81,7 +94,8 @@ pub enum ServerCommand {
     /// the server, in PATH or at `--remote-command`.
     ///
     /// Two machines cannot share a data root, so pass a different `--root` on each
-    /// machine.
+    /// machine. A server is not added if its data root already belongs to another
+    /// machine or user.
     ///
     /// Yonder uses your `ssh` program and its configuration. In a terminal, it prompts
     /// you to approve an unknown host key. If the check fails, the server is not added.
@@ -90,8 +104,8 @@ pub enum ServerCommand {
 
     /// Connect to a server and report its version and data root
     ///
-    /// This works even while another client is using the server. It creates the data
-    /// root if it is missing and waits at most 15 seconds, or 30 seconds on Windows.
+    /// This creates the data root if it is missing, and fails if it belongs to another
+    /// machine or user. Connecting takes at most 15 seconds, or 30 seconds on Windows.
     /// If another command is connecting to the server at the same time, this command
     /// then waits for that connection too.
     ///
@@ -165,9 +179,11 @@ pub async fn execute(command: ServerCommand, is_json: bool) -> Result<Output, Cl
 
         ServerCommand::Check(NameArgument { name }) => {
             let server = config.server(&name)?;
-            let check = check(&config, server)
+            let client = client_id()?;
+            let check = check(&config, &name, server)
                 .await
                 .map_err(|error| CliError::connect(&error, &server.destination))?;
+            check.primary.check_owner(client, ANOTHER_ROOT).await?;
             server_changed(&name).await?;
 
             Ok(Output {
@@ -206,13 +222,18 @@ async fn add(
         exec_ready: Default::default(),
     };
 
+    let client = client_id()?;
     let can_ask = !is_json && io::stdin().is_terminal();
-    let mut result = check(config, &server).await;
+    let mut result = check(config, &name, &server).await;
     if can_ask && matches!(result, Err(ConnectError::UnknownHostKey(_))) {
         approve_host_key(config, &server).await;
-        result = check(config, &server).await;
+        result = check(config, &name, &server).await;
     }
     let check = result.map_err(|error| CliError::connect(&error, &server.destination))?;
+    check
+        .primary
+        .check_owner(client, ANOTHER_ROOT_OPTION)
+        .await?;
 
     config::add_server(path, &name, &server)?;
     // The server is already added to the configuration, even if notifying the daemon fails.
@@ -277,15 +298,27 @@ fn not_notified(name: &ServerName, error: CliError) -> CliError {
     }
 }
 
+/// Returns the ID by which servers know this client. Call it before connecting, because connecting creates the
+/// data root on the server, and we must not do that if a newer version of Yonder has used our own files.
+fn client_id() -> Result<Id, CliError> {
+    // The daemon owns this file, but it replaces the file as a whole, and stores the ID before a server
+    // learns it. So without a file, no data root is ours.
+    let path = StateDirectory::prepare()?.registry();
+    let registry =
+        Registry::open(path.clone()).map_err(|source| DaemonError::Registry { path, source })?;
+    Ok(registry.client().clone())
+}
+
 /// Details collected from a successful connection to a server.
 struct Check {
     server_version: String,
     server: ServerDetails,
     connect_time: Duration,
     round_trip: Duration,
+    primary: Primary,
 }
 
-async fn check(config: &Config, server: &Server) -> Result<Check, ConnectError> {
+async fn check(config: &Config, name: &ServerName, server: &Server) -> Result<Check, ConnectError> {
     let start = Instant::now();
     let ssh = config.serve_command(server);
     let connection = transport::connect(&ssh, &server.root).await?;
@@ -293,8 +326,9 @@ async fn check(config: &Config, server: &Server) -> Result<Check, ConnectError> 
     Ok(Check {
         connect_time: start.elapsed(),
         round_trip: connection.round_trip,
-        server_version: connection.software_version,
-        server: connection.server,
+        server_version: connection.software_version.clone(),
+        server: connection.server.clone(),
+        primary: Primary::new(name.to_string(), connection, Budget::default()),
     })
 }
 

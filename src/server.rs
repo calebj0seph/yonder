@@ -478,6 +478,14 @@ async fn answer(
                 }
             }
 
+            (Request::CheckOwner { client }, _) => {
+                reply(match check_access_now(root, &client).await {
+                    Ok(()) => Reply::RootAvailable,
+                    Err(error) => root_not_opened(&error),
+                })
+                .await;
+            }
+
             (request, Some((root, workers))) => match request.key() {
                 Some(key) => {
                     let name = key.name.clone();
@@ -537,21 +545,42 @@ fn root_not_opened(error: &ServeError) -> Reply {
     }
 }
 
+/// Refuses a data root that a newer version of Yonder or another client has used. Needs no lock.
+fn check_access(root: &Path, client: &Id) -> Result<(), ServeError> {
+    records::check_format(root)?;
+    if records::belongs_to_other(root, client)? {
+        return Err(ServeError::OtherClient);
+    }
+    Ok(())
+}
+
+/// Runs [`check_access`] off the async runtime, so that a slow disk does not block pings.
+async fn check_access_now(root: &Path, client: &Id) -> Result<(), ServeError> {
+    let (root, client) = (root.to_owned(), client.clone());
+    spawn_blocking(move || check_access(&root, &client))
+        .await
+        .expect("reading two files does not panic")
+}
+
 async fn open_root(
     root: &Path,
     client: Id,
     relays: &Arc<Relays>,
     working: &Working,
 ) -> Result<OpenRoot, ServeError> {
-    let mut lock = RootLock::take(root).await?;
+    // Another client can hold the lock for as long as it is connected, so check before waiting.
+    check_access_now(root, &client).await?;
+    let lock = RootLock::take(root).await;
     let (root, relays, working) = (root.to_owned(), Arc::clone(relays), working.clone());
 
     // Disk work here can be slow, so run it off the async runtime to keep answering pings. The task holds
     // `_lock` until it finishes so that if the connection ends in the meantime, clearing staging cannot
     // delete files from the next connection.
     let opening = spawn_blocking(move || {
-        // A newer version can have used the data root during the wait, so check before writing anything.
-        records::check_format(&root)?;
+        // A newer version or another client can have used the data root during the wait. Then we must not write
+        // anything, and without the lock, that is the reason to report.
+        check_access(&root, &client)?;
+        let mut lock = lock?;
         lock.record_process();
 
         let opened = OpenRoot {
@@ -562,11 +591,6 @@ async fn open_root(
             _lock: lock,
             _working: working,
         };
-
-        let owner = opened.records.client()?;
-        if owner.is_some_and(|owner| owner != opened.client) {
-            return Err(ServeError::OtherClient);
-        }
 
         opened.records.empty_all_staging()?;
         Ok(opened)
@@ -593,9 +617,10 @@ impl OpenRoot {
                 Err(error) => Reply::Failed(Failure(format!("could not add a relay: {error}"))),
             },
 
-            // `OpenRoot` is idempotent once opened, and the other variants target a sync so `answer`
-            // routes them to workers.
+            // A repeated `OpenRoot` changes nothing. The others never get here, because the function `answer`
+            // handles `CheckOwner` itself and passes requests about a sync to workers.
             Request::OpenRoot { .. }
+            | Request::CheckOwner { .. }
             | Request::CreateSync(_)
             | Request::ListPaths { .. }
             | Request::CreateWithCopy { .. }

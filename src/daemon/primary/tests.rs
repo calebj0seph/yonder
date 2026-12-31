@@ -136,6 +136,23 @@ async fn a_data_root_of_a_newer_version_has_the_same_error_as_before_the_connect
     assert!(error.hint.unwrap().contains("that version or a newer one"));
 }
 
+/// The hello refuses a data root with control characters, but not with characters that hide or reorder text.
+#[tokio::test(start_paused = true)]
+async fn a_data_root_of_another_client_is_shown_with_its_invisible_characters() {
+    let (mut primary, mut server) = Server::connect();
+    primary.root = "/srv/yon\u{202e}der".to_owned();
+
+    let answer = async {
+        let request = server.requests.recv().await.unwrap();
+        server
+            .reply(request.request_id, Reply::RootOfOtherClient)
+            .await;
+    };
+    let (checked, ()) = tokio::join!(primary.check_owner(Id::random(), ""), answer);
+    let message = checked.unwrap_err().message;
+    assert!(message.contains(r"`/srv/yon\u{202e}der`"), "{message}");
+}
+
 /// Without closing the connection, a misbehaving server could keep sending unwanted parts.
 #[tokio::test(start_paused = true)]
 async fn an_unexpected_part_closes_the_connection() {

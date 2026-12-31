@@ -24,7 +24,7 @@ use crate::{
         path::WirePath,
         scan::LeftOut,
     },
-    transport::{Connection, end_ssh, error::NEWER_VERSION_HINT},
+    transport::{Connection, end_ssh, error::NEWER_VERSION_HINT, escape_controls},
 };
 pub use requests::{
     ANSWER_TOO_LARGE, Answer, CONNECTION_LOST, Pending, RESPONSE_LIMIT, ROOT_REPLACED,
@@ -43,6 +43,10 @@ mod tests;
 /// [`MAX_OPEN_SYNCS`] stay reserved for explicit commands, because initial flushes of many syncs can take a
 /// long time.
 pub const MAX_AUTOMATIC_FLUSHES: usize = MAX_OPEN_SYNCS / 2;
+
+/// How to choose another data root for a server that is already configured.
+pub const ANOTHER_ROOT: &str = "Set a different `root` for this machine in the configuration file \
+                                (`yonder server --help` shows where that file is).";
 
 /// Permit allowing one flush to run over a [`Primary`] connection.
 pub struct FlushPlace<'a> {
@@ -203,36 +207,58 @@ impl Primary {
                         "the data root is locked by another connection{}",
                         process.unwrap_or_default()
                     ),
-                    "Stop the other Yonder instance, or set a different `root` for this machine \
-                     in the configuration file (`yonder server --help` shows where that file is). \
-                     If two configured servers point to the same data root, use only one of them."
+                    "Wait a minute and run the same command again, because an earlier connection of \
+                     this client may not have ended yet. If two configured servers point to the \
+                     same data root, use only one of them. If another client is using it, set a \
+                     different `root` for this client in the configuration file (`yonder server \
+                     --help` shows where that file is)."
                         .to_owned(),
                 ))
             }
 
-            Reply::RootOfOtherClient => Err(CliError::new(
-                "server-root-of-other-client",
-                UNAVAILABLE,
-                format!(
-                    "the data root `{}` belongs to Yonder on another machine or for another user",
-                    self.root
-                ),
-                "Set a different `root` for this machine in the configuration file (`yonder \
-                 server --help` shows where that file is). Delete `.yonder/client` in the data \
-                 root only if that other Yonder installation is gone for good, or was on this \
-                 machine before its list of syncs was lost."
-                    .to_owned(),
-            )),
+            reply => Err(self.refused(&reply, ANOTHER_ROOT)),
+        }
+    }
 
-            Reply::RootTooNew(reason) => Err(CliError::new(
+    /// Fails if the data root belongs to another client. Unlike [`open_root`](Self::open_root), this doesn't
+    /// wait for a client that is connected. `solution` tells the user how to choose another data root.
+    pub async fn check_owner(&self, client: Id, solution: &str) -> Result<(), CliError> {
+        match self.request(Request::CheckOwner { client }).await? {
+            Reply::RootAvailable => Ok(()),
+            reply => Err(self.refused(&reply, solution)),
+        }
+    }
+
+    /// Returns the error for a reply that refuses the data root.
+    fn refused(&self, reply: &Reply, solution: &str) -> CliError {
+        match reply {
+            Reply::RootOfOtherClient => self.of_other_client(solution),
+            Reply::RootTooNew(reason) => CliError::new(
                 "server-root-unusable",
                 UNAVAILABLE,
                 format!("the server refused the data root. {}", reason.quoted()),
                 NEWER_VERSION_HINT.to_owned(),
-            )),
-
-            reply => Err(unexpected(&reply)),
+            ),
+            reply => unexpected(reply),
         }
+    }
+
+    fn of_other_client(&self, solution: &str) -> CliError {
+        CliError::new(
+            "server-root-of-other-client",
+            UNAVAILABLE,
+            format!(
+                "the data root `{}` belongs to Yonder on another machine or for another user",
+                escape_controls(&self.root)
+            ),
+            format!(
+                "{solution} If the copies there are from this machine and it has lost its list of \
+                 syncs, for example because it was reinstalled, delete `.yonder/client` in the \
+                 data root instead, and run the same command again. `yonder sync list` then shows \
+                 them as orphans, which you can delete. Do not do this while another machine or user \
+                 still needs that data root."
+            ),
+        )
     }
 
     pub async fn list_syncs(&self) -> Result<Vec<ServerSync>, CliError> {

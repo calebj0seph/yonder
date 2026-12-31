@@ -83,13 +83,37 @@ pub struct Records {
     syncs: Dir,
 }
 
+/// Opens `.yonder` in the data root at `root`, or returns `None` if it is missing.
+fn open_private(root: &Path) -> io::Result<Option<Dir>> {
+    match Dir::open_ambient_dir(root, ambient_authority())?.open_dir(".yonder") {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        private => private.map(Some),
+    }
+}
+
+/// Returns the ID of the client that claimed a data root, or `None` if no client has claimed it yet.
+/// Needs no lock, because [`write()`] replaces the file atomically.
+fn owner(private: &Dir) -> io::Result<Option<Id>> {
+    let advice = "Delete that file and run `yonder sync create` again for an existing sync in \
+                  this data root, so that no other client can claim it";
+    read(private, CLIENT_FILE, advice)
+}
+
+/// Returns whether a client other than `client` has claimed the data root at `root`. Needs no lock either.
+pub fn belongs_to_other(root: &Path, client: &Id) -> io::Result<bool> {
+    let owner = match open_private(root)? {
+        Some(private) => owner(&private)?,
+        None => None,
+    };
+    Ok(owner.is_some_and(|owner| owner != *client))
+}
+
 /// Refuses a data root whose files have a format that we don't know. Call this before opening or changing
 /// anything else in `.yonder`, which can be missing.
 pub fn check_format(root: &Path) -> Result<(), Refusal> {
     let read_format = || {
-        let private = match Dir::open_ambient_dir(root, ambient_authority())?.open_dir(".yonder") {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            private => private?,
+        let Some(private) = open_private(root)? else {
+            return Ok(None);
         };
         let advice = "If no newer version of Yonder has used this data root, replace the content of \
                       that file with `1`";
@@ -191,9 +215,7 @@ impl Records {
 
     /// Returns the ID of the client that claimed the data root, or `None` if no client has claimed it yet.
     pub fn client(&self) -> io::Result<Option<Id>> {
-        let advice = "Delete that file and run `yonder sync create` again for an existing sync in \
-                      this data root, so that no other client can claim it";
-        read(&self.private, CLIENT_FILE, advice)
+        owner(&self.private)
     }
 
     pub fn list(&self) -> io::Result<Vec<ServerSync>> {

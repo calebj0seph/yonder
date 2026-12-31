@@ -28,7 +28,7 @@ mod fake;
 mod launch;
 pub mod local;
 mod log;
-mod primary;
+pub(crate) mod primary;
 pub(crate) mod registry;
 mod servers;
 mod syncs;

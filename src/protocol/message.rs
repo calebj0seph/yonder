@@ -49,9 +49,13 @@ pub enum Request {
     /// Repeating this request changes nothing, so a client can use it to check whether the server still
     /// responds.
     ///
-    /// Every other request requires the lock. A client that only checks a server does not send this request,
-    /// so it never waits on another client.
+    /// Every other request except [`CheckOwner`](Self::CheckOwner) requires the lock. A client that only checks
+    /// a server sends `CheckOwner` instead of `OpenRoot`, so it never waits on another client.
     OpenRoot { client: Id },
+
+    /// Asks whether `client` can use the data root. The server replies with [`Reply::RootAvailable`] or
+    /// [`Reply::RootOfOtherClient`], and changes nothing.
+    CheckOwner { client: Id },
 
     /// Adds an extra connection, which the client has opened with [`Role::Extra`](super::hello::Role::Extra),
     /// to this one. `name` is the name of the pipes in that connection's hello. The server replies with
@@ -186,6 +190,7 @@ impl Request {
             | Self::EndFile { .. }
             | Self::GiveUpFile { .. }
             | Self::OpenRoot { .. }
+            | Self::CheckOwner { .. }
             | Self::AddRelay { .. }
             | Self::ListSyncs
             | Self::CreateSync(_)
@@ -198,7 +203,10 @@ impl Request {
     /// Returns the sync this request targets, if any.
     pub fn key(&self) -> Option<&SyncKey> {
         match self {
-            Self::OpenRoot { .. } | Self::AddRelay { .. } | Self::ListSyncs => None,
+            Self::OpenRoot { .. }
+            | Self::CheckOwner { .. }
+            | Self::AddRelay { .. }
+            | Self::ListSyncs => None,
             Self::CreateSync(key)
             | Self::ListPaths { key, .. }
             | Self::CreateWithCopy { key, .. }
@@ -320,6 +328,9 @@ pub struct DirectoryId {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     RootOpened,
+
+    /// The data root belongs to this client or to none.
+    RootAvailable,
 
     /// Another client held the data root lock past the wait limit.
     RootLocked {

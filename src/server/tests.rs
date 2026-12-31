@@ -133,6 +133,14 @@ impl Client {
         self.receive().await
     }
 
+    async fn create_sync(&mut self) -> Reply {
+        let sync = SyncKey {
+            name: "my-project".to_owned().try_into().unwrap(),
+            id: Id::random(),
+        };
+        self.request(Request::CreateSync(sync)).await
+    }
+
     async fn request(&mut self, message: Request) -> Reply {
         self.send(message).await;
         self.receive().await
@@ -544,14 +552,18 @@ mod end {
         assert!(made.unwrap().success());
 
         let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let mut client = Client::connect(&root).await;
+        let id = serde_json::to_vec(&client.client).unwrap();
         let writer = std::thread::spawn(move || {
+            // The server reads the file before it takes the lock and once more afterwards.
+            std::fs::write(&pipe, id).unwrap();
+
             // Open the FIFO after a timeout anyway so a regression that blocks the event loop cannot hang
             // the test forever.
             let _ = finished.recv_timeout(Duration::from_secs(2));
             std::fs::File::options().write(true).open(pipe).unwrap();
         });
 
-        let mut client = Client::connect(&root).await;
         client.ask_for_root().await;
 
         let lock_path = private.join("lock");
@@ -603,8 +615,69 @@ mod end {
     }
 }
 
+mod owner {
+    use super::*;
+
+    /// Returns a data root, and the client that owns it and is still connected.
+    async fn owned() -> (TestDirectory, Client) {
+        let root = data_root();
+        let mut owner = Client::connect(&root).await;
+        assert_eq!(owner.open_root().await, Reply::RootOpened);
+
+        assert_eq!(owner.create_sync().await, Reply::SyncCreated(Vec::new()));
+        (root, owner)
+    }
+
+    async fn check(client: &mut Client) -> Reply {
+        let id = client.client.clone();
+        client.request(Request::CheckOwner { client: id }).await
+    }
+
+    #[tokio::test]
+    async fn is_checked_although_it_is_connected() {
+        let (root, owner) = owned().await;
+        let mut other = Client::connect(&root).await;
+        assert_eq!(check(&mut other).await, Reply::RootOfOtherClient);
+
+        let mut same = Client::connect_as(&root, owner.client.clone()).await;
+        assert_eq!(check(&mut same).await, Reply::RootAvailable);
+    }
+
+    #[tokio::test]
+    async fn does_not_change_through_a_check() {
+        let root = data_root();
+        let mut first = Client::connect(&root).await;
+        assert_eq!(check(&mut first).await, Reply::RootAvailable);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    /// Otherwise the client would wait for the lock, and then hear only that someone holds it.
+    #[tokio::test(start_paused = true)]
+    async fn is_the_reason_for_a_refusal_even_while_it_holds_the_lock() {
+        let (root, _owner) = owned().await;
+        let mut other = Client::connect(&root).await;
+        let started = Instant::now();
+        assert_eq!(other.open_root().await, Reply::RootOfOtherClient);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+}
+
 mod root_lock {
     use super::*;
+
+    /// Two clients can create their first sync at the same time.
+    #[tokio::test(start_paused = true)]
+    async fn names_a_client_that_claims_the_data_root_during_the_wait() {
+        let root = data_root();
+        let mut holder = Client::connect(&root).await;
+        assert_eq!(holder.open_root().await, Reply::RootOpened);
+        let mut next = Client::connect(&root).await;
+        next.ask_for_root().await;
+        sleep(Duration::from_secs(1)).await;
+
+        assert_eq!(holder.create_sync().await, Reply::SyncCreated(Vec::new()));
+        assert_eq!(next.receive().await, Reply::RootOfOtherClient);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn passes_from_a_frozen_client_to_the_next_one() {
@@ -647,7 +720,7 @@ mod root_lock {
     #[tokio::test(start_paused = true)]
     async fn tells_the_client_why_it_cannot_be_taken() {
         let root = data_root();
-        std::fs::write(root.path().join(".yonder"), "a file").unwrap();
+        std::fs::create_dir_all(root.path().join(".yonder/lock")).unwrap();
         let mut client = Client::connect(&root).await;
 
         let Reply::Failed(failure) = client.open_root().await else {

@@ -101,6 +101,27 @@ fn does_not_start_with_a_list_of_syncs_from_a_newer_version() {
     assert!(hint.contains("that version or a newer one"), "{hint}");
 }
 
+/// Connecting to a server creates the data root there.
+#[test]
+fn connects_to_no_server_with_a_list_of_syncs_from_a_newer_version() {
+    let user = user();
+    user.run("status");
+    let path = user.state_directory().join("syncs.json");
+    fs::write(path, r#"{"format": 2}"#).unwrap();
+
+    let add = [
+        "server",
+        "add",
+        "buildbox",
+        "buildbox",
+        "--ssh",
+        "no-such-ssh",
+    ];
+    for command in [&add[..], &["server", "check", "devbox"]] {
+        expect_error(&user, command, "state-unavailable", 1);
+    }
+}
+
 mod server_removal {
     use super::*;
 

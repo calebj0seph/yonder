@@ -187,6 +187,7 @@ pub fn size_of_reply(reply: &Reply) -> usize {
         | Reply::DiskFull(reason)
         | Reply::Failed(reason) => allocated(reason.0.len()),
         Reply::RootOpened
+        | Reply::RootAvailable
         | Reply::RootLocked { .. }
         | Reply::RootOfOtherClient
         | Reply::RootReplaced
