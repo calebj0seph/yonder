@@ -15,6 +15,9 @@ const LEVEL: i32 = 3;
 pub struct Compressed {
     /// Uncompressed length in bytes, as declared by the sender.
     length: u32,
+
+    // `serde` alone reads and writes a `Vec<u8>` byte by byte.
+    #[serde(with = "serde_bytes")]
     data: Vec<u8>,
 }
 

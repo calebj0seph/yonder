@@ -74,7 +74,7 @@ pub struct FlushedDirectory {
 pub enum ToProgram {
     /// Standard input chunk of at most [`CHUNK_LENGTH`] bytes. At most [`INPUT_WINDOW`] messages may be sent
     /// ahead of [`FromProgram::InputTaken`] acknowledgements.
-    Input(Vec<u8>),
+    Input(#[serde(with = "serde_bytes")] Vec<u8>),
 
     EndInput,
 
@@ -103,8 +103,8 @@ pub enum NotStarted {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FromProgram {
     Started,
-    Output(Vec<u8>),
-    Errors(Vec<u8>),
+    Output(#[serde(with = "serde_bytes")] Vec<u8>),
+    Errors(#[serde(with = "serde_bytes")] Vec<u8>),
 
     /// Sent after one [`ToProgram::Input`] chunk has been written to the program's stdin, freeing a slot in
     /// [`INPUT_WINDOW`].

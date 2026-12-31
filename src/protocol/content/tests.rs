@@ -40,3 +40,11 @@ fn refuses_data_that_is_not_compressed() {
     };
     assert_eq!(content.decompress(), Err(ContentError::Damaged));
 }
+
+/// `postcard` only hands out bytes that the message has, so a declared length reserves no memory.
+#[test]
+fn refuses_a_message_that_is_shorter_than_declared() {
+    let mut message = postcard::to_stdvec(&(4_u32, usize::MAX)).unwrap();
+    message.extend_from_slice(b"text");
+    assert!(postcard::from_bytes::<Compressed>(&message).is_err());
+}
