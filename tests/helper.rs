@@ -84,7 +84,7 @@ impl Root {
         fs::create_dir_all(root.path(".yonder/syncs")).unwrap();
         fs::create_dir(root.path("my-project")).unwrap();
         let client = serde_json::to_vec(&root.client).unwrap();
-        fs::write(root.path(".yonder/client"), client).unwrap();
+        fs::write(root.path(".yonder/client.json"), client).unwrap();
         root.record("created");
 
         root
@@ -140,7 +140,7 @@ impl Root {
     /// Returns whether the sync's program lock is held, which would block the server from deleting the
     /// sync.
     fn is_locked(&self) -> bool {
-        let file = self.path(&format!(".yonder/programs/{}", self.key.id.as_str()));
+        let file = self.path(&format!(".yonder/program-locks/{}", self.key.id.as_str()));
         fs::File::open(file).unwrap().try_lock().is_err()
     }
 
@@ -552,7 +552,11 @@ mod refusal {
         let mut copy = Root::new();
         let start = root.start(&["true"]);
 
-        fs::copy(root.path(".yonder/client"), copy.path(".yonder/client")).unwrap();
+        fs::copy(
+            root.path(".yonder/client.json"),
+            copy.path(".yonder/client.json"),
+        )
+        .unwrap();
         copy.key = root.key.clone();
         copy.record("created");
 
@@ -592,7 +596,7 @@ mod refusal {
         let root = Root::new();
         fs::write(root.path(".yonder/format"), "2").unwrap();
         expect_refusal(&root, root.start(&["true"]), "newer version of Yonder").await;
-        assert!(!root.path(".yonder/programs").exists());
+        assert!(!root.path(".yonder/program-locks").exists());
     }
 
     #[tokio::test]
@@ -887,7 +891,7 @@ mod lock {
     #[tokio::test]
     async fn keeps_a_program_from_starting_during_a_deletion() {
         let root = Root::new();
-        let file = root.path(&format!(".yonder/programs/{}", root.key.id.as_str()));
+        let file = root.path(&format!(".yonder/program-locks/{}", root.key.id.as_str()));
         fs::create_dir(file.parent().unwrap()).unwrap();
         let deletion = fs::File::create(file).unwrap();
         deletion.lock().unwrap();
@@ -927,7 +931,7 @@ mod early_end {
             kill_process(guard_id, Signal::STOP).unwrap();
             let start = root.start(&["touch", "started"]);
             helper.request(ToHelper::Start(start)).await;
-            while !root.path(".yonder/programs").exists() {
+            while !root.path(".yonder/program-locks").exists() {
                 sleep(Duration::from_millis(1)).await;
             }
 

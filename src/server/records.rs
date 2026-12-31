@@ -40,7 +40,7 @@ use crate::{
 mod tests;
 
 /// File in `.yonder` recording the ID of the client that owns the data root.
-const CLIENT_FILE: &str = "client";
+const CLIENT_FILE: &str = "client.json";
 
 /// File in `.yonder` holding the [`FORMAT`] with which the data root was claimed.
 const FORMAT_FILE: &str = "format";

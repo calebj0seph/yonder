@@ -208,7 +208,7 @@ mod differences {
         assert!(reports.syncs[0].local_files.is_none());
 
         // Ensure the replacement directory was not scanned or indexed.
-        assert!(!network.path("client/indexes").exists());
+        assert!(!network.path("client/scan-cache").exists());
     }
 
     #[tokio::test]
@@ -271,7 +271,7 @@ async fn deleting_a_sync_leaves_no_index() {
     let (network, syncs) = with_sync().await;
     status(&syncs).await;
 
-    let places = ["client/indexes", "devbox/.yonder/indexes"].map(|place| network.path(place));
+    let places = ["client/scan-cache", "devbox/.yonder/indexes"].map(|place| network.path(place));
     let count = |place| fs::read_dir(place).unwrap().count();
     assert_eq!(places.each_ref().map(count), [1, 1]);
 

@@ -454,7 +454,7 @@ mod create {
         expect_error(created, "server-root-of-other-client");
 
         // Following the error hint removes the server's client file and clears the failure immediately.
-        fs::remove_file(network.path("devbox/.yonder/client")).unwrap();
+        fs::remove_file(network.path("devbox/.yonder/client.json")).unwrap();
         syncs
             .servers
             .forget_failure(&server("devbox"))

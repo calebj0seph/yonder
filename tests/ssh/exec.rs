@@ -422,10 +422,10 @@ mod failure {
             "timeout 10 sh -c 'while pgrep -f \"[e]xec-helper.*exec-killed\"; do sleep 0.05; done'",
         );
 
-        // The helper creates `.yonder/programs` right before starting a command, even if the command would
+        // The helper creates `.yonder/program-locks` right before starting a command, even if the command would
         // exit before creating a file.
         let programs =
-            format!("ls -d {root}/.yonder/programs {root}/my-project/* 2>/dev/null || true");
+            format!("ls -d {root}/.yonder/program-locks {root}/my-project/* 2>/dev/null || true");
         assert_eq!(client.on_server(&programs), "");
     }
 
@@ -591,7 +591,7 @@ mod early_end {
         let root = format!("~/exec-stuck-{OS}");
         client.on_server(&format!(
             "echo >{root}/my-project/file; \
-             flock --shared {root}/.yonder/programs/* sh -c 'echo $PPID >{root}/holder; exec sleep 1000' \
+             flock --shared {root}/.yonder/program-locks/* sh -c 'echo $PPID >{root}/holder; exec sleep 1000' \
              >/dev/null 2>&1 & timeout 60 sh -c 'until [ -s {root}/holder ]; do sleep 0.05; done'"
         ));
 
@@ -605,7 +605,10 @@ mod early_end {
         client.on_server(&format!("pkill -P $(cat {root}/holder)"));
         client.expect_deletion();
         assert_eq!(client.on_server(&format!("ls {root}")), "holder\n");
-        assert_eq!(client.on_server(&format!("ls {root}/.yonder/programs")), "");
+        assert_eq!(
+            client.on_server(&format!("ls {root}/.yonder/program-locks")),
+            ""
+        );
     }
 
     /// A daemon that crashed cannot tell the next one which programs it has started.

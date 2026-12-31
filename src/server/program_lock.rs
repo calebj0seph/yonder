@@ -1,7 +1,7 @@
 //! Lock on a sync that prevents the server from deleting the sync while a `yonder exec` program may still
 //! be running in its directory.
 //!
-//! Held via a file lock on `.yonder/programs/<sync-id>`. The kernel releases the lock when the last
+//! Held via a file lock on `.yonder/program-locks/<sync-id>`. The kernel releases the lock when the last
 //! process holding it exits for any reason.
 
 use std::{
@@ -20,7 +20,7 @@ use crate::sync::id::Id;
 mod tests;
 
 /// Subdirectory of `.yonder` containing one lock file per sync in which a program has run.
-const DIRECTORY: &str = "programs";
+const DIRECTORY: &str = "program-locks";
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 

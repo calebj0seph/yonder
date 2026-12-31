@@ -253,7 +253,7 @@ impl Primary {
             ),
             format!(
                 "{solution} If the copies there are from this machine and it has lost its list of \
-                 syncs, for example because it was reinstalled, delete `.yonder/client` in the \
+                 syncs, for example because it was reinstalled, delete `.yonder/client.json` in the \
                  data root instead, and run the same command again. `yonder sync list` then shows \
                  them as orphans, which you can delete. Do not do this while another machine or user \
                  still needs that data root."

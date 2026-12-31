@@ -270,7 +270,7 @@ impl Network {
         Arc::new(Syncs::new(
             registry,
             self.config_path(),
-            self.path("client/indexes"),
+            self.path("client/scan-cache"),
             self.dials(dial_helper),
             start_watcher,
             check_interval,

@@ -101,7 +101,7 @@ mod create {
     fn restores_a_lost_client_file_for_a_sync_that_exists() {
         let (root, key) = (Root::new(), key("my-project"));
         root.create(&key).unwrap();
-        fs::remove_file(root.path(".yonder/client")).unwrap();
+        fs::remove_file(root.path(".yonder/client.json")).unwrap();
 
         root.create(&key).unwrap();
         assert_eq!(root.records.client().unwrap(), Some(root.client.clone()));

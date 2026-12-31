@@ -789,7 +789,7 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
         delete_directory(&world);
         create_directory(&world);
 
-        let caches = || fs::read_dir(world.network.path("client/indexes")).unwrap();
+        let caches = || fs::read_dir(world.network.path("client/scan-cache")).unwrap();
         assert_eq!(caches().count(), 1);
         world.syncs.store_deletions().await.unwrap();
         assert_eq!(caches().count(), 0);

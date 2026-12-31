@@ -64,7 +64,7 @@ impl Place {
     }
 
     fn cache(&self) -> PathBuf {
-        self.0.path().join("indexes/cache")
+        self.0.path().join("scan-cache/cache")
     }
 
     fn scan(&self) -> Scan {

@@ -104,7 +104,7 @@ impl StateDirectory {
 
     /// The directory with a [cache](crate::sync::scan) for each sync.
     pub fn caches(&self) -> PathBuf {
-        self.0.join("indexes")
+        self.0.join("scan-cache")
     }
 
     /// Acquires the exclusive lock a daemon holds for its lifetime, or returns `None` if a daemon is already

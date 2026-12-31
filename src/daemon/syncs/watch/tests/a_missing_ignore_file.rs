@@ -367,8 +367,8 @@ async fn is_missed_without_a_look_at_other_files() {
     report_removal(&world);
     sleep(SOON).await;
 
-    // A full directory scan recreates the index cache directory.
-    let cache = world.network.path("client/indexes");
+    // A full directory scan recreates the scan cache directory.
+    let cache = world.network.path("client/scan-cache");
     fs::remove_dir_all(&cache).unwrap();
 
     for _ in 0..3 {

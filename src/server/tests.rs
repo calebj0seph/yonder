@@ -547,7 +547,7 @@ mod end {
         let root = data_root();
         let private = root.path().join(".yonder");
         std::fs::create_dir(&private).unwrap();
-        let pipe = private.join("client");
+        let pipe = private.join("client.json");
         let made = std::process::Command::new("mkfifo").arg(&pipe).status();
         assert!(made.unwrap().success());
 
