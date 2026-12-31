@@ -1541,12 +1541,18 @@ mod failure {
     /// failures are shown.
     #[tokio::test]
     async fn describes_only_the_paths_that_it_names() {
-        let (network, syncs) = with_sync(&["devbox"]).await;
-        network.set_room("devbox", Some(100));
+        // Creating many files can take longer than the silence limit, so do it before there is a connection.
+        let network = network(&["devbox"]);
         for number in 0..1200 {
             let file = network.path("my-project").join(number.to_string());
             fs::write(file, [0; 200]).unwrap();
         }
+
+        let syncs = network.syncs();
+        create(&network, &syncs, "my-project", &["devbox"])
+            .await
+            .unwrap();
+        network.set_room("devbox", Some(100));
 
         let key = key(&syncs, "my-project").await.unwrap();
         let sync = syncs.sync(&key).await.unwrap();
