@@ -13,6 +13,10 @@ mod tests;
 pub type Index = BTreeMap<WirePath, Entry>;
 
 /// Metadata both sides record for a path. Two files with equal entries are treated as equal.
+///
+/// Entries are sent, and both sides also store them on disk. So a new layout needs a new
+/// [`PROTOCOL_VERSION`](crate::protocol::hello::PROTOCOL_VERSION) and the steps that the tests of the stored
+/// encodings name when they fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Entry {
     File {

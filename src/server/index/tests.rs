@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::sync::scan::tests::scan_directory;
 use crate::sync::{
-    index::{ContentId, Index},
+    index::{ContentId, Executable, Index},
     scan::{Reads, Threads},
 };
 use crate::test_directory::TestDirectory;
@@ -81,6 +81,63 @@ impl Private {
             Ok(_) => panic!("the index was opened"),
         }
     }
+}
+
+/// Another version of Yonder can have written the index.
+#[test]
+fn has_a_fixed_encoding() {
+    const ADVICE: &str = "the encoding has changed, so raise `FORMAT` in `src/server/records.rs`, make sure that \
+                          data roots with the old format still work, and then adapt this test";
+
+    let content = ContentId([7; 32]);
+    let seen = Seen {
+        size: 300,
+        modified: -1,
+        inode: 5,
+    };
+    let file = |executable| Entry::File {
+        content,
+        executable,
+    };
+
+    // Kind, hash and executable bit, then whether there is metadata, with its size, time and inode.
+    for (entry, seen, expected) in [
+        (
+            file(Executable::Yes),
+            Some(seen),
+            [&[0][..], &[7; 32], &[0, 1, 172, 2, 1, 5]].concat(),
+        ),
+        (
+            file(Executable::No),
+            None,
+            [&[0][..], &[7; 32], &[1, 0]].concat(),
+        ),
+        (
+            file(Executable::NotSpecified),
+            None,
+            [&[0][..], &[7; 32], &[2, 0]].concat(),
+        ),
+        (
+            Entry::Symlink(content),
+            None,
+            [&[1][..], &[7; 32], &[0]].concat(),
+        ),
+        (Entry::Directory, None, vec![2, 0]),
+    ] {
+        let record = Record { entry, seen };
+        assert_eq!(postcard::to_stdvec(&record).unwrap(), expected, "{ADVICE}");
+    }
+
+    let unplaced = [Some(Record::unread(Entry::Directory)), None].map(|previous| Unplaced {
+        staged: "new".to_owned(),
+        path: "a/b".to_owned().try_into().unwrap(),
+        previous,
+    });
+    assert_eq!(
+        postcard::to_stdvec(&unplaced[..]).unwrap(),
+        b"\x02\x03new\x03a/b\x01\x02\x00\x03new\x03a/b\x00",
+        "{ADVICE}"
+    );
 }
 
 mod content {

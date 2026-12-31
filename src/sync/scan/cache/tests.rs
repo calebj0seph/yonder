@@ -4,7 +4,7 @@ use crate::test_directory::TestDirectory;
 
 const KNOWN: Known = Known {
     stat: Stat {
-        size: 1,
+        size: 300,
         // Before 1970, as the zero of a Windows file time is.
         modified: -1,
     },
@@ -31,6 +31,17 @@ fn get(path: &Path) -> Option<Known> {
 fn remembers_a_file() {
     let (_directory, path) = cache();
     assert_eq!(get(&path), Some(KNOWN));
+}
+
+/// Another version of Yonder can have written the cache.
+#[test]
+fn stores_a_file_in_a_fixed_encoding() {
+    let expected = [&[172, 2, 1, 0][..], &[7; 32], &[2]].concat();
+    assert_eq!(
+        postcard::to_stdvec(&KNOWN).unwrap(),
+        expected,
+        "the encoding has changed, so give the table `known_files` a new name, and then adapt this test"
+    );
 }
 
 #[test]
