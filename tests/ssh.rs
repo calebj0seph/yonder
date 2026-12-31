@@ -45,7 +45,7 @@ impl Client {
     fn new() -> Self {
         let client = Self {
             directory: tempfile::tempdir().unwrap(),
-            port: std::env::var("YONDER_TEST_PORT").expect("run tests/ssh/run.sh"),
+            port: server_port(),
             known_hosts: keys().join("known_hosts"),
             settings: String::new(),
         };
@@ -109,7 +109,8 @@ impl Client {
         ]
     }
 
-    /// Builds an `SshCommand` that runs `remote` as `tester`, for tests calling the library directly.
+    /// Builds an `SshCommand` that runs `remote` as `tester`, for tests calling the library directly. It always
+    /// has a connection of its own, because a test can slow down or close a shared one.
     fn ssh(&self, remote: &str) -> SshCommand {
         let program = if cfg!(windows) {
             Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\OpenSSH\ssh.exe")
@@ -118,11 +119,13 @@ impl Client {
         };
 
         let config = self.ssh_config().to_str().unwrap().to_owned();
-        let arguments = ["-F", &config, "-T", "tester@devbox", remote];
+        let port = server_port();
+        let own = ["-o", "ControlPath=none", "-p", &port];
+        let arguments = [&["-F", &config][..], &own, &["-T", "tester@devbox", remote]].concat();
 
         SshCommand {
             program,
-            arguments: arguments.map(str::to_owned).to_vec(),
+            arguments: arguments.into_iter().map(str::to_owned).collect(),
         }
     }
 
@@ -213,6 +216,10 @@ impl Drop for Client {
             thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+fn server_port() -> String {
+    std::env::var("YONDER_TEST_PORT").expect("run tests/ssh/run.sh")
 }
 
 fn keys() -> PathBuf {
@@ -459,6 +466,8 @@ mod daemon {
 mod copy;
 #[path = "ssh/exec.rs"]
 mod exec;
+#[path = "ssh/line.rs"]
+mod line;
 #[path = "ssh/sync.rs"]
 mod syncs;
 #[path = "ssh/watch.rs"]
@@ -564,9 +573,8 @@ mod shared_connection {
 
     use super::*;
 
-    /// Returns a client whose `ssh` processes share connections, and the path of the socket for that.
-    fn client() -> (Client, PathBuf) {
-        let client = Client::new();
+    /// Lets the `ssh` processes of a client share connections, and returns the path of the socket for that.
+    pub fn share(client: Client) -> (Client, PathBuf) {
         let socket = client.directory.path().join("shared");
         let settings = format!("ControlMaster auto\nControlPath {}\n", socket.display());
         (client.with_settings(settings), socket)
@@ -591,6 +599,16 @@ mod shared_connection {
             .unwrap()
     }
 
+    /// Opens a connection of the user, which later `ssh` processes share.
+    pub fn open(client: &Client, socket: &Path) -> Child {
+        let mut opened = ssh(client, &["-N", "tester@devbox"]);
+        while !socket.exists() {
+            assert_eq!(opened.try_wait().unwrap(), None);
+            thread::sleep(Duration::from_millis(20));
+        }
+        opened
+    }
+
     /// Waits for the first line of output, which shows that the login has succeeded.
     fn wait_for_line(child: &mut Child) {
         let mut line = String::new();
@@ -603,7 +621,7 @@ mod shared_connection {
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn is_never_opened_by_yonder() {
-        let (client, socket) = client();
+        let (client, socket) = share(Client::new());
         create_sync(&client, "not-shared");
         let exec = ["exec", "my-project", "--server", "devbox"];
         let mut program = client
@@ -631,12 +649,8 @@ mod shared_connection {
     #[test]
     #[ignore = "needs tests/ssh/run.sh"]
     fn is_used_while_the_user_keeps_it_open() {
-        let (client, socket) = client();
-        let mut opened = ssh(&client, &["-N", "tester@devbox"]);
-        while !socket.exists() {
-            assert_eq!(opened.try_wait().unwrap(), None);
-            thread::sleep(Duration::from_millis(20));
-        }
+        let (client, socket) = share(Client::new());
+        let mut opened = open(&client, &socket);
 
         // No other connection can reach the server.
         let port = client.port.clone();

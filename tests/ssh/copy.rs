@@ -1,6 +1,6 @@
 //! Tests that copy files with `yonder flush` to a server in its sandbox.
 
-use std::{collections::BTreeMap, env::consts::OS, process::Child, time::Instant};
+use std::{collections::BTreeMap, env::consts::OS, process::Child, sync::Arc};
 
 use super::{test_symlink::symlink, *};
 
@@ -1181,69 +1181,122 @@ mod mounts {
     }
 }
 
-/// The server's process stands still at first, so that Yonder has more to send than the line takes. The user
-/// shares SSH connections, which would leave the extra one without a TCP connection of its own.
-#[test]
-#[ignore = "needs tests/ssh/run.sh"]
-fn copies_over_two_connections_and_closes_both() {
-    let mut client = Client::with_data_root("several");
-    // Windows' `ssh.exe` can't share connections.
-    if cfg!(unix) {
-        let shared = client.directory.path().join("shared");
-        let settings = format!("ControlMaster auto\nControlPath {}\n", shared.display());
-        client = client.with_settings(settings);
+/// Copies over a [`Line`] on which only extra connections are fast. The primary connection goes through one that
+/// the user shares, which would leave an extra one without a TCP connection of its own.
+mod two_connections {
+    use super::{
+        super::line::{Line, TcpConnection, wait_until},
+        *,
+    };
+
+    /// Large enough that an extra connection opens long before the slow one has carried everything.
+    const SIZE: usize = 40 * 1024 * 1024;
+
+    /// A part of the file that shows that a connection carries it, and nothing else.
+    const PART: usize = 1024 * 1024;
+
+    struct Upload {
+        name: &'static str,
+        copy: Copy,
+        #[cfg(unix)]
+        opened_by_user: Child,
+        line: Line,
+        /// Number of connections since the start of the test, of which only the last two are open.
+        connection_count: usize,
+        primary: Arc<TcpConnection>,
+        extra: Arc<TcpConnection>,
+        flushing: Child,
     }
-    let copy = Copy::with_client("several", client);
-    let config = copy.client.directory.path().join("yonder/config.toml");
-    let servers = read(&config);
-    // Any speed counts as helpful after the pause below, so more could follow.
-    fs::write(&config, format!("max_connections = 2\n{servers}")).unwrap();
-    copy.write("small", b"content");
-    copy.expect_success();
 
-    let mut content = vec![0; 40 * 1024 * 1024];
-    getrandom::fill(&mut content).unwrap();
-    copy.write("large", &content);
+    impl Upload {
+        /// Starts to copy a large file, and returns once an extra connection has carried a [`PART`] of it. The
+        /// extra connection is cut after `limit` bytes.
+        fn start(name: &'static str, limit: usize) -> Self {
+            let line = Line::to(&server_port());
+            let client = Client::with_data_root(name).with_port(&line.port);
+            // Windows' `ssh.exe` can't share connections.
+            #[cfg(unix)]
+            let (client, socket) = shared_connection::share(client);
+            #[cfg(unix)]
+            let opened_by_user = shared_connection::open(&client, &socket);
 
-    let first = copy
-        .client
-        .on_server(&format!("cat {}/.yonder/lock", copy.root));
-    copy.client.on_server(&format!("kill -STOP {first}"));
-    let login_count = copy.client.connection_count();
-    let flush = ["flush", "my-project"];
-    let flushing = copy.client.command(&flush).spawn().unwrap();
-    thread::sleep(Duration::from_secs(5));
-    copy.client.on_server(&format!("kill -CONT {first}"));
+            let copy = Copy::with_client(name, client);
+            let config = copy.client.directory.path().join("yonder/config.toml");
+            let servers = read(&config);
+            fs::write(&config, format!("max_connections = 2\n{servers}")).unwrap();
+            copy.write("small", b"content");
+            copy.expect_success();
 
-    let output = flushing.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    copy.expect_equal(&[]);
-    assert_eq!(copy.client.connection_count(), login_count + 1);
+            let count = line.count();
+            let primary = line.connection(count - 1);
+            primary.set_slow(true);
+            line.set_limit(limit);
 
-    let servers = format!("'^yonder serve --stdio.*several-{OS}'");
-    let tcp_connections = copy.client.on_server(&format!(
-        "for process in $(pgrep -f {servers}); do
-           tr '\\0' '\\n' < /proc/$process/environ | grep ^SSH_CONNECTION=
-         done | sort -u | wc -l"
-    ));
-    assert_eq!(tcp_connections, "2\n");
+            let mut content = vec![0; SIZE];
+            getrandom::fill(&mut content).unwrap();
+            copy.write("large", &content);
+            let flush = ["flush", "my-project"];
+            let flushing = copy.client.command(&flush).spawn().unwrap();
 
-    // The newest process belongs to the extra connection. The other carries on without it.
-    copy.client
-        .on_server(&format!("pkill -KILL --newest -f {servers}"));
-    copy.write("small", b"new content");
-    copy.expect_success();
-    copy.expect_equal(&[]);
+            let extra = line.connection(count);
+            extra.wait_until_sent(PART);
+            primary.set_slow(false);
+            Self {
+                name,
+                copy,
+                #[cfg(unix)]
+                opened_by_user,
+                line,
+                connection_count: count + 1,
+                primary,
+                extra,
+                flushing,
+            }
+        }
 
-    copy.client.run(&["daemon", "stop"]);
-    let started = Instant::now();
-    // On Linux, this finds the `ssh` processes of the client too.
-    let any = format!("pgrep -fc '[s]erve --stdio.*several-{OS}'; true");
-    while copy.client.on_server(&any) != "0\n" {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "a login is left"
-        );
-        thread::sleep(Duration::from_millis(100));
+        /// Checks that the whole file and a later change arrive without another connection, and that nothing is
+        /// left after the daemon has stopped.
+        fn finish(mut self) {
+            assert!(self.flushing.wait().unwrap().success());
+            self.copy.expect_equal(&[]);
+
+            self.copy.write("small", b"new content");
+            self.copy.expect_success();
+            self.copy.expect_equal(&[]);
+            assert_eq!(self.line.count(), self.connection_count);
+
+            self.copy.client.run(&["daemon", "stop"]);
+            self.extra.wait_until_closed();
+            let servers = format!(
+                "pgrep -fc '^yonder serve --stdio.*{}-{OS}'; true",
+                self.name
+            );
+            wait_until("the server's processes end", || {
+                self.copy.client.on_server(&servers) == "0\n"
+            });
+
+            #[cfg(unix)]
+            {
+                self.opened_by_user.kill().unwrap();
+                self.opened_by_user.wait().unwrap();
+            }
+            self.primary.wait_until_closed();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn carry_a_file_together() {
+        let upload = Upload::start("several", usize::MAX);
+        upload.primary.wait_until_sent(PART);
+        upload.finish();
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn become_one_when_the_extra_one_is_cut() {
+        let upload = Upload::start("cut", PART);
+        upload.extra.wait_until_closed();
+        upload.finish();
     }
 }
