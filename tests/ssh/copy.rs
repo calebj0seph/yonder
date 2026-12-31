@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, env::consts::OS, process::Child, time::Instant};
 
-use super::*;
+use super::{test_symlink::symlink, *};
 
 /// Map from relative path to file content or symlink target, or `None` for directories.
 type Tree = BTreeMap<String, Option<Vec<u8>>>;
@@ -149,7 +149,7 @@ fn read_tree(root: &Path) -> Tree {
                 None
             } else if kind.is_symlink() {
                 let target = fs::read_link(&path).unwrap();
-                Some(target.into_os_string().into_encoded_bytes())
+                Some(target.to_str().unwrap().replace('\\', "/").into_bytes())
             } else {
                 Some(fs::read(&path).unwrap())
             };
@@ -230,6 +230,45 @@ fn works_in_the_sandbox() {
 #[ignore = "needs tests/ssh/run.sh"]
 fn works_without_a_sandbox() {
     expect_copy("bare-copied", "yonder-without-sandbox");
+}
+
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn copies_a_path_that_changes_between_a_file_a_directory_and_a_symlink() {
+    let copy = Copy::new("kinds");
+    copy.write("target/file", b"content");
+    let path = copy.path("path");
+
+    // Every kind follows each of the others once.
+    let kinds = [
+        "file",
+        "symlink",
+        "directory",
+        "symlink",
+        "file",
+        "directory",
+        "file",
+    ];
+    for (number, kind) in kinds.into_iter().enumerate() {
+        if number > 0 {
+            let old = copy.client.directory.path().join(format!("old-{number}"));
+            fs::rename(&path, old).unwrap();
+        }
+
+        match kind {
+            "file" => copy.write("path", b"content"),
+            "directory" => copy.write("path/file", b"other content"),
+            "symlink" => {
+                if !symlink("target", &path) {
+                    return;
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        copy.expect_success();
+        copy.expect_equal(&[]);
+    }
 }
 
 /// The size and the time of both files stay the same, so only `verify` finds the changes.

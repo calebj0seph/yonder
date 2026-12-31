@@ -152,7 +152,10 @@ fn change_kind(
 ) -> ChangeKind {
     match event_kind {
         _ if are_combined && is_missing(place) => ChangeKind::Removed,
-        EventKind::Create(CreateKind::Folder) => ChangeKind::NewDirectory,
+        // Windows also reports a link to a directory as a new folder.
+        EventKind::Create(CreateKind::Folder) if cfg!(unix) || is_directory(place) => {
+            ChangeKind::NewDirectory
+        }
         EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
             ChangeKind::Removed
         }

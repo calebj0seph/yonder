@@ -20,6 +20,8 @@ use yonder::transport::remote::SshCommand;
 #[cfg(windows)]
 #[path = "../src/test_git.rs"]
 mod test_git;
+#[path = "../src/test_symlink.rs"]
+mod test_symlink;
 #[cfg(windows)]
 #[path = "ssh/windows.rs"]
 mod windows;

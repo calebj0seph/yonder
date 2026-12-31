@@ -21,6 +21,8 @@ mod test_directory;
 mod test_git;
 #[cfg(test)]
 mod test_moments;
+#[cfg(test)]
+mod test_symlink;
 pub mod transport;
 #[cfg(unix)]
 mod unix;

@@ -45,7 +45,7 @@ If `.yonderignore` disappears from a sync that had one, Yonder stops copying unt
 
 Keep secrets that must never leave your machine out of the synced directory. Listing them in `.yonderignore` doesn't protect them, because any program that can write to the directory can edit `.yonderignore`.
 
-Some special files and paths, such as sockets, devices and (on Windows) symlinks, can't be copied. [Limits](#limits) lists all of them.
+Some special files and paths, such as sockets, devices and (on Windows) junctions, can't be copied. [Limits](#limits) lists all of them.
 
 ## Run commands on the server
 
@@ -256,7 +256,7 @@ yonder exec my-project --server devbox -- ls -la -- "$name"
 ## Limits
 
 - **File metadata.** Yonder copies each file's content, path and executable bit. On the server, a file's modification time is the time it was copied, and its owner is the user you connect as.
-- **What isn't copied.** Yonder skips sockets, named pipes, devices and names that aren't valid Unicode, and on Windows it skips symlinks and junctions too. `yonder sync status` names the files it skipped.
+- **What isn't copied.** Yonder skips sockets, named pipes, devices and names that aren't valid Unicode. On Windows, it also skips junctions and symlinks to absolute paths. `yonder sync status` names the files it skipped.
 - **Names that differ only in capitals.** A Mac server usually can't store both `Src` and `src`, so the flush fails with `name-clash` until you rename one.
 - **Executable files on Windows.** Yonder checks git's index to see which files are executable. For a new script, run `git update-index --chmod=+x script.sh` after `git add`.
 - **Edits that preserve size and timestamp.** If a program modifies a file without changing its size or modification time, only `yonder verify my-project` detects the change. Run `yonder flush my-project` afterwards to copy it.

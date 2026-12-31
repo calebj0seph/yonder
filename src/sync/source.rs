@@ -82,6 +82,17 @@ pub enum Opened {
     OtherKind,
 }
 
+/// Outcome of attempting to read a symlink.
+pub enum Link {
+    /// The target, with `/` as the separator.
+    Target(Vec<u8>, Stat),
+    /// Something other than a symlink is at the path, an ancestor is not a directory, or the symlink changed
+    /// during the read.
+    Changing,
+    /// The target means nothing on a server, for the reason given. Only Windows has such symlinks.
+    Unusable(&'static str),
+}
+
 /// Maximum number of subdirectories an [`Opener`] keeps open at once. In a deep tree, parallel scan threads
 /// could otherwise hit the per-process open-file limit, which is often 1,024.
 const MAX_OPEN: usize = 4;
@@ -176,34 +187,18 @@ impl Opener {
         entries.map(|entry| Ok(entry?.file_name())).collect()
     }
 
-    /// Reads the target of a symlink. Returns [`InvalidInput`](ErrorKind::InvalidInput) if the entry is not a
-    /// symlink or an ancestor is not a directory, and can also return it if the symlink's size or
-    /// modification time differs after the read.
-    pub fn read_link(&mut self, path: &WirePath) -> io::Result<(Vec<u8>, Stat)> {
-        self.find(|opener| opener.try_read_link(path), |_| true)
+    /// Reads the target of a symlink.
+    pub fn read_link(&mut self, path: &WirePath) -> io::Result<Link> {
+        let is_steady = |link: &Link| !matches!(link, Link::Changing);
+        self.find(|opener| opener.try_read_link(path), is_steady)
     }
 
-    fn try_read_link(&mut self, path: &WirePath) -> io::Result<(Vec<u8>, Stat)> {
-        let parent = self.open_parent(path).map_err(|error| match error.kind() {
-            ErrorKind::NotADirectory => ErrorKind::InvalidInput.into(),
-            _ => error,
-        })?;
-
-        let stat = || {
-            let metadata = parent.symlink_metadata(path.name())?;
-            io::Result::Ok(Stat {
-                size: metadata.len(),
-                modified: nanoseconds(metadata.modified()?.into_std()),
-            })
-        };
-
-        let before = stat()?;
-        let target = parent.read_link_contents(path.name())?;
-        if stat()? != before {
-            return Err(ErrorKind::InvalidInput.into());
+    fn try_read_link(&mut self, path: &WirePath) -> io::Result<Link> {
+        let root = Arc::clone(&self.root);
+        match self.open_parent(path) {
+            Err(error) if error.kind() == ErrorKind::NotADirectory => Ok(Link::Changing),
+            parent => read_link_entry(&root, parent?, path),
         }
-
-        Ok((target.into_os_string().into_encoded_bytes(), before))
     }
 
     /// Runs `look`, and if cached parent directories were open and it fails or `is_found` returns `false`,
@@ -353,6 +348,74 @@ pub fn open_entry(directory: &Dir, name: &str, reads: bool) -> io::Result<File> 
     };
 
     Ok(opened?.into_std())
+}
+
+/// Reads the target of the symlink at `path` in `root`, whose parent directory is `directory`.
+#[cfg(unix)]
+fn read_link_entry(_root: &Arc<Dir>, directory: &Dir, path: &WirePath) -> io::Result<Link> {
+    let name = path.name();
+    let stat = || {
+        let metadata = directory.symlink_metadata(name)?;
+        io::Result::Ok(Stat {
+            size: metadata.len(),
+            modified: nanoseconds(metadata.modified()?.into_std()),
+        })
+    };
+
+    let before = stat()?;
+    let target = match directory.read_link_contents(name) {
+        // The entry is not a symlink.
+        Err(error) if error.kind() == ErrorKind::InvalidInput => return Ok(Link::Changing),
+        target => target?,
+    };
+    if stat()? != before {
+        return Ok(Link::Changing);
+    }
+
+    let target = target.into_os_string().into_encoded_bytes();
+    Ok(Link::Target(target, before))
+}
+
+/// Reads the target of the symlink at `path` in `root`, whose parent directory is `directory`.
+#[cfg(windows)]
+fn read_link_entry(root: &Arc<Dir>, directory: &Dir, path: &WirePath) -> io::Result<Link> {
+    let link = open_entry(directory, path.name(), false)?;
+    let metadata = link.metadata()?;
+    if !metadata.is_symlink() {
+        return Ok(Link::Changing);
+    }
+
+    let target = match winx::file::read_link(&link) {
+        // `winx` knows only symlinks and junctions.
+        Err(error) if error.kind() == ErrorKind::Other => {
+            return Ok(Link::Unusable(
+                "a special kind of link, such as one made by the Windows Subsystem for Linux",
+            ));
+        }
+        target => target?,
+    };
+
+    // `winx` returns the target `\\server\share` as `UNC\server\share`, which looks relative. The standard
+    // library returns it unchanged, but reads a path, where another link can be by now.
+    let target_at_path = std::fs::read_link(winx::file::get_file_path(&link)?)?;
+    if target_at_path.has_root() {
+        return Ok(Link::Unusable(
+            "a junction or a symlink to an absolute path. Yonder copies a symlink only if its target \
+             is relative",
+        ));
+    }
+    // `.yonderignore` can exclude a symlink that Windows finds under `path` in other capitals.
+    if target_at_path != target || !leads_to(root, path, &link)? {
+        return Ok(Link::Changing);
+    }
+
+    let Some(target) = target.to_str() else {
+        return Ok(Link::Unusable(
+            "a symlink whose target is not valid Unicode",
+        ));
+    };
+    let target = target.replace('\\', "/").into_bytes();
+    Ok(Link::Target(target, Stat::of(&metadata)?))
 }
 
 /// Returns whether a non-link file is a reparse point whose content is stored externally.

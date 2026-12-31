@@ -31,7 +31,7 @@ use crate::{
         index::{ContentId, Entry, Executable},
         path::WirePath,
         scan::MAX_SMALL_FILE,
-        source::{self, Opened, Opener, Stat, is_gone},
+        source::{self, Link, Opened, Opener, Stat, is_gone},
     },
 };
 
@@ -318,13 +318,13 @@ impl Sender {
         self.opener.close();
 
         let target = match self.opener.read_link(&put.path) {
-            Ok((target, _)) => target,
-            Err(error) if is_gone(&error) => return Ok(false),
-            // The entry is not a symlink, an ancestor is not a directory, or the symlink changed mid-read.
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            Ok(Link::Target(target, _)) => target,
+            // Only another scan can say what to send.
+            Ok(Link::Changing | Link::Unusable(_)) => {
                 self.report_unread(put, Unread::Changing);
                 return Ok(true);
             }
+            Err(error) if is_gone(&error) => return Ok(false),
             Err(error) => {
                 self.report_unread(put, Unread::Unreadable(error.to_string()));
                 return Ok(true);

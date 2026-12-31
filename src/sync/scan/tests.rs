@@ -6,6 +6,7 @@ use super::*;
 use crate::{
     sync::source::tests::plain_file,
     test_directory::{TestDirectory, link_directory, open},
+    test_symlink::symlink,
 };
 
 /// Scans a directory by its path.
@@ -168,17 +169,39 @@ mod index {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn has_a_symlink_as_a_symlink() {
-        let place = Place::new(&["directory/file"]);
-        std::os::unix::fs::symlink("directory", place.root().join("link")).unwrap();
+        let place = Place::new(&["directory/file", "../outside/file"]);
+        let links = [
+            ("to-directory", "directory"),
+            ("to-file", "directory/file"),
+            ("to-nothing", "missing"),
+            ("to-outside", "../outside"),
+            // On Windows, `winx` returns the absolute target `\\server\share` as `UNC\server\share`.
+            ("to-unc", "UNC/server/share"),
+        ];
+        for (link, target) in links {
+            if !symlink(target, &place.root().join(link)) {
+                return;
+            }
+        }
 
         let scan = place.scan();
-        assert_eq!(files(&scan), ["directory/file", "link"]);
-
-        let target = ContentId(blake3::hash(b"directory").into());
-        assert_eq!(scan.index[&path("link")], Entry::Symlink(target));
+        assert_eq!(
+            files(&scan),
+            [
+                "directory/file",
+                "to-directory",
+                "to-file",
+                "to-nothing",
+                "to-outside",
+                "to-unc"
+            ]
+        );
+        for (link, target) in links {
+            let expected = Entry::Symlink(ContentId::of(target.as_bytes()));
+            assert_eq!(scan.index[&path(link)], expected, "{link}");
+        }
     }
 }
 
@@ -420,6 +443,30 @@ mod left_out {
 
     #[cfg(windows)]
     #[test]
+    fn has_a_symlink_whose_target_means_nothing_on_a_server() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+        let not_unicode = OsString::from_wide(&[0xd800]);
+        for target in [
+            r"C:\Windows".into(),
+            r"\Windows".into(),
+            r"\\server\share".into(),
+            r"\\?\GLOBALROOT\Device".into(),
+            not_unicode,
+        ] {
+            let place = Place::new(&[]);
+            if !symlink(&target, &place.root().join("link")) {
+                return;
+            }
+
+            let scan = place.scan();
+            assert!(files(&scan).is_empty(), "{target:?}");
+            assert_eq!(left_out(&scan), [("link", Reason::Symlink)], "{target:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn has_a_file_that_a_program_keeps_for_itself() {
         use std::os::windows::fs::OpenOptionsExt;
 
@@ -554,13 +601,14 @@ mod a_directory_that_a_link_replaces {
         expect_changing(&place, &place.root().join("secret"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn gives_away_no_target_of_a_symlink() {
         let place = Place::new(&["directory/b", "../secret/b"]);
         for directory in ["directory", "../secret"] {
             let link = place.root().join(directory).join("a");
-            std::os::unix::fs::symlink("b", link).unwrap();
+            if !symlink("b", &link) {
+                return;
+            }
         }
 
         expect_changing(&place, &place.0.path().join("secret"));

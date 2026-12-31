@@ -187,7 +187,7 @@ Not shown:
 
 Skipped paths (listed by this command):
   Sockets, named pipes, devices, names that are not valid Unicode or are too
-  long for Linux, and (on Windows) symlinks and junctions.
+  long for Linux, and (on Windows) junctions and symlinks to absolute paths.
 
 States are the same as in `yonder sync list`, plus two more:
   not-tried   Automatic copying has not started for this server yet. Run

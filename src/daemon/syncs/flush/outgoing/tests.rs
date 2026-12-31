@@ -16,6 +16,7 @@ use crate::sync::{
     source::tests::plain_file,
 };
 use crate::test_directory::{TestDirectory, link_directory};
+use crate::test_symlink::symlink;
 
 /// Temporary synced directory and shared server-refusal state for sender tests.
 pub struct Place {
@@ -321,15 +322,46 @@ fn a_file_with_something_else_in_its_place_is_not_removed() {
     assert!(messages.is_empty());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_link_in_the_place_of_a_file_is_not_followed() {
     let place = Place::new();
     fs::write(place.directory.path().join("secret"), "secret").unwrap();
-    std::os::unix::fs::symlink("../secret", place.root().join("a")).unwrap();
+    if !symlink("../secret", &place.root().join("a")) {
+        return;
+    }
 
     let (sent, messages) = place.send(&["a"], || {});
     assert_eq!(sent.unwrap().unread, [(path("a"), Unread::Changing)]);
+    assert!(messages.is_empty());
+}
+
+/// The next scan leaves the symlink out, so this flush must not report a problem with the drive.
+#[cfg(windows)]
+#[test]
+fn a_symlink_whose_target_becomes_absolute_waits_for_another_scan() {
+    let place = Place::new();
+    if !symlink(r"C:\Windows", &place.root().join("a")) {
+        return;
+    }
+
+    let scanned = Entry::Symlink(ContentId::of(b"target"));
+    let (sent, messages) = place.send_as(scanned, &["a"], || {});
+    assert_eq!(sent.unwrap().unread, [(path("a"), Unread::Changing)]);
+    assert!(messages.is_empty());
+}
+
+/// Windows finds `Z-link` under the name `z-link`, and `.yonderignore` can exclude only one of them.
+#[cfg(windows)]
+#[test]
+fn a_symlink_in_other_capitals_is_not_sent() {
+    let place = Place::new();
+    if !symlink("ignored", &place.root().join("Z-link")) {
+        return;
+    }
+
+    let scanned = Entry::Symlink(ContentId::of(b"target"));
+    let (sent, messages) = place.send_as(scanned, &["z-link"], || {});
+    assert_eq!(sent.unwrap().unread, [(path("z-link"), Unread::Changing)]);
     assert!(messages.is_empty());
 }
 
@@ -452,11 +484,13 @@ mod a_directory_that_a_link_replaces {
         expect_unread(&place, Entry::Directory, &secret);
     }
 
-    #[cfg(unix)]
     #[test]
     fn gives_away_no_target_of_a_symlink() {
         let (place, secret) = place(outside);
-        std::os::unix::fs::symlink("secret target", secret.join("a")).unwrap();
+        if !symlink("secret target", &secret.join("a")) {
+            return;
+        }
+
         expect_unread(&place, Entry::Symlink(ContentId::of(b"")), &secret);
     }
 }

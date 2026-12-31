@@ -26,7 +26,7 @@ use super::{
     ignore::{IgnoreFile, IgnoreFileError, Patterns},
     index::{ContentId, Entry, Index},
     path::WirePath,
-    source::{self, Opened, Opener, Stat, nanoseconds},
+    source::{self, Link, Opened, Opener, Stat, nanoseconds},
 };
 pub use cache::forget_in_cache;
 use cache::{Cache, Known};
@@ -42,6 +42,9 @@ pub mod tests;
 
 /// Coarsest modification-time step among the file systems we expect (that of FAT).
 const TIME_RESOLUTION: Duration = Duration::from_secs(2);
+
+/// Reason to leave out a path that changed while the scan read it, and its description for the user.
+const CHANGED: (Reason, &str) = (Reason::Changing, "changed while being read");
 
 /// Maximum number of scan attempts before giving up on a changing `.yonderignore` or directory.
 const MAX_ATTEMPTS: usize = 3;
@@ -102,7 +105,7 @@ pub enum Reason {
     /// A socket, a named pipe or a device.
     SpecialFile,
 
-    /// A symlink or a junction on Windows.
+    /// A junction on Windows, or a symlink there whose target means nothing on a server.
     Symlink,
 
     /// A file or directory that could not be read.
@@ -580,11 +583,6 @@ impl Walk<'_> {
             return left_out(Reason::SpecialFile, message);
         }
 
-        if kind.is_symlink() && cfg!(windows) {
-            let message = "a symlink or junction, which Yonder does not sync from Windows";
-            return left_out(Reason::Symlink, message);
-        }
-
         // On Windows this metadata comes directly from the directory listing.
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
@@ -599,22 +597,22 @@ impl Walk<'_> {
                 Reads::All => None,
             };
             match cached {
-                Some(known) => Ok(Some(known)),
+                Some(known) => Ok(Ok(known)),
                 None => self.read(opener, &path, kind.is_symlink()),
             }
         });
 
         match known {
-            Ok(Some(known)) => Some(Found::File { path, known }),
-            Ok(None) => left_out(Reason::Changing, "changed while being read"),
+            Ok(Ok(known)) => Some(Found::File { path, known }),
+            Ok(Err((reason, message))) => left_out(reason, message),
             Err(error) if source::is_gone(&error) => None,
             Err(error) => left_out(Reason::Unreadable, &error.to_string()),
         }
     }
 
-    /// Reads and hashes a file or symlink. Returns `None` if a change is detected while reading (or if
-    /// another kind of entry is now there). A file that only grows is accepted at its initial size if that
-    /// prefix is unchanged.
+    /// Reads and hashes a file or symlink. Returns the reason to leave it out if a symlink's target means
+    /// nothing on a server, a change is detected while reading, or another kind of entry is now there. A
+    /// file that only grows is accepted at its initial size if that prefix is unchanged.
     ///
     /// The returned size and modification time come from reading the entry rather than the directory
     /// listing, because another entry can have replaced it by now. The next scan will then see the
@@ -624,23 +622,22 @@ impl Walk<'_> {
         opener: &mut Opener,
         path: &WirePath,
         is_symlink: bool,
-    ) -> io::Result<Option<Known>> {
+    ) -> io::Result<Result<Known, (Reason, &'static str)>> {
         if is_symlink {
-            let (target, stat) = match opener.read_link(path) {
-                // The entry is no longer a symlink, a parent is not a directory, or the symlink changed
-                // mid-read.
-                Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(None),
-                link => link?,
-            };
-
-            let entry = Entry::Symlink(ContentId::of(&target));
-            return Ok(Some(Known { stat, entry }));
+            return Ok(match opener.read_link(path)? {
+                Link::Target(target, stat) => {
+                    let entry = Entry::Symlink(ContentId::of(&target));
+                    Ok(Known { stat, entry })
+                }
+                Link::Changing => Err(CHANGED),
+                Link::Unusable(message) => Err((Reason::Symlink, message)),
+            });
         }
 
         let (file, stat) = match opener.open(path)? {
             Opened::File(file, stat) => (file, stat),
             Opened::Gone => return Err(io::ErrorKind::NotFound.into()),
-            Opened::OtherKind => return Ok(None),
+            Opened::OtherKind => return Ok(Err(CHANGED)),
         };
 
         let mut file = Stoppable {
@@ -658,13 +655,14 @@ impl Walk<'_> {
         };
         let is_steady = stat.is_steady(Stat::of(&metadata)?, is_same_again)?;
 
-        Ok(content.filter(|_| is_steady).map(|content| Known {
+        let known = content.filter(|_| is_steady).map(|content| Known {
             stat,
             entry: Entry::File {
                 content,
                 executable: source::executable(&metadata),
             },
-        }))
+        });
+        Ok(known.ok_or(CHANGED))
     }
 }
 

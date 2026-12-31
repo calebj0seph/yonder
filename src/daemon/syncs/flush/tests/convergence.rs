@@ -113,8 +113,8 @@ enum Edit {
     /// file.
     ChangeKind(PathBuf),
 
-    /// Creates a symlink, including over an existing file. Does nothing when this build has no server (for
-    /// example on Windows, from which Yonder does not sync symlinks).
+    /// Creates a symlink, including over an existing file. Does nothing when this build has no server, such
+    /// as on Windows, where the server of the tests cannot create symlinks.
     #[cfg_attr(not(has_server), allow(dead_code))]
     Link(PathBuf, &'static str),
 
