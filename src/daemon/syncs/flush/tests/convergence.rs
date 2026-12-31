@@ -33,7 +33,7 @@ use crate::{
     error::CliError,
     ipc::{
         flush::{FailedPath, FlushedCopy, VerificationResult},
-        sync::FlushedSyncs,
+        sync::{FlushedSyncs, NewSync},
     },
     protocol::message::FileCheck,
     sync::{
@@ -797,14 +797,14 @@ impl World {
         }
 
         syncs
-            .create(
-                name("my-project"),
-                network.path("my-project"),
-                [server("devbox")].into(),
-                true,
-                Some(name("base")),
-                None,
-            )
+            .create(NewSync {
+                name: name("my-project"),
+                directory: network.path("my-project"),
+                servers: [server("devbox")].into(),
+                is_watched: true,
+                base: Some(name("base")),
+                skipped: None,
+            })
             .await
             .unwrap();
         let key = key(&syncs, "my-project").await.unwrap();

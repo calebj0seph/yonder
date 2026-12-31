@@ -20,26 +20,7 @@ use crate::{
 #[serde(rename_all = "kebab-case")]
 pub enum SyncRequest {
     /// Returns a [`Creation`].
-    Create {
-        name: SyncName,
-
-        /// Absolute path, because the daemon has a different working directory.
-        directory: PathBuf,
-
-        servers: BTreeSet<ServerName>,
-
-        /// Whether the daemon watches the directory and copies changes automatically. For an existing
-        /// watched sync at the same path, passing `false` is rejected. It is accepted if the sync is
-        /// stopped, unwatched or renamed, or if `is_watched` is `true`.
-        is_watched: bool,
-
-        /// Existing sync whose server copies can supply files that both syncs share.
-        base: Option<SyncName>,
-
-        /// Paths to skip when copying entries that Yonder did not put into the base, or `None` not to copy
-        /// those entries.
-        skipped: Option<Vec<WirePath>>,
-    },
+    Create(NewSync),
 
     /// Returns [`Reports`] for every sync, including orphans that only a server knows about.
     List,
@@ -102,6 +83,29 @@ pub enum SyncRequest {
     ServerChanged { server: ServerName },
 }
 
+/// What `yonder sync create` asks for.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NewSync {
+    pub name: SyncName,
+
+    /// Absolute path, because the daemon has a different working directory.
+    pub directory: PathBuf,
+
+    pub servers: BTreeSet<ServerName>,
+
+    /// Whether the daemon watches the directory and copies changes automatically. For an existing
+    /// watched sync at the same path, passing `false` is rejected. It is accepted if the sync is
+    /// stopped, unwatched or renamed, or if `is_watched` is `true`.
+    pub is_watched: bool,
+
+    /// Existing sync whose server copies can supply files that both syncs share.
+    pub base: Option<SyncName>,
+
+    /// Paths to skip when copying entries that Yonder did not put into the base, or `None` not to copy
+    /// those entries.
+    pub skipped: Option<Vec<WirePath>>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Creation {
     pub sync: SyncReport,
@@ -159,7 +163,7 @@ impl SyncRequest {
             | Self::Path { .. }
             | Self::Verify { .. }
             | Self::Flush { .. } => true,
-            Self::Create { .. }
+            Self::Create(_)
             | Self::Stop { .. }
             | Self::Start { .. }
             | Self::Delete { .. }

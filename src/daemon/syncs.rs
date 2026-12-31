@@ -121,17 +121,7 @@ impl Syncs {
     /// Runs a command's request and returns the `Result` as JSON.
     pub async fn answer(self: &Arc<Self>, request: SyncRequest) -> String {
         let answer = match request {
-            SyncRequest::Create {
-                name,
-                directory,
-                servers,
-                is_watched,
-                base,
-                skipped,
-            } => json!(
-                self.create(name, directory, servers, is_watched, base, skipped)
-                    .await
-            ),
+            SyncRequest::Create(new) => json!(self.create(new).await),
 
             SyncRequest::List => json!(self.list().await),
 

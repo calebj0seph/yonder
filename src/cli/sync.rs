@@ -21,7 +21,7 @@ use crate::{
     daemon::{Daemon, directory::StateDirectory},
     error::CliError,
     ipc::sync::{
-        Creation, Deletion, Reports, Started, State, Stopped, SyncReport, SyncRequest,
+        Creation, Deletion, NewSync, Reports, Started, State, Stopped, SyncReport, SyncRequest,
         UnavailableServer, Watching,
     },
     sync::{name::SyncName, path::WirePath},
@@ -532,14 +532,14 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
     };
 
     let is_watched = !arguments.watch.no_watch;
-    let request = SyncRequest::Create {
+    let request = SyncRequest::Create(NewSync {
         name,
         directory,
         servers: arguments.servers.into_iter().collect(),
         is_watched,
         base: arguments.base.clone(),
         skipped: arguments.with_untracked.then_some(arguments.skip_untracked),
-    };
+    });
 
     if arguments.with_untracked && io::stderr().is_terminal() {
         eprintln!("Copying the files that Yonder did not put into the base can take a while.");

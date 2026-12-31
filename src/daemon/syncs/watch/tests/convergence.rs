@@ -26,7 +26,7 @@ use crate::{
     error::CliError,
     ipc::{
         flush::FlushReport,
-        sync::{FlushedSyncs, State as Reported, Watching},
+        sync::{FlushedSyncs, NewSync, State as Reported, Watching},
     },
     protocol::message::Request,
     sync::{id::Id, ignore::IGNORE_FILE},
@@ -383,7 +383,14 @@ impl World {
         let create = |base| {
             let (directory, servers) = (directory.clone(), servers.clone());
             let syncs = &self.syncs;
-            syncs.create(name(sync), directory, servers, is_watched, base, None)
+            syncs.create(NewSync {
+                name: name(sync),
+                directory,
+                servers,
+                is_watched,
+                base,
+                skipped: None,
+            })
         };
 
         if !is_new && self.servers_of(sync).await != SERVERS {

@@ -598,7 +598,14 @@ mod lost_by_an_idle_sync {
             let servers = [server("devbox")].into();
             world
                 .syncs
-                .create(name(&sync), directory, servers, true, None, None)
+                .create(NewSync {
+                    name: name(&sync),
+                    directory,
+                    servers,
+                    is_watched: true,
+                    base: None,
+                    skipped: None,
+                })
                 .await
                 .unwrap();
         }

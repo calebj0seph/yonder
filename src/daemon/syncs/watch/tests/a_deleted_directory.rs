@@ -812,7 +812,14 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
         let directory = world.network.path(SYNC);
         world
             .syncs
-            .create(name("other"), directory, servers, true, None, None)
+            .create(NewSync {
+                name: name("other"),
+                directory,
+                servers,
+                is_watched: true,
+                base: None,
+                skipped: None,
+            })
             .await
             .unwrap();
 
@@ -831,7 +838,14 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
         let servers = BTreeSet::from([server("devbox")]);
         let created = world
             .syncs
-            .create(name(SYNC), other, servers, true, None, None)
+            .create(NewSync {
+                name: name(SYNC),
+                directory: other,
+                servers,
+                is_watched: true,
+                base: None,
+                skipped: None,
+            })
             .await
             .unwrap();
         assert!(created.is_new);
@@ -943,7 +957,14 @@ mod leaves_the_path_and_the_name_for_a_new_sync {
         let started = Instant::now();
         world
             .syncs
-            .create(name("other"), other, servers, true, None, None)
+            .create(NewSync {
+                name: name("other"),
+                directory: other,
+                servers,
+                is_watched: true,
+                base: None,
+                skipped: None,
+            })
             .await
             .unwrap();
 
@@ -985,7 +1006,14 @@ mod seen_by_a_real_watcher {
         let root = world.network.path("parent/my-project");
         let created = world
             .syncs
-            .create(name(SYNC), root, servers, true, None, None)
+            .create(NewSync {
+                name: name(SYNC),
+                directory: root,
+                servers,
+                is_watched: true,
+                base: None,
+                skipped: None,
+            })
             .await
             .unwrap();
         assert!(created.is_new);

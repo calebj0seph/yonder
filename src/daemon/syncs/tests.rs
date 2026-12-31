@@ -6,7 +6,7 @@ use crate::{
         fake::{Condition, Network},
         syncs::watch::LAST_RETRY,
     },
-    ipc::sync::{Deletion, FlushedSyncs, Reports, State, SyncReport},
+    ipc::sync::{Deletion, FlushedSyncs, NewSync, Reports, State, SyncReport},
     protocol::message::{Reply, Request},
 };
 
@@ -43,7 +43,14 @@ pub async fn create(
     let path = network.path(directory);
 
     syncs
-        .create(name(directory), path, servers, false, None, None)
+        .create(NewSync {
+            name: name(directory),
+            directory: path,
+            servers,
+            is_watched: false,
+            base: None,
+            skipped: None,
+        })
         .await
         .map(|created| created.sync)
 }
@@ -112,7 +119,14 @@ mod create {
             let servers = BTreeSet::from([server("devbox")]);
             let path = network.path("my-project");
             let created = syncs
-                .create(name("my-project"), path, servers, false, None, None)
+                .create(NewSync {
+                    name: name("my-project"),
+                    directory: path,
+                    servers,
+                    is_watched: false,
+                    base: None,
+                    skipped: None,
+                })
                 .await;
             assert_eq!(created.unwrap().is_new, is_new);
         }
@@ -136,14 +150,14 @@ mod create {
         let create_with_copy = || {
             let servers = BTreeSet::from(servers.map(server));
             let base = name("my-project");
-            syncs.create(
-                name("my-feature"),
-                network.path("my-feature"),
+            syncs.create(NewSync {
+                name: name("my-feature"),
+                directory: network.path("my-feature"),
                 servers,
-                false,
-                Some(base),
-                Some(Vec::new()),
-            )
+                is_watched: false,
+                base: Some(base),
+                skipped: Some(Vec::new()),
+            })
         };
 
         network.set_room("devbox", Some(1));
@@ -170,7 +184,14 @@ mod create {
             let servers = BTreeSet::from([server("devbox")]);
             let path = network.path(directory);
             syncs
-                .create(name("my-project"), path, servers, false, None, None)
+                .create(NewSync {
+                    name: name("my-project"),
+                    directory: path,
+                    servers,
+                    is_watched: false,
+                    base: None,
+                    skipped: None,
+                })
                 .await
         };
 
@@ -230,7 +251,14 @@ mod create {
 
         let servers = BTreeSet::from([server("devbox")]);
         let created = syncs
-            .create(name("inside"), inside, servers, false, None, None)
+            .create(NewSync {
+                name: name("inside"),
+                directory: inside,
+                servers,
+                is_watched: false,
+                base: None,
+                skipped: None,
+            })
             .await;
         expect_error(created, "directory-taken");
     }
@@ -246,7 +274,14 @@ mod create {
             let servers = BTreeSet::from([server("devbox")]);
             let path = network.path(directory);
             let created = syncs
-                .create(name("my-project"), path, servers, true, None, None)
+                .create(NewSync {
+                    name: name("my-project"),
+                    directory: path,
+                    servers,
+                    is_watched: true,
+                    base: None,
+                    skipped: None,
+                })
                 .await;
             let error = expect_error(created, "directory-reserved");
             assert!(error.message.contains("client"), "{error:?}");
@@ -281,14 +316,14 @@ mod create {
         let servers = BTreeSet::from([server("devbox")]);
         let created = network
             .syncs()
-            .create(
-                name("inner"),
-                outer.join("inner"),
+            .create(NewSync {
+                name: name("inner"),
+                directory: outer.join("inner"),
                 servers,
-                false,
-                None,
-                None,
-            )
+                is_watched: false,
+                base: None,
+                skipped: None,
+            })
             .await;
         set_mode(0o700).unwrap();
 
@@ -761,7 +796,14 @@ async fn only_a_rename_moves_a_sync_to_another_directory() {
         let servers = BTreeSet::from([server("devbox")]);
         let path = network.path(directory);
         let created = syncs
-            .create(name("my-project"), path, servers, false, None, None)
+            .create(NewSync {
+                name: name("my-project"),
+                directory: path,
+                servers,
+                is_watched: false,
+                base: None,
+                skipped: None,
+            })
             .await;
         expect_error(created, code);
     };
@@ -835,14 +877,14 @@ mod start {
 
         let servers = BTreeSet::from([server("devbox")]);
         syncs
-            .create(
-                name("inner"),
-                outer.join("inner"),
+            .create(NewSync {
+                name: name("inner"),
+                directory: outer.join("inner"),
                 servers,
-                false,
-                None,
-                None,
-            )
+                is_watched: false,
+                base: None,
+                skipped: None,
+            })
             .await
             .unwrap();
 

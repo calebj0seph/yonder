@@ -11,6 +11,7 @@ use crate::{
         syncs::watch::LAST_RETRY,
         watcher::{Notice, WatchError},
     },
+    ipc::sync::NewSync,
     sync::chunks::tests::noise,
 };
 
@@ -55,14 +56,14 @@ impl Place {
         let directory = self.network.path("my-feature");
 
         self.syncs
-            .create(
-                name("my-feature"),
+            .create(NewSync {
+                name: name("my-feature"),
                 directory,
                 servers,
                 is_watched,
-                Some(name(base)),
-                None,
-            )
+                base: Some(name(base)),
+                skipped: None,
+            })
             .await
             .map(drop)
     }

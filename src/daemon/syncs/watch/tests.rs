@@ -12,7 +12,7 @@ use crate::{
     },
     ipc::{
         flush::FlushedCopy,
-        sync::{AutomaticFlushes, Creation, FlushedSyncs, State, SyncReport},
+        sync::{AutomaticFlushes, Creation, FlushedSyncs, NewSync, State, SyncReport},
     },
     protocol::{
         content::Compressed,
@@ -69,14 +69,14 @@ impl World {
         let directory = self.network.path("my-project");
 
         self.syncs
-            .create(
-                name("my-project"),
+            .create(NewSync {
+                name: name("my-project"),
                 directory,
                 servers,
                 is_watched,
-                None,
-                None,
-            )
+                base: None,
+                skipped: None,
+            })
             .await
     }
 
@@ -993,14 +993,14 @@ mod watch {
         let servers = BTreeSet::from([server("devbox")]);
         let created = world
             .syncs
-            .create(
-                name("my-project"),
-                renamed.clone(),
+            .create(NewSync {
+                name: name("my-project"),
+                directory: renamed.clone(),
                 servers,
-                true,
-                None,
-                None,
-            )
+                is_watched: true,
+                base: None,
+                skipped: None,
+            })
             .await
             .unwrap();
         assert!(!created.is_new);
@@ -1040,7 +1040,14 @@ mod watch {
         let (name, servers) = (name("my-project"), BTreeSet::from([server("devbox")]));
         world
             .syncs
-            .create(name, renamed, servers, true, None, None)
+            .create(NewSync {
+                name,
+                directory: renamed,
+                servers,
+                is_watched: true,
+                base: None,
+                skipped: None,
+            })
             .await
             .unwrap();
 
@@ -1084,7 +1091,14 @@ async fn a_line_break_in_the_name_of_the_directory_ends_no_line_of_a_message() {
 
     let servers = BTreeSet::from([server("devbox")]);
     syncs
-        .create(name("my-project"), root, servers, true, None, None)
+        .create(NewSync {
+            name: name("my-project"),
+            directory: root,
+            servers,
+            is_watched: true,
+            base: None,
+            skipped: None,
+        })
         .await
         .unwrap();
     sleep(SOON).await;

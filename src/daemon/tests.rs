@@ -10,7 +10,7 @@ use crate::{
     ipc::{
         exec::ExecRequest,
         flush::FlushReport,
-        sync::{FlushedSyncs, Reports, Stopped, SyncRequest},
+        sync::{FlushedSyncs, NewSync, Reports, Stopped, SyncRequest},
     },
     protocol::{
         exec::ShellCommand,
@@ -110,14 +110,14 @@ async fn finishes_a_request_of_a_command_that_has_gone() {
     let network = Network::new(&["devbox"]);
     let (_parent, directory) = serving(network.syncs()).await;
 
-    let request = SyncRequest::Create {
+    let request = SyncRequest::Create(NewSync {
         base: None,
         skipped: None,
         is_watched: false,
         name: "my-project".to_owned().try_into().unwrap(),
         directory: network.path("devbox"),
         servers: network.config().servers.into_keys().collect(),
-    };
+    });
 
     let endpoint = Endpoint::read(&directory.endpoint()).unwrap();
     let (mut command, _) = endpoint.connect().await.unwrap();
@@ -157,14 +157,14 @@ async fn with_strange_server(answer: fn(&protocol::Request) -> Vec<Reply>) -> Ne
     let network = Network::new(&["devbox"]);
     std::fs::create_dir(network.path("my-project")).unwrap();
 
-    let create = SyncRequest::Create {
+    let create = SyncRequest::Create(NewSync {
         base: None,
         skipped: None,
         is_watched: false,
         name: my_project(),
         directory: network.path("my-project"),
         servers: network.config().servers.into_keys().collect(),
-    };
+    });
     let created = network.syncs().answer(create).await;
     assert!(created.starts_with(r#"{"Ok""#));
 
@@ -289,14 +289,14 @@ async fn what_a_flush_restored_is_known_after_its_command_has_gone() {
         daemon.require_our_build().unwrap()
     };
 
-    let create = SyncRequest::Create {
+    let create = SyncRequest::Create(NewSync {
         base: None,
         skipped: None,
         is_watched: false,
         name: my_project(),
         directory: network.path("my-project"),
         servers: network.config().servers.into_keys().collect(),
-    };
+    });
     let _: IgnoredAny = connected().await.ask(create).await.unwrap();
 
     let flush = async || {

@@ -16,7 +16,7 @@ use crate::{
         fake::{Condition, Network},
         servers::{Caller, DialHelper, MAX_HELPER_LOGINS},
     },
-    ipc::sync::SyncRequest,
+    ipc::sync::{NewSync, SyncRequest},
     protocol::{
         exec::{CHUNK_LENGTH, ShellCommand},
         frame::FrameCodec,
@@ -75,14 +75,14 @@ impl Daemon {
     }
 
     async fn create_on(&self, servers: BTreeSet<ServerName>) {
-        self.ask(SyncRequest::Create {
+        self.ask(SyncRequest::Create(NewSync {
             base: None,
             skipped: None,
             name: name(),
             directory: self.network.path("my-project"),
             servers,
             is_watched: false,
-        })
+        }))
         .await;
     }
 

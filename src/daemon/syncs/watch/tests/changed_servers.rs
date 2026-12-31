@@ -43,7 +43,14 @@ async fn create_after_rename(
 
     world
         .syncs
-        .create(name, directory, servers, is_watched, None, None)
+        .create(NewSync {
+            name,
+            directory,
+            servers,
+            is_watched,
+            base: None,
+            skipped: None,
+        })
         .await
         .map(drop)
 }
@@ -450,7 +457,14 @@ mod addition {
 
         world
             .syncs
-            .create(name("my-project"), directory, servers, true, base, None)
+            .create(NewSync {
+                name: name("my-project"),
+                directory,
+                servers,
+                is_watched: true,
+                base,
+                skipped: None,
+            })
             .await
             .map(drop)
     }
@@ -487,7 +501,14 @@ mod addition {
         let servers = BOTH.map(server).into();
         let created = world
             .syncs
-            .create(name("my-project"), renamed, servers, false, None, None)
+            .create(NewSync {
+                name: name("my-project"),
+                directory: renamed,
+                servers,
+                is_watched: false,
+                base: None,
+                skipped: None,
+            })
             .await;
         let hint = expect_error(created, "local-root-missing").hint.unwrap();
         assert!(hint.contains("--server buildbox --no-watch`"), "{hint}");
@@ -623,9 +644,14 @@ mod rename {
             }
 
             let servers = BTreeSet::from([server("buildbox")]);
-            let other = world
-                .syncs
-                .create(name("other"), renamed, servers, false, None, None);
+            let other = world.syncs.create(NewSync {
+                name: name("other"),
+                directory: renamed,
+                servers,
+                is_watched: false,
+                base: None,
+                skipped: None,
+            });
             let (rename_result, other_result) = tokio::join!(command, other);
             assert_ne!(rename_result.is_ok(), other_result.is_ok(), "{count}");
         }

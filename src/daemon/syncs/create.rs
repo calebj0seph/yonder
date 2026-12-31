@@ -20,7 +20,7 @@ use crate::{
         servers::Caller,
     },
     error::CliError,
-    ipc::sync::{Creation, State},
+    ipc::sync::{Creation, NewSync, State},
     protocol::message::{CreationRefusal, RecordState, ServerSync, SyncKey},
     sync::{id::Id, ignore::IGNORE_FILE, name::SyncName, path::WirePath, scan::LeftOut},
     transport::escape_controls,
@@ -52,15 +52,15 @@ impl Syncs {
     /// whatever Yonder did not put into the base, excluding the paths in `skipped`.
     ///
     /// A sync whose local directory was recently deleted does not keep its name or path occupied.
-    pub(super) async fn create(
-        self: &Arc<Self>,
-        name: SyncName,
-        directory: PathBuf,
-        servers: BTreeSet<ServerName>,
-        is_watched: bool,
-        base: Option<SyncName>,
-        skipped: Option<Vec<WirePath>>,
-    ) -> Result<Creation, CliError> {
+    pub(super) async fn create(self: &Arc<Self>, new: NewSync) -> Result<Creation, CliError> {
+        let NewSync {
+            name,
+            directory,
+            servers,
+            is_watched,
+            base,
+            skipped,
+        } = new;
         self.make_way(&name, &directory).await?;
 
         let config = self.config().await?;
