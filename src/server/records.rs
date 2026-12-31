@@ -123,9 +123,8 @@ pub fn check_format(root: &Path) -> Result<(), Refusal> {
     let format = read_format().map_err(|error| Refusal::RootUnusable(error.to_string()))?;
     match format {
         None | Some(FORMAT) => Ok(()),
-        Some(format) => Err(Refusal::RootTooNew(format!(
-            "a newer version of Yonder has used the data root `{}` (its files have format {format}, \
-             and this version only knows format {FORMAT})",
+        Some(_) => Err(Refusal::RootTooNew(format!(
+            "a newer version of Yonder has used the data root `{}`",
             root.display()
         ))),
     }

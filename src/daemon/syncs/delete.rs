@@ -56,7 +56,14 @@ impl Syncs {
 
         if !is_confirmed {
             return Err(if is_removal {
-                unconfirmed_removal(&config, &name, chosen, &remaining, skips_unreachable)
+                CliError {
+                    hint: Some(format!(
+                        "Run the same command with `--yes` to delete them. The local directory is not \
+                         deleted, and the sync continues on {}.",
+                        join(&remaining)
+                    )),
+                    ..unconfirmed(&config, &name, chosen)
+                }
             } else {
                 unconfirmed(&config, &name, chosen)
             });
@@ -382,7 +389,7 @@ fn nothing_deleted(mut error: CliError) -> CliError {
     // The hint for an unconfigured server already covers this.
     if error.code != SERVER_NOT_FOUND {
         error.hint = Some(format!(
-            "{} If the server is gone for good, add `--skip-unreachable`.",
+            "{} If the server is gone, add `--skip-unreachable`.",
             error.hint.unwrap_or_default()
         ));
     }
@@ -417,9 +424,8 @@ fn configuration_changed(name: &SyncName, server: &ServerName) -> CliError {
              the server"
         ),
         format!(
-            "If the configuration points to that server again later, `yonder sync list` shows \
-             `{name}` as an orphan, which `yonder sync delete {name} --orphan {server}` \
-             removes."
+            "To delete it, point {server} to that server again, then run `yonder sync delete {name} \
+             --orphan {server}`."
         ),
     )
 }
@@ -433,10 +439,9 @@ fn in_use(name: &SyncName, server: &ServerName) -> CliError {
              sync of this client"
         ),
         format!(
-            "If `yonder sync list` shows `in-use` for {server}, first restore that server's \
-             previous name in the configuration file. To delete the sync, run `yonder sync delete \
-             {name}`. If it has other servers and only this remote copy should go, add `--server` with \
-             the name of this one."
+            "If you changed a server or its data root in the configuration file, change that back. \
+             Otherwise run `yonder sync delete {name} --server \
+             {server}` (leave out `--server` if the sync has no other server)."
         ),
     )
 }
@@ -487,24 +492,4 @@ fn unconfirmed<'a>(
         "Run the same command with `--yes` to delete them. The local directory is not deleted."
             .to_owned(),
     )
-}
-
-/// Returns the [`unconfirmed`] error for a command that keeps the sync on the `remaining` servers.
-fn unconfirmed_removal(
-    config: &Config,
-    name: &SyncName,
-    chosen: &BTreeSet<ServerName>,
-    remaining: &[ServerName],
-    skips_unreachable: bool,
-) -> CliError {
-    let mut error = unconfirmed(config, name, chosen);
-
-    let hint = error.hint.get_or_insert_default();
-    *hint += &format!(" The sync continues on {}.", join(remaining));
-    if skips_unreachable {
-        *hint += " If a configured server cannot be reached now, Yonder deletes the remote copy there \
-                  as soon as the server is reachable again.";
-    }
-
-    error
 }

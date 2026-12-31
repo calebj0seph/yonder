@@ -287,10 +287,7 @@ mod old_kernels {
 
     #[test]
     fn refuses_the_version_of_landlock_before_the_required_one() {
-        expect_refusal(
-            ("PROBE_LANDLOCK_VERSION", "2"),
-            "support Landlock version 3",
-        );
+        expect_refusal(("PROBE_LANDLOCK_VERSION", "2"), "with Landlock enabled");
     }
 
     #[test]

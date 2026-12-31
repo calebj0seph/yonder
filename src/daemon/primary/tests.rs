@@ -123,17 +123,14 @@ async fn a_data_root_of_a_newer_version_has_the_same_error_as_before_the_connect
     let (primary, mut server) = Server::connect();
     let answer = async {
         let request = server.requests.recv().await.unwrap();
-        let reason = Failure("a newer version of Yonder has used it".to_owned());
-        server
-            .reply(request.request_id, Reply::RootTooNew(reason))
-            .await;
+        server.reply(request.request_id, Reply::RootTooNew).await;
     };
 
     let (opened, ()) = tokio::join!(primary.open_root(Id::random()), answer);
     let error = opened.unwrap_err();
     assert_eq!(error.code, "server-root-unusable");
     assert!(error.message.contains("newer version"), "{error:?}");
-    assert!(error.hint.unwrap().contains("that version or a newer one"));
+    assert!(error.hint.unwrap().contains("newest version of Yonder"));
 }
 
 /// The hello refuses a data root with control characters, but not with characters that hide or reorder text.

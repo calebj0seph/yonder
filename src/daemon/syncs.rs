@@ -24,8 +24,8 @@ use super::{
     watcher::StartWatcher,
 };
 use crate::{
-    config::{Config, ConfigError, ServerName},
-    error::{CliError, MISSING_SERVER_ADVICE, SERVER_NOT_FOUND},
+    config::{Config, ServerName},
+    error::{CliError, SERVER_NOT_FOUND},
     ipc::sync::{Started, Stopped, SyncRequest, UnavailableServer},
     protocol::message::{RecordState, ServerSync},
     sync::{id::Id, name::SyncName},
@@ -535,12 +535,16 @@ fn combine(errors: Vec<(ServerName, CliError)>) -> CliError {
 /// Returns the missing-server error for a server already referenced by a sync. Server names passed by the
 /// user get the error from [`Config::server`] instead, because the user can correct the argument.
 fn missing_server(server: &ServerName) -> CliError {
-    CliError {
-        hint: Some(format!(
-            "Syncs still use this server. {MISSING_SERVER_ADVICE}"
-        )),
-        ..ConfigError::ServerNotFound(server.clone()).into()
-    }
+    CliError::new(
+        SERVER_NOT_FOUND,
+        3,
+        format!("there is no server called `{server}`, but a sync still uses it"),
+        format!(
+            "Add the server again under this name. If it is gone, run `yonder sync delete <NAME> \
+             --server {server} --skip-unreachable` instead (leave out `--server` if the sync has \
+             no other server)."
+        ),
+    )
 }
 
 fn refuse_other_server(name: &SyncName, sync: &Sync, server: &ServerName) -> Result<(), CliError> {
@@ -560,9 +564,8 @@ fn not_created(name: &SyncName, sync: &Sync, server: &ServerName) -> CliError {
         6,
         format!("{server} does not have the sync `{name}` or its directory"),
         format!(
-            "Run `yonder sync create \"{directory}\" --name {name} {}` with any other options you \
-             used before. That command recreates the sync on any server where it is missing, and \
-             the next flush copies the files again.",
+            "Run `yonder sync create \"{directory}\" --name {name} {}` with the other options \
+             that you used before to create it there again.",
             creation_options(sync)
         ),
     )
@@ -598,11 +601,10 @@ fn deleted_with_directory(name: &SyncName, directory: &LocalDirectory) -> CliErr
         "sync-not-found",
         3,
         format!(
-            "`{name}` no longer exists. Its local directory `{directory}` was deleted, so Yonder \
-             deletes the sync on its servers too"
+            "`{name}` no longer exists, because its local directory `{directory}` was deleted. \
+             Yonder deletes its remote copies too"
         ),
-        "No action is needed. Run `yonder sync list` to see which servers still have a remote copy."
-            .to_owned(),
+        "Run `yonder sync list` to see which servers still have a remote copy.".to_owned(),
     )
 }
 
@@ -615,10 +617,9 @@ fn local_root_missing(name: &SyncName, sync: &Sync) -> CliError {
             sync.directory
         ),
         format!(
-            "Restore the original directory. If you renamed it, run `yonder sync create \
-             <DIRECTORY> --name {name} {}` with the new path, and add other servers only after \
-             that. If the directory is gone for good, copy any files you still need from the \
-             servers and then run `yonder sync delete {name}` to delete the sync and its remote copies.",
+            "If you renamed it, run `yonder sync create <DIRECTORY> --name {name} {}` with the new \
+             path. If you deleted it, save any files you need from the servers, then run `yonder sync \
+             delete {name}`.",
             creation_options(sync)
         ),
     )

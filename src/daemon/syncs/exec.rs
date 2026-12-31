@@ -163,7 +163,7 @@ impl Syncs {
 
 fn stopped_before(name: &SyncName) -> CliError {
     CliError {
-        message: format!("`{name}` was stopped, so the program was not started"),
+        message: format!("`{name}` was stopped, so the command did not run"),
         ..stopped(name)
     }
 }
@@ -174,7 +174,7 @@ fn lost_before(server: &ServerName) -> CliError {
         UNAVAILABLE,
         format!(
             "lost the connection to {server} before the server received the request to start the \
-             program"
+             command"
         ),
         "Nothing has run. Run the command again.".to_owned(),
     )
@@ -185,7 +185,7 @@ fn machine_unknown(server: &ServerName) -> CliError {
         "exec-unavailable",
         UNAVAILABLE,
         format!(
-            "{server} hides its boot ID, so Yonder cannot verify that the program would run in \
+            "{server} hides its boot ID, so Yonder cannot verify that the command would run in \
              the same directory it flushed to"
         ),
         "Nothing has run. On a Linux server, allow this login to read \

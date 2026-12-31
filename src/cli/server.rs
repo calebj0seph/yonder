@@ -19,7 +19,7 @@ use crate::{
         primary::{ANOTHER_ROOT, Primary, requests::memory::Budget},
         registry::Registry,
     },
-    error::{CliError, MISSING_SERVER_ADVICE},
+    error::CliError,
     ipc::sync::SyncRequest,
     protocol::hello::{PROTOCOL_VERSION, ServerDetails},
     sync::{id::Id, name::SyncName},
@@ -64,8 +64,8 @@ Error codes (exit code 4):
   server-auth-failed           The SSH server refused the login. Do not retry
                                unchanged
   server-binary-missing        The server could not find the `yonder` command
-  server-version-mismatch      The client and the server have different builds
-                               of Yonder
+  server-version-mismatch      The client and the server have different
+                               versions of Yonder
   server-output-corrupt        Unexpected output, such as from a startup file,
                                appeared before Yonder's first message
   server-kernel-too-old        The server runs a Linux kernel older than 5.8
@@ -90,7 +90,7 @@ pub enum ServerCommand {
     ///
     /// The server needs macOS, or Linux 6.2 or later on x86-64 or ARM64. Older Linux
     /// kernels can be refused if they lack sandbox support, and `yonder serve --help`
-    /// on the server explains `--no-sandbox`. Install the same build of `yonder` on
+    /// on the server explains `--no-sandbox`. Install the same version of `yonder` on
     /// the server, in PATH or at `--remote-command`.
     ///
     /// Each client (one user on one computer) needs its own data root, so the server is
@@ -261,13 +261,18 @@ async fn remove(name: ServerName, path: &Path) -> Result<Output, CliError> {
         Ok(syncs) => {
             let names: Vec<_> = syncs.iter().map(SyncName::as_str).collect();
             text += &format!(
-                "\n\nwarning: these syncs still use {name}: {}\n{MISSING_SERVER_ADVICE}",
+                "\n\nwarning: these syncs still use {name}: {}\nhint: Take {name} out of each one with \
+                 `yonder sync delete <NAME> --server {name} --skip-unreachable` (leave out \
+                 `--server` if the sync has no other server).",
                 names.join(", ")
             );
         }
         Err(warning) => {
             let hint = warning.hint.as_deref().unwrap_or_default();
-            text = format!("Removed {name}.\n\nwarning: {}\n{hint}", warning.message);
+            text = format!(
+                "Removed {name}.\n\nwarning: {}\nhint: {hint}",
+                warning.message
+            );
         }
     }
 
@@ -281,20 +286,15 @@ async fn remove(name: ServerName, path: &Path) -> Result<Output, CliError> {
 /// Returns the warning after the daemon could not learn that server `name` was removed, so it can still have
 /// deletions for that name.
 fn not_notified(name: &ServerName, error: CliError) -> CliError {
-    let advice = format!(
-        "Do not add {name} again until `yonder sync list` succeeds. Until then, Yonder could carry \
-         out deletions there that it had not finished."
-    );
-
     CliError {
         message: format!(
-            "could not tell Yonder's background process (the daemon) that {name} was removed: {}",
+            "the daemon (Yonder's background process) does not know yet that {name} was removed: {}",
             error.message
         ),
-        hint: Some(match error.hint {
-            Some(hint) => format!("{advice} {hint}"),
-            None => advice,
-        }),
+        hint: Some(format!(
+            "Do not add {name} again until `yonder sync list` succeeds, because Yonder could still \
+             carry out unfinished deletions there."
+        )),
         ..error
     }
 }

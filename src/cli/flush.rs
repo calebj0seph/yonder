@@ -12,9 +12,8 @@ use super::{
     table::table,
 };
 use crate::{
-    advice::how_to_start,
     config::ServerName,
-    error::CliError,
+    error::{CliError, UNREADABLE_HINT, how_to_start},
     ipc::{
         flush::{
             CopyChanges, FlushReport, FlushedCopy, FlushedSync, PathList, Verification,
@@ -273,8 +272,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
                 escape_controls(&unread.path),
                 escape_controls(&unread.message)
             ),
-            "Close the program using the file, or fix its permissions, and run the command again."
-                .to_owned(),
+            UNREADABLE_HINT.to_owned(),
         ));
     }
 
@@ -291,7 +289,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
     let (code, message) = if let Some(servers) = servers_with(VerificationResult::Different) {
         (
             "files-differ",
-            format!("files of `{name}` on {servers} differ from the local directory"),
+            format!("`{name}` on {servers} differs from the local directory"),
         )
     } else {
         let servers = servers_with(VerificationResult::Unclear)?;
@@ -302,8 +300,8 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
             return Some(CliError {
                 code: "executable-bits-unclear".into(),
                 message: format!(
-                    "Yonder cannot determine which files in `{name}` are executable and which are \
-                     symlinks, because {}",
+                    "Yonder cannot tell which files in `{name}` are executable and which are symlinks: \
+                     {}",
                     problem.message
                 ),
                 hint: problem.hint.clone(),
@@ -327,7 +325,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
     let flush_command = format!("yonder flush {name}{server_options}");
     let hint = if verification.is_stopped {
         format!(
-            "The sync is stopped. {} After that, run `{flush_command}` to bring the remote copies up to \
+            "The sync is stopped. {}, then run `{flush_command}` to bring the remote copies up to \
              date.",
             how_to_start(name)
         )
@@ -335,7 +333,6 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
         format!("Run `{flush_command}` to bring the remote copies up to date.")
     };
 
-    let message = format!("{message}. No files were changed");
     Some(CliError::new(code, 6, message, hint))
 }
 

@@ -50,21 +50,15 @@ use std::path::Path;
 pub mod tests;
 
 /// Yonder may have created the blocking file itself, because macOS treats `file` and `File` as the same name.
-const FILE_IN_THE_WAY: &str = "something else is already at this path. Move it out of the way on \
-                               the server, or delete it if it is not needed";
+const FILE_IN_THE_WAY: &str = "something else is already at this path";
 
-const CHANGED_IN_THE_WAY: &str = "this path is no longer excluded by `.yonderignore`, but it was \
-                                  modified on the server while it was. \
-                                  Move it out of the way on the server, or delete it if it is not \
-                                  needed";
+const CHANGED_IN_THE_WAY: &str =
+    "this path was modified on the server while `.yonderignore` excluded it";
 
-const DIRECTORY_IN_THE_WAY: &str = "a directory that Yonder did not create, or that still contains \
-                                    something else, is in the way. Move it out of the way on the \
-                                    server, or delete it if its contents are not needed";
+const DIRECTORY_IN_THE_WAY: &str =
+    "a directory that Yonder did not create, or that still contains something else";
 
-const MOUNT_IN_THE_WAY: &str = "something is mounted at this path, and Yonder never modifies what \
-                                is mounted. Unmount it on the server, or exclude the path with \
-                                `.yonderignore`";
+const MOUNT_IN_THE_WAY: &str = "something is mounted at this path";
 
 /// A file, link or directory that the client wants at a path.
 #[derive(Debug)]

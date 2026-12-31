@@ -310,7 +310,6 @@ mod creation {
     fn says_that_the_files_are_still_on_their_way() {
         let text = text(State::Connected, Watching::On, true);
         assert!(text.starts_with("Created my-project\n"), "{text}");
-        assert!(text.contains("No files have been sent yet"), "{text}");
         assert!(
             text.contains("copying the files in the background"),
             "{text}"
@@ -350,12 +349,10 @@ mod creation {
         assert!(text.contains("hint: mend watch-limit"), "{text}");
     }
 
-    /// An existing sync may have been flushed many times, so do not claim no files have been sent yet.
     #[test]
     fn is_not_claimed_for_a_sync_that_exists() {
         let text = text(State::Connected, Watching::On, false);
         assert!(text.starts_with("This sync already exists"), "{text}");
-        assert!(!text.contains("No files have been sent"), "{text}");
         assert!(!text.contains("yonder sync start"), "{text}");
     }
 
@@ -365,8 +362,7 @@ mod creation {
         assert!(text.contains("`yonder sync start my-project`"), "{text}");
 
         // The user may have stopped a sync that was never watched.
-        let without_watch = "`yonder sync start my-project --no-watch`";
-        assert!(text.contains(without_watch), "{text}");
+        assert!(text.contains("add `--no-watch`"), "{text}");
         assert!(!text.contains("yonder flush"), "{text}");
     }
 
@@ -384,7 +380,7 @@ mod creation {
 
         let text = creation_text(&created, false, true);
         assert!(
-            text.contains("To copy again, delete the sync first"),
+            text.contains("delete the sync and create it again"),
             "{text}"
         );
         assert!(

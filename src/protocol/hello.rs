@@ -136,16 +136,16 @@ pub enum HelloError {
     Closed,
 
     /// The peer sent unexpected bytes before the hello, such as output from a shell startup file.
-    #[error("expected a hello, received \"{}\"", .sample.escape_ascii())]
+    #[error("received \"{}\"", .sample.escape_ascii())]
     NotHello {
         /// The first bytes received, at most 256.
         sample: Vec<u8>,
     },
 
     #[error(
-        "protocol version mismatch: this side uses version {} (yonder {}), and the other side \
-         uses version {} (yonder {})",
-        .ours.protocol, .ours.software, .theirs.protocol, .theirs.software.escape_debug()
+        "the other side runs Yonder {} (protocol version {}), and this side runs Yonder {} \
+         (protocol version {})",
+        .theirs.software.escape_debug(), .theirs.protocol, .ours.software, .ours.protocol
     )]
     VersionMismatch { ours: Versions, theirs: Versions },
 

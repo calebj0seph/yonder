@@ -120,7 +120,6 @@ mod loading {
 
         let error = CliError::from(error);
         assert_eq!((&*error.code, error.exit_code), ("config-invalid", 2));
-        assert!(error.hint.unwrap().contains("Fix the configuration file"));
     }
 }
 

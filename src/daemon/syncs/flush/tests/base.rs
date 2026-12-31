@@ -168,12 +168,7 @@ async fn goes_on_with_the_base_after_a_lost_connection_and_a_restart() {
     place.network.cut_after("devbox", &[600, 600, 600]);
 
     let copy = flush_named(&place.syncs, "my-feature").await;
-    expect_failure(
-        &copy,
-        "server-connection-lost",
-        4,
-        "Run the same command again",
-    );
+    expect_failure(&copy, "server-connection-lost", 4, "Run the command again");
     assert!(place.has_base("my-feature"));
 
     place.syncs = place.network.syncs();
@@ -281,7 +276,7 @@ async fn goes_on_with_the_base_after_a_file_could_not_be_read() {
 
     let copy = flush_named(&place.syncs, "my-feature").await;
     drop(locked);
-    expect_failure(&copy, "file-unreadable", 6, "close any program");
+    expect_failure(&copy, "file-unreadable", 6, "Close the program");
 
     let sent = place.send().await;
     assert!(sent < FEW, "{sent}");

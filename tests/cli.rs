@@ -218,7 +218,10 @@ mod errors {
             .unwrap();
 
         let text = String::from_utf8(output.stderr).unwrap();
-        assert!(text.contains("contains the home directory"), "{text}");
+        assert!(
+            text.contains("is the home directory or a directory above it"),
+            "{text}"
+        );
     }
 
     #[test]

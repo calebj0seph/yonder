@@ -1,11 +1,10 @@
 //! Formatting for watched sync state, automatic flushes and related warnings.
 
 use crate::{
-    advice::{how_to_start, start_command},
     cli::paths::shorten,
     config::ServerName,
-    error::{CliError, UNAVAILABLE},
-    ipc::sync::{AutomaticFlushes, Creation, Reports, ServerReport, State, SyncReport, Watching},
+    error::{CliError, UNAVAILABLE, how_to_start},
+    ipc::sync::{AutomaticFlushes, Reports, ServerReport, State, SyncReport, Watching},
     sync::name::SyncName,
     transport::{error::LOGIN_REFUSED, escape_controls},
 };
@@ -169,7 +168,7 @@ pub fn unfinished_text(servers: &[ServerName]) -> String {
 
 /// Formats the guidance shown after `yonder sync create`, given whether the command requested watching
 /// (`is_watched`).
-pub fn after_creation(Creation { sync, is_new, .. }: &Creation, is_watched: bool) -> String {
+pub fn after_creation(sync: &SyncReport, is_watched: bool) -> String {
     let name = &sync.name;
     let is_stopped = sync.servers.iter().any(|on| on.state == State::Stopped);
 
@@ -177,34 +176,28 @@ pub fn after_creation(Creation { sync, is_new, .. }: &Creation, is_watched: bool
         // The command had no `--no-watch`, but the sync may have been stopped while it was not watched,
         // so we name both ways to start it.
         return format!(
-            "This sync is stopped, so nothing is being copied. {}",
+            "This sync is stopped, so nothing is being copied. {}.",
             how_to_start(name)
         );
     }
 
     if is_stopped {
-        let start = start_command(name, false);
         return format!(
-            "This sync is stopped, so nothing is being copied. Run `{start}` to start it, then \
-             `yonder flush {name}` to copy missing changes to its servers."
+            "This sync is stopped, so nothing is being copied. Run `yonder sync start {name} \
+             --no-watch` to start it, then `yonder flush {name}` to copy missing changes to its \
+             servers."
         );
     }
 
-    let guidance = after_start(name, sync.watching.as_ref().unwrap_or(&Watching::Off));
-
-    if *is_new {
-        format!("No files have been sent yet. {guidance}")
-    } else {
-        guidance
-    }
+    after_start(name, sync.watching.as_ref().unwrap_or(&Watching::Off))
 }
 
 /// Formats the guidance shown for a started sync explaining how changes reach its servers.
 pub fn after_start(name: &SyncName, watching: &Watching) -> String {
     match watching {
         Watching::On | Watching::Starting => format!(
-            "Yonder is copying the files in the background and will copy future changes automatically. \
-             Run `yonder flush {name}` to wait until the servers have everything."
+            "Yonder is copying the files in the background. Run `yonder flush {name}` to wait until the \
+             servers have everything."
         ),
         Watching::Off => format!(
             "Yonder is not watching this sync. Run `yonder flush {name}` to copy changes to the servers."

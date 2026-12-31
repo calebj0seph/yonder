@@ -251,7 +251,7 @@ fn stay_untouched_after_a_newer_version_has_used_the_data_root() {
         let message = error["message"].to_string();
         assert!(message.contains("newer version of Yonder"), "{message}");
         let hint = error["hint"].to_string();
-        assert!(hint.contains("that version or a newer one"), "{hint}");
+        assert!(hint.contains("newest version of Yonder"), "{hint}");
     };
 
     for command in [&["server", "check", "devbox"][..], &["flush", "my-project"]] {

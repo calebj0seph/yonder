@@ -99,22 +99,18 @@ mod hostile_input {
     fn rejects_bytes_after_the_message() {
         // A request ID, an empty string, empty data and one byte too many.
         let error = decode(&[0, 0, 0, 4, 1, 0, 0, 9]).unwrap_err();
-        assert!(matches!(error, FrameError::UnknownMessage { .. }));
+        assert!(matches!(error, FrameError::UnknownMessage));
     }
 
     #[test]
-    fn names_a_message_that_this_version_does_not_know() {
+    fn rejects_a_message_that_this_version_does_not_know() {
         // The request ID 7, and the tenth kind of message with one byte of data.
         let bytes = [0, 0, 0, 3, 7, 9, b'x'];
         let error = FrameCodec::<Message<Request>>::new()
             .decode(&mut BytesMut::from(&bytes[..]))
             .unwrap_err();
 
-        assert_eq!(
-            error.to_string(),
-            "received a message that this build of Yonder does not recognise \
-             (ID 7, starts with \"\\tx\")"
-        );
+        assert!(matches!(error, FrameError::UnknownMessage));
     }
 
     #[tokio::test]

@@ -72,7 +72,7 @@ fn does_not_replace_a_file_of_a_newer_version() {
     fs::write(&registry.path, newer).unwrap();
 
     let opened = Registry::open(registry.path.clone());
-    assert!(matches!(opened, Err(OpenError::TooNew(2))));
+    assert!(matches!(opened, Err(OpenError::TooNew)));
     assert_eq!(fs::read_to_string(&registry.path).unwrap(), newer);
 }
 

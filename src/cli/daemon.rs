@@ -14,7 +14,7 @@ pub const DAEMON_HELP: &str = "\
 Error codes (exit code 7):
   daemon-other-build    The running daemon is from a different build. Run
                         `yonder daemon restart`, which also stops running
-                        flushes and programs started by `yonder exec`
+                        flushes and `yonder exec` commands
   daemon-start-failed   The daemon failed to start
   daemon-not-answering  The daemon is running but not responding
   daemon-stopped        The daemon stopped before responding";
@@ -110,8 +110,8 @@ pub async fn start(directory: &StateDirectory) -> Result<AnyDaemon, CliError> {
             "daemon-can-end",
             0,
             "the daemon may exit when the program running this command ends".to_owned(),
-            "To avoid this, run `yonder daemon restart` in your own terminal. This also stops \
-             running flushes and every program started by `yonder exec`."
+            "To avoid this, run `yonder daemon restart` in your own terminal (this ends running \
+             flushes and `yonder exec` commands)."
                 .to_owned(),
         );
         print_warning(&warning, IS_JSON.get() == Some(&true));

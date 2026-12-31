@@ -61,8 +61,7 @@ pub fn read_raw(directory: impl AsFd, name: impl Arg) -> io::Result<Raw> {
 fn kernel_too_old() -> io::Error {
     let version = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     let message = format!(
-        "Yonder needs Linux 5.8 or later, but this server runs {}, which does not report \
-         mount points",
+        "this server runs Linux {}, which is too old for Yonder",
         version.trim_end()
     );
     io::Error::new(io::ErrorKind::Unsupported, message)

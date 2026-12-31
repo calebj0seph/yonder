@@ -208,8 +208,7 @@ fn with_retry(error: CliError, name: &SyncName, server: &ServerName) -> CliError
     }
 
     let retry = format!(
-        "Yonder retries within {} minutes, or you can run `yonder flush {name} --server {server}` \
-         to retry immediately.",
+        "Yonder retries within {} minutes, or at once with `yonder flush {name} --server {server}`.",
         LAST_RETRY.as_secs() / 60
     );
 

@@ -612,14 +612,15 @@ fn started_output(name: &SyncName, started: &Started) -> Output {
 
 fn creation_text(created: &Creation, is_watched: bool, with_untracked: bool) -> String {
     let text = sync_text(&created.sync);
-    let next = after_creation(created, is_watched);
+    let next = after_creation(&created.sync, is_watched);
 
     if created.is_new {
         return format!("Created {text}\n\n{next}");
     }
 
     let untracked_note = if with_untracked {
-        "\n\nNothing was copied on servers that already had this sync. To copy again, delete the sync first."
+        "\n\n`--with-untracked` copied nothing on servers that already had this sync. To use it there, \
+         delete the sync and create it again."
     } else {
         ""
     };
@@ -639,10 +640,12 @@ fn name_of(directory: &Path) -> Result<SyncName, CliError> {
         .unwrap_or_default();
     SyncName::try_from(name.to_owned()).map_err(|error| {
         let name = escape_controls(name);
-        CliError::usage(format!(
-            "cannot use directory name `{name}` as the sync name (pass `--name` to choose one): \
-             {error}"
-        ))
+        CliError {
+            hint: Some("Pass `--name` to choose a name.".to_owned()),
+            ..CliError::usage(format!(
+                "the directory name `{name}` cannot be the sync name: {error}"
+            ))
+        }
     })
 }
 
@@ -702,9 +705,7 @@ fn deletion_text(name: &SyncName, removed: &BTreeSet<ServerName>, deletion: &Del
     if !deletion.missing.is_empty() {
         let missing = join(&deletion.missing);
         text += &format!(
-            "\n\nwarning: {missing} did not have the remote copy, so nothing was deleted there. If `yonder sync list` \
-             shows an orphan named {name}, a server's configuration has changed, and you can delete that \
-             orphan with `--orphan`"
+            "\n\nwarning: {missing} did not have the remote copy, so nothing was deleted there"
         );
     }
 
@@ -717,8 +718,7 @@ fn deletion_text(name: &SyncName, removed: &BTreeSet<ServerName>, deletion: &Del
         if !deletion.owing.is_empty() {
             let owing = join(&deletion.owing);
             text += &format!(
-                ". Yonder will delete it on {owing} as soon as the server is reachable again. If the server is \
-                 gone for good, run `yonder server remove` for it"
+                ". Yonder will delete it on {owing} as soon as the server is reachable again"
             );
         }
     }

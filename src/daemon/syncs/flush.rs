@@ -16,7 +16,6 @@ use tracing::{debug, info};
 
 use super::{Syncs, blocking, not_created, refuse_other_server, scan::scan_failed};
 use crate::{
-    advice::how_to_start,
     config::ServerName,
     daemon::{
         local::OpenDirectory,
@@ -24,7 +23,7 @@ use crate::{
         registry::{LocalKey, Registry, Sync, SyncState},
         servers::{Caller, NOT_USED},
     },
-    error::CliError,
+    error::{CliError, how_to_start},
     ipc::{
         flush::{CopyChanges, FlushReport, FlushedCopy, FlushedSync, PathList},
         sync::FlushedSyncs,
@@ -213,8 +212,8 @@ impl Syncs {
                         "sync-not-found",
                         3,
                         format!("the current directory `{shown}` does not belong to any sync"),
-                        "Pass a sync name, or change into the local directory of a sync first. Run `yonder \
-                         sync list` to see your syncs and their directories."
+                        "Pass a sync name, or run the command inside a sync's local directory. `yonder sync \
+                         list` shows both."
                             .to_owned(),
                     )
                 })?;
@@ -315,9 +314,8 @@ impl Syncs {
                     sync.directory
                 ),
                 format!(
-                    "To flush without what `.yonderignore` lists, run the same command without \
-                     `--without-ignore-file`. If `{}` no longer needs `.yonderignore`, delete the file \
-                     first.",
+                    "Run the command without `--without-ignore-file`, or delete `.yonderignore` first if \
+                     `{}` no longer needs it.",
                     key.name
                 ),
             ));
@@ -690,7 +688,7 @@ pub(super) fn stopped(name: &SyncName) -> CliError {
         "sync-stopped",
         6,
         format!("`{name}` is stopped, so nothing was copied"),
-        format!("{} Run the command again after that.", how_to_start(name)),
+        format!("{}, then run the command again.", how_to_start(name)),
     )
 }
 
@@ -703,10 +701,6 @@ fn timed_out(name: &SyncName, server: &ServerName, limit: Duration) -> CliError 
              the background",
             limit.as_secs()
         ),
-        "Run the same command again to keep waiting, and to copy later changes too. If the flush never \
-         finishes, run \
-         `yonder daemon restart`, which stops every running flush and every program started by \
-         `yonder exec`."
-            .to_owned(),
+        "Run the command again to keep waiting.".to_owned(),
     )
 }

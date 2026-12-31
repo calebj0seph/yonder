@@ -23,12 +23,11 @@ mod tests;
 
 /// Hint shown when the operating system denies permission to read a local directory.
 pub const ACCESS_HINT: &str = if cfg!(target_os = "macos") {
-    "Check that you have permission to read the directory. For Documents, Desktop, Downloads and \
-     other volumes, allow access for your terminal in System Settings under Privacy & Security, in \
-     Files & Folders or Full Disk Access. Then quit and reopen the terminal, and run `yonder daemon \
-     restart`, which also stops running flushes and every program started by `yonder exec`."
+    "Check the directory's permissions. If they are right, allow your terminal to access it in System \
+     Settings (Privacy & Security, then Files & Folders or Full Disk Access), reopen the terminal and \
+     run `yonder daemon restart` (this ends running flushes and `yonder exec` commands)."
 } else {
-    "Check that you have permission to read the directory, then try again."
+    "Check that you have permission to read the directory, then run the command again."
 };
 
 /// Identity of a local directory that is independent of path spelling and distinguishes it from any

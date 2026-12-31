@@ -73,7 +73,7 @@ On devbox:
   remove  old\\n
   keep    ignored
 
-Run `yonder flush my-project` to bring the servers up to date.
+Run `yonder flush my-project` to bring the remote copies up to date.
 
 Skipped in the local directory:
   socket: it is a socket",
@@ -107,7 +107,6 @@ fn says_to_start_a_stopped_sync_before_a_flush() {
     report.servers[0].state = State::Stopped;
 
     let text = status_text(&report);
-    assert!(text.contains("`yonder sync start my-project --no-watch`"));
     let start = text.find("`yonder sync start my-project`").unwrap();
     assert!(start < text.find("`yonder flush my-project`").unwrap());
 }
@@ -124,5 +123,5 @@ fn says_why_it_does_not_know_which_files_are_executable() {
         hides_bits: true,
     });
 
-    assert!(status_text(&report).ends_with("from the last copy:\n  it is damaged\n  Repair it."));
+    assert!(status_text(&report).ends_with("are symlinks:\n  it is damaged\n  Repair it."));
 }

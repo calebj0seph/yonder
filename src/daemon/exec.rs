@@ -142,7 +142,7 @@ pub async fn run<S: AsyncRead + AsyncWrite>(
         _ = next(&mut command.incoming) => None,
         started = startup => match started {
             Ok((starting, end)) => {
-                info!("running a program in {} on {}", request.sync, request.server);
+                info!("running a command in {} on {}", request.sync, request.server);
                 relay(starting, end, &request, &mut command, syncs).await
             }
             Err(error) => error.map(Answer::Failed),
@@ -276,9 +276,7 @@ fn not_started(reason: NotStarted, request: &ExecRequest) -> CliError {
                  flushed to",
                 request.sync
             ),
-            "Nothing has run. Run the command again to flush the sync to the current directory on \
-             the server."
-                .to_owned(),
+            "Nothing has run. Run the command again.".to_owned(),
         ),
         NotStarted::Directory(failure) => CliError::new(
             SERVER_FAILED,
@@ -308,6 +306,6 @@ fn deleted(sync: &SyncName) -> CliError {
         "sync-deleted",
         6,
         format!("Yonder ended the command because `{sync}` is being deleted on the server"),
-        "The program may have run in full or in part.".to_owned(),
+        "The command may have run in full or in part.".to_owned(),
     )
 }

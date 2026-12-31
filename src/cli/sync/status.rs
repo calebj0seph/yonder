@@ -5,11 +5,11 @@ use super::{
     watching::{automatic_text, watched_text},
 };
 use crate::{
-    advice::how_to_start,
     cli::{
         paths::{executable_problem_text, is_directory, left_out_text, path_lines},
         table::table,
     },
+    error::how_to_start,
     ipc::sync::{DifferentPaths, State, SyncReport},
     transport::escape_controls,
 };
@@ -95,11 +95,12 @@ fn flush_advice(sync: &SyncReport) -> String {
     let is_stopped = sync.servers.iter().any(|on| on.state == State::Stopped);
     if is_stopped {
         format!(
-            "\n\nThe sync is stopped. {} After that, run `yonder flush {name}` to bring the servers up to date.",
+            "\n\nThe sync is stopped. {}, then run `yonder flush {name}` to bring the remote copies up to \
+             date.",
             how_to_start(name)
         )
     } else {
-        format!("\n\nRun `yonder flush {name}` to bring the servers up to date.")
+        format!("\n\nRun `yonder flush {name}` to bring the remote copies up to date.")
     }
 }
 

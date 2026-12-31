@@ -425,7 +425,7 @@ async fn that_never_end_are_reported_after_an_upload_in_each_round() {
         &copy,
         "file-changing",
         6,
-        "Try again when nothing is writing to that path",
+        "Run the command again when nothing is writing to that path",
     );
     assert_eq!(uploads, 3);
 }
@@ -458,7 +458,7 @@ async fn that_lose_a_file_in_each_round_are_reported() {
     let copy = flush(&syncs).await;
     network.cancel_before("devbox");
 
-    let hint = "Try again when nothing is writing to that path";
+    let hint = "Run the command again when nothing is writing to that path";
     expect_failure(&copy, "file-changing", 6, hint);
     assert_eq!(rounds.load(Ordering::Relaxed), 3);
     assert_eq!(on_server(&network, "z").as_deref(), Some("old"));

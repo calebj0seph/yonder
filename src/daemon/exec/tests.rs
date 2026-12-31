@@ -453,7 +453,7 @@ mod before_the_start {
         let error = error(&mut last).await;
         assert_eq!(error.code, "sync-stopped");
         // The flush has ended by then.
-        let expected = "`my-project` was stopped, so the program was not started";
+        let expected = "`my-project` was stopped, so the command did not run";
         assert_eq!(error.message, expected);
         assert!(dials.try_recv().is_err(), "another login");
 

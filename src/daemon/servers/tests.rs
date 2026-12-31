@@ -102,6 +102,21 @@ mod failure {
         assert!(connect(&servers).await.is_ok());
     }
 
+    /// The daemon repeats the failure for 15 seconds, so running the command again at once would not help.
+    #[tokio::test(start_paused = true)]
+    async fn suggests_the_check_when_the_connection_ends_before_the_data_root_is_open() {
+        let (network, servers) = devbox(Condition::Up);
+        network.cut_after("devbox", &[0]);
+
+        let opened = servers.primary(&name(), Caller::Command).await;
+        let error = opened.err().unwrap();
+        assert_eq!(error.code, "server-connection-lost");
+
+        let hint = error.hint.unwrap();
+        assert!(hint.contains("`yonder server check devbox`"), "{hint}");
+        assert!(!hint.contains("the command again"), "{hint}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn never_repeats_a_refused_login() {
         let (network, servers) = devbox(Condition::RefusesLogins);

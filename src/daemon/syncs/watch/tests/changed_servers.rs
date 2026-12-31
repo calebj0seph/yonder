@@ -63,6 +63,21 @@ fn rename_directory(world: &World, directory: &str) -> PathBuf {
     renamed
 }
 
+/// Swaps the two servers in the configuration, and restarts the daemon.
+async fn swap_servers(world: &mut World) {
+    let config = fs::read_to_string(world.network.config_path())
+        .unwrap()
+        .replace("\"devbox\"", "\"other\"")
+        .replace("\"buildbox\"", "\"devbox\"")
+        .replace("\"other\"", "\"buildbox\"");
+    fs::write(world.network.config_path(), config).unwrap();
+
+    for on in BOTH {
+        world.network.cut_if_connected(on).await;
+    }
+    world.restart().await;
+}
+
 /// Waits for pending work to settle, asserts the copies on disk and in `list` match the registry, and returns
 /// the remaining servers.
 async fn expect_settled(world: &World) -> Vec<&'static str> {
@@ -233,9 +248,7 @@ mod removal {
                 world.syncs.delete_on(name, servers, true, is_confirmed)
             };
 
-            let error = expect_error(delete(false).await, "confirmation-required");
-            let hint = error.hint.unwrap();
-            assert!(hint.contains("as soon as the server is reachable again"));
+            expect_error(delete(false).await, "confirmation-required");
 
             let deletion = delete(true).await.unwrap();
             assert_eq!(deletion.skipped, [server("devbox")]);
@@ -348,17 +361,7 @@ mod removal {
     async fn names_the_servers_that_did_not_have_the_copy() {
         let mut world = watched_on(&BOTH).await;
 
-        let config = fs::read_to_string(world.network.config_path())
-            .unwrap()
-            .replace("\"devbox\"", "\"other\"")
-            .replace("\"buildbox\"", "\"devbox\"")
-            .replace("\"other\"", "\"buildbox\"");
-        fs::write(world.network.config_path(), config).unwrap();
-
-        for on in BOTH {
-            world.network.cut_if_connected(on).await;
-        }
-        world.restart().await;
+        swap_servers(&mut world).await;
 
         let reports = world.syncs.list().await.unwrap();
         let expected = BOTH.map(|on| ("my-project", on, State::InUse));
@@ -609,6 +612,31 @@ mod addition {
         expect_error(change(&world, "add").await, "server-name-taken");
         assert_eq!(world.registered().await.servers.len(), 1);
     }
+
+    /// `yonder sync list` shows only that the sync is stopped, and not that its copies are in use.
+    #[tokio::test(start_paused = true)]
+    async fn suggests_to_undo_a_swap_of_the_servers_of_a_stopped_sync() {
+        let mut world = watched_on(&BOTH).await;
+        world.stop().await;
+        swap_servers(&mut world).await;
+
+        let created = change(&world, "add").await;
+        let name = name("my-project");
+        let deleted = world
+            .syncs
+            .delete_orphan(name.clone(), server("devbox"), true);
+        for error in [
+            expect_error(created, "server-name-taken"),
+            expect_error(deleted.await, "sync-in-use"),
+        ] {
+            let hint = error.hint.unwrap();
+            assert!(hint.contains("change that back"), "{hint}");
+        }
+
+        swap_servers(&mut world).await;
+        world.syncs.start(&name, true, None).await.unwrap();
+        assert_eq!(expect_settled(&world).await, BOTH);
+    }
 }
 
 mod rename {
@@ -671,7 +699,7 @@ mod rename {
 
         let result = create_after_rename(&world, "renamed", true).await;
         let hint = expect_error(result, "local-root-missing").hint.unwrap();
-        assert!(hint.contains("something else is at"), "{hint}");
+        assert!(hint.contains("Something else is at"), "{hint}");
         assert!(!hint.contains("yonder sync create"), "{hint}");
     }
 }

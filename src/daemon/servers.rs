@@ -16,7 +16,7 @@ use tracing::{info, warn};
 
 use super::{
     primary::{
-        Primary,
+        CONNECTION_LOST, Primary,
         requests::{Requests, memory::Budget},
     },
     registry::{OwedDeletion, Registry},
@@ -218,16 +218,20 @@ impl Failure {
             return Self::other(name, reported, caller);
         }
 
-        let hint = reported.hint.unwrap_or_default();
+        // `ConnectError` advises to run the command again, but the daemon does not log in again until this
+        // check succeeds.
         reported.hint = Some(format!(
-            "{hint} Then run `yonder server check {name}` so Yonder can log in again."
+            "Make `ssh {}` log in without a prompt, for example by loading the key into an SSH \
+             agent, then run `yonder server check {name}`. More failed logins can get your address \
+             blocked.",
+            server.destination
         ));
         Self::LoginRefused(reported)
     }
 
     fn other(name: &ServerName, mut error: CliError, caller: Caller) -> Self {
         error.hint = Some(format!(
-            "{} Then run `yonder server check {name}` so Yonder retries immediately.",
+            "{} Then run `yonder server check {name}`.",
             error.hint.unwrap_or_default(),
         ));
 
@@ -381,7 +385,15 @@ impl Servers {
         primary
             .open_root(self.client.clone())
             .await
-            .map_err(|error| Failure::other(name, error, caller))?;
+            .map_err(|mut error| {
+                // The daemon repeats this failure for `RETRY_DELAY`, so running the command again at once would
+                // not help.
+                if error.code == CONNECTION_LOST {
+                    let destination = &configured.destination;
+                    error.hint = Some(format!("Check that `ssh {destination}` connects."));
+                }
+                Failure::other(name, error, caller)
+            })?;
 
         let primary = Arc::new(primary);
         let extra = ExtraConnections {

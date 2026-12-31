@@ -369,10 +369,13 @@ fn explain(top: &Path, refused: Refused) -> Problem {
             hint: None,
             hides_bits: false,
         },
-        Refused::Io(error) => Problem::new(
-            &format!("Yonder could not read the repository for `{top}`: {error}"),
-            "Fix the problem and run the command again.",
-        ),
+        Refused::Io(error) => Problem {
+            message: escape_controls(&format!(
+                "Yonder could not read the repository for `{top}`: {error}"
+            )),
+            hint: None,
+            hides_bits: true,
+        },
     }
 }
 

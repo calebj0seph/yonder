@@ -18,8 +18,6 @@ mod tests;
 /// Maximum encoded frame payload size accepted by either side, in bytes (excluding the 4-byte length prefix).
 pub const MAX_FRAME_LENGTH: usize = 1024 * 1024;
 
-const MAX_SAMPLE_LENGTH: usize = 16;
-
 /// Message paired with the request ID that links replies back to their request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame<M> {
@@ -38,16 +36,8 @@ pub enum FrameError {
     #[error("could not encode or decode a frame: {0}")]
     Encoding(#[from] postcard::Error),
 
-    #[error(
-        "received a message that this build of Yonder does not recognise (ID {request_id}, \
-         starts with \"{}\")",
-        .start.escape_ascii()
-    )]
-    UnknownMessage {
-        request_id: u64,
-        /// First bytes of the unrecognised message payload, at most 16.
-        start: Vec<u8>,
-    },
+    #[error("received a message that this version of Yonder does not recognise")]
+    UnknownMessage,
 }
 
 /// Encodes and decodes frames whose message type is `M`.
@@ -94,10 +84,7 @@ impl<M: DeserializeOwned> Decoder for FrameCodec<M> {
         self.is_inside_frame = false;
 
         let (request_id, encoded_message) = postcard::take_from_bytes(&encoded)?;
-        let message = decode_exact(encoded_message).map_err(|_| FrameError::UnknownMessage {
-            request_id,
-            start: encoded_message[..encoded_message.len().min(MAX_SAMPLE_LENGTH)].to_vec(),
-        })?;
+        let message = decode_exact(encoded_message).map_err(|_| FrameError::UnknownMessage)?;
 
         Ok(Some(Frame {
             request_id,

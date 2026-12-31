@@ -26,10 +26,7 @@ const ALLOWED: BitFlags<AccessFs> = make_bitflags!(AccessFs::{
 /// The reason that the process could not be confined.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
-    #[error(
-        "the server's kernel does not support Landlock version 3, which Yonder's sandbox requires \
-         (available since Linux 6.2, if Landlock is enabled)"
-    )]
+    #[error("Yonder's sandbox needs Linux 6.2 or later with Landlock enabled")]
     Unsupported,
     #[error("could not set up the sandbox: {0}")]
     Landlock(#[from] RulesetError),

@@ -327,21 +327,14 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
     let directory = &sync.directory;
 
     match error {
-        ScanError::IgnoreFile(error) => CliError::new(
-            "ignore-file-unusable",
-            6,
-            format!("could not use `.yonderignore` in `{directory}`: {error}"),
-            match error {
-                IgnoreFileError::Changing => {
-                    "Try again when nothing is writing to `.yonderignore`."
-                }
-                _ => {
-                    "Fix `.yonderignore`. Yonder does not continue without it, because doing so \
-                     could copy files you want to exclude."
-                }
-            }
-            .to_owned(),
-        ),
+        ScanError::IgnoreFile(error) => CliError {
+            code: "ignore-file-unusable".into(),
+            message: format!("could not use `.yonderignore` in `{directory}`: {error}"),
+            hint: matches!(error, IgnoreFileError::Changing).then(|| {
+                "Run the command again when nothing is writing to `.yonderignore`.".to_owned()
+            }),
+            exit_code: 6,
+        },
 
         ScanError::Root(error) => CliError::new(
             "local-root-unreadable",
@@ -349,7 +342,7 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
             format!("could not read the directory `{directory}` for `{name}`: {error}"),
             match error.kind() {
                 io::ErrorKind::PermissionDenied => ACCESS_HINT,
-                _ => "Check that you can list the directory, then try again.",
+                _ => "Check that you can list the directory, then run the command again.",
             }
             .to_owned(),
         ),
@@ -357,14 +350,10 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
         ScanError::IgnoreFileGone => CliError::new(
             IGNORE_FILE_GONE,
             6,
+            format!("`.yonderignore` is missing from `{directory}`, so Yonder has stopped copying"),
             format!(
-                "`.yonderignore` is missing from `{directory}`, so Yonder has stopped copying to \
-                 avoid sending files it used to exclude"
-            ),
-            format!(
-                "Restore `.yonderignore`. If you no longer need it, run `yonder flush {name} \
-                 --without-ignore-file` to continue without it and copy the files it used to \
-                 exclude to every server."
+                "Restore `.yonderignore`. To continue without it, run `yonder flush {name} \
+                 --without-ignore-file`, which copies the files it excluded to every server."
             ),
         ),
 

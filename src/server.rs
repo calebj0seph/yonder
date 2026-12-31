@@ -533,9 +533,7 @@ fn root_not_opened(error: &ServeError) -> Reply {
             process_id: *process_id,
         },
         ServeError::OtherClient => Reply::RootOfOtherClient,
-        ServeError::Refused(Refusal::RootTooNew(reason)) => {
-            Reply::RootTooNew(Failure(reason.clone()))
-        }
+        ServeError::Refused(Refusal::RootTooNew(_)) => Reply::RootTooNew,
         ServeError::Lock(LockError::Io { source, .. }) | ServeError::Records(source)
             if is_disk_full(source) =>
         {

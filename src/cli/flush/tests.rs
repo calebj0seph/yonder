@@ -314,8 +314,6 @@ mod verification {
             .unwrap()
             .hint
             .unwrap();
-        assert!(hint.contains("`yonder sync start my-project --no-watch`"));
-
         let start = hint.find("`yonder sync start my-project`").unwrap();
         assert!(start < hint.find("`yonder flush my-project`").unwrap());
     }

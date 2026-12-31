@@ -19,7 +19,6 @@ use tracing::{info, warn};
 
 use super::{Syncs, blocking, local_root_missing, scan::Seen, turns::SyncTurns};
 use crate::{
-    advice::start_command,
     daemon::{
         local::LocalDirectory,
         registry::{LocalKey, Sync, SyncState},
@@ -349,12 +348,6 @@ async fn keep_running(
 
 /// Formats a [`CliError`] explaining why `sync` is not watched and what the user can do.
 pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> CliError {
-    let again = format!(
-        "Run `{}` to retry watching immediately. Until then, run `yonder flush {name}` to copy \
-         changes.",
-        start_command(name, true)
-    );
-
     let (code, message, hint) = match error {
         WatchError::RootGone => return local_root_missing(name, sync),
 
@@ -375,8 +368,8 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
                 "this system does not allow Yonder to watch any more directories at the same time"
                     .to_owned(),
                 format!(
-                    "Stop a sync you do not need right now, because the open file limit (`ulimit \
-                     -n`) has been reached. {again}"
+                    "Stop a sync that you do not need with `yonder sync stop <NAME>`, then run `yonder \
+                     sync start {name}`."
                 ),
             )
         }
@@ -387,9 +380,8 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
              too)"
                 .to_owned(),
             format!(
-                "Raise `fs.inotify.max_user_watches` (for example with `sudo sysctl \
-                 fs.inotify.max_user_watches=1048576`), or stop a sync you do not need right now. \
-                 {again}"
+                "Raise the limit with `sudo sysctl fs.inotify.max_user_watches=1048576`, or stop a sync \
+                 that you do not need, then run `yonder sync start {name}`."
             ),
         ),
 
@@ -397,13 +389,16 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
             "watch-limit",
             "the system limit on file watchers or open files has been reached".to_owned(),
             format!(
-                "Raise `fs.inotify.max_user_instances` (for example with `sudo sysctl \
-                 fs.inotify.max_user_instances=1024`), or stop a sync you do not need right now. \
-                 {again}"
+                "Raise the limit with `sudo sysctl fs.inotify.max_user_instances=1024`, or stop a sync \
+                 that you do not need, then run `yonder sync start {name}`."
             ),
         ),
 
-        WatchError::Failed(reason) => ("watch-failed", reason.clone(), again),
+        WatchError::Failed(reason) => (
+            "watch-failed",
+            reason.clone(),
+            format!("Run `yonder sync start {name}` to try again."),
+        ),
     };
 
     let directory = &sync.directory;

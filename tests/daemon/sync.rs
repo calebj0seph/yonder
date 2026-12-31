@@ -62,8 +62,8 @@ fn asks_for_a_name_when_the_directory_has_an_unsuitable_one() {
     let create = ["sync", "create", "My Project", "--server", "devbox"];
     let (exit_code, document) = run(&user, &create);
 
-    let message = document["error"]["message"].as_str().unwrap();
-    assert!(message.contains("--name"), "{message}");
+    let hint = document["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("--name"), "{hint}");
     assert_eq!(exit_code, 2);
 }
 
@@ -98,7 +98,7 @@ fn does_not_start_with_a_list_of_syncs_from_a_newer_version() {
     let message = error["message"].to_string();
     assert!(message.contains("newer version of Yonder"), "{message}");
     let hint = error["hint"].to_string();
-    assert!(hint.contains("that version or a newer one"), "{hint}");
+    assert!(hint.contains("newest version of Yonder"), "{hint}");
 }
 
 /// Connecting to a server creates the data root there.

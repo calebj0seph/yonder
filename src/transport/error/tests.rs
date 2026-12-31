@@ -70,3 +70,15 @@ fn hint_for_a_refused_sandbox_fits_every_system() {
         assert!(!hint.contains(system), "{hint}");
     }
 }
+
+/// The user may paste a command from a hint, and a compromised server chooses the path that it reports.
+#[test]
+fn hint_for_another_data_root_leaves_out_the_path_from_the_server() {
+    let error = ConnectError::RootMismatch {
+        configured: "~/yonder".to_owned().try_into().unwrap(),
+        actual: "/srv/$(touch started)".to_owned(),
+    };
+
+    let hint = error.hint(&"devbox".to_owned().try_into().unwrap());
+    assert!(!hint.contains("touch started"), "{hint}");
+}

@@ -197,11 +197,9 @@ impl Primary {
                         "the data root is locked by another connection{}",
                         process.unwrap_or_default()
                     ),
-                    "Wait a minute and run the same command again, because an earlier connection \
-                     may not have ended yet. If two configured servers point to the \
-                     same data root, use only one of them. If another client is using it, set a \
-                     different `root` for this server in the configuration file (`yonder server \
-                     --help` shows where that file is)."
+                    "Wait a minute and run the command again. If it keeps failing, another server \
+                     in your configuration or another client uses this data root, so set a \
+                     different `root` for this server in the configuration file."
                         .to_owned(),
                 ))
             }
@@ -222,33 +220,26 @@ impl Primary {
     /// Returns the error for a reply that refuses the data root.
     fn refused(&self, reply: &Reply, solution: &str) -> CliError {
         match reply {
-            Reply::RootOfOtherClient => self.of_other_client(solution),
-            Reply::RootTooNew(reason) => CliError::new(
+            Reply::RootOfOtherClient => CliError::new(
+                "server-root-of-other-client",
+                UNAVAILABLE,
+                format!(
+                    "the data root `{}` belongs to another client (another computer or user)",
+                    escape_controls(&self.root)
+                ),
+                solution.to_owned(),
+            ),
+            Reply::RootTooNew => CliError::new(
                 "server-root-unusable",
                 UNAVAILABLE,
-                format!("the server refused the data root. {}", reason.quoted()),
+                format!(
+                    "a newer version of Yonder has used the data root `{}` on the server",
+                    escape_controls(&self.root)
+                ),
                 NEWER_VERSION_HINT.to_owned(),
             ),
             reply => unexpected(reply),
         }
-    }
-
-    fn of_other_client(&self, solution: &str) -> CliError {
-        CliError::new(
-            "server-root-of-other-client",
-            UNAVAILABLE,
-            format!(
-                "the data root `{}` belongs to another client (another computer or user that runs Yonder)",
-                escape_controls(&self.root)
-            ),
-            format!(
-                "{solution} If the data root belonged to this client, and the client has lost its \
-                 list of syncs, for example because you reinstalled the system, delete \
-                 `.yonder/client.json` in the data root instead, unless another client still needs \
-                 that data root. The remote copies are orphans after that (see `yonder sync list \
-                 --help`)."
-            ),
-        )
     }
 
     pub async fn list_syncs(&self) -> Result<Vec<ServerSync>, CliError> {
@@ -302,12 +293,10 @@ impl Primary {
             Reply::ProgramRuns => Err(CliError::new(
                 "program-running",
                 6,
-                "a program started by `yonder exec` is still running in the sync's directory. \
-                 Nothing in the directory has been deleted"
+                "a command started by `yonder exec` is still running in the remote copy, and nothing \
+                 in it has been deleted"
                     .to_owned(),
-                "The server is already stopping the program, so run the same command again in a \
-                 few seconds. If this error persists, stop the program on the server yourself."
-                    .to_owned(),
+                "The server is stopping it, so run the command again in a few seconds.".to_owned(),
             )),
             reply => Err(unexpected(&reply)),
         }
@@ -419,15 +408,12 @@ pub fn index_lost(name: &SyncName, reason: &Failure) -> CliError {
         INDEX_LOST,
         6,
         format!(
-            "the server has lost its list of copied files for `{name}`, so Yonder cannot tell \
-             which files on the server are its own. {}",
+            "the server has lost its list of copied files for `{name}`. {}",
             reason.quoted()
         ),
         format!(
-            "If someone moved `.yonder/indexes` in the data root on the server, move it back. \
-             Otherwise copy any files you need off every server, delete the sync with `yonder \
-             sync delete {name}` (which also deletes its remote copies), and create the sync \
-             again, with `--no-watch` and `--keep-remote` if it had them."
+            "Save any files you need from the servers, run `yonder sync delete {name}`, then create \
+             the sync again (with `--no-watch` and `--keep-remote` if it had them)."
         ),
     )
 }
@@ -448,7 +434,7 @@ pub fn unexpected(reply: &Reply) -> CliError {
                 "the server could not complete the request. {}",
                 failure.quoted()
             ),
-            "Fix the problem on the server and try again.".to_owned(),
+            "Fix the problem on the server and run the command again.".to_owned(),
         ),
         _ => {
             let message = "the server sent an unexpected reply to the request";

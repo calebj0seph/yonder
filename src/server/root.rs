@@ -30,11 +30,7 @@ const OPEN_FLAGS: OFlags = OFlags::DIRECTORY;
 pub enum RootError {
     #[error("could not use the data root `{}`: {source}", .path.display())]
     Io { path: PathBuf, source: io::Error },
-    #[error(
-        "the data root `{}` is or contains the home directory, whose startup files run outside \
-         the sandbox",
-        .0.display()
-    )]
+    #[error("the data root `{}` is the home directory or a directory above it", .0.display())]
     ContainsHome(PathBuf),
     #[error(
         "`{}` is owned by another user. The data root must be owned by the user running Yonder, \

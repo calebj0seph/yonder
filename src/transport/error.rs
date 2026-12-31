@@ -8,10 +8,7 @@ use super::{
     output::{SshOutput, escape_controls},
     remote::DataRoot,
 };
-use crate::protocol::{
-    frame::FrameError,
-    hello::{HelloError, Refusal},
-};
+use crate::protocol::hello::{HelloError, Refusal, Versions};
 
 #[cfg(test)]
 mod tests;
@@ -21,7 +18,7 @@ pub const LOGIN_REFUSED: &str = "server-auth-failed";
 
 /// Hint for a data root that a newer version of Yonder has used.
 pub const NEWER_VERSION_HINT: &str =
-    "Use that version or a newer one, on the client and on the server.";
+    "Install the newest version of Yonder on the client and on the server.";
 
 /// Reason connecting to a server failed.
 ///
@@ -43,11 +40,15 @@ pub enum ConnectError {
     NoHelper,
     #[error("the server printed unexpected output before Yonder's first message: {0}")]
     OutputCorrupt(#[source] HelloError),
-    #[error(transparent)]
-    VersionMismatch(HelloError),
-    #[error("the server is running a different build of the same protocol version: {0}")]
-    UnknownMessage(FrameError),
-    #[error("yonder on the server refused to start: {}", escape_controls(&.0.to_string()))]
+    #[error(
+        "the server runs Yonder {} (protocol version {}), and this client runs Yonder {} (protocol \
+         version {})",
+        .server.software.escape_debug(), .server.protocol, .client.software, .client.protocol
+    )]
+    VersionMismatch { client: Versions, server: Versions },
+    #[error("the server sent a message that this version of Yonder does not recognise")]
+    UnknownMessage,
+    #[error("Yonder on the server refused to start: {}", escape_controls(&.0.to_string()))]
     Refused(Refusal),
     #[error(transparent)]
     UnusablePath(HelloError),
@@ -61,11 +62,11 @@ pub enum ConnectError {
     },
     #[error("the connection closed before Yonder answered{0}")]
     Closed(SshOutput),
-    #[error("yonder did not answer within {limit} seconds{0}", limit = CONNECT_TIME_LIMIT.as_secs())]
+    #[error("Yonder on the server did not answer within {limit} seconds{0}", limit = CONNECT_TIME_LIMIT.as_secs())]
     NoAnswer(SshOutput),
     #[error(
-        "yonder started on the server but did not answer a ping, so input from the client is probably \
-         not reaching it. The time limit for the login and the ping together is {limit} seconds{0}",
+        "Yonder started on the server but did not answer within {limit} seconds, so it probably does not \
+         receive what the client sends{0}",
         limit = CONNECT_TIME_LIMIT.as_secs()
     )]
     NoReply(SshOutput),
@@ -79,7 +80,7 @@ impl ConnectError {
             Self::BinaryMissing(_) => "server-binary-missing",
             Self::NoHelper => "exec-unavailable",
             Self::OutputCorrupt(_) => "server-output-corrupt",
-            Self::VersionMismatch(_) | Self::UnknownMessage(_) => "server-version-mismatch",
+            Self::VersionMismatch { .. } | Self::UnknownMessage => "server-version-mismatch",
             Self::Refused(Refusal::KernelTooOld(_)) => "server-kernel-too-old",
             Self::Refused(Refusal::SandboxUnavailable(_)) => "server-sandbox-unavailable",
             Self::Refused(Refusal::RootUnusable(_) | Refusal::RootTooNew(_))
@@ -103,9 +104,9 @@ impl ConnectError {
                     .to_owned()
             }
             Self::LoginFailed(_) => format!(
-                "Make `ssh {destination}` log in without asking for anything, for example by \
-                 loading the key into an SSH agent. Do not try again before that, because more \
-                 failed logins can block your address."
+                "Make `ssh {destination}` log in without a prompt, for example by loading the key into \
+                 an SSH agent, then run the command again. More failed logins can get your address \
+                 blocked."
             ),
             Self::UnknownHostKey(_) => format!(
                 "Run `ssh {destination}` in a terminal, compare the fingerprint with the server's, \
@@ -117,14 +118,13 @@ impl ConnectError {
                  `ssh-keygen -R <host>` and run `ssh {destination}` to accept the new one."
             ),
             Self::BinaryMissing(_) => {
-                "Install Yonder on the server. If it is already installed, set its path with \
-                 `remote_command` in the configuration file, or pass `--remote-command \
-                 \"~/path/to/yonder\"` when adding the server."
+                "Install Yonder on the server. If it is installed outside PATH, pass \
+                 `--remote-command \"~/path/to/yonder\"` when you add the server, or set \
+                 `remote_command` in the configuration file."
                     .to_owned()
             }
             Self::NoHelper => {
-                "`yonder exec` needs an SSH login with shell access. Use a server configured with \
-                 a shell login, or ask the server's administrator for one."
+                "`yonder exec` needs a login with a shell, so ask the server's administrator for one."
                     .to_owned()
             }
             Self::OutputCorrupt(_) => {
@@ -132,13 +132,11 @@ impl ConnectError {
                  non-interactive shells."
                     .to_owned()
             }
-            Self::VersionMismatch(_) | Self::UnknownMessage(_) => {
-                "Install the same build of Yonder on the client and on the server.".to_owned()
+            Self::VersionMismatch { .. } | Self::UnknownMessage => {
+                "Install the same version of Yonder on the client and on the server.".to_owned()
             }
             Self::Refused(Refusal::KernelTooOld(_)) => {
-                "Use a server with a newer Linux kernel. Yonder needs Linux 6.2 or later with the \
-                 sandbox, or Linux 5.8 or later without the sandbox."
-                    .to_owned()
+                "Use a server with Linux 6.2 or later.".to_owned()
             }
             Self::Refused(Refusal::SandboxUnavailable(_)) => {
                 "If the server cannot support the sandbox, run `yonder serve --help` on the server \
@@ -146,8 +144,8 @@ impl ConnectError {
                     .to_owned()
             }
             Self::Refused(Refusal::RootUnusable(_)) => {
-                "Fix this on the server, or choose a different data root with `root` in \
-                 the configuration file or `--root` when adding the server."
+                "Choose a different data root (`--root` when you add the server, `root` in the \
+                 configuration file), or fix the problem on the server."
                     .to_owned()
             }
             Self::Refused(Refusal::RootTooNew(_)) => {
@@ -158,9 +156,8 @@ impl ConnectError {
                     .to_owned()
             }
             Self::RootMismatch { .. } => {
-                "The server runs a fixed command for this login, and that command sets the data root. Use \
-                 the same path with `--root` when you add the server, or as `root` in the \
-                 configuration file."
+                "The server sets the data root for this login, so use that path with `--root` when you \
+                 add the server, or as `root` in the configuration file."
                     .to_owned()
             }
             Self::NoReply(_) => {
@@ -168,10 +165,9 @@ impl ConnectError {
                  input, because only Yonder may read it."
                     .to_owned()
             }
-            Self::Closed(_) | Self::NoAnswer(_) => format!(
-                "Check that `ssh {destination}` connects. If logins failed recently, the server \
-                 may block your address for a few minutes."
-            ),
+            Self::Closed(_) | Self::NoAnswer(_) => {
+                format!("Check that `ssh {destination}` connects.")
+            }
         }
     }
 
@@ -190,8 +186,8 @@ impl ConnectError {
             | Self::BinaryMissing(_)
             | Self::NoHelper
             | Self::OutputCorrupt(_)
-            | Self::VersionMismatch(_)
-            | Self::UnknownMessage(_)
+            | Self::VersionMismatch { .. }
+            | Self::UnknownMessage
             | Self::Refused(_)
             | Self::UnusablePath(_)
             | Self::RootMismatch { .. } => false,

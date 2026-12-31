@@ -49,10 +49,9 @@ pub fn outcome_unknown(cause: &str) -> CliError {
     CliError::new(
         "exec-outcome-unknown",
         1,
-        format!("{cause}, so Yonder cannot tell what happened to the program"),
-        "The program may have run in full or in part. Check what it changed over `ssh` before \
-         running the command again, because `yonder exec` would first undo changes to copied \
-         files. If the program is still running, the server stops it."
+        format!("{cause}, so Yonder cannot tell what happened to the command"),
+        "The command may have run in full or in part. Running it again first restores the files that \
+         Yonder copied, so check over `ssh` what it changed before you do."
             .to_owned(),
     )
 }

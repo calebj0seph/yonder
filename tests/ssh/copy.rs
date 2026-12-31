@@ -678,7 +678,7 @@ mod failure {
 
         let index = format!("rm {}/.yonder/indexes/*.redb", copy.root);
         copy.client.on_server(&index);
-        copy.expect_failure("index-lost", 6, "copy any files you need");
+        copy.expect_failure("index-lost", 6, "Save any files you need");
     }
 
     /// A stopped process answers no ping, as after a lost network. The daemon tries once more, and the
@@ -767,12 +767,12 @@ mod mounts {
 
     #[track_caller]
     fn expect_blocked(copy: &Copy, path: &str) {
-        let document = copy.expect_failure("path-blocked", 6, "try again");
+        let document = copy.expect_failure("path-blocked", 6, "run the command again");
         let failed = &document["syncs"][0]["servers"][0]["failed"];
         assert_eq!(failed.as_array().unwrap().len(), 1, "{document:#}");
         assert_eq!(failed[0]["path"], path);
         let message = failed[0]["server_message"].as_str().unwrap();
-        assert!(message.contains("Unmount it"), "{message}");
+        assert!(message.contains("something is mounted"), "{message}");
     }
 
     fn expect_untouched(name: &str, command: &str) {

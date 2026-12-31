@@ -730,7 +730,7 @@ mod without_landlock {
         assert_eq!(exit_code, 4);
 
         let message = error["message"].as_str().unwrap();
-        assert!(message.contains("support Landlock version 3"), "{message}");
+        assert!(message.contains("with Landlock enabled"), "{message}");
         let hint = error["hint"].as_str().unwrap();
         assert!(hint.contains("--no-sandbox"), "{hint}");
     }
@@ -796,7 +796,7 @@ mod failure {
         let options = ["--remote-command", "yonder-newer"];
         let message =
             Client::new().expect_failure("server-version-mismatch", "tester@devbox", &options);
-        assert!(message.contains("yonder 9.0.0"), "{message}");
+        assert!(message.contains("Yonder 9.0.0"), "{message}");
     }
 
     #[test]
@@ -805,7 +805,7 @@ mod failure {
         let options = ["--remote-command", "yonder-other-build"];
         let message =
             Client::new().expect_failure("server-version-mismatch", "tester@devbox", &options);
-        assert!(message.contains("starts with \"\\t\""), "{message}");
+        assert!(message.contains("does not recognise"), "{message}");
     }
 
     #[test]
@@ -953,6 +953,9 @@ mod failure {
     fn reports_a_server_that_the_input_never_reaches() {
         let options = ["--remote-command", "yonder-deaf"];
         let message = Client::new().expect_failure("server-unreachable", "tester@devbox", &options);
-        assert!(message.contains("did not answer a ping"), "{message}");
+        assert!(
+            message.contains("does not receive what the client sends"),
+            "{message}"
+        );
     }
 }

@@ -216,7 +216,7 @@ mod changes {
         let error = automatic.error.unwrap();
         assert_eq!(error.code, "local-root-unreadable");
         let hint = error.hint.unwrap();
-        assert!(hint.contains("permission to read the directory"), "{hint}");
+        assert!(hint.contains("permission"), "{hint}");
 
         assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
     }
@@ -967,7 +967,7 @@ mod watch {
 
         let hint = error.hint.unwrap();
         let limit_setting = if cfg!(target_os = "macos") {
-            "ulimit -n"
+            "yonder sync stop"
         } else {
             "fs.inotify.max_user_watches"
         };
@@ -1491,16 +1491,17 @@ async fn a_failed_watch_has_a_hint() {
     world.create(&["devbox"], false).await.unwrap();
     let sync = world.registered().await;
 
-    for error in [
-        WatchError::NetworkDrive,
-        WatchError::TooManyDirectories,
-        WatchError::TooManyWatchers,
-        WatchError::Failed("reason".to_owned()),
+    let start = "`yonder sync start my-project`";
+    for (error, command) in [
+        (WatchError::NetworkDrive, "`yonder flush my-project`"),
+        (WatchError::TooManyDirectories, start),
+        (WatchError::TooManyWatchers, start),
+        (WatchError::Failed("reason".to_owned()), start),
     ] {
         let hint = not_watched(&name("my-project"), &sync, &error)
             .hint
             .unwrap();
-        assert!(hint.contains("`yonder flush my-project`"), "{hint}");
+        assert!(hint.contains(command), "{hint}");
         assert!(!hint.contains("--yes"), "{hint}");
     }
 }

@@ -444,7 +444,7 @@ mod failure {
         let error = client.expect_exec_failure(&["touch", "started"]);
         assert_eq!(error["code"], "exec-unavailable", "{error:#}");
         let hint = error["hint"].as_str().unwrap();
-        assert!(hint.contains("SSH login with shell access"), "{hint}");
+        assert!(hint.contains("a login with a shell"), "{hint}");
     }
 
     /// Changes the SSH configuration, which the daemon does not notice while its connection stays open.

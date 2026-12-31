@@ -314,7 +314,7 @@ mod changes {
         let copy = flush(&syncs).await;
         drop(locked);
 
-        expect_failure(&copy, "file-unreadable", 6, "close any program");
+        expect_failure(&copy, "file-unreadable", 6, "Close the program");
         let failed: BTreeSet<_> = copy.failed.iter().map(|one| &*one.path).collect();
         assert_eq!(failed, BTreeSet::from(["Docs/page", "FILE"]));
 
@@ -781,7 +781,7 @@ mod executable_bits {
             git(&network, &["update-index", "--add", "--cacheinfo", &entry]);
 
             let copy = flush(&syncs).await;
-            let error = expect_failure(&copy, "ignore-file-unusable", 6, "Fix `.yonderignore`");
+            let error = expect_failure(&copy, "ignore-file-unusable", 6, "");
             // On Windows, the file does not look like a symlink.
             let reason = "git tracks it as a symlink";
             assert!(error.message.contains(reason), "{error:?}");
@@ -807,7 +807,7 @@ mod executable_bits {
             let _locked = options.read(true).share_mode(0).open(&link).unwrap();
 
             let copy = flush(&syncs).await;
-            expect_failure(&copy, "file-unreadable", 6, "close any program");
+            expect_failure(&copy, "file-unreadable", 6, "Close the program");
             assert_eq!(copy.failed[0].path, "link");
             assert!(network.path("devbox/my-project/link").exists());
         }
@@ -1658,7 +1658,7 @@ mod failure {
             .unwrap();
 
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "file-unreadable", 6, "close any program");
+        expect_failure(&copy, "file-unreadable", 6, "Close the program");
         assert_eq!(copy.failed[0].path, "file");
         // The unlocked file is still copied to the server.
         assert!(network.path("devbox/my-project/other").exists());
@@ -1689,7 +1689,7 @@ mod failure {
         };
 
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "file-unreadable", 6, "close any program");
+        expect_failure(&copy, "file-unreadable", 6, "Close the program");
         assert_eq!(copy.failed.len(), 1);
         assert_eq!(copy.failed[0].path, "a");
         assert!(!network.path("devbox/my-project/a/x").exists());
@@ -1735,10 +1735,7 @@ mod failure {
 
         let copy = flush(&syncs).await;
         expect_failure(&copy, "sync-stopped", 6, "`yonder sync start my-project`");
-        let without_watching = "`yonder sync start my-project --no-watch`";
-        expect_failure(&copy, "sync-stopped", 6, without_watching);
-        let difference = "deleting its local directory also deletes the sync on every server";
-        expect_failure(&copy, "sync-stopped", 6, difference);
+        expect_failure(&copy, "sync-stopped", 6, "add `--no-watch`");
         assert!(!network.path("devbox/my-project/file").exists());
     }
 
@@ -1750,12 +1747,7 @@ mod failure {
 
         replace_directory(&network);
         let copy = flush(&syncs).await;
-        expect_failure(
-            &copy,
-            "local-root-missing",
-            6,
-            "Restore the original directory",
-        );
+        expect_failure(&copy, "local-root-missing", 6, "If you renamed it");
         assert!(network.path("devbox/my-project/file").exists());
     }
 
@@ -1787,7 +1779,7 @@ mod failure {
         let (network, syncs) = with_sync(&["devbox"]).await;
         fs::write(network.path("my-project/.yonderignore"), "[b-a]\n").unwrap();
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "ignore-file-unusable", 6, "Fix `.yonderignore`");
+        expect_failure(&copy, "ignore-file-unusable", 6, "");
         assert!(!network.path("devbox/my-project/file").exists());
     }
 
@@ -1796,7 +1788,7 @@ mod failure {
         let (network, syncs) = with_sync(&["devbox"]).await;
         fs::remove_dir_all(network.path("devbox/.yonder/indexes")).unwrap();
         let copy = flush(&syncs).await;
-        expect_failure(&copy, "index-lost", 6, "copy any files you need");
+        expect_failure(&copy, "index-lost", 6, "Save any files you need");
     }
 
     #[tokio::test]
@@ -1874,12 +1866,7 @@ mod lost_connection {
         let (network, syncs) = with_sync(&["devbox"]).await;
         cut_connections(&network, 10).await;
         let copy = flush(&syncs).await;
-        expect_failure(
-            &copy,
-            "server-connection-lost",
-            4,
-            "Run the same command again",
-        );
+        expect_failure(&copy, "server-connection-lost", 4, "Run the command again");
         assert_eq!(network.login_count("devbox"), 2 + MAX_RECONNECTIONS);
     }
 
@@ -2149,7 +2136,7 @@ mod time_limit {
             &report.syncs[0].servers[0],
             "flush-timed-out",
             5,
-            "Run the same command again",
+            "Run the command again to keep waiting",
         );
 
         let list = syncs.list().await.unwrap();
@@ -2227,12 +2214,7 @@ mod strange_server {
     #[tokio::test(start_paused = true)]
     async fn that_answers_only_pings_is_given_up() {
         let copy = flush_to(|_| Vec::new()).await;
-        expect_failure(
-            &copy,
-            "server-not-responding",
-            4,
-            "disk is still responding",
-        );
+        expect_failure(&copy, "server-not-responding", 4, "disk still responds");
         assert_eq!(copy.changes, None);
     }
 

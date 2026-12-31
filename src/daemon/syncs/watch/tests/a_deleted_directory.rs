@@ -294,7 +294,7 @@ mod deletes_the_sync {
 
         let error = expect_error(world.syncs.status(name(SYNC)).await, "sync-not-found");
         assert!(error.message.contains("was deleted"), "{error:?}");
-        assert!(error.hint.unwrap().contains("No action is needed"));
+        assert!(error.hint.unwrap().contains("still have a remote copy"));
     }
 
     /// Removing files every 200 ms leaves no pause, so `LONGEST_WAIT` triggers flushes during the removal.
@@ -976,7 +976,7 @@ mod is_done_later {
         let error = expect_error(world.syncs.status(name(SYNC)).await, "sync-not-found");
         let error = format!("{error:?}");
         assert!(error.contains("a program still runs"), "{error}");
-        assert!(!error.contains("No action is needed"), "{error}");
+        assert!(!error.contains("still have a remote copy"), "{error}");
 
         let report = format!("{:?}", world.report().await);
         assert!(report.contains("a program still runs"), "{report}");

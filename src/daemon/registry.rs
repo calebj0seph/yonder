@@ -42,11 +42,8 @@ pub enum OpenError {
     Io(#[from] io::Error),
     #[error("the file is damaged: {0}")]
     Damaged(#[from] serde_json::Error),
-    #[error(
-        "a newer version of Yonder has used this file (it has format {0}, and this version only knows \
-         format {FORMAT})"
-    )]
-    TooNew(u32),
+    #[error("a newer version of Yonder has used this file")]
+    TooNew,
 }
 
 pub struct Registry {
@@ -262,7 +259,7 @@ impl Registry {
                 let bytes = bytes?;
                 let Header { format } = serde_json::from_slice(&bytes)?;
                 if format != FORMAT {
-                    return Err(OpenError::TooNew(format));
+                    return Err(OpenError::TooNew);
                 }
                 serde_json::from_slice(&bytes)?
             }

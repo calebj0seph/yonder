@@ -9,14 +9,9 @@ use crate::{
     config::ConfigError,
     daemon::{DaemonError, registry::OpenError},
     server::ServeError,
+    sync::name::SyncName,
     transport::{destination::Destination, error::ConnectError},
 };
-
-/// Hint shown when syncs still reference a server that is missing from the configuration.
-pub const MISSING_SERVER_ADVICE: &str = "\
-Add the server again under this name. If the server is gone for good, remove it from each sync that \
-uses it with `yonder sync delete <NAME> --server <SERVER> --skip-unreachable`. If a sync has no \
-other servers, leave out `--server` to delete the whole sync.";
 
 /// Error code when a server is missing from the configuration.
 pub const SERVER_NOT_FOUND: &str = "server-not-found";
@@ -28,7 +23,22 @@ pub const UNAVAILABLE: u8 = 4;
 pub const CONFIG_MISSING: &str = "config-missing";
 
 /// Hint shown when a server's disk is full.
-pub const DISK_FULL_HINT: &str = "Free some space on the server's disk and try again. Yonder keeps 16 MiB free for its own file lists.";
+pub const DISK_FULL_HINT: &str = "Free some space on the server's disk (Yonder keeps 16 MiB free for \
+                                  itself), then run the command again.";
+
+/// Hint shown when a local path cannot be read.
+pub const UNREADABLE_HINT: &str = "Close the program that uses that path, or fix its permissions, \
+                                   then run the command again. If the server does not need the path, \
+                                   exclude it with `.yonderignore`.";
+
+/// Returns the first half of a hint on starting `name`, for a caller that does not know whether the user
+/// wants automatic copying.
+pub fn how_to_start(name: &SyncName) -> String {
+    format!(
+        "Start it with `yonder sync start {name}` (add `--no-watch` if only commands should copy \
+         changes)"
+    )
+}
 
 /// An error with a stable code for scripts, and a message and a hint for people. The daemon sends
 /// its errors to the command in this form.
@@ -91,11 +101,12 @@ impl From<ConfigError> for CliError {
             ConfigError::NoHomeDirectory(_) | ConfigError::Io { .. } => {
                 return Self::unexpected("config-unavailable", message);
             }
-            ConfigError::Invalid { .. } => (
-                "config-invalid",
-                2,
-                "Fix the configuration file manually. Yonder has not changed it.".to_owned(),
-            ),
+            ConfigError::Invalid { .. } => {
+                return Self {
+                    code: "config-invalid".into(),
+                    ..Self::usage(message)
+                };
+            }
             ConfigError::Missing(_) => (
                 CONFIG_MISSING,
                 2,
@@ -126,10 +137,11 @@ impl From<DaemonError> for CliError {
         let (code, hint) = match error {
             DaemonError::Config(error) => return error.into(),
             DaemonError::Registry {
-                source: OpenError::TooNew(_),
+                source: OpenError::TooNew,
                 ..
             } => {
-                let hint = "Use that version or a newer one, on the client and on every server.";
+                let hint =
+                    "Install the newest version of Yonder on the client and on every server.";
                 return Self::new("state-unavailable", 1, message, hint.to_owned());
             }
             DaemonError::Registry {
@@ -137,8 +149,7 @@ impl From<DaemonError> for CliError {
                 ..
             } => {
                 let hint = "Fix the file, or restore a backup of it. Do not delete it, because \
-                            Yonder would lose its list of syncs, and their servers would then \
-                            refuse to sync with this client.";
+                            the servers would then refuse this client.";
                 return Self::new("state-unavailable", 1, message, hint.to_owned());
             }
             DaemonError::NoHomeDirectory(_)
@@ -148,12 +159,11 @@ impl From<DaemonError> for CliError {
             }
             DaemonError::NotAnswering | DaemonError::EndpointFile { .. } => (
                 "daemon-not-answering",
-                "Terminate the `yonder daemon run` process, then try again.",
+                "Terminate the `yonder daemon run` process, then run the command again.",
             ),
             DaemonError::OtherBuild { .. } => (
                 "daemon-other-build",
-                "Run `yonder daemon restart`. This also stops running flushes and every program \
-                     started by `yonder exec`.",
+                "Run `yonder daemon restart` (this ends running flushes and `yonder exec` commands).",
             ),
             DaemonError::Start(_) => (
                 "daemon-start-failed",

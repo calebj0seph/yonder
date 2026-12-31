@@ -12,7 +12,6 @@ use super::{
     registry_unavailable, scan::reserved, server_options, turns::LoneTurn,
 };
 use crate::{
-    advice::start_command,
     config::ServerName,
     daemon::{
         local::{ACCESS_HINT, LocalDirectory},
@@ -246,8 +245,7 @@ impl Syncs {
                 error.message
             );
             error.hint = Some(
-                "Yonder continues trying to delete it in the background. Run the same command \
-                 again once `yonder sync list` no longer shows the older sync."
+                "Run the same command again once `yonder sync list` no longer shows the older sync."
                     .to_owned(),
             );
 
@@ -284,12 +282,11 @@ impl Syncs {
             .collect();
         let is_kept = !(is_new && refused_by == servers);
 
-        let next_step = step_after_refusal(name, is_new, is_kept);
         let created = answers
             .into_iter()
             .map(|(server, answer)| {
                 let answer = answer.and_then(|reply| {
-                    reply.map_err(|refusal| refused(refusal, name, &server, &next_step))
+                    reply.map_err(|refusal| refused(refusal, name, &server, is_kept))
                 });
                 // The server may have recreated the directory even if its reply was lost, or this server
                 // name may now point elsewhere.
@@ -320,13 +317,6 @@ impl Syncs {
                     error.message,
                     join(&created_on),
                 );
-
-                // Only suggest deleting a new sync, because deleting an existing one would remove files
-                // already on its servers.
-                if is_new {
-                    error.message +=
-                        &format!(", or run `yonder sync delete {name}` to see how to delete it");
-                }
             }
 
             return Err(error);
@@ -349,16 +339,13 @@ impl Syncs {
         let shown_path = escape_controls(&path.display().to_string());
         let found = blocking(move || LocalDirectory::find(&path)).await;
         let directory = found.map_err(|error| {
-            CliError::new(
-                "directory-unusable",
-                2,
-                format!("could not use the directory `{shown_path}`: {error}"),
-                match error.kind() {
-                    io::ErrorKind::PermissionDenied => ACCESS_HINT,
-                    _ => "Specify an existing directory.",
-                }
-                .to_owned(),
-            )
+            let is_denied = error.kind() == io::ErrorKind::PermissionDenied;
+            CliError {
+                code: "directory-unusable".into(),
+                message: format!("could not use the directory `{shown_path}`: {error}"),
+                hint: is_denied.then(|| ACCESS_HINT.to_owned()),
+                exit_code: 2,
+            }
         })?;
 
         let mut registry = Arc::clone(&self.registry).lock_owned().await;
@@ -515,10 +502,7 @@ fn directory_taken(other: &SyncName, sync: &Sync) -> CliError {
             "the sync `{other}` already uses `{}`, and a directory cannot be in two syncs",
             sync.directory
         ),
-        format!(
-            "Use `{other}` instead. If you no longer need `{other}`, run `yonder sync delete \
-             {other}` to see what would be deleted on its servers."
-        ),
+        format!("Use `{other}` instead, or delete it first with `yonder sync delete {other}`."),
     )
 }
 
@@ -531,8 +515,8 @@ fn already_watched(name: &SyncName, keeps_remote: bool) -> CliError {
         2,
         format!("`{name}` already exists and is watched for automatic copying"),
         format!(
-            "Run `{}{keep_remote}` to turn off automatic copying while keeping the sync.",
-            start_command(name, false)
+            "Run `yonder sync start {name} --no-watch{keep_remote}` to turn off automatic copying while \
+             keeping the sync."
         ),
     )
 }
@@ -548,7 +532,7 @@ fn still_lacking(name: &SyncName, lacking: &[ServerName], added: &[ServerName]) 
         message += &format!(". It was created on {}", join(added));
     }
 
-    let hint = "Run the same command again to create it there.".to_owned();
+    let hint = "Run the command again to create it there.".to_owned();
     CliError::new("sync-not-created", 6, message, hint)
 }
 
@@ -570,16 +554,14 @@ fn directory_missing(
 
     let old = &existing.directory;
     if old.resembles(directory) && !old.was_renamed_to(directory) {
-        let reason = if old.path().symlink_metadata().is_ok() {
-            "something else is at the old path. Move whatever is at the old path out of the \
-             way, then run the same command again."
+        let hint = if old.path().symlink_metadata().is_ok() {
+            "Something else is at the old path, so Yonder cannot confirm the rename. Move it out of \
+             the way, then run the command again."
         } else {
-            "its volume ID has changed since the sync was created, which can happen after a \
-             restart. Rename the directory back to its original path."
+            "The volume's ID has changed, so Yonder cannot confirm the rename. Rename the directory \
+             back to its original path."
         };
-        error.hint = Some(format!(
-            "Yonder cannot be sure that the directory was renamed because {reason}"
-        ));
+        error.hint = Some(hint.to_owned());
     }
 
     error
@@ -588,9 +570,7 @@ fn directory_missing(
 fn sync_exists(name: &SyncName, existing: &Sync, is_same_directory: bool) -> CliError {
     let hint = if is_same_directory {
         format!(
-            "To add a server, run the command again with {} and the new server. To remove a \
-             server, run `yonder sync delete {name} --server <SERVER>`, which first shows what \
-             would be deleted on that server.",
+            "To add a server, run the command again with `{}` and the new server.",
             server_options(existing)
         )
     } else {
@@ -618,46 +598,48 @@ pub(super) fn failure<T>(answers: Vec<Answer<T>>) -> Option<CliError> {
     (!errors.is_empty()).then(|| combine(errors))
 }
 
-fn step_after_refusal(name: &SyncName, is_new: bool, is_kept: bool) -> String {
-    if !is_kept {
-        "Then run the same command again, or choose another name with `--name`.".to_owned()
-    } else if is_new {
-        format!(
-            "Then run the same command again, or delete this sync with `yonder sync \
-             delete {name}` to use another name."
-        )
-    } else {
-        "Then run the same command again.".to_owned()
-    }
-}
-
+/// Returns the error for a server that refused to create the sync. A sync that `is_kept` in the registry has
+/// its name already, so the hint then does not suggest another one.
 fn refused(
     refusal: CreationRefusal,
     name: &SyncName,
     server: &ServerName,
-    next_step: &str,
+    is_kept: bool,
 ) -> CliError {
     match refusal {
         CreationRefusal::DirectoryExists => CliError::new(
             "server-directory-exists",
             2,
-            format!(
-                "`{name}` already exists in the data root and does not belong to a sync Yonder \
-                 knows"
-            ),
-            format!("Move `{name}` out of the way in the data root on {server}. {next_step}"),
+            format!("`{name}` already exists in the data root and does not belong to a sync"),
+            if is_kept {
+                format!("Move `{name}` out of the way on {server}, then run the command again.")
+            } else {
+                format!(
+                    "Choose another name with `--name`, or move `{name}` out of the way on {server} \
+                     and run the command again."
+                )
+            },
         ),
 
-        CreationRefusal::NameTaken => CliError::new(
-            "server-name-taken",
-            2,
-            format!("the server already has another sync called `{name}`"),
-            format!(
-                "If `yonder sync list` shows `{name}` as an orphan, copy any files you still need \
-                 from {server} (they may exist nowhere else), then run `yonder sync delete \
-                 {name} --orphan {server}`. If `yonder sync list` shows `in-use`, restore that \
-                 server's previous name in the configuration file. {next_step}"
-            ),
-        ),
+        CreationRefusal::NameTaken => {
+            // For a stopped sync, `yonder sync list` does not show that servers were swapped, so the user has to
+            // check the configuration.
+            let first_step = if is_kept {
+                "If you changed a server or its data root in the configuration file, change that back."
+            } else {
+                "Choose another name with `--name`."
+            };
+
+            CliError::new(
+                "server-name-taken",
+                2,
+                format!("the server already has another sync called `{name}`"),
+                format!(
+                    "{first_step} If `yonder sync list` shows the old `{name}` as an orphan, you can \
+                     also save any files you need from it, run `yonder sync delete {name} --orphan \
+                     {server}`, then run the command again."
+                ),
+            )
+        }
     }
 }

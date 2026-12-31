@@ -326,15 +326,16 @@ impl Requests {
             ANSWER_TOO_LARGE,
             1,
             format!(
-                "a reply from {} does not fit into the {} MiB of memory that all replies from \
-                 that server share",
+                "the replies from {} need more than the {} MiB of memory that Yonder allows for \
+                 them",
                 self.server,
                 MAX_MEMORY / MIB
             ),
-            "Try again when fewer commands and flushes are using the server. If that does not \
-             help, stop large syncs that you do not need right now with `yonder sync stop \
-             <NAME>`."
-                .to_owned(),
+            format!(
+                "Run the command again when fewer flushes use {}, or stop a large sync that you do \
+                 not need with `yonder sync stop <NAME>`.",
+                self.server
+            ),
         )
     }
 
@@ -610,14 +611,13 @@ fn lost(reason: &str) -> CliError {
         CONNECTION_LOST,
         UNAVAILABLE,
         format!("the connection ended before the server answered: {reason}"),
-        "Run the same command again. Yonder reconnects and continues from where it stopped."
-            .to_owned(),
+        "Run the command again.".to_owned(),
     )
 }
 
 fn stuck() -> CliError {
     not_responding(format!(
-        "the connection is open, but the server has made no progress on a request for {} seconds",
+        "the server has made no progress on a request for {} seconds",
         RESPONSE_LIMIT.as_secs()
     ))
 }
@@ -627,8 +627,8 @@ pub fn not_responding(message: String) -> CliError {
         "server-not-responding",
         UNAVAILABLE,
         message,
-        "Check whether the server's disk is still responding, then try again. If that does not \
-         help, run `yonder daemon restart`, which also stops any other commands in progress."
+        "Check whether the server's disk still responds, then run the command again. If that does not \
+         help, run `yonder daemon restart` (this ends running flushes and `yonder exec` commands)."
             .to_owned(),
     )
 }

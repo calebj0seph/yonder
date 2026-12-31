@@ -94,6 +94,9 @@ impl fmt::Display for SshOutput {
 
 /// Escapes characters with which text from a server could control the user's terminal, reorder the text or
 /// hide part of it. All other text stays as it is, because scripts use the paths that we print.
+///
+/// The result can still contain shell syntax, so a command in a hint may include a value from a server only if
+/// the value's type rules that out, as [`SyncName`](crate::sync::name::SyncName) does.
 pub fn escape_controls(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {

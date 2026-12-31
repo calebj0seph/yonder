@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use super::outgoing::Unread;
 use crate::{
     config::ServerName,
-    error::{CliError, DISK_FULL_HINT},
+    error::{CliError, DISK_FULL_HINT, UNREADABLE_HINT},
     ipc::flush::FailedPath,
     protocol::{
         change::{self, FailureReason},
@@ -39,10 +39,11 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
     let (code, message, reason, hint) = match &failed.reason {
         FailureReason::Blocked(reason) => (
             "path-blocked",
-            "something else is in the way on the server, or something is mounted there",
+            "something is in the way on the server",
             Some(reason),
             format!(
-                "{find} Move whatever is in the way somewhere else, or unmount it, and try again."
+                "{find} Move whatever is in the way somewhere else, or unmount it, then run the \
+                 command again."
             ),
         ),
         FailureReason::DiskFull(reason) => (
@@ -55,8 +56,7 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
             "server-busy",
             "too many large files are being sent to the server at the same time",
             None,
-            "Wait for the other flushes to this server to finish, then try again. Yonder will send \
-             the file."
+            "Wait for the other flushes to this server to finish, then run the command again."
                 .to_owned(),
         ),
         FailureReason::NeedsNewFile => (
@@ -70,8 +70,8 @@ pub fn on_server(failed: &change::FailedPath, name: &SyncName, server: &ServerNa
             "the server could not update this path",
             Some(reason),
             format!(
-                "{find} Check, for example, who can write to that path on the server, then try \
-                 again."
+                "{find} Check, for example, who can write to that path on the server, then run \
+                 the command again."
             ),
         ),
     };
@@ -110,15 +110,12 @@ pub fn is_unread(failed: &FailedPath) -> bool {
 }
 
 fn unreadable(path: &str, message: String) -> FailedPath {
-    let hint = "Check that the drive is connected, close any program using that path, or change its \
-                permissions, then try again. If the server does not need that path, exclude it with \
-                `.yonderignore`.";
-    new(path, UNREADABLE, message, hint)
+    new(path, UNREADABLE, message, UNREADABLE_HINT)
 }
 
 fn changing(path: &str, message: String) -> FailedPath {
-    let hint = "Try again when nothing is writing to that path. If the server does not need that \
-                path, exclude it with `.yonderignore`.";
+    let hint = "Run the command again when nothing is writing to that path. If the server does not \
+                need that path, exclude it with `.yonderignore`.";
     new(path, CHANGING, message, hint)
 }
 
@@ -129,8 +126,8 @@ pub fn changing_on_server(paths: &BTreeSet<WirePath>) -> Vec<FailedPath> {
             path.as_str(),
             "server-file-changing",
             "changed or deleted on the server as soon as Yonder restores it".to_owned(),
-            "Stop the program on the server that is changing or deleting the file, and try again. \
-             If that program creates the file, exclude it with `.yonderignore`.",
+            "Stop the program on the server that changes the file, or exclude the file with \
+             `.yonderignore`, then run the command again.",
         )
     });
     failed.collect()
@@ -160,7 +157,7 @@ pub fn executable_bits(
         code: EXECUTABLE_BITS_UNCLEAR.into(),
         message: format!(
             "{server} has the content of every file in `{name}`, but Yonder cannot tell which \
-             files are executable and which are symlinks because {}",
+             files are executable and which are symlinks: {}",
             problem.message
         ),
         hint: problem.hint.clone(),

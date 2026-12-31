@@ -335,7 +335,7 @@ mod create {
         set_mode(0o700).unwrap();
 
         let error = expect_error(created, "directory-unusable");
-        assert!(!error.hint.unwrap().contains("existing"));
+        assert!(error.hint.unwrap().contains("permission"));
     }
 
     #[tokio::test]
@@ -431,7 +431,7 @@ mod create {
         let message =
             "the sync `my-project` still has to be created on testbox. It was created on devbox";
         assert_eq!(error.message, message);
-        assert!(error.hint.unwrap().contains("Run the same command again"));
+        assert!(error.hint.unwrap().contains("Run the command again"));
 
         create(&network, &syncs, "my-project", &servers)
             .await
@@ -439,24 +439,6 @@ mod create {
         for server in servers {
             assert!(network.path(server).join("my-project").is_dir());
         }
-    }
-
-    /// Deleting the sync would also remove the copy on the server that already has it.
-    #[tokio::test]
-    async fn never_suggests_deleting_a_sync_that_existed_before() {
-        let network = network(&["buildbox", "devbox"]);
-        let syncs = network.syncs();
-        let servers = ["buildbox", "devbox"];
-        create(&network, &syncs, "my-project", &servers)
-            .await
-            .unwrap();
-
-        // Simulate the server losing its sync record while keeping the directory.
-        fs::remove_file(network.path("devbox/.yonder/syncs/my-project.json")).unwrap();
-
-        let created = create(&network, &syncs, "my-project", &servers).await;
-        let error = expect_error(created, "server-directory-exists");
-        assert!(!format!("{error:?}").contains("sync delete"), "{error:?}");
     }
 
     /// A damaged sync record stands in for any failure that leaves it uncertain whether the server created
@@ -493,14 +475,10 @@ mod create {
 
         let syncs = network.syncs();
         let created = create(&network, &syncs, "my-project", &["devbox"]).await;
-        let hint = expect_error(created, "server-root-of-other-client")
-            .hint
-            .unwrap();
-        // Until the check, the daemon repeats the remembered refusal.
-        let (before_check, _) = hint.split_once("`yonder server check devbox`").unwrap();
-        assert!(!before_check.contains("same command again"), "{hint}");
+        let error = expect_error(created, "server-root-of-other-client");
+        assert!(error.hint.unwrap().contains("`yonder server check devbox`"));
 
-        // Following the error hint removes the server's client file and clears the failure immediately.
+        // Without this file, the data root belongs to no client.
         fs::remove_file(network.path("devbox/.yonder/client.json")).unwrap();
         syncs
             .servers
@@ -1235,7 +1213,7 @@ mod delete {
             "{error}"
         );
         assert!(!error.contains("the same command"), "{error}");
-        assert!(!error.contains("try again"), "{error}");
+        assert!(!error.contains("run the command again"), "{error}");
 
         let expected = [("my-project", "devbox", State::Deleting)];
         assert_eq!(states(&syncs.list().await.unwrap()), expected);

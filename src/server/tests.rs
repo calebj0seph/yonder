@@ -777,7 +777,7 @@ mod root_lock {
         holder.end().await.unwrap_err();
 
         let reply = next.receive().await;
-        assert!(matches!(reply, Reply::RootTooNew(_)), "{reply:?}");
+        assert!(matches!(reply, Reply::RootTooNew), "{reply:?}");
         assert_eq!(std::fs::read(private.join("format")).unwrap(), b"2");
         #[cfg(unix)]
         {

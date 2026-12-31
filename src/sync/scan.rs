@@ -44,7 +44,7 @@ pub mod tests;
 const TIME_RESOLUTION: Duration = Duration::from_secs(2);
 
 /// Reason to leave out a path that changed while the scan read it, and its description for the user.
-const CHANGED: (Reason, &str) = (Reason::Changing, "changed while being read");
+const CHANGED: (Reason, &str) = (Reason::Changing, "changed while Yonder was reading it");
 
 /// Maximum number of scan attempts before giving up on a changing `.yonderignore` or directory.
 const MAX_ATTEMPTS: usize = 3;

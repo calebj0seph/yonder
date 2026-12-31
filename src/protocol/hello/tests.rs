@@ -174,8 +174,8 @@ mod versions {
         assert_eq!(
             error.to_string(),
             format!(
-                "protocol version mismatch: this side uses version {OURS} (yonder {}), \
-                 and the other side uses version {OTHER} (yonder 9.0.0\\u{{1b}})",
+                "the other side runs Yonder 9.0.0\\u{{1b}} (protocol version {OTHER}), \
+                 and this side runs Yonder {} (protocol version {OURS})",
                 env!("CARGO_PKG_VERSION")
             )
         );
@@ -208,10 +208,7 @@ mod other_output {
         .await
         .expect("the client waits for more output");
 
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            r#"expected a hello, received "hi\n""#
-        );
+        assert_eq!(result.unwrap_err().to_string(), r#"received "hi\n""#);
     }
 
     #[tokio::test]

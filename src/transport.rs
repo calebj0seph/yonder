@@ -115,8 +115,8 @@ async fn attempt(ssh: &SshCommand, pipes: Pipes) -> Result<Connection, ConnectEr
         }),
 
         Ok(None) => match carried.await {
-            Ok(Err(LinkError::Frame(error @ FrameError::UnknownMessage { .. }))) => {
-                Err(ConnectError::UnknownMessage(error))
+            Ok(Err(LinkError::Frame(FrameError::UnknownMessage))) => {
+                Err(ConnectError::UnknownMessage)
             }
             _ => Err(diagnose_closed(child, stderr).await),
         },
@@ -218,8 +218,11 @@ async fn greeted<G>(
 ) -> Result<(G, Child, OutputReader), ConnectError> {
     match timeout_at(deadline, greeting).await {
         Ok(Ok(greeting)) => Ok((greeting, child, stderr)),
-        Ok(Err(error @ HelloError::VersionMismatch { .. })) => {
-            Err(ConnectError::VersionMismatch(error))
+        Ok(Err(HelloError::VersionMismatch { ours, theirs })) => {
+            Err(ConnectError::VersionMismatch {
+                client: ours,
+                server: theirs,
+            })
         }
         Ok(Err(error @ HelloError::ControlCharacter)) => Err(ConnectError::UnusablePath(error)),
         Ok(Err(error)) if error.is_from_server() => Err(ConnectError::NoHelper),
