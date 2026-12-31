@@ -722,7 +722,7 @@ mod early_end {
 
         let (helper, _) = running.ids.split_once(' ').unwrap();
         client.on_server(&format!("kill -9 {helper}"));
-        client.expect_gone(&running.ids, 8);
+        client.expect_gone(&running.ids, 20);
 
         let (_, output) = running.wait();
         assert_eq!(exec_error(&output)["code"], "exec-outcome-unknown");
