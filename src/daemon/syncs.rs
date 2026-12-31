@@ -583,7 +583,7 @@ fn deleted_with_directory(name: &SyncName, directory: &LocalDirectory) -> CliErr
             "`{name}` no longer exists. Its local directory `{directory}` was deleted, so Yonder \
              deletes the sync on its servers too"
         ),
-        "No action is needed. Run `yonder sync list` to see which servers still have a copy."
+        "No action is needed. Run `yonder sync list` to see which servers still have a remote copy."
             .to_owned(),
     )
 }
@@ -600,7 +600,7 @@ fn local_root_missing(name: &SyncName, sync: &Sync) -> CliError {
             "Restore the original directory. If you renamed it, run `yonder sync create \
              <DIRECTORY> --name {name} {}` with the new path, and add other servers only after \
              that. If the directory is gone for good, copy any files you still need from the \
-             servers and then run `yonder sync delete {name}` to delete the sync and its copies.",
+             servers and then run `yonder sync delete {name}` to delete the sync and its remote copies.",
             creation_options(sync)
         ),
     )

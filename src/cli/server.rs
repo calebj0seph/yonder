@@ -42,7 +42,7 @@ server passes `--no-sandbox`. A bug in Yonder could access everything the user
 account on the server can reach.";
 
 /// How to choose another data root for a server that is being added.
-const ANOTHER_ROOT_OPTION: &str = "Choose a different data root for this machine with `--root`, such as \
+const ANOTHER_ROOT_OPTION: &str = "Choose a different data root with `--root`, such as \
                                    `--root \"~/yonder-second\"`.";
 
 const ADD_EXAMPLES: &str = "\
@@ -64,7 +64,7 @@ Error codes (exit code 4):
   server-auth-failed           The SSH server refused the login. Do not retry
                                unchanged
   server-binary-missing        The server could not find the `yonder` command
-  server-version-mismatch      This machine and the server run different builds
+  server-version-mismatch      The client and the server have different builds
                                of Yonder
   server-output-corrupt        Unexpected output, such as from a startup file,
                                appeared before Yonder's first message
@@ -74,7 +74,7 @@ Error codes (exit code 4):
                                it
   server-root-mismatch         The server uses a different data root than
                                configured
-  server-root-of-other-client  The data root belongs to another machine or user
+  server-root-of-other-client  The data root belongs to another client
   server-root-locked           Only from other commands: another connection is
                                using the data root
   server-unreachable           Any other failure, with the last lines printed by
@@ -93,9 +93,9 @@ pub enum ServerCommand {
     /// on the server explains `--no-sandbox`. Install the same build of `yonder` on
     /// the server, in PATH or at `--remote-command`.
     ///
-    /// Two machines cannot share a data root, so pass a different `--root` on each
-    /// machine. A server is not added if its data root already belongs to another
-    /// machine or user.
+    /// Each client (one user on one computer) needs its own data root, so the server is
+    /// not added if the data root already belongs to another client. In that case, pass
+    /// a different `--root`.
     ///
     /// Yonder uses your `ssh` program and its configuration. In a terminal, it prompts
     /// you to approve an unknown host key. If the check fails, the server is not added.
@@ -105,9 +105,9 @@ pub enum ServerCommand {
     /// Connect to a server and report its version and data root
     ///
     /// This creates the data root if it is missing, and fails if it belongs to another
-    /// machine or user. Connecting takes at most 15 seconds, or 30 seconds on Windows.
-    /// If another command is connecting to the server at the same time, this command
-    /// then waits for that connection too.
+    /// client. Connecting takes at most 15 seconds, or 30 seconds on Windows. If
+    /// another command is connecting to the server at the same time, this command then
+    /// waits for that connection too.
     ///
     /// After a connection failure, a successful check lets the daemon (Yonder's
     /// background process) reconnect immediately.
@@ -124,10 +124,11 @@ pub enum ServerCommand {
 
     /// Remove a server from the configuration
     ///
-    /// Nothing changes on the server itself. A copy that Yonder was still waiting to
-    /// delete there stays. Yonder can no longer reach the server afterwards, so to
-    /// delete its copies, first run `yonder sync delete <NAME> --server <SERVER>` for
-    /// each sync. Leave out `--server` only if the sync has no other server.
+    /// Nothing changes on the server itself. A remote copy that Yonder was still
+    /// waiting to delete stays. Yonder can no longer reach the server afterwards, so to
+    /// delete the remote copies there, first run `yonder sync delete <NAME> --server
+    /// <SERVER>` for each sync. Leave out `--server` only if the sync has no other
+    /// server.
     ///
     /// This command warns about syncs that still use the server. With `--json`, `syncs`
     /// lists their names, or is null if the daemon (Yonder's background process) cannot

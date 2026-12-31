@@ -213,7 +213,7 @@ impl Syncs {
                         "sync-not-found",
                         3,
                         format!("the current directory `{shown}` does not belong to any sync"),
-                        "Pass a sync name, or change into a synced directory first. Run `yonder \
+                        "Pass a sync name, or change into the local directory of a sync first. Run `yonder \
                          sync list` to see your syncs and their directories."
                             .to_owned(),
                     )

@@ -231,7 +231,7 @@ impl Syncs {
                     join(owed.iter().map(|(server, _)| *server))
                 ),
                 "Yonder continues deleting once a command such as `yonder sync list` reaches the \
-                 server, and `yonder sync list` also shows which servers still have a copy."
+                 server, and `yonder sync list` also shows which servers still have a remote copy."
                     .to_owned(),
             ),
         };

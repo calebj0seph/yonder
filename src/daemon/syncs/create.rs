@@ -637,7 +637,7 @@ fn refused(
             format!("the server already has another sync called `{name}`"),
             format!(
                 "If `yonder sync list` shows `{name}` as an orphan, copy any files you still need \
-                 from {server} (that copy may be the only one), then run `yonder sync delete \
+                 from {server} (they may exist nowhere else), then run `yonder sync delete \
                  {name} --orphan {server}`. If `yonder sync list` shows `in-use`, restore that \
                  server's previous name in the configuration file. {next_step}"
             ),

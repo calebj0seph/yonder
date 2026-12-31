@@ -53,10 +53,10 @@ Examples:
   yonder exec my-project --server devbox --stdin \"sort -u\" < names.txt
 
 What this changes on the server:
-  Before running your command, Yonder flushes your local files to the server
-  and restores any copied file that was changed or deleted there, including by
-  an earlier command. File changes made on the server are never copied back to
-  this machine.";
+  Before running your command, Yonder flushes your local files to the server.
+  If a file that Yonder copied was changed or deleted there, even by an earlier
+  command, Yonder restores it. File changes made on the server are never copied
+  back to the local directory.";
 
 const EXEC_HELP: &str = "\
 The command:
@@ -236,7 +236,7 @@ fn shell_command(
         "the shell would receive no standard input to read commands from. Omit the shell and pass the script \
          to `yonder exec` directly, or add `--stdin`"
     } else if length > MAX_COMMAND_LENGTH {
-        "the command is longer than 127 KiB. Put it in a script in the sync's directory and run that instead"
+        "the command is longer than 127 KiB. Put it in a script in the local directory and run that instead"
     } else {
         return Ok(command);
     };

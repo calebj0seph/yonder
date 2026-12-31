@@ -352,7 +352,7 @@ pub async fn run(
                 progress.failed = failure::changing_on_server(&done.drifted);
             }
             if progress.failed.is_empty() {
-                let message = "the server's file list does not match what this machine sent";
+                let message = "the server's file list does not match what Yonder sent";
                 return Err(CliError::unexpected(SERVER_FAILED, message.to_owned()));
             }
 

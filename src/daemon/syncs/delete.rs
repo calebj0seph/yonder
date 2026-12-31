@@ -144,7 +144,7 @@ impl Syncs {
             let mut error = combine(failed);
             if !skipped.is_empty() {
                 error.message = format!(
-                    "{}\nYonder could not reach {}, which may still have a copy of `{name}`",
+                    "{}\nYonder could not reach {}, which may still have a remote copy of `{name}`",
                     error.message,
                     join(&skipped)
                 );
@@ -193,8 +193,8 @@ impl Syncs {
             return Err(CliError::new(
                 "sync-not-found",
                 3,
-                format!("there is no orphan copy called `{name}` on {server}"),
-                "Run `yonder sync list` to see any orphan copies.".to_owned(),
+                format!("there is no orphan called `{name}` on {server}"),
+                "Run `yonder sync list` to see all orphans.".to_owned(),
             ));
         };
 
@@ -410,7 +410,7 @@ fn configuration_changed(name: &SyncName, server: &ServerName) -> CliError {
         ),
         format!(
             "If the configuration points to that server again later, `yonder sync list` shows \
-             `{name}` as an orphan copy, which `yonder sync delete {name} --orphan {server}` \
+             `{name}` as an orphan, which `yonder sync delete {name} --orphan {server}` \
              removes."
         ),
     )
@@ -421,13 +421,13 @@ fn in_use(name: &SyncName, server: &ServerName) -> CliError {
         "sync-in-use",
         2,
         format!(
-            "the copy of `{name}` on {server} is not an orphan, because it belongs to a sync on \
-             this machine"
+            "the remote copy of `{name}` on {server} is not an orphan, because it belongs to a \
+             sync of this client"
         ),
         format!(
             "If `yonder sync list` shows `in-use` for {server}, first restore that server's \
              previous name in the configuration file. To delete the sync, run `yonder sync delete \
-             {name}`. If it has other servers and only this copy should go, add `--server` with \
+             {name}`. If it has other servers and only this remote copy should go, add `--server` with \
              the name of this one."
         ),
     )
@@ -494,8 +494,8 @@ fn unconfirmed_removal(
     let hint = error.hint.get_or_insert_default();
     *hint += &format!(" The sync continues on {}.", join(remaining));
     if skips_unreachable {
-        *hint += " Any configured server that cannot be reached now deletes its copy as soon as it \
-                  is reachable again.";
+        *hint += " If a configured server cannot be reached now, Yonder deletes the remote copy there \
+                  as soon as the server is reachable again.";
     }
 
     error

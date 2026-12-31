@@ -145,7 +145,7 @@ mod command {
         let longest = "a".repeat(127 * 1024 - 1);
         command(&[&longest], &[]).unwrap();
 
-        let expected = "script in the sync's directory";
+        let expected = "script in the local directory";
         expect_error(&[&(longest.clone() + "a")], &[], expected);
         expect_error(&[], &["a", &longest], expected);
     }

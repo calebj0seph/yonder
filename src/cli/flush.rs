@@ -36,9 +36,9 @@ Examples:
   yonder flush --all
 
 What this changes on the server:
-  A flush restores every copied file that was modified or deleted on the
-  server. It never replaces or deletes other files, and fails if one of them is
-  in the way.";
+  If a file that Yonder copied was modified or deleted on the server, a flush
+  restores it. A flush never replaces or deletes other files, and fails if one
+  of them is in the way.";
 
 const FLUSH_HELP: &str = "\
 Changes reported for a server:
@@ -116,10 +116,10 @@ Differences reported for a server:
   restore  Modified or deleted on the server
   both     Changed both locally and on the server, possibly to the same content
 
-Run `yonder flush` to bring the server in line with this machine.
+Run `yonder flush` to bring the remote copy up to date.
 
 Error codes:
-  files-differ      A server differs from this machine (exit code 6)
+  files-differ      A remote copy differs from the local directory (exit code 6)
   files-unclear     Yonder cannot tell whether the two sides match, because
                     some paths are not yet copied, are excluded now or changed
                     on both sides (6)
@@ -291,7 +291,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
     let (code, message) = if let Some(servers) = servers_with(VerificationResult::Different) {
         (
             "files-differ",
-            format!("files in `{name}` on {servers} differ from this machine"),
+            format!("files of `{name}` on {servers} differ from the local directory"),
         )
     } else {
         let servers = servers_with(VerificationResult::Unclear)?;
@@ -313,7 +313,7 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
         (
             "files-unclear",
             format!(
-                "Yonder cannot tell whether `{name}` on {servers} matches this machine, \
+                "Yonder cannot tell whether `{name}` on {servers} matches the local directory, \
                  because some paths are not yet copied, are excluded now or changed on both sides"
             ),
         )
@@ -326,12 +326,12 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
     let flush_command = format!("yonder flush {name}{server_options}");
     let hint = if verification.is_stopped {
         format!(
-            "The sync is stopped. {} After that, run `{flush_command}` to bring the copies in line with \
-             this machine.",
+            "The sync is stopped. {} After that, run `{flush_command}` to bring the remote copies up to \
+             date.",
             how_to_start(name)
         )
     } else {
-        format!("Run `{flush_command}` to bring the copies in line with this machine.")
+        format!("Run `{flush_command}` to bring the remote copies up to date.")
     };
 
     let message = format!("{message}. No files were changed");
@@ -419,7 +419,7 @@ fn flushed_sync_text(sync: &FlushedSync) -> String {
         .map(|copy| &copy.left_out)
         .find(|left_out| !left_out.is_empty());
     if let Some(left_out) = left_out {
-        text += &left_out_text("this machine", left_out);
+        text += &left_out_text("in the local directory", left_out);
     }
 
     text
@@ -538,7 +538,8 @@ fn verify_text(verification: &Verification) -> String {
         }
     }
 
-    text + &left_out_text("this machine", &files.left_out) + &executable_problem_text(files)
+    text + &left_out_text("in the local directory", &files.left_out)
+        + &executable_problem_text(files)
 }
 
 /// Parses a duration such as `90`, `90s`, `5m` or `1h`, defaulting to seconds when no unit is given.

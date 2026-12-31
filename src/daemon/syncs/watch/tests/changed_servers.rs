@@ -227,7 +227,7 @@ mod removal {
 
             let error = expect_error(delete(false).await, "confirmation-required");
             let hint = error.hint.unwrap();
-            assert!(hint.contains("as soon as it is reachable again"));
+            assert!(hint.contains("as soon as the server is reachable again"));
 
             let deletion = delete(true).await.unwrap();
             assert_eq!(deletion.skipped, [server("devbox")]);

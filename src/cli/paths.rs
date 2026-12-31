@@ -41,7 +41,7 @@ pub fn left_out_text(place: &str, left_out: &[LeftOut]) -> String {
         let path = escape_controls(&one.path);
         format!("{path}: {}", escape_controls(&one.message))
     });
-    format!("\n\nSkipped on {place}:\n  {}", lines.join("\n  "))
+    format!("\n\nSkipped {place}:\n  {}", lines.join("\n  "))
 }
 
 /// Formats the notice explaining why executable bits could not be determined, or returns an empty

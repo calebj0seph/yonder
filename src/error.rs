@@ -129,7 +129,7 @@ impl From<DaemonError> for CliError {
                 source: OpenError::TooNew(_),
                 ..
             } => {
-                let hint = "Use that version or a newer one, on this machine and on every server.";
+                let hint = "Use that version or a newer one, on the client and on every server.";
                 return Self::new("state-unavailable", 1, message, hint.to_owned());
             }
             DaemonError::Registry {
@@ -138,7 +138,7 @@ impl From<DaemonError> for CliError {
             } => {
                 let hint = "Fix the file, or restore a backup of it. Do not delete it, because \
                             Yonder would lose its list of syncs, and their servers would then \
-                            refuse to sync with this machine.";
+                            refuse to sync with this client.";
                 return Self::new("state-unavailable", 1, message, hint.to_owned());
             }
             DaemonError::NoHomeDirectory(_)

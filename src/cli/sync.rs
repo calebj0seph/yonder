@@ -44,18 +44,18 @@ Yonder copies everything in the directory, including `.git` and hidden files. To
 exclude files, list them in `.yonderignore` first (see `yonder sync --help`).
 
 What this changes on the servers:
-  Deleting the local directory deletes the sync and its copy on every server
-  without prompting, including files that Yonder did not put there, such as
-  build output:
+  Deleting the local directory deletes the sync and its remote copies without
+  prompting, including files that Yonder did not put there, such as build
+  output:
   - Moving the directory to another drive counts as deleting it.
   - Renaming the directory, moving it on the same drive, or moving it to the
     recycle bin does not count.
   - Nothing is deleted with `--no-watch`, while the sync is stopped, or while
     the daemon (Yonder's background process) is not running.
-  - If a server is unreachable, Yonder deletes its copy later.
-  Changes to copied files on a server are not kept. Yonder replaces a file on
-  the server when it changes locally, and `yonder flush` and `yonder exec` undo
-  all changes to copied files on the server.";
+  - If a server is unreachable, Yonder deletes the remote copy there later.
+  If you change a file on a server that Yonder copied there, the change is not
+  kept. Yonder replaces the file when it changes locally, and `yonder flush` and
+  `yonder exec` undo all changes to files that Yonder copied.";
 
 const CREATE_HELP: &str = "\
 This command does not wait for files to finish copying. Run `yonder flush` to
@@ -72,12 +72,12 @@ create` again:
 Using `--base`:
   Every server for the new sync must already have the base sync, which is never
   modified. Files copied from the base keep their modification times, while
-  files sent from this machine get the time they arrive.
+  files sent from the client get the time they arrive.
 
 Using `--with-untracked`:
-  The copy happens once, before the new sync directory exists on the server.
-  Anything that changes during the copy is skipped and listed. Copied files keep
-  their modification times.
+  Yonder copies these files once, before the new sync directory exists on the
+  server. Anything that changes meanwhile is skipped and listed. Copied files
+  keep their modification times.
 
 Error codes:
   directory-unusable       The directory does not exist or cannot be read (exit
@@ -86,9 +86,9 @@ Error codes:
                            subdirectory or a parent directory (2)
   directory-reserved       Yonder stores its own files in this directory, a
                            subdirectory or a parent directory (2)
-  sync-exists              Another sync on this machine uses this name, this
-                           sync has servers not listed here, or it is watched
-                           and `--no-watch` was passed (2)
+  sync-exists              Another sync uses this name, this sync has servers
+                           not listed here, or it is watched and `--no-watch`
+                           was passed (2)
   server-directory-exists  The server already has something else with this name
                            (2)
   server-name-taken        The server already has a different sync with this
@@ -104,7 +104,7 @@ Error codes:
 pub const IGNORE_FILE_HELP: &str = "\
 The .yonderignore file:
   Yonder copies everything in the directory, including `.git`, except what
-  `.yonderignore` lists. Put `.yonderignore` at the root of the synced
+  `.yonderignore` lists. Put `.yonderignore` at the root of the local
   directory. It uses `.gitignore` syntax, though Yonder does not read
   `.gitignore` itself:
 
@@ -112,10 +112,10 @@ The .yonderignore file:
     output/
     *.log
 
-  List everything that is built or installed on the server. Otherwise, if this
-  machine has files at the same paths, a flush replaces the server's files that
-  Yonder copied, and fails with `path-blocked` if the server has different files
-  of its own there.
+  List everything that is built or installed on the server. Otherwise, if the
+  local directory has files at the same paths, a flush replaces the server's
+  files that Yonder copied, and fails with `path-blocked` if the server has
+  different files of its own there.
   Patterns are case-sensitive, and an accented letter matches whether Unicode
   writes it as one character or as two. Character classes (`[...]`) accept only
   ASCII characters.
@@ -134,12 +134,13 @@ States that need your attention:
   local-root-missing  The local directory is gone, or another directory took its
                       place. If you deleted it, save what you need from the
                       server and run `yonder sync delete`. If you renamed it,
-                      run `yonder sync create` with the new path, the same
-                      `--name` and servers, and `--no-watch` if the sync had
-                      it. With another name, Yonder creates a second sync
-  orphan              The server has a sync that this machine does not track.
-                      Run `yonder sync delete <NAME> --orphan <SERVER>` to
-                      delete it and its files
+                      run `yonder sync create` with the new path and the same
+                      `--name` and servers. With another name, Yonder creates a
+                      second sync
+  orphan              The server has a remote copy that belongs to no sync of
+                      this client. Run
+                      `yonder sync delete <NAME> --orphan <SERVER>` to delete
+                      it
   disconnected        The server is unreachable or refused the connection. A
                       warning explains why
   not-created         The server does not have the sync. Run
@@ -245,8 +246,8 @@ If something is in the way:
   automatically. With `--orphan`, it does not, so run the command again.
   Before deleting, the server terminates any commands started by `yonder exec`,
   waiting up to 10 seconds.
-  Anything mounted inside the copy stays untouched, and Yonder waits until you
-  unmount it.
+  Anything mounted inside a remote copy stays untouched, and Yonder waits until
+  you unmount it.
 
 Error codes:
   confirmation-required  Nothing was deleted, because `--yes` was not passed
@@ -254,19 +255,20 @@ Error codes:
   program-running        A command started by `yonder exec` did not exit within
                          10 seconds (6)
   server-changed         A server's configuration changed during deletion, so
-                         its copy was left in place (4)
-  sync-in-use            The copy named by `--orphan` belongs to a sync on this
-                         machine (2)";
+                         the remote copy there was left in place (4)
+  sync-in-use            The remote copy named by `--orphan` belongs to a sync
+                         of this client, so it is not an orphan (2)";
 
 const PATH_EXAMPLES: &str = "\
 Examples:
   yonder path my-project --server devbox
 
-To run something in the copy, use `yonder exec`, which starts there:
+To run something in the remote copy, use `yonder exec`, which starts there:
   yonder exec my-project --server devbox \"make test\"
 
-To reach the copy with `ssh` or `scp`, take the server's address from `yonder
-server list`. They do not know the names that you gave servers in Yonder.";
+To reach the remote copy with `ssh` or `scp`, take the server's address from
+`yonder server list`. They do not know the names that you gave servers in
+Yonder.";
 
 const PATH_HELP: &str = "\
 Error codes:
@@ -278,7 +280,7 @@ pub enum SyncCommand {
     /// Create a sync to copy a directory to one or more servers
     ///
     /// Yonder copies the directory to each server, then copies each change about a
-    /// second after you save it. On a server, the copy lives in a directory named
+    /// second after you save it. On a server, the remote copy is a directory named
     /// after the sync, such as `~/yonder/my-project`.
     #[command(
         verbatim_doc_comment,
@@ -295,7 +297,7 @@ pub enum SyncCommand {
     #[command(verbatim_doc_comment, after_long_help = LIST_HELP)]
     List,
 
-    /// Show differences between a local directory and its copies
+    /// Show differences between a local directory and its remote copies
     ///
     /// Lists a sample of changed paths, or all of them with `--json`. It modifies no
     /// files.
@@ -307,7 +309,7 @@ pub enum SyncCommand {
     )]
     Status(NameArgument),
 
-    /// Stop a sync while keeping its copies on the servers
+    /// Stop a sync while keeping its remote copies
     ///
     /// Yonder stops copying changes, and `yonder flush` and `yonder exec` fail until
     /// you run `yonder sync start`. Commands already running under `yonder exec`
@@ -342,11 +344,10 @@ pub enum SyncCommand {
     )]
     Start(StartArguments),
 
-    /// Delete a sync and its copy on every server
+    /// Delete a sync and its remote copies
     ///
-    /// Removes everything inside the sync's directory on the server, including files
-    /// that Yonder did not put there, such as build output. The local directory is
-    /// never touched.
+    /// Removes everything inside the remote copies, including files that Yonder did not
+    /// put there, such as build output. The local directory is never touched.
     #[command(
         verbatim_doc_comment,
         help_template = HELP_TEMPLATE,
@@ -423,19 +424,20 @@ pub struct DeleteArguments {
     #[arg(long, verbatim_doc_comment)]
     yes: bool,
 
-    /// Delete only the copy on this server (repeat for
-    /// multiple servers)
+    /// Delete only the remote copy on this server
+    /// (repeat for multiple servers)
     #[arg(long = "server", verbatim_doc_comment, value_name = "SERVER", conflicts_with = "orphan",
         value_parser = parse::<ServerName>)]
     servers: Vec<ServerName>,
 
-    /// Delete an orphan copy not tracked by this machine
-    #[arg(long, value_name = "SERVER", value_parser = parse::<ServerName>)]
+    /// Delete the orphan with this name on this server
+    /// (see `yonder sync list --help`)
+    #[arg(long, verbatim_doc_comment, value_name = "SERVER", value_parser = parse::<ServerName>)]
     orphan: Option<ServerName>,
 
     /// Continue if a server is unreachable (an orphan
     /// stays on the server, or with `--server` Yonder
-    /// deletes the copy later)
+    /// deletes the remote copy later)
     #[arg(long, verbatim_doc_comment, conflicts_with = "orphan")]
     skip_unreachable: bool,
 }
@@ -475,7 +477,7 @@ pub async fn execute(command: SyncCommand) -> Result<Output, CliError> {
                 ask(SyncRequest::Stop { name: name.clone() }).await?;
             Ok(Output {
                 text: format!(
-                    "Stopped {name}. Its copies stay on the servers.{}",
+                    "Stopped {name}. Its remote copies stay on the servers.{}",
                     unfinished_text(&unfinished_servers)
                 ),
                 json: json!({ "stopped": name, "unfinished_servers": unfinished_servers }),
@@ -546,13 +548,13 @@ async fn create(arguments: CreateArguments) -> Result<Output, CliError> {
     let used_base = arguments.base.filter(|_| created.is_new);
     if let Some(base) = &used_base {
         text += &format!(
-            "\n\nEach server will copy matching files from its existing copy of `{base}`."
+            "\n\nEach server will copy matching files from its own remote copy of `{base}`."
         );
     }
 
     let mut left_out_by_server = Vec::new();
     for (server, left_out) in &created.left_out {
-        text += &left_out_text(server.as_str(), left_out);
+        text += &left_out_text(&format!("on {server}"), left_out);
         left_out_by_server.push(json!({ "server": server, "left_out": left_out }));
     }
 
@@ -678,16 +680,16 @@ fn deletion_text(name: &SyncName, removed: &BTreeSet<ServerName>, deletion: &Del
     if !deletion.missing.is_empty() {
         let missing = join(&deletion.missing);
         text += &format!(
-            "\n\nwarning: {missing} did not have the copy, so nothing was deleted there. If `yonder sync list` \
-             shows an orphan named {name}, a server's configuration has changed, and you can delete the copy \
-             with `--orphan`"
+            "\n\nwarning: {missing} did not have the remote copy, so nothing was deleted there. If `yonder sync list` \
+             shows an orphan named {name}, a server's configuration has changed, and you can delete that \
+             orphan with `--orphan`"
         );
     }
 
     if !deletion.skipped.is_empty() {
         let skipped = join(&deletion.skipped);
         text += &format!(
-            "\n\nwarning: could not reach {skipped}, so the copy may still exist on the server"
+            "\n\nwarning: could not reach {skipped}, so the remote copy may still exist there"
         );
 
         if !deletion.owing.is_empty() {

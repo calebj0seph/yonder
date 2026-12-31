@@ -360,7 +360,7 @@ pub(super) fn not_watched(name: &SyncName, sync: &Sync, error: &WatchError) -> C
 
         WatchError::NetworkDrive => (
             "watch-unsupported",
-            "the directory is on a network drive or another system, so this machine may not be \
+            "the directory is on a network drive or another system, so Yonder may not be \
              notified of changes"
                 .to_owned(),
             format!("Run `yonder flush {name}` after editing files to copy your changes."),

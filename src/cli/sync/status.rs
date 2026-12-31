@@ -67,7 +67,7 @@ pub fn status_text(sync: &SyncReport) -> String {
     text += &automatic_text(sync);
 
     if let Some(files) = &sync.local_files {
-        text += &left_out_text("this machine", &files.left_out);
+        text += &left_out_text("in the local directory", &files.left_out);
         text += &executable_problem_text(files);
     }
 

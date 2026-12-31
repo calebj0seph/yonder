@@ -65,7 +65,7 @@ On devbox:
 {}  copied    (2 more, shown with --json)
   restored  old\\n
 
-Skipped on this machine:
+Skipped in the local directory:
   socket: it is a socket",
         copied_lines.concat()
     );

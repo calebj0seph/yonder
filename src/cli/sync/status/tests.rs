@@ -73,7 +73,7 @@ On devbox:
 
 Run `yonder flush my-project` to bring the servers up to date.
 
-Skipped on this machine:
+Skipped in the local directory:
   socket: it is a socket",
         new_lines.concat()
     );

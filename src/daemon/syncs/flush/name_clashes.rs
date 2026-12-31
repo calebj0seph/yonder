@@ -48,7 +48,7 @@ pub fn refuse(scan: &Scan, name: &SyncName, server: &ServerName) -> Result<(), C
              the same: {}{more}",
             shown.join(", ")
         ),
-        "In each pair, rename one of the two on this machine, then try again.".to_owned(),
+        "In each pair, rename one of the two in the local directory, then try again.".to_owned(),
     ))
 }
 

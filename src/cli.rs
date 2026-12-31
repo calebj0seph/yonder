@@ -48,9 +48,9 @@ Examples:
   yonder exec my-project --server devbox \"make test\"
   yonder sync list
 
-When you delete a synced directory on this machine, Yonder also deletes its
-copies on the servers, unless automatic copying is off. See `yonder sync create
---help`.";
+When you delete the local directory of a sync, Yonder also deletes its remote
+copies (the sync's directories on the servers), unless automatic copying is off.
+See `yonder sync create --help`.";
 
 const ROOT_HELP: &str = "\
 Yonder copies changes automatically in the background. Bringing the servers up
@@ -59,8 +59,8 @@ to date is called a flush.
 Yonder copies everything in the directory, including `.git`, except what
 `.yonderignore` lists. See `yonder sync --help`.
 
-After you restart this machine, Yonder copies nothing until you run a command
-such as `yonder sync list`.
+After you restart the client (the computer where you run `yonder`), Yonder
+copies nothing until you run a command such as `yonder sync list`.
 
 Exit codes:
   0  Success
@@ -141,8 +141,9 @@ Restricted logins:
 
 /// Copies directories to servers over SSH, and runs commands there
 ///
-/// The copies are kept up to date while you edit. Nothing is copied back, so edit
-/// files on this machine.
+/// Yonder copies a local directory to your servers, and keeps these remote copies
+/// up to date while you edit. Nothing is copied back, so edit the files in the
+/// local directory.
 #[derive(Debug, Parser)]
 #[command(
     version,
@@ -188,7 +189,7 @@ enum Command {
     /// Copy every change to a server, and run a command there
     Exec(ExecArguments),
 
-    /// Print a sync's directory on a server
+    /// Print the path of a sync's remote copy on a server
     Path(PathArguments),
 
     /// Manage the daemon, Yonder's background process

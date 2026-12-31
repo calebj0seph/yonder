@@ -45,7 +45,7 @@ mod tests;
 pub const MAX_AUTOMATIC_FLUSHES: usize = MAX_OPEN_SYNCS / 2;
 
 /// How to choose another data root for a server that is already configured.
-pub const ANOTHER_ROOT: &str = "Set a different `root` for this machine in the configuration file \
+pub const ANOTHER_ROOT: &str = "Set a different `root` for this server in the configuration file \
                                 (`yonder server --help` shows where that file is).";
 
 /// Permit allowing one flush to run over a [`Primary`] connection.
@@ -207,10 +207,10 @@ impl Primary {
                         "the data root is locked by another connection{}",
                         process.unwrap_or_default()
                     ),
-                    "Wait a minute and run the same command again, because an earlier connection of \
-                     this client may not have ended yet. If two configured servers point to the \
+                    "Wait a minute and run the same command again, because an earlier connection \
+                     may not have ended yet. If two configured servers point to the \
                      same data root, use only one of them. If another client is using it, set a \
-                     different `root` for this client in the configuration file (`yonder server \
+                     different `root` for this server in the configuration file (`yonder server \
                      --help` shows where that file is)."
                         .to_owned(),
                 ))
@@ -248,15 +248,15 @@ impl Primary {
             "server-root-of-other-client",
             UNAVAILABLE,
             format!(
-                "the data root `{}` belongs to Yonder on another machine or for another user",
+                "the data root `{}` belongs to another client (another computer or user that runs Yonder)",
                 escape_controls(&self.root)
             ),
             format!(
-                "{solution} If the copies there are from this machine and it has lost its list of \
-                 syncs, for example because it was reinstalled, delete `.yonder/client.json` in the \
-                 data root instead, and run the same command again. `yonder sync list` then shows \
-                 them as orphans, which you can delete. Do not do this while another machine or user \
-                 still needs that data root."
+                "{solution} If the data root belonged to this client, and the client has lost its \
+                 list of syncs, for example because you reinstalled the system, delete \
+                 `.yonder/client.json` in the data root instead, and run the same command again. \
+                 `yonder sync list` then shows the remote copies as orphans, which you can delete. \
+                 Do not do this while another client still needs that data root."
             ),
         )
     }
@@ -436,7 +436,7 @@ pub fn index_lost(name: &SyncName, reason: &Failure) -> CliError {
         format!(
             "If someone moved `.yonder/indexes` in the data root on the server, move it back. \
              Otherwise copy any files you need off every server, delete the sync with `yonder \
-             sync delete {name}` (which deletes the copies on the servers), and create the sync \
+             sync delete {name}` (which also deletes its remote copies), and create the sync \
              again, with `--no-watch` if it had that option."
         ),
     )

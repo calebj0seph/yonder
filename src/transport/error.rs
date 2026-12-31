@@ -21,7 +21,7 @@ pub const LOGIN_REFUSED: &str = "server-auth-failed";
 
 /// Hint for a data root that a newer version of Yonder has used.
 pub const NEWER_VERSION_HINT: &str =
-    "Use that version or a newer one, on this machine and on the server.";
+    "Use that version or a newer one, on the client and on the server.";
 
 /// Reason connecting to a server failed.
 ///
@@ -64,7 +64,7 @@ pub enum ConnectError {
     #[error("yonder did not answer within {limit} seconds{0}", limit = CONNECT_TIME_LIMIT.as_secs())]
     NoAnswer(SshOutput),
     #[error(
-        "yonder started on the server but did not answer a ping, so input from this machine is probably \
+        "yonder started on the server but did not answer a ping, so input from the client is probably \
          not reaching it. The time limit for the login and the ping together is {limit} seconds{0}",
         limit = CONNECT_TIME_LIMIT.as_secs()
     )]
@@ -133,7 +133,7 @@ impl ConnectError {
                     .to_owned()
             }
             Self::VersionMismatch(_) | Self::UnknownMessage(_) => {
-                "Install the same build of Yonder on this machine and on the server.".to_owned()
+                "Install the same build of Yonder on the client and on the server.".to_owned()
             }
             Self::Refused(Refusal::KernelTooOld(_)) => {
                 "Use a server with a newer Linux kernel. Yonder needs Linux 6.2 or later with the \
@@ -146,7 +146,7 @@ impl ConnectError {
                     .to_owned()
             }
             Self::Refused(Refusal::RootUnusable(_)) => {
-                "Fix the directory on the server, or choose a different directory with `root` in \
+                "Fix this on the server, or choose a different data root with `root` in \
                  the configuration file or `--root` when adding the server."
                     .to_owned()
             }
