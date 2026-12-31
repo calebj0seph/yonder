@@ -4,7 +4,7 @@
 //! [`cache`], reading only files that can have changed.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Seek},
     path::{Path, PathBuf},
@@ -49,6 +49,9 @@ const CHANGED: (Reason, &str) = (Reason::Changing, "changed while being read");
 /// Maximum number of scan attempts before giving up on a changing `.yonderignore` or directory.
 const MAX_ATTEMPTS: usize = 3;
 
+/// Maximum length of a symlink's target on Linux, in bytes.
+const MAX_TARGET_LENGTH: u64 = 4095;
+
 /// File size threshold in bytes above which a flush sends a file on its own.
 pub const MAX_SMALL_FILE: u64 = 64 * 1024;
 
@@ -78,6 +81,9 @@ pub struct Scan {
     pub size: u64,
     /// Metadata of files larger than [`MAX_SMALL_FILE`] at the time they were read.
     pub large: Arc<HashMap<WirePath, Stat>>,
+    /// Hashes of the files that contain only a symlink's target. Git on Windows can check out a symlink as such
+    /// a file. Empty on other systems.
+    pub link_targets: HashSet<ContentId>,
     /// Sorted by path so individual paths can be looked up with binary search.
     pub left_out: Vec<LeftOut>,
     /// `None` when there is no `.yonderignore`.
@@ -245,6 +251,7 @@ impl Scan {
             index: Arc::new(files.index),
             size: files.size,
             large: Arc::new(files.large),
+            link_targets: files.link_targets,
             left_out: files.left_out,
             patterns: patterns.map(Arc::new),
             ignore_file,
@@ -316,6 +323,7 @@ struct Files {
     index: Index,
     size: u64,
     large: HashMap<WirePath, Stat>,
+    link_targets: HashSet<ContentId>,
     left_out: Vec<LeftOut>,
     /// Directories that can contain entries missed by the pass, with an empty string for the root.
     incomplete: Vec<String>,
@@ -392,6 +400,13 @@ impl Walk<'_> {
             .filter(|(_, known)| known.stat.size > MAX_SMALL_FILE)
             .map(|(path, known)| (path.clone(), known.stat))
             .collect();
+        let link_targets = known_files
+            .iter()
+            .filter_map(|(_, known)| match known.entry {
+                Entry::File { content, .. } if known.is_link_target => Some(content),
+                _ => None,
+            })
+            .collect();
 
         // A file modified within `TIME_RESOLUTION` of `started` could still be edited again within the same
         // timestamp step, so omit it from the cache and re-read it on the next scan.
@@ -411,6 +426,7 @@ impl Walk<'_> {
             index,
             size,
             large,
+            link_targets,
             left_out,
             incomplete: Vec::new(),
         };
@@ -627,7 +643,11 @@ impl Walk<'_> {
             return Ok(match opener.read_link(path)? {
                 Link::Target(target, stat) => {
                     let entry = Entry::Symlink(ContentId::of(&target));
-                    Ok(Known { stat, entry })
+                    Ok(Known {
+                        stat,
+                        entry,
+                        is_link_target: false,
+                    })
                 }
                 Link::Changing => Err(CHANGED),
                 Link::Unusable(message) => Err((Reason::Symlink, message)),
@@ -655,13 +675,16 @@ impl Walk<'_> {
         };
         let is_steady = stat.is_steady(Stat::of(&metadata)?, is_same_again)?;
 
-        let known = content.filter(|_| is_steady).map(|content| Known {
-            stat,
-            entry: Entry::File {
-                content,
-                executable: source::executable(&metadata),
-            },
-        });
+        let known = content
+            .filter(|_| is_steady)
+            .map(|(content, is_link_target)| Known {
+                stat,
+                entry: Entry::File {
+                    content,
+                    executable: source::executable(&metadata),
+                },
+                is_link_target,
+            });
         Ok(known.ok_or(CHANGED))
     }
 }
@@ -690,12 +713,24 @@ struct Stoppable<'a> {
 }
 
 impl Stoppable<'_> {
-    /// Hashes the next `size` bytes, returning `None` if EOF is reached before `size` bytes.
-    fn hash_start(&mut self, size: u64) -> io::Result<Option<ContentId>> {
+    /// Hashes the next `size` bytes, and returns the hash and whether they are a symlink's target (always
+    /// `false` except on Windows). Returns `None` if EOF is reached before `size` bytes.
+    fn hash_start(&mut self, size: u64) -> io::Result<Option<(ContentId, bool)>> {
+        // Empty if the content is too long for a target, or if nobody asks for it.
+        let mut possible_target = Vec::new();
+        if cfg!(windows) && size <= MAX_TARGET_LENGTH {
+            possible_target.reserve_exact(size as usize);
+            self.by_ref().take(size).read_to_end(&mut possible_target)?;
+        }
+        let length = possible_target.len() as u64;
+
         let mut hasher = blake3::Hasher::new();
-        hasher.update_reader(self.take(size))?;
+        hasher.update(&possible_target);
+        hasher.update_reader(self.take(size - length))?;
         let is_complete = hasher.count() == size;
-        Ok(is_complete.then(|| ContentId(hasher.finalize().into())))
+        // A file that grows between the two reads can have more content than `possible_target`.
+        let is_link_target = length == size && source::is_link_target(&possible_target);
+        Ok(is_complete.then(|| (ContentId(hasher.finalize().into()), is_link_target)))
     }
 }
 

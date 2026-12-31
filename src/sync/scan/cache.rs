@@ -31,15 +31,15 @@ const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("known_files");
 pub struct Known {
     pub stat: Stat,
     pub entry: Entry,
+    /// Whether the content of a file is a symlink's target. Only a scan on Windows looks.
+    pub is_link_target: bool,
 }
 
 impl Known {
     /// Returns a copy with an updated executable bit, because changing permissions alone changes neither
     /// file size nor modification time.
     pub fn with_executable(mut self, now: Executable) -> Self {
-        if let Entry::File { executable, .. } = &mut self.entry {
-            *executable = now;
-        }
+        self.entry.set_executable(now);
         self
     }
 }

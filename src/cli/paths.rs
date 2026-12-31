@@ -57,8 +57,8 @@ pub fn executable_problem_text(files: &LocalFiles) -> String {
         .map(|hint| format!("\n  {hint}"))
         .unwrap_or_default();
     format!(
-        "\n\nYonder cannot determine which files are executable, so it keeps the executable bits \
-         from the last copy:\n  {}{hint_line}",
+        "\n\nYonder cannot determine which files are executable and which are symlinks, so it \
+         keeps the executable bits and symlinks from the last copy:\n  {}{hint_line}",
         problem.message
     )
 }

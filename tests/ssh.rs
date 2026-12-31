@@ -228,6 +228,17 @@ fn keys() -> PathBuf {
         .into()
 }
 
+/// Has git track a symlink at `path`, where it has checked out a text file with the target. This is what git
+/// does when `core.symlinks` is `false`.
+#[cfg(windows)]
+fn check_out_symlink(repository: &Path, path: &str, target: &str) {
+    fs::write(repository.join(path), target).unwrap();
+    // The object does not have to exist.
+    let entry = format!("120000,{},{path}", "1".repeat(40));
+    let arguments = ["update-index", "--add", "--cacheinfo", &entry];
+    test_git::run(repository, &arguments);
+}
+
 fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap()
 }

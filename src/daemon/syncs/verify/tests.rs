@@ -137,6 +137,7 @@ fn ignores_a_changed_bit_only_where_the_client_does_not_specify_it() {
             index: index(ours).into(),
             size: 0,
             large: Arc::default(),
+            link_targets: HashSet::default(),
             left_out: Vec::new(),
             patterns: None,
             ignore_file: None,

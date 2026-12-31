@@ -38,6 +38,7 @@ fn scan(index: Index) -> Scan {
         index: Arc::new(index),
         size: 0,
         large: Arc::default(),
+        link_targets: HashSet::default(),
         left_out: Vec::new(),
         patterns: None,
         ignore_file: None,

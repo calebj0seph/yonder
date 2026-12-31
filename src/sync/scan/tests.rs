@@ -219,6 +219,45 @@ mod repeated {
         file.set_modified(long_ago).unwrap();
     }
 
+    /// Up to 4,095 bytes, the content can be a symlink's target, so the scan also keeps it in memory.
+    #[test]
+    fn hashes_exactly_the_requested_bytes_of_a_file() {
+        let place = Place::new(&[]);
+        let stop = CancellationToken::new();
+        for length in [0, 1, 4094, 4095, 4096, 4097] {
+            let content = vec![b'x'; length];
+            fs::write(place.root().join("file"), &content).unwrap();
+            let hash = |size: usize| {
+                let file = File::open(place.root().join("file")).unwrap();
+                let mut file = Stoppable { file, stop: &stop };
+                let found = file.hash_start(size as u64).unwrap();
+                found.map(|(content, _)| content)
+            };
+
+            assert_eq!(hash(length), Some(ContentId::of(&content)), "{length}");
+            // The file is shorter than when the scan listed it.
+            assert_eq!(hash(length + 1), None, "{length}");
+            if let Some(start) = content.get(1..) {
+                assert_eq!(hash(length - 1), Some(ContentId::of(start)), "{length}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remembers_which_files_have_the_target_of_a_symlink() {
+        let place = Place::new(&[]);
+        let longest = "x".repeat(4095);
+        write_old(&place, &longest);
+        place.write("too-long", &"x".repeat(4096));
+        place.write("text", "content\n");
+
+        for _ in 0..2 {
+            let expected = HashSet::from([ContentId::of(longest.as_bytes())]);
+            assert_eq!(place.scan().link_targets, expected);
+        }
+    }
+
     /// Keeping the same size and modification time tests whether the scan re-reads the file.
     #[test]
     fn does_not_read_a_file_that_looks_the_same() {

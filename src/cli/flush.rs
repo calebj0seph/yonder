@@ -302,7 +302,8 @@ fn verify_error(verification: &Verification, selected: &BTreeSet<ServerName>) ->
             return Some(CliError {
                 code: "executable-bits-unclear".into(),
                 message: format!(
-                    "Yonder cannot determine which files in `{name}` are executable, because {}",
+                    "Yonder cannot determine which files in `{name}` are executable and which are \
+                     symlinks, because {}",
                     problem.message
                 ),
                 hint: problem.hint.clone(),

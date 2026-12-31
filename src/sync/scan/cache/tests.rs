@@ -9,6 +9,7 @@ const KNOWN: Known = Known {
         modified: -1,
     },
     entry: Entry::file(ContentId([7; 32])),
+    is_link_target: true,
 };
 
 /// Creates a temporary cache file recording one file, returning the directory and cache path.
@@ -36,7 +37,7 @@ fn remembers_a_file() {
 /// Another version of Yonder can have written the cache.
 #[test]
 fn stores_a_file_in_a_fixed_encoding() {
-    let expected = [&[172, 2, 1, 0][..], &[7; 32], &[2]].concat();
+    let expected = [&[172, 2, 1, 0][..], &[7; 32], &[2, 1]].concat();
     assert_eq!(
         postcard::to_stdvec(&KNOWN).unwrap(),
         expected,

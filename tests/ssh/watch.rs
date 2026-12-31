@@ -62,6 +62,29 @@ fn copies_changes_until_the_sync_is_stopped() {
     assert_eq!(sync["watching"]["state"], "off", "{sync:#}");
 }
 
+/// Git still has the file as a symlink, because it cannot see the change from its index.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs tests/ssh/run.sh"]
+fn copies_real_content_that_replaces_a_symlink_checked_out_as_text() {
+    let client = Client::with_data_root("git-symlink-watched");
+    let directory = client.directory.path().join("my-project");
+    fs::write(directory.join(".yonderignore"), ".git\n").unwrap();
+    fs::write(directory.join("target"), "of the target").unwrap();
+    test_git::run(&directory, &["init", "--quiet"]);
+    check_out_symlink(&directory, "link", "target");
+
+    client.succeed(&["sync", "create", "my-project", "--server", "devbox"]);
+    expect_on_server(&client, "git-symlink-watched", "link", "of the target");
+
+    fs::write(directory.join("link"), "real content\n").unwrap();
+    expect_on_server(&client, "git-symlink-watched", "link", "real content\n");
+    expect_on_server(&client, "git-symlink-watched", "target", "of the target");
+
+    fs::write(directory.join("link"), "target").unwrap();
+    expect_on_server(&client, "git-symlink-watched", "link", "of the target");
+}
+
 /// Running a CLI command would reconnect on its own, so wait for the watch to reconnect alone.
 #[test]
 #[ignore = "needs tests/ssh/run.sh"]

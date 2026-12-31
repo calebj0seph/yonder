@@ -228,8 +228,8 @@ pub struct LocalFiles {
     /// Paths Yonder does not sync, excluding those ignored by `.yonderignore`.
     pub left_out: Vec<LeftOut>,
 
-    /// Reason Yonder cannot determine whether some files are executable. Yonder keeps the executable bits
-    /// it last copied.
+    /// Reason Yonder cannot determine whether some files are executable or symlinks. Yonder keeps the
+    /// executable bits and symlinks it last copied.
     pub executable_problem: Option<git::Problem>,
 }
 

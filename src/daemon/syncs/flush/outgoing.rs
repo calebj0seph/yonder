@@ -319,6 +319,8 @@ impl Sender {
 
         let target = match self.opener.read_link(&put.path) {
             Ok(Link::Target(target, _)) => target,
+            // Git can have checked out the symlink as a text file with its target.
+            Ok(Link::Changing) if cfg!(windows) => return self.send_file(put),
             // Only another scan can say what to send.
             Ok(Link::Changing | Link::Unusable(_)) => {
                 self.report_unread(put, Unread::Changing);
@@ -462,7 +464,13 @@ impl Sender {
         // directory containing an open file.
         drop(file);
 
-        let entry = put.newer_entry(ContentId::of(&content), &metadata);
+        let content_id = ContentId::of(&content);
+        let entry = match put.entry {
+            Entry::Symlink(target) if target == content_id => put.entry,
+            // Only another scan can say whether the new content is a target too.
+            Entry::Symlink(_) => return Ok(None),
+            _ => put.newer_entry(content_id, &metadata),
+        };
         self.put(put.path.clone(), entry, &content)?;
         Ok(Some(entry))
     }

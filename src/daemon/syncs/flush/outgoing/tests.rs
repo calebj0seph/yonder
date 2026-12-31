@@ -365,6 +365,37 @@ fn a_symlink_in_other_capitals_is_not_sent() {
     assert!(messages.is_empty());
 }
 
+/// Git can check out a symlink as a text file with its target.
+#[cfg(windows)]
+mod a_symlink_that_is_a_text_file {
+    use super::*;
+
+    #[test]
+    fn is_sent_as_a_symlink() {
+        let place = Place::new();
+        place.write("a", b"target");
+        let symlink = Entry::Symlink(ContentId::of(b"target"));
+
+        let (sent, messages) = place.send_as(symlink, &["a"], || {});
+        assert_eq!(sent.unwrap().unread, []);
+
+        let [changes] = changes(messages).try_into().unwrap();
+        assert_eq!(changes.puts[0].entry, symlink);
+        assert_eq!(changes.contents.decompress().unwrap(), b"target");
+    }
+
+    /// The new content can be anything, so only another scan can tell whether it is a target.
+    #[test]
+    fn waits_for_another_scan_after_a_change() {
+        let place = Place::new();
+        let symlink = Entry::Symlink(ContentId::of(b"target"));
+
+        let (sent, messages) = place.send_as(symlink, &["a"], || place.write("a", b"real content"));
+        assert_eq!(sent.unwrap().unread, [(path("a"), Unread::Changing)]);
+        assert!(messages.is_empty());
+    }
+}
+
 /// Windows refuses to rename a directory while a subdirectory inside it is held open.
 #[cfg(windows)]
 #[test]

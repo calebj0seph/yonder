@@ -771,6 +771,47 @@ mod executable_bits {
             expect_changed(&flush(&syncs).await, &[], &[]);
         }
 
+        /// The text is the path of the file with the patterns. As a pattern, it would let the files through that
+        /// those patterns exclude.
+        #[tokio::test]
+        async fn refuse_an_ignore_file_that_git_has_as_a_symlink() {
+            let (network, syncs) = with_repository(&["secret"]).await;
+            fs::write(network.path("my-project/.yonderignore"), "config/ignore").unwrap();
+            let entry = format!("120000,{},.yonderignore", "1".repeat(40));
+            git(&network, &["update-index", "--add", "--cacheinfo", &entry]);
+
+            let copy = flush(&syncs).await;
+            let error = expect_failure(&copy, "ignore-file-unusable", 6, "Fix `.yonderignore`");
+            // On Windows, the file does not look like a symlink.
+            let reason = "git tracks it as a symlink";
+            assert!(error.message.contains(reason), "{error:?}");
+            assert!(!network.path("devbox/my-project/secret").exists());
+        }
+
+        /// The scan knows the content without opening the file.
+        #[tokio::test]
+        async fn fail_for_a_new_symlink_whose_text_file_cannot_be_read() {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let (network, syncs) = with_repository(&["link"]).await;
+            let link = network.path("my-project/link");
+            let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            let file = fs::File::options().write(true).open(&link).unwrap();
+            file.set_modified(long_ago).unwrap();
+            drop(file);
+            expect_success(&flush(&syncs).await);
+
+            let entry = format!("120000,{},link", "1".repeat(40));
+            git(&network, &["update-index", "--cacheinfo", &entry]);
+            let mut options = fs::File::options();
+            let _locked = options.read(true).share_mode(0).open(&link).unwrap();
+
+            let copy = flush(&syncs).await;
+            expect_failure(&copy, "file-unreadable", 6, "close any program");
+            assert_eq!(copy.failed[0].path, "link");
+            assert!(network.path("devbox/my-project/link").exists());
+        }
+
         #[tokio::test]
         async fn do_not_undo_an_edit_on_the_server_when_git_starts_or_stops_tracking_the_file() {
             let (network, syncs) = with_repository(&[]).await;

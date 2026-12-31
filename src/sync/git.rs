@@ -1,5 +1,5 @@
-//! Executable bits of a synced directory according to git, for clients whose file system does not store
-//! them.
+//! Executable bits and symlinks of a synced directory according to git, for clients whose file system does
+//! not store the bits and where git usually checks out a symlink as a text file with its target.
 //!
 //! Git's index records the mode of each tracked file. We read the index ourselves rather than running
 //! `git`, because a repository can come from someone else and `git` executes programs named in its
@@ -9,7 +9,7 @@
 //! Only entries found by the scan count, regardless of what else git's index lists.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Bound,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -18,7 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    index::{Entry, Executable, Index},
+    index::{ContentId, Entry, Executable, Index},
     path::WirePath,
     source::is_gone,
 };
@@ -35,7 +35,7 @@ mod tests;
 /// tree, so a read already in progress finishes.
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 
-/// Reason some executable bits are unknown.
+/// Reason some executable bits and symlinks are unknown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
     pub message: String,
@@ -44,28 +44,41 @@ pub struct Problem {
     pub hides_bits: bool,
 }
 
-/// Problems found while reading executable bits.
+/// Problems found while reading git's index files.
 #[derive(Clone, Debug, Default)]
 pub struct Findings {
     /// The first problem that hides executable bits, or the first problem overall if none does.
     pub problem: Option<Problem>,
 
-    /// Directories where a problem prevented reading executable bits, each with a trailing `/` (or empty for
-    /// the root).
+    /// Directories where a problem kept us from reading what git tracks, each with a trailing `/` (or empty
+    /// for the root).
     unknown: Vec<String>,
 }
 
 impl Findings {
     /// Copies the server's executable bit for any unspecified file in a directory where a problem left
-    /// executable bits unknown, because we have no new information about those files.
-    pub fn keep_unknown(&self, index: &mut Index, server: &Index) {
+    /// executable bits unknown, because we have no new information about those files. A file stays a symlink
+    /// if the server has one and the file contains only a symlink's target, whose hash is in `link_targets`.
+    pub fn keep_unknown(
+        &self,
+        index: &mut Index,
+        server: &Index,
+        link_targets: &HashSet<ContentId>,
+    ) {
         for directory in &self.unknown {
-            for (path, bit) in files_in(index, directory) {
-                if *bit == Executable::NotSpecified
+            for (path, ours) in files_in(index, directory) {
+                if ours.executable() == Executable::NotSpecified
                     && let Ok(path) = WirePath::try_from(format!("{directory}{path}"))
-                    && let Some(entry) = server.get(&path)
+                    && let Some(theirs) = server.get(&path)
                 {
-                    *bit = entry.executable();
+                    match (theirs, *ours) {
+                        (Entry::Symlink(_), Entry::File { content, .. })
+                            if link_targets.contains(&content) =>
+                        {
+                            *ours = Entry::Symlink(content);
+                        }
+                        _ => ours.set_executable(theirs.executable()),
+                    }
                 }
             }
         }
@@ -86,9 +99,10 @@ impl Findings {
     }
 }
 
-/// Populates the executable bits of `index` from git for a scan of `root` whose file entries start with
-/// unspecified executable bits.
-pub fn read(root: &Path, index: &mut Index) -> Findings {
+/// Populates the executable bits and the symlinks of `index` from git for a scan of `root` whose file entries
+/// start with unspecified executable bits. `link_targets` holds the hashes of the files that contain only a
+/// symlink's target.
+pub fn read(root: &Path, index: &mut Index, link_targets: &HashSet<ContentId>) -> Findings {
     let deadline = Instant::now() + TIME_LIMIT;
     let mut findings = Findings::default();
 
@@ -117,7 +131,7 @@ pub fn read(root: &Path, index: &mut Index) -> Findings {
 
         tree.index.for_each(|path, tracked| {
             let directory = match tracked {
-                Tracked::File(_) => return,
+                Tracked::File(_) | Tracked::Symlink => return,
                 // The synced directory itself lies inside the collapsed sparse directory.
                 Tracked::Collapsed if strip_directory(&tree.prefix, path).is_some() => {
                     Some(place.clone())
@@ -136,14 +150,13 @@ pub fn read(root: &Path, index: &mut Index) -> Findings {
             }
         });
 
-        tree.apply(&place, index);
+        tree.apply(&place, index, link_targets);
     }
 
     findings
 }
 
-/// Returns the files under `directory` in `index`, with each path relative to `directory` and a mutable
-/// reference to its executable bit.
+/// Returns the files under `directory` in `index`, with each path relative to `directory`.
 fn files_in<'a>(index: &'a mut Index, directory: &'a str) -> impl Iterator<Item = FileOnDisk<'a>> {
     let from = match WirePath::try_from(directory.trim_end_matches('/').to_owned()) {
         Ok(directory) => Bound::Excluded(directory),
@@ -156,14 +169,11 @@ fn files_in<'a>(index: &'a mut Index, directory: &'a str) -> impl Iterator<Item 
         // Sibling names such as `library-2` sort before entries inside `library/`.
         .skip_while(move |(path, _)| path.as_str() < directory)
         .map_while(move |(path, entry)| Some((path.as_str().strip_prefix(directory)?, entry)))
-        .filter_map(|(path, entry)| match entry {
-            Entry::File { executable, .. } => Some((path, executable)),
-            Entry::Symlink(_) | Entry::Directory => None,
-        })
+        .filter(|(_, entry)| matches!(entry, Entry::File { .. }))
 }
 
-/// A scanned file paired with its path relative to the working tree and its executable bit.
-type FileOnDisk<'a> = (&'a str, &'a mut Executable);
+/// The entry of a scanned file, and its path relative to the working tree.
+type FileOnDisk<'a> = (&'a str, &'a mut Entry);
 
 struct WorkingTree {
     top: PathBuf,
@@ -211,24 +221,42 @@ impl WorkingTree {
         Ok(Some(Self { top, prefix, index }))
     }
 
-    /// Sets the executable bits of the tracked files under `place`.
-    fn apply(&self, place: &str, index: &mut Index) {
-        let mut files: Vec<_> = files_in(index, place).collect();
+    /// Sets the executable bits of the tracked files under `place`, and turns text files that git checked out
+    /// in place of a symlink into symlinks.
+    fn apply(&self, place: &str, index: &mut Index, link_targets: &HashSet<ContentId>) {
+        let files: Vec<_> = files_in(index, place).collect();
+        let matches = self.match_files(&files);
+        for ((_, entry), tracked) in files.into_iter().zip(matches) {
+            match (tracked, *entry) {
+                (Some(Tracked::File(executable)), _) => entry.set_executable(executable),
+                (Some(Tracked::Symlink), Entry::File { content, .. })
+                    if link_targets.contains(&content) =>
+                {
+                    *entry = Entry::Symlink(content);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns what git's index has for each of `files`, or `None` if git does not track the file.
+    fn match_files(&self, files: &[FileOnDisk<'_>]) -> Vec<Option<Tracked>> {
+        let mut matches = vec![None; files.len()];
         let mut has_unmatched = false;
-        self.for_each_file(&mut files, |files, found, _, executable| match found {
-            Some(number) => *files[number].1 = executable,
+        self.for_each_file(files, |found, _, tracked| match found {
+            Some(number) => matches[number] = Some(tracked),
             None => has_unmatched = true,
         });
         if !has_unmatched {
-            return;
+            return matches;
         }
 
         // A file's capitalisation on disk can differ from git's index, for example after a case-only rename.
         // We do not need `core.ignorecase`, because a case-sensitive file system shows both files when both
         // exist.
         let mut names = HashMap::new();
-        for (number, (path, bit)) in files.iter().enumerate() {
-            if **bit == Executable::NotSpecified {
+        for (number, (path, _)) in files.iter().enumerate() {
+            if matches[number].is_none() {
                 names
                     .entry(path.to_lowercase())
                     .and_modify(|(_, is_taken)| *is_taken = true)
@@ -236,38 +264,42 @@ impl WorkingTree {
             }
         }
         if names.is_empty() {
-            return;
+            return matches;
         }
 
-        self.for_each_file(&mut files, |files, found, path, executable| {
+        self.for_each_file(files, |found, path, tracked| {
             if found.is_none()
                 && let Some(below) = strip_directory(path, &self.prefix)
                 && let Some((number, is_taken)) = names.get_mut(&below.to_lowercase())
             {
-                // Multiple entries differing only in case can have different executable bits, so leave
-                // ambiguous matches unspecified.
-                *files[*number].1 = if *is_taken {
-                    Executable::NotSpecified
-                } else {
-                    executable
-                };
+                // Two names with the same lower case can be different files on Windows, such as `k` and the
+                // Kelvin sign, and a symlink would hide the content of the wrong one. So a symlink's name may
+                // differ only in the capitals of ASCII letters.
+                let file = files[*number].0;
+                let is_same_name = tracked != Tracked::Symlink
+                    || path.eq_ignore_ascii_case(&format!("{}{file}", self.prefix));
+                // Multiple entries differing only in case can have different modes, so leave ambiguous
+                // matches out.
+                matches[*number] = (is_same_name && !*is_taken).then_some(tracked);
                 *is_taken = true;
             }
         });
+
+        matches
     }
 
-    /// Visits every file tracked by git, passing its path relative to `top` and its index in `files` if an
-    /// exact path match exists. Both git's index and `files` are in path order.
-    fn for_each_file<'a>(
+    /// Visits every file and symlink tracked by git, passing its index in `files` if an exact path match
+    /// exists and its path relative to `top`. Both git's index and `files` are in path order.
+    fn for_each_file(
         &self,
-        files: &mut [FileOnDisk<'a>],
-        mut visit: impl FnMut(&mut [FileOnDisk<'a>], Option<usize>, &str, Executable),
+        files: &[FileOnDisk<'_>],
+        mut visit: impl FnMut(Option<usize>, &str, Tracked),
     ) {
         let mut next = 0;
         self.index.for_each(|path, tracked| {
-            let Tracked::File(executable) = tracked else {
+            if !matches!(tracked, Tracked::File(_) | Tracked::Symlink) {
                 return;
-            };
+            }
 
             let found = path.strip_prefix(&self.prefix).and_then(|below| {
                 while files.get(next).is_some_and(|(other, _)| *other < below) {
@@ -277,7 +309,7 @@ impl WorkingTree {
                 is_found.then_some(next)
             });
 
-            visit(files, found, path, executable);
+            visit(found, path, tracked);
         });
     }
 }

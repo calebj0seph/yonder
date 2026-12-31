@@ -143,6 +143,23 @@ fn keeps_few_directories_open_in_a_deep_tree() {
     }
 }
 
+#[test]
+fn a_target_is_one_line_with_a_relative_path() {
+    for content in ["file", "../a name/ä", "missing/"] {
+        assert!(is_link_target(content.as_bytes()), "{content:?}");
+    }
+    for content in [
+        &b""[..],
+        b"file\n",
+        b"one\r\ntwo",
+        b"a\0b",
+        b"/etc/hosts",
+        b"\xff",
+    ] {
+        assert!(!is_link_target(content), "{content:?}");
+    }
+}
+
 /// Yonder would mistake the file for deleted if `cap-std` reported a DOS device name as missing.
 #[cfg(windows)]
 #[test]

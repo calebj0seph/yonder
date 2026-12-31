@@ -71,6 +71,16 @@ impl Place {
     }
 
     fn read(&self, directory: &str, files: &[&str]) -> (Findings, Vec<Executable>) {
+        let (findings, index) = self.read_index(directory, files);
+        let bits = files
+            .iter()
+            .map(|file| index[&path(file)].executable())
+            .collect();
+        (findings, bits)
+    }
+
+    /// Applies git's index to the index of a scan that found `files`.
+    fn read_index(&self, directory: &str, files: &[&str]) -> (Findings, Index) {
         let mut index = Index::new();
         for file in files.iter().map(|file| path(file)) {
             let directories = file
@@ -80,12 +90,9 @@ impl Place {
             index.insert(file, FILE);
         }
 
-        let findings = read(&self.path(directory), &mut index);
-        let bits = files
-            .iter()
-            .map(|file| index[&path(file)].executable())
-            .collect();
-        (findings, bits)
+        let link_targets = HashSet::from([ContentId([0; 32])]);
+        let findings = read(&self.path(directory), &mut index, &link_targets);
+        (findings, index)
     }
 }
 
@@ -276,6 +283,101 @@ mod capitalisation {
             place.bits("large/tools", &["script", "file"]),
             [Yes, NotSpecified]
         );
+    }
+}
+
+/// Git checks out a symlink as a text file with its target when `core.symlinks` is `false`.
+mod symlinks {
+    use super::*;
+
+    /// The entry that `FILE` becomes.
+    const SYMLINK: Entry = Entry::Symlink(ContentId([0; 32]));
+
+    impl Place {
+        /// Tracks a symlink at `path`.
+        fn add_symlink(&self, repository: &str, path: &str) {
+            let entry = format!("120000 {}\t{path}", "1".repeat(40));
+            self.add_entries(repository, &[], &entry);
+        }
+
+        #[track_caller]
+        fn entry(&self, directory: &str, file: &str) -> Entry {
+            let (findings, index) = self.read_index(directory, &[file]);
+            assert_eq!(findings.problem, None);
+            index[&path(file)]
+        }
+    }
+
+    #[test]
+    fn come_from_a_file_with_a_target() {
+        let place = Place::new();
+        place.add_symlink("my-project", "link");
+        assert_eq!(place.entry("my-project", "link"), SYMLINK);
+    }
+
+    #[test]
+    fn do_not_come_from_other_content() {
+        let place = Place::new();
+        place.add_symlink("my-project", "link");
+        let mut index = Index::from([(path("link"), FILE)]);
+        read(&place.path("my-project"), &mut index, &HashSet::new());
+        assert_eq!(index[&path("link")], FILE);
+    }
+
+    #[test]
+    fn do_not_come_from_a_file_that_git_does_not_have_as_one() {
+        let place = Place::new();
+        for file in ["file", "untracked"] {
+            let entry = place.entry("my-project", file);
+            assert!(matches!(entry, Entry::File { .. }), "{file}");
+        }
+    }
+
+    #[test]
+    fn can_differ_in_capitals_between_the_index_and_the_disk() {
+        let place = Place::new();
+        place.add_symlink("my-project", "Link");
+        assert_eq!(place.entry("my-project", "link"), SYMLINK);
+    }
+
+    /// Windows distinguishes `k` from the Kelvin sign, although both have the same lower case. A symlink would
+    /// hide the content of the other file.
+    #[test]
+    fn do_not_come_from_another_file_with_the_same_lower_case() {
+        let place = Place::new();
+        place.add_symlink("my-project", "k");
+        assert_eq!(place.entry("my-project", "\u{212a}"), FILE);
+    }
+
+    #[test]
+    fn come_from_a_submodule() {
+        let place = Place::new();
+        place.create("library", &["file"]);
+        place.add_submodule("my-project", "library");
+        place.add_symlink("my-project/library", "deep/link");
+        assert_eq!(place.entry("my-project", "library/deep/link"), SYMLINK);
+    }
+
+    /// Otherwise a symlink on the server would turn into a file, and back once the index can be read.
+    #[test]
+    fn stay_while_the_index_cannot_be_read() {
+        let place = Place::new();
+        fs::write(place.path("my-project/.git/index"), "damaged").unwrap();
+        let (findings, index) = place.read_index("my-project", &["link"]);
+
+        let entry = |on_server, link_targets: &[ContentId]| {
+            let (mut index, server) = (index.clone(), Index::from([(path("link"), on_server)]));
+            findings.keep_unknown(&mut index, &server, &link_targets.iter().copied().collect());
+            index[&path("link")]
+        };
+        let target = ContentId([0; 32]);
+        let other_symlink = Entry::Symlink(ContentId([1; 32]));
+
+        assert_eq!(entry(SYMLINK, &[target]), SYMLINK);
+        assert_eq!(entry(other_symlink, &[target]), SYMLINK);
+        assert_eq!(entry(FILE, &[target]), FILE);
+        // The file has real content now.
+        assert_eq!(entry(other_symlink, &[]), FILE);
     }
 }
 

@@ -12,6 +12,7 @@ fn every_entry_that_an_expectation_takes_from_the_server_has_a_name() {
         index: Arc::new([(path("a"), file(b"new")), (path("b"), file(b"new"))].into()),
         size: 0,
         large: Arc::default(),
+        link_targets: HashSet::default(),
         left_out: Vec::new(),
         patterns: None,
         ignore_file: None,

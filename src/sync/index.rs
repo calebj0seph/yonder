@@ -46,6 +46,13 @@ impl Entry {
         }
     }
 
+    /// Sets the executable bit of a file. Symlinks and directories have none.
+    pub fn set_executable(&mut self, now: Executable) {
+        if let Self::File { executable, .. } = self {
+            *executable = now;
+        }
+    }
+
     /// Returns whether two entries match from the user's point of view, treating an unspecified executable
     /// bit on either side as no difference.
     pub fn looks_like(&self, other: &Self) -> bool {

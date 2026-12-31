@@ -69,6 +69,10 @@ pub enum IgnoreFileError {
     Io(#[from] io::Error),
     #[error("it is a link, which Yonder does not follow")]
     Link,
+    #[error(
+        "git tracks it as a symlink, but it has to be a regular file that contains the patterns"
+    )]
+    LinkInGit,
     #[error("the path is not a regular file")]
     NotAFile,
     #[error("the file is larger than {} MiB", MAX_SIZE / (1024 * 1024))]

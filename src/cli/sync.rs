@@ -190,6 +190,10 @@ Skipped paths (listed by this command):
   Sockets, named pipes, devices, names that are not valid Unicode or are too
   long for Linux, and (on Windows) junctions and symlinks to absolute paths.
 
+On Windows, git can check out a symlink as a text file that contains the target.
+If the target is a relative path, Yonder creates a symlink on the server, and
+this command does not show the file as changed.
+
 States are the same as in `yonder sync list`, plus two more:
   not-tried   Automatic copying has not started for this server yet. Run
               `yonder sync list`

@@ -48,6 +48,7 @@ pub struct IndexFile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tracked {
     File(Executable),
+    Symlink,
     Submodule,
     /// Unexpanded directory in a sparse index, whose contents are not listed. Its path ends with `/`.
     Collapsed,
@@ -100,8 +101,8 @@ impl IndexFile {
         })
     }
 
-    /// Visits each tracked regular file, submodule and collapsed directory with a valid UTF-8 path in path
-    /// order, relative to the repository root. Each visited path appears once.
+    /// Visits each [`Tracked`] entry with a valid UTF-8 path in path order, relative to the repository root.
+    /// Each visited path appears once.
     pub fn for_each(&self, visit_one: impl FnMut(&str, Tracked)) {
         visit(&self.content, self.hash_length, visit_one).expect("we have checked the content");
     }
@@ -183,9 +184,9 @@ fn visit(
             _ if is_other_side => continue,
             0o100_000 if mode & 0o100 != 0 => Tracked::File(Executable::Yes),
             0o100_000 => Tracked::File(Executable::No),
+            0o120_000 => Tracked::Symlink,
             0o160_000 => Tracked::Submodule,
             0o040_000 => Tracked::Collapsed,
-            // Symlinks, which are ordinary files on systems without symlink support.
             _ => continue,
         };
 

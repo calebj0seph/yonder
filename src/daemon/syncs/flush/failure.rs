@@ -160,7 +160,7 @@ pub fn executable_bits(
         code: EXECUTABLE_BITS_UNCLEAR.into(),
         message: format!(
             "{server} has the content of every file in `{name}`, but Yonder cannot tell which \
-             files are executable because {}",
+             files are executable and which are symlinks because {}",
             problem.message
         ),
         hint: problem.hint.clone(),

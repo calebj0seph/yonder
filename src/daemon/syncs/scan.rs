@@ -163,10 +163,18 @@ impl Syncs {
                 git::read(
                     directory.display_path().as_ref(),
                     Arc::make_mut(&mut scan.index),
+                    &scan.link_targets,
                 )
             } else {
                 git::Findings::default()
             };
+
+            // The text of the file is the symlink's target, which is not a pattern.
+            let ignore_file =
+                WirePath::try_from(IGNORE_FILE.to_owned()).expect("the name is a path");
+            if let Some(Entry::Symlink(_)) = scan.index.get(&ignore_file) {
+                return Err(IgnoreFileError::LinkInGit.into());
+            }
 
             let scanned = Arc::new(Scanned {
                 digest: Digest::of(&scan.index),
@@ -287,7 +295,7 @@ impl Scanned {
 
         let mut scan = self.scan.clone();
         let index = Arc::make_mut(&mut scan.index);
-        self.git.keep_unknown(index, server);
+        self.git.keep_unknown(index, server, &scan.link_targets);
 
         let digest = Digest::of(index);
         if digest == self.digest {

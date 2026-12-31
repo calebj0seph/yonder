@@ -9,6 +9,7 @@ use std::{
     ffi::OsString,
     fs::{File, Metadata},
     io::{self, ErrorKind},
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -350,6 +351,19 @@ pub fn open_entry(directory: &Dir, name: &str, reads: bool) -> io::Result<File> 
     Ok(opened?.into_std())
 }
 
+/// Returns whether a symlink's target can lead to the same place on a server.
+fn is_relative(target: &Path) -> bool {
+    !target.has_root()
+}
+
+/// Returns whether the whole content of a file is a symlink's target as git writes it, and the target can lead
+/// to the same place on a server. The caller checks the length.
+pub fn is_link_target(content: &[u8]) -> bool {
+    !content.is_empty()
+        && str::from_utf8(content)
+            .is_ok_and(|target| !target.contains(char::is_control) && is_relative(target.as_ref()))
+}
+
 /// Reads the target of the symlink at `path` in `root`, whose parent directory is `directory`.
 #[cfg(unix)]
 fn read_link_entry(_root: &Arc<Dir>, directory: &Dir, path: &WirePath) -> io::Result<Link> {
@@ -398,7 +412,7 @@ fn read_link_entry(root: &Arc<Dir>, directory: &Dir, path: &WirePath) -> io::Res
     // `winx` returns the target `\\server\share` as `UNC\server\share`, which looks relative. The standard
     // library returns it unchanged, but reads a path, where another link can be by now.
     let target_at_path = std::fs::read_link(winx::file::get_file_path(&link)?)?;
-    if target_at_path.has_root() {
+    if !is_relative(&target_at_path) {
         return Ok(Link::Unusable(
             "a junction or a symlink to an absolute path. Yonder copies a symlink only if its target \
              is relative",

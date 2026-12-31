@@ -544,6 +544,78 @@ fn makes_a_script_executable_on_the_server() {
     }
 }
 
+#[cfg(windows)]
+mod a_symlink_that_git_checked_out_as_text {
+    use super::*;
+
+    fn new(name: &str) -> Copy {
+        let copy = Copy::new(name);
+        copy.write(".yonderignore", b".git\n");
+        copy.write("target/file", b"content");
+        test_git::run(&copy.path(""), &["init", "--quiet"]);
+        check_out_symlink(&copy.path(""), "link", "target");
+        copy
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn follows_git_index() {
+        let copy = new("git-symlink");
+        let show = format!("cd {}/my-project && readlink link || cat link", copy.root);
+
+        copy.expect_success();
+        assert_eq!(copy.client.on_server(&show), "target\n");
+        copy.client.succeed(&["verify", "my-project"]);
+        let changes = copy.expect_success()["changes"].clone();
+        assert_eq!(changes["changed"]["count"], 0, "{changes:#}");
+
+        test_git::run(
+            &copy.path(""),
+            &["rm", "--quiet", "--cached", "--force", "link"],
+        );
+        copy.expect_success();
+        assert_eq!(copy.client.on_server(&show), "target");
+
+        check_out_symlink(&copy.path(""), "link", "target");
+        copy.expect_success();
+        assert_eq!(copy.client.on_server(&show), "target\n");
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn is_a_symlink_in_a_sync_with_a_base() {
+        let copy = new("git-symlink-base");
+        copy.expect_success();
+
+        let feature = copy.client.directory.path().join("my-feature");
+        fs::create_dir_all(feature.join("target")).unwrap();
+        fs::write(feature.join(".yonderignore"), ".git\n").unwrap();
+        test_git::run(&feature, &["init", "--quiet"]);
+        check_out_symlink(&feature, "link", "target");
+
+        let (exit_code, document) = copy_to_feature(&copy);
+        assert_eq!(exit_code, 0, "{document:#}");
+        copy.client.succeed(&["flush", "my-feature"]);
+        let show = format!("readlink {}/my-feature/link", copy.root);
+        assert_eq!(copy.client.on_server(&show), "target\n");
+        copy.client.succeed(&["verify", "my-feature"]);
+    }
+
+    #[test]
+    #[ignore = "needs tests/ssh/run.sh"]
+    fn does_not_replace_a_file_of_someone_else() {
+        let copy = new("git-symlink-blocked");
+        let link = format!("{}/my-project/link", copy.root);
+        copy.client
+            .on_server(&format!("printf \"someone's\" > {link}"));
+
+        let document = copy.expect_failure("path-blocked", 6, "`yonder path");
+        let failed = &document["syncs"][0]["servers"][0]["failed"];
+        assert_eq!(failed[0]["path"], "link", "{document:#}");
+        assert_eq!(copy.client.on_server(&format!("cat {link}")), "someone's");
+    }
+}
+
 mod failure {
     use super::*;
 

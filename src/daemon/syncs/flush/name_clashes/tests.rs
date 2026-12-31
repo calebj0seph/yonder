@@ -25,6 +25,7 @@ fn scan(names: &[&str], unread: &[&str]) -> Scan {
         ),
         size: 0,
         large: Arc::default(),
+        link_targets: HashSet::default(),
         left_out: left_out.collect(),
         patterns: None,
         ignore_file: None,
