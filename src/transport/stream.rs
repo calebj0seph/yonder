@@ -284,7 +284,7 @@ impl State {
 
     fn relieve_slow_connections(&mut self) {
         self.outgoing.relieve_slow_connections();
-        for id in self.outgoing.slow_for_too_long() {
+        for id in self.outgoing.unusable_for_too_long() {
             // The first connection stays, because the stream would end without it. Others carry its pieces.
             if id != FIRST {
                 self.end_connection(id, Ok(()));

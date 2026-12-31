@@ -7,12 +7,12 @@ use tokio::{
     task::{JoinHandle, yield_now},
     time::{sleep, timeout},
 };
-use tokio_util::{bytes::BytesMut, codec::FramedRead};
+use tokio_util::bytes::BytesMut;
 
 use super::{
     record::{
-        Acknowledgement, MAX_PIECE_LENGTH, Record, RecordDecoder, encode_acknowledgement,
-        encode_piece,
+        Acknowledgement, MAX_PIECE_LENGTH, Record, encode_acknowledgement, encode_piece,
+        take_record,
     },
     *,
 };
@@ -117,7 +117,7 @@ struct Raw {
 }
 
 struct Peer {
-    records: FramedRead<DuplexStream, RecordDecoder>,
+    reader: DuplexStream,
     writer: DuplexStream,
 }
 
@@ -125,10 +125,7 @@ impl Peer {
     fn new() -> (Self, Connection) {
         let (writer, near_reader) = duplex(MIB);
         let (near_writer, reader) = duplex(MIB);
-        let peer = Self {
-            records: FramedRead::new(reader, RecordDecoder),
-            writer,
-        };
+        let peer = Self { reader, writer };
         (peer, connection(near_reader, near_writer))
     }
 
@@ -572,11 +569,8 @@ mod changes {
     #[tokio::test(start_paused = true)]
     async fn close_a_connection_whose_other_side_stopped_reading() {
         let mut raw = Raw::start(2);
-        let Peer {
-            records,
-            mut writer,
-        } = raw.peers.remove(1);
-        drop(records);
+        let Peer { reader, mut writer } = raw.peers.remove(1);
+        drop(reader);
         sleep(DELAY).await;
         writer.write_all(&[0]).await.unwrap();
 
@@ -933,6 +927,7 @@ mod acknowledgements {
     #[tokio::test(start_paused = true)]
     async fn that_carry_no_piece_are_at_least_a_millisecond_apart() {
         let mut raw = Raw::start(1);
+        let mut received = BytesMut::new();
         let mut times = Vec::new();
         for number in 0..1000 {
             raw.peers[0].piece(number, b"small").await;
@@ -940,8 +935,12 @@ mod acknowledgements {
             for _ in 0..10 {
                 yield_now().await;
             }
-            while let Some(record) = raw.peers[0].records.next().now_or_never() {
-                assert!(matches!(record, Some(Ok(Record::Acknowledgement(_)))));
+            let reader = &mut raw.peers[0].reader;
+            while let Some(read) = reader.read_buf(&mut received).now_or_never() {
+                assert!(read.unwrap() > 0);
+            }
+            while let Some(record) = take_record(&mut received).unwrap() {
+                assert!(matches!(record, Record::Acknowledgement(_)));
                 times.push(Instant::now());
             }
 

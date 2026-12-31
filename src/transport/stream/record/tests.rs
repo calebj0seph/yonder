@@ -2,9 +2,9 @@ use proptest::prelude::*;
 
 use super::*;
 
-fn decode(content: &[u8]) -> Result<Option<Record>, StreamError> {
+fn take(content: &[u8]) -> Result<Option<Record>, StreamError> {
     let length = u16::try_from(content.len()).unwrap().to_be_bytes();
-    RecordDecoder.decode(&mut BytesMut::from(&[&length, content].concat()[..]))
+    take_record(&mut BytesMut::from(&[&length, content].concat()[..]))
 }
 
 proptest! {
@@ -33,7 +33,7 @@ proptest! {
         let mut decoded = Vec::new();
         for part in encoded.chunks(read_length) {
             buffer.extend_from_slice(part);
-            while let Some(record) = RecordDecoder.decode(&mut buffer).unwrap() {
+            while let Some(record) = take_record(&mut buffer).unwrap() {
                 decoded.push(record);
             }
         }
@@ -43,7 +43,7 @@ proptest! {
 
     #[test]
     fn never_panics(content in prop::collection::vec(any::<u8>(), 0..64)) {
-        let _ = decode(&content);
+        let _ = take(&content);
     }
 }
 
@@ -53,7 +53,7 @@ fn has_room_for_the_longest_piece() {
     let mut encoded = BytesMut::new();
     encode_piece(u64::MAX, &bytes, &mut encoded);
 
-    let record = RecordDecoder.decode(&mut encoded).unwrap();
+    let record = take_record(&mut encoded).unwrap();
     let expected = Record::Piece {
         number: u64::MAX,
         bytes: Bytes::copy_from_slice(&bytes),
@@ -71,7 +71,7 @@ fn rejects_content_that_is_no_record() {
         ("bytes after an acknowledgement", &[1, 7, 7, 7]),
     ];
     for (case, content) in cases {
-        let result = decode(content);
+        let result = take(content);
         assert!(matches!(result, Err(StreamError::Record(_))), "{case}");
     }
 }

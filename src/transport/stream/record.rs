@@ -4,10 +4,7 @@
 //! and, after the header of a piece, the piece's bytes.
 
 use serde::{Deserialize, Serialize};
-use tokio_util::{
-    bytes::{Buf, BufMut, Bytes, BytesMut},
-    codec::Decoder,
-};
+use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use super::StreamError;
 
@@ -73,31 +70,25 @@ fn encode(header: &Header, bytes: &[u8], buffer: &mut BytesMut) {
     buffer.put_slice(bytes);
 }
 
-#[derive(Debug)]
-pub struct RecordDecoder;
+/// Removes the first record from the buffer and returns it. If the record is incomplete, returns `None` and
+/// makes room in the buffer for reading more.
+pub fn take_record(buffer: &mut BytesMut) -> Result<Option<Record>, StreamError> {
+    let encoded = buffer.split_first_chunk().and_then(|(length, rest)| {
+        let length = usize::from(u16::from_be_bytes(*length));
+        rest.get(..length)
+    });
+    let Some(encoded) = encoded else {
+        buffer.reserve(READ_LENGTH);
+        return Ok(None);
+    };
 
-impl Decoder for RecordDecoder {
-    type Item = Record;
-    type Error = StreamError;
-
-    fn decode(&mut self, buffer: &mut BytesMut) -> Result<Option<Record>, StreamError> {
-        let encoded = buffer.split_first_chunk().and_then(|(length, rest)| {
-            let length = usize::from(u16::from_be_bytes(*length));
-            rest.get(..length)
-        });
-        let Some(encoded) = encoded else {
-            buffer.reserve(READ_LENGTH);
-            return Ok(None);
-        };
-
-        let length = size_of::<u16>() + encoded.len();
-        let record = decode_record(encoded)?;
-        buffer.advance(length);
-        Ok(Some(record))
-    }
+    let length = size_of::<u16>() + encoded.len();
+    let record = decode(encoded)?;
+    buffer.advance(length);
+    Ok(Some(record))
 }
 
-fn decode_record(encoded: &[u8]) -> Result<Record, postcard::Error> {
+fn decode(encoded: &[u8]) -> Result<Record, postcard::Error> {
     let (header, bytes) = postcard::take_from_bytes(encoded)?;
     match header {
         Header::Piece { .. } if bytes.is_empty() => Err(postcard::Error::DeserializeUnexpectedEnd),

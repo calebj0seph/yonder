@@ -135,12 +135,12 @@ async fn gives_up_a_connection_that_the_other_side_never_reads() {
     outgoing.add(OTHER, false, Arc::default());
 
     advance(SILENCE_LIMIT - Duration::from_millis(1)).await;
-    assert!(outgoing.slow_for_too_long().is_empty());
+    assert!(outgoing.unusable_for_too_long().is_empty());
     advance(Duration::from_millis(1)).await;
-    assert_eq!(outgoing.slow_for_too_long(), [OTHER]);
+    assert_eq!(outgoing.unusable_for_too_long(), [OTHER]);
 
     outgoing.confirm(OTHER);
-    assert!(outgoing.slow_for_too_long().is_empty());
+    assert!(outgoing.unusable_for_too_long().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -320,10 +320,10 @@ mod slow_connection {
     async fn is_given_up_after_15_seconds() {
         let outgoing = slow().await;
         advance(SILENCE_LIMIT - Duration::from_millis(1)).await;
-        assert!(outgoing.slow_for_too_long().is_empty());
+        assert!(outgoing.unusable_for_too_long().is_empty());
 
         advance(Duration::from_millis(1)).await;
-        assert_eq!(outgoing.slow_for_too_long(), [ONE]);
+        assert_eq!(outgoing.unusable_for_too_long(), [ONE]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -332,6 +332,6 @@ mod slow_connection {
         acknowledge(&mut outgoing, ONE, 1);
 
         advance(SILENCE_LIMIT).await;
-        assert!(outgoing.slow_for_too_long().is_empty());
+        assert!(outgoing.unusable_for_too_long().is_empty());
     }
 }

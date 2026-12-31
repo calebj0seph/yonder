@@ -98,9 +98,9 @@ struct Connection {
     /// Number of pieces acknowledged over this connection.
     acknowledged: u64,
 
-    /// When this connection became slow, or was added without being confirmed. A slow connection gets no
-    /// pieces until it holds none.
-    slow_since: Option<Instant>,
+    /// Since when this connection gets no pieces, because it is slow or not confirmed yet. A slow connection
+    /// gets some again once it holds none.
+    unusable_since: Option<Instant>,
 
     /// Time that pieces lately took from being given to this connection to being acknowledged.
     piece_time: Option<Duration>,
@@ -130,7 +130,7 @@ impl Outgoing {
             held_weight: 0,
             written: 0,
             acknowledged: 0,
-            slow_since: (!is_confirmed).then(Instant::now),
+            unusable_since: (!is_confirmed).then(Instant::now),
             piece_time: None,
             rate: 0.0,
             measured_at: Instant::now(),
@@ -149,7 +149,7 @@ impl Outgoing {
         };
 
         // The pieces of a slow connection are already being sent again.
-        if connection.slow_since.is_none() {
+        if connection.is_usable() {
             self.queue_again(connection.held.iter().map(|held| held.number));
         }
         self.use_room();
@@ -161,6 +161,7 @@ impl Outgoing {
             && !connection.is_confirmed
         {
             connection.is_confirmed = true;
+            connection.unusable_since = None;
             self.use_room();
         }
     }
@@ -211,6 +212,7 @@ impl Outgoing {
         let next = connection.held.get(first).map(|held| held.number);
         connection.written += usize::from(next.is_some());
         if arrived > 0 {
+            connection.recover_if_empty();
             self.use_room();
         }
 
@@ -286,7 +288,7 @@ impl Outgoing {
         for connection in self.connections.values_mut() {
             let wait = connection.oldest_wait();
             if connection.is_usable() && wait > patience {
-                connection.slow_since = Some(Instant::now());
+                connection.unusable_since = Some(Instant::now());
                 // Count only the wait so far, because the whole time of a long pause would hide the next one.
                 connection.count_piece_time(wait);
                 pieces.extend(connection.held.iter().map(|held| held.number));
@@ -299,12 +301,13 @@ impl Outgoing {
         }
     }
 
-    /// Returns the connections that have been slow for [`SILENCE_LIMIT`]. A confirmed connection that dies
-    /// while it holds no pieces is found when it next gets some.
-    pub fn slow_for_too_long(&self) -> Vec<ConnectionId> {
+    /// Returns the connections that have been unusable for [`SILENCE_LIMIT`]. A confirmed connection that
+    /// dies while it holds no pieces is found when it next gets some.
+    pub fn unusable_for_too_long(&self) -> Vec<ConnectionId> {
+        let is_over_limit = |since: Instant| since.elapsed() >= SILENCE_LIMIT;
         self.connections
             .iter()
-            .filter(|(_, connection)| connection.is_slow_for_too_long())
+            .filter(|(_, connection)| connection.unusable_since.is_some_and(is_over_limit))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -381,7 +384,6 @@ impl Outgoing {
             return false;
         };
 
-        connection.slow_since = None;
         connection.held.push_back(Held {
             number,
             weight,
@@ -401,12 +403,7 @@ impl Outgoing {
 
 impl Connection {
     fn is_usable(&self) -> bool {
-        self.is_confirmed && (self.slow_since.is_none() || self.held.is_empty())
-    }
-
-    fn is_slow_for_too_long(&self) -> bool {
-        let is_over_limit = |since: Instant| since.elapsed() >= SILENCE_LIMIT;
-        !self.is_usable() && self.slow_since.is_some_and(is_over_limit)
+        self.unusable_since.is_none()
     }
 
     /// Weight at which this connection gets no more pieces, which is what it lately carried in four round
@@ -435,8 +432,16 @@ impl Connection {
         if let Some(newest) = pieces.last() {
             self.measure(weight, newest.given.elapsed());
         }
+        self.recover_if_empty();
 
         pieces
+    }
+
+    /// Makes a slow connection usable again once it holds no pieces.
+    fn recover_if_empty(&mut self) {
+        if self.held.is_empty() {
+            self.unusable_since = None;
+        }
     }
 
     fn measure(&mut self, weight: usize, time: Duration) {
@@ -454,7 +459,7 @@ impl Connection {
         self.measured_at = Instant::now();
         self.measured_weight = 0;
 
-        if self.slow_since.is_none() {
+        if self.is_usable() {
             self.count_piece_time(time);
         }
     }

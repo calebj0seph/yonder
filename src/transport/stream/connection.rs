@@ -7,15 +7,11 @@ use tokio::{
     sync::Notify,
     time::{Instant, sleep_until},
 };
-use tokio_util::{
-    bytes::BytesMut,
-    codec::{Decoder, FramedRead},
-    sync::CancellationToken,
-};
+use tokio_util::{bytes::BytesMut, codec::FramedRead, sync::CancellationToken};
 
 use super::{
     Added, ConnectionId, Shared, StreamError,
-    record::{Record, RecordDecoder, encode_acknowledgement, encode_piece},
+    record::{Record, encode_acknowledgement, encode_piece, take_record},
 };
 use crate::transport::process::{Reader, Writer};
 
@@ -28,23 +24,27 @@ const ACKNOWLEDGEMENT_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Both directions of one connection.
 pub struct Connection {
-    pub reader: FramedRead<Reader, RecordDecoder>,
-    pub writer: Writer,
+    reader: Reader,
+    /// Bytes that have already been read and not decoded yet.
+    read_ahead: BytesMut,
+    writer: Writer,
 }
 
 impl Connection {
     pub fn new(reader: Reader, writer: Writer) -> Self {
         Self {
-            reader: FramedRead::new(reader, RecordDecoder),
+            reader,
+            read_ahead: BytesMut::new(),
             writer,
         }
     }
 
     /// Returns a connection that has carried the hello. Records can already have been read together with the
-    /// hello, so this keeps the bytes in `frames` and replaces only the decoder.
-    pub fn after_hello<D>(frames: FramedRead<Reader, D>, writer: Writer) -> Self {
+    /// hello, so this keeps the bytes that `frames` holds.
+    pub fn after_hello<D>(mut frames: FramedRead<Reader, D>, writer: Writer) -> Self {
         Self {
-            reader: frames.map_decoder(|_| RecordDecoder),
+            read_ahead: mem::take(frames.read_buffer_mut()),
+            reader: frames.into_inner(),
             writer,
         }
     }
@@ -61,12 +61,17 @@ pub struct Signals {
 pub(super) async fn carry(shared: &Shared, added: Added) {
     let Added {
         id,
-        connection: Connection { reader, writer },
+        connection:
+            Connection {
+                reader,
+                read_ahead,
+                writer,
+            },
         signals,
     } = added;
 
     let carried = async {
-        let read = read(shared, id, reader);
+        let read = read(shared, id, reader, read_ahead);
         tokio::pin!(read);
 
         tokio::select! {
@@ -91,12 +96,9 @@ pub(super) async fn carry(shared: &Shared, added: Added) {
 async fn read(
     shared: &Shared,
     id: ConnectionId,
-    mut records: FramedRead<Reader, RecordDecoder>,
+    mut reader: Reader,
+    mut buffer: BytesMut,
 ) -> Result<(), StreamError> {
-    // Read without `FramedRead` from here on, because it doesn't tell when a part of a record arrives.
-    let mut buffer = mem::take(records.read_buffer_mut());
-    let mut reader = records.into_inner();
-
     loop {
         {
             let mut state = shared.lock();
@@ -105,7 +107,7 @@ async fn read(
             }
             state.last_arrival = Instant::now();
 
-            while let Some(record) = RecordDecoder.decode(&mut buffer)? {
+            while let Some(record) = take_record(&mut buffer)? {
                 state.outgoing.confirm(id);
 
                 match record {
