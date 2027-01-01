@@ -3,12 +3,12 @@
 //! Nothing else distinguishes Yonder's entries from other entries in the same directory, so we never
 //! replace a missing or damaged index with an empty one.
 
-use std::{collections::BTreeSet, fmt::Display, io};
+use std::{collections::BTreeSet, fmt::Display, io, iter};
 
 use cap_std::fs::{Dir, OpenOptions};
 use redb::{
-    Builder, Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction,
-    backends::FileBackend,
+    Builder, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table,
+    TableDefinition, WriteTransaction, backends::FileBackend,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,12 @@ const CACHE_SIZE: usize = 16 * 1024 * 1024;
 /// Byte threshold for flushing a reply batch. Leaves room for one more path within
 /// [`MAX_FRAME_LENGTH`](crate::protocol::frame::MAX_FRAME_LENGTH).
 pub const PART_SIZE: usize = 256 * 1024;
+
+/// Consecutive entries of an index.
+pub type Batch = Vec<(WirePath, Record)>;
+
+/// Number of entries in every [`Batch`] except the last.
+pub const BATCH_LENGTH: usize = 1024;
 
 /// What the server knows about a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,7 +333,7 @@ impl ServerIndex {
     pub fn digest(&self) -> Result<Digest, IndexError> {
         let mut digester = Digester::default();
         self.for_each(|path, record| {
-            digester.add(&path, &record.entry);
+            digester.add(path, &record.entry);
             Ok(true)
         })?;
         Ok(digester.finish())
@@ -343,7 +349,7 @@ impl ServerIndex {
 
         self.for_each(|path, record| {
             size += path.as_str().len() + size_of::<Entry>();
-            part.push((path, record.entry));
+            part.push((path.clone(), record.entry));
             if size < PART_SIZE {
                 return Ok(true);
             }
@@ -378,25 +384,47 @@ impl ServerIndex {
     /// Visits all entries in ascending path order, stopping if `visit` returns false.
     pub fn for_each(
         &self,
-        mut visit: impl FnMut(WirePath, Record) -> Result<bool, IndexError>,
+        mut visit: impl FnMut(&WirePath, Record) -> Result<bool, IndexError>,
     ) -> Result<(), IndexError> {
-        let unusable = |error| unusable(&self.place, error);
-        let read =
-            || -> Result<_, redb::Error> { Ok(self.database.begin_read()?.open_table(ENTRIES)?) };
-        let table = read().map_err(unusable)?;
-
-        for item in table.iter().map_err(|error| unusable(error.into()))? {
-            let (path, record) = item.map_err(|error| unusable(error.into()))?;
-            let path = WirePath::try_from(path.value().to_owned())
-                .map_err(|error| damaged(&self.place, &error))?;
-            let record = decode(&self.place, record.value())?;
-
-            if !visit(path, record)? {
-                break;
+        for batch in self.batches()? {
+            for (path, record) in batch? {
+                if !visit(&path, record)? {
+                    return Ok(());
+                }
             }
         }
 
         Ok(())
+    }
+
+    /// Returns the number of entries.
+    pub fn length(&self) -> Result<usize, IndexError> {
+        let read = || -> Result<_, redb::Error> {
+            Ok(self.database.begin_read()?.open_table(ENTRIES)?.len()?)
+        };
+        let length = read().map_err(|error| unusable(&self.place, error))?;
+        Ok(length.try_into().unwrap_or(usize::MAX))
+    }
+
+    /// Reads all entries in ascending path order.
+    pub fn batches(&self) -> Result<impl Iterator<Item = Result<Batch, IndexError>>, IndexError> {
+        let read = || -> Result<_, redb::Error> {
+            let table = self.database.begin_read()?.open_table(ENTRIES)?;
+            Ok(table.range_owned(..)?)
+        };
+        let entries = read().map_err(|error| unusable(&self.place, error))?;
+        let mut entries = entries.map(|entry| {
+            let (path, record) = entry.map_err(|error| unusable(&self.place, error.into()))?;
+            let path = WirePath::try_from(path.value().to_owned())
+                .map_err(|error| damaged(&self.place, &error))?;
+            Ok((path, decode(&self.place, record.value())?))
+        });
+
+        Ok(iter::from_fn(move || {
+            let batch: Result<Batch, _> = entries.by_ref().take(BATCH_LENGTH).collect();
+            let is_end = batch.as_ref().is_ok_and(Vec::is_empty);
+            (!is_end).then_some(batch)
+        }))
     }
 }
 

@@ -5,6 +5,7 @@
 //! directory on the same mount as the data root.
 
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, Read},
     sync::{
@@ -21,6 +22,9 @@ use crate::sync::{
     name::SyncName,
     path::WirePath,
 };
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 thread_local! {
@@ -76,11 +80,12 @@ impl SyncDirectory {
         })
     }
 
-    /// Returns a [`Position`] in this directory. Visiting paths in order opens each directory only once.
+    /// Returns a [`Position`] in this directory. Visiting paths in order opens most directories only once.
     pub fn position(&self) -> Position<'_> {
         Position {
             sync: self,
-            open: Vec::new(),
+            names: Vec::new(),
+            open: VecDeque::new(),
         }
     }
 }
@@ -101,10 +106,16 @@ fn directory_unavailable(name: &SyncName, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), message)
 }
 
+/// Maximum number of subdirectories that a [`Position`] keeps open. In a deep tree, several threads could
+/// otherwise reach the limit of open files for a process, which is often 1,024.
+const MAX_OPEN: usize = 16;
+
 pub struct Position<'a> {
     sync: &'a SyncDirectory,
-    /// Open directories along the path to the last visited entry, paired with their names.
-    open: Vec<(String, Dir)>,
+    /// Names of the directories along the path to the last visited entry.
+    names: Vec<String>,
+    /// Open handles for the last directories in `names`.
+    open: VecDeque<Dir>,
 }
 
 /// Result of looking up a path inside a [`SyncDirectory`].
@@ -154,32 +165,39 @@ impl Position<'_> {
 
     /// Opens the parent directory of `path`, reusing open handles along the shared prefix.
     fn enter_parent(&mut self, path: &WirePath) -> Result<&Dir, Obstacle> {
-        let mut parents: Vec<_> = path.with_parents().collect();
-        parents.pop();
-
-        let names = path.as_str().split('/');
-        let open_names = self.open.iter().map(|(name, _)| name.as_str());
-        let shared = open_names
-            .zip(names.clone().take(parents.len()))
+        let depth = path.as_str().matches('/').count();
+        let names = path.as_str().split('/').take(depth);
+        let shared = self
+            .names
+            .iter()
+            .zip(names.clone())
             .take_while(|(open_name, name)| open_name == name)
             .count();
-        self.open.truncate(shared);
+        let unshared = self.names.len() - shared;
+        self.names.truncate(shared);
+        self.open.truncate(self.open.len().saturating_sub(unshared));
+        if self.open.is_empty() {
+            // No handle is left, so start again from the sync's directory.
+            self.names.clear();
+        }
 
-        for (name, parent) in names.zip(parents).skip(shared) {
+        for (name, parent) in names.zip(path.with_parents()).skip(self.names.len()) {
             let directory = self.open(name).map_err(|kind| Obstacle {
                 path: WirePath::try_from(parent.to_owned()).expect("a part of a path is a path"),
                 kind,
             })?;
-            self.open.push((name.to_owned(), directory));
+            if self.open.len() == MAX_OPEN {
+                self.open.pop_front();
+            }
+            self.names.push(name.to_owned());
+            self.open.push_back(directory);
         }
 
         Ok(self.current())
     }
 
     fn current(&self) -> &Dir {
-        self.open
-            .last()
-            .map_or(&self.sync.directory, |(_, directory)| directory)
+        self.open.back().unwrap_or(&self.sync.directory)
     }
 
     fn open(&self, name: &str) -> Result<Dir, ObstacleKind> {

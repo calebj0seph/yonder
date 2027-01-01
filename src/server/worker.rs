@@ -249,7 +249,7 @@ impl Run {
             let message = worker.answer(request, &send);
             (worker, message)
         });
-        let (worker, message) = self.report(request_id, answering, has_got_further).await;
+        let (mut worker, message) = self.report(request_id, answering, has_got_further).await;
         let is_replaced = message == Reply::RootReplaced;
 
         // Release the weight budget before sending the reply, because the client can send more immediately.
@@ -268,6 +268,14 @@ impl Run {
             return Err(ServeError::RootReplaced);
         }
 
+        let has_confirmed = |open: &OpenSync| !open.confirmed.is_empty();
+        if worker.open.as_ref().is_some_and(has_confirmed) {
+            worker = blocking(move || {
+                worker.save_confirmed();
+                worker
+            })
+            .await;
+        }
         Ok(worker)
     }
 
@@ -525,7 +533,8 @@ impl Worker {
     ) -> Result<Reply, IndexError> {
         let root = Arc::clone(&self.root);
         let steps = Arc::clone(&self.steps);
-        let index = &self.open(key)?.index;
+        let sync = self.open(key)?;
+        let index = &sync.index;
 
         let reads_all = match file_check {
             FileCheck::None => None,
@@ -567,13 +576,22 @@ impl Worker {
             Reply::IndexEnd
         };
 
-        // Saving confirmed `seen` metadata only speeds up future checks, so the reply is still valid if
-        // writing fails (for example on a full disk). Close the index so the next request reopens it.
-        if index.set_all(&learned.confirmed).is_err() {
+        sync.confirmed = learned.confirmed;
+        Ok(reply)
+    }
+
+    /// Saves what the last request has confirmed. This happens after the reply, so that the client does not
+    /// wait for the disk, and learns what we overwrote even if the disk is full.
+    fn save_confirmed(&mut self) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+
+        // If writing fails (for example on a full disk), close the index so the next request reopens it.
+        let confirmed = std::mem::take(&mut open.confirmed);
+        if open.index.set_all(&confirmed).is_err() {
             self.close();
         }
-
-        Ok(reply)
     }
 
     /// Runs a file-changing request and replies with any failed and overwritten paths.
@@ -596,6 +614,7 @@ impl Worker {
             unused,
             confirmed,
         } = change(sync, &directory)?;
+        sync.confirmed = confirmed;
         sync.index.set_all(&corrections)?;
 
         #[cfg(test)]
@@ -603,12 +622,6 @@ impl Worker {
 
         for staged in &unused {
             sync.staging.discard(staged);
-        }
-
-        // The files are in place, so the client has to learn what we overwrote even if saving these records
-        // fails (for example on a full disk). Close the index then so the next request reopens it.
-        if sync.index.set_all(&confirmed).is_err() {
-            self.close();
         }
 
         Ok(Reply::Changed {

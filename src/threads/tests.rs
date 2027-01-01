@@ -36,3 +36,9 @@ fn returns_the_results_in_order() {
         assert!(doubled.into_iter().eq((0..1000).map(|number| number * 2)));
     }
 }
+
+#[test]
+fn only_one_piece_of_work_has_the_turn() {
+    let _turn = TURN.blocking_lock();
+    assert!(ThreadTurn::take().is_none());
+}

@@ -1,10 +1,13 @@
 use std::{fs, time::SystemTime};
 
 use super::*;
-use crate::server::apply::tests::{
-    Place,
-    Wanted::{self, Directory, File},
-    path,
+use crate::{
+    server::apply::tests::{
+        Place,
+        Wanted::{self, Directory, File},
+        path,
+    },
+    test_moments,
 };
 
 const FILES: &[(&str, Wanted<'_>)] = &[
@@ -101,6 +104,42 @@ mod drift {
         fs::create_dir(place.path("c")).unwrap();
 
         assert_eq!(drifted(&place, false), ["a", "a/b", "c"]);
+    }
+
+    /// The index has so many entries that several threads check them at the same time.
+    #[test]
+    fn is_found_in_the_order_of_the_paths() {
+        let place = Place::with(FILES);
+        let missing: Vec<_> = (0..5_000).map(|number| format!("b/{number:04}")).collect();
+        let records: Vec<_> = missing
+            .iter()
+            .map(|name| (path(name), Some(Record::unread(Entry::Directory))))
+            .collect();
+        place.sync.index.set_all(&records).unwrap();
+        place.write("a/b", "CONTENT");
+        place.write("c", "CONTENT");
+
+        let drifted = drifted(&place, false);
+        let missing = missing.iter().map(String::as_str);
+        let expected = ["a/b"].into_iter().chain(missing).chain(["c"]);
+        assert!(drifted.iter().map(String::as_str).eq(expected));
+    }
+
+    #[test]
+    fn cannot_be_ruled_out_when_looking_fails() {
+        const FILE: &str = "on-a-broken-disk";
+        const ON_SERVER: &str = "server:on-a-broken-disk";
+
+        let place = Place::with(&[(FILE, File("content"))]);
+        let disk_error = io::Error::from_raw_os_error(5);
+        test_moments::fail_access(ON_SERVER, disk_error.raw_os_error());
+        let mut learned = Learned::default();
+        let directory = place.directory();
+        let checked = check(&directory, &place.sync.index, false, &mut learned, |_| true);
+        test_moments::fail_access(ON_SERVER, None);
+
+        let expected = format!("could not check `{FILE}`: {disk_error}");
+        assert_eq!(checked.unwrap_err().to_string(), expected);
     }
 
     #[test]

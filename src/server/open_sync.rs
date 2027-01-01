@@ -8,7 +8,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 use super::{
-    apply::{Applied, New, apply, disk_full, failed, find_blocked},
+    apply::{Applied, Correction, New, apply, disk_full, failed, find_blocked},
     assembly::{Assembly, Recipe},
     directory::{Position, SyncDirectory},
     index::{IndexError, Record, Seen, ServerIndex},
@@ -35,6 +35,9 @@ pub struct OpenSync {
     pub incoming: LargeFile,
     /// Sequence number the client assigned to the latest large file.
     pub file_number: u64,
+
+    /// Records from the last request that the index does not have yet. They only make later checks faster.
+    pub confirmed: Vec<Correction>,
 }
 
 /// State of any large file transfer currently in progress.

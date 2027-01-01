@@ -64,6 +64,9 @@ impl Status {
     /// An edit sets `modified` to the time of the file system's clock, which can move in steps of up to a
     /// second. If `changed` is later than `modified`, the clock has already passed `modified`. If both are
     /// equal, or `modified` is in the future, an edit can still get the same time and go unnoticed.
+    ///
+    /// A comparison of all files uses the age of each file instead (`settled_time` in `check`), which works on
+    /// systems without `changed` too.
     pub fn is_settled(&self) -> bool {
         self.changed > self.modified
     }

@@ -114,6 +114,12 @@ impl Digest {
     }
 }
 
+/// Appends an entry to `encoded` in the form that a [`Digester`] hashes.
+pub fn encode(path: &WirePath, entry: &Entry, encoded: &mut Vec<u8>) {
+    // Postcard prefixes each path with its length, so two different indexes never encode to the same bytes.
+    postcard::to_io(&(path, entry), encoded).expect("a `Vec` accepts every write");
+}
+
 /// Streaming builder for the [`Digest`] of an index that is not held in memory as a whole.
 #[derive(Default)]
 pub struct Digester {
@@ -125,11 +131,19 @@ pub struct Digester {
 impl Digester {
     /// Adds an entry to the digest. Entries must be added in path order.
     pub fn add(&mut self, path: &WirePath, entry: &Entry) {
+        encode(path, entry, &mut self.encoded);
+        self.hash_if_long();
+    }
+
+    /// Adds entries that [`encode`] has written to `encoded`.
+    pub fn add_encoded(&mut self, encoded: &[u8]) {
+        self.encoded.extend_from_slice(encoded);
+        self.hash_if_long();
+    }
+
+    fn hash_if_long(&mut self) {
         const MAX_ENCODED: usize = 64 * 1024;
 
-        // Postcard prefixes each path with its length, so two different indexes never encode to the same
-        // bytes.
-        postcard::to_io(&(path, entry), &mut self.encoded).expect("a `Vec` accepts every write");
         if self.encoded.len() >= MAX_ENCODED {
             self.hasher.update(&self.encoded);
             self.encoded.clear();

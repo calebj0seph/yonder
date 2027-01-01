@@ -6,6 +6,7 @@
 use std::{num::NonZero, thread};
 
 use rayon::{Scope, ThreadPool, ThreadPoolBuilder, prelude::*};
+use tokio::sync::{Mutex, MutexGuard};
 
 #[cfg(test)]
 mod tests;
@@ -14,11 +15,44 @@ mod tests;
 /// other up when they open files.
 const MAX_FILE_THREADS: usize = 6;
 
+/// Maximum number of threads for the content of large files and for other work with a [`ThreadTurn`].
+const MAX_TURN_THREADS: usize = 12;
+
+/// Held by the only [`ThreadTurn`] of the process.
+///
+/// We don't use the mutex of the standard library, because a panic would poison it, and nothing would get
+/// several threads any more.
+static TURN: Mutex<()> = Mutex::const_new(());
+
+/// The turn to use several threads, for work that can run for several syncs at the same time. The others
+/// use one thread each until the turn is dropped, because together they keep the cores busy anyway.
+///
+/// A command's scan starts threads without a turn. The user waits for it, so it should not take longer because another sync has the turn.
+pub struct ThreadTurn {
+    pub pool: ThreadPool,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl ThreadTurn {
+    /// Returns `None` while another piece of work has the turn, or if the system refuses the threads.
+    pub fn take() -> Option<Self> {
+        let turn = TURN.try_lock().ok()?;
+        Some(Self {
+            pool: start(MAX_TURN_THREADS)?,
+            _turn: turn,
+        })
+    }
+}
+
 /// Returns `None` if the system refuses the threads. The functions below then use the current thread.
 pub fn start_threads() -> Option<ThreadPool> {
+    start(MAX_FILE_THREADS)
+}
+
+fn start(max_count: usize) -> Option<ThreadPool> {
     let cores = thread::available_parallelism().map_or(1, NonZero::get);
     ThreadPoolBuilder::new()
-        .num_threads(cores.min(MAX_FILE_THREADS))
+        .num_threads(cores.min(max_count))
         .build()
         .ok()
 }

@@ -687,6 +687,7 @@ async fn a_restored_large_file_is_reported_although_its_metadata_cannot_be_saved
         entry: Entry::file(ContentId::of(new)),
     });
     test_moments::set(Path::new(NAME), None);
+    worker.save_confirmed();
     test_moments::fail_access(&index, None);
 
     let restored = Reply::Changed {
@@ -966,6 +967,44 @@ async fn a_slow_sync_does_not_hold_up_another() {
         reply = received.recv().await.unwrap();
     }
     assert_eq!(reply.message, Reply::IndexEqual);
+}
+
+/// Otherwise every later check would read the file again.
+#[tokio::test(start_paused = true)]
+async fn what_a_check_confirmed_is_saved_after_the_reply() {
+    let (root, directory) = root().await;
+    let key = key();
+    root.records
+        .create(&root.client, &key, None)
+        .unwrap()
+        .unwrap();
+
+    let file = directory.path().join("my-project/file");
+    std::fs::write(&file, "content").unwrap();
+    let file = std::fs::File::options().write(true).open(&file).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+
+    let path: WirePath = "file".to_owned().try_into().unwrap();
+    let entry = Entry::file(ContentId::of(b"content"));
+    let sync = root.records.open_sync(&key).unwrap();
+    let record = (path.clone(), Some(Record::unread(entry)));
+    sync.index.set_all(&[record]).unwrap();
+    drop(sync);
+
+    let (replies, mut received) = mpsc::channel(4);
+    let mut workers = Workers::new(Arc::clone(&root), replies);
+    let check = Request::CompareIndex {
+        key: key.clone(),
+        digest: Digest::of(&Index::from([(path.clone(), entry)])),
+        check: FileCheck::Changed,
+    };
+    workers.send(&key.name, frame(0, check)).unwrap();
+    while received.recv().await.unwrap().message != Reply::IndexEqual {}
+    workers.ended().await.unwrap().unwrap();
+
+    let sync = root.records.open_sync(&key).unwrap();
+    let record = sync.index.get(&path).unwrap().unwrap();
+    assert!(record.seen.is_some());
 }
 
 /// Someone modified the file and restored its old mtime, so only a full read detects the drift and clears

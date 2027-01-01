@@ -394,7 +394,7 @@ mod change {
         let mut left = Vec::new();
         index
             .for_each(|path, _| {
-                left.push(path);
+                left.push(path.clone());
                 Ok(true)
             })
             .unwrap();
