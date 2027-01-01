@@ -207,6 +207,9 @@ enum Flush {
         /// Real-time delay before interrupting the automatic flush, matching the real time the flush's
         /// blocking work takes.
         interruption: Option<Duration>,
+
+        /// Whether a program keeps deleting files for a while, which can hold up other deletions.
+        has_removals: bool,
     },
 }
 
@@ -313,10 +316,12 @@ fn phase() -> impl Strategy<Value = Phase> {
             (
                 prop_oneof![Just(Vec::new()), vec(edit(), 1..12)],
                 option::of((0..8000_u64).prop_map(Duration::from_micros)),
+                any::<bool>(),
             )
-                .prop_map(|(edits, interruption)| Flush::Automatic {
+                .prop_map(|(edits, interruption, has_removals)| Flush::Automatic {
                     edits,
                     interruption,
+                    has_removals,
                 }),
         ],
         // A flush reconnects a few times before giving up when connections keep breaking.
@@ -1022,8 +1027,27 @@ impl World {
             Flush::Automatic {
                 edits,
                 interruption,
+                has_removals,
             } => {
                 states.extend(self.edit(edits).await);
+                if *has_removals && interruption.is_none() {
+                    let can_go = |(path, entry): &(&WirePath, &Entry)| {
+                        path.as_str() != ".yonderignore"
+                            && !is_left_out(&patterns, path, **entry == Entry::Directory)
+                    };
+                    if let Some((path, _)) = exact_ours_before.iter().find(can_go) {
+                        states.extend(self.edit(&[Edit::Delete(path.as_str().into())]).await);
+                    }
+                    for _ in 0..15 {
+                        let watchers = &self.network.watchers;
+                        watchers.report_change("gone", ChangeKind::Removed);
+                        sleep(Duration::from_millis(200)).await;
+                    }
+                    if cuts.is_empty() && self.last_error().is_none() {
+                        self.check_excluded(&patterns).await;
+                    }
+                }
+
                 if let Some(time) = *interruption {
                     tokio::task::spawn_blocking(move || thread::sleep(time))
                         .await
@@ -1237,6 +1261,23 @@ impl World {
         let copy = self.syncs.turns.of(&self.key.id).copy(&server);
         let report = copy.automatic.lock().unwrap().report();
         report?.error
+    }
+
+    /// Checks that the server has forgotten each entry that `patterns` exclude, unless it is a directory with
+    /// an entry that still has to be deleted.
+    async fn check_excluded(&self, patterns: &str) {
+        let (ours, expected) = (self.index().await, expected(&self.directory()));
+        // A file can take the place of an excluded directory.
+        let is_excluded = |path: &WirePath, entry: &Entry| {
+            is_left_out(patterns, path, *entry == Entry::Directory) && !expected.contains_key(path)
+        };
+        for (path, _) in ours.iter().filter(|(path, entry)| is_excluded(path, entry)) {
+            let mut inside = ours.iter().filter(|(other, _)| covers(path, other));
+            assert!(
+                inside.any(|(other, entry)| !is_excluded(other, entry)),
+                "{path:?} is excluded, and still belongs to Yonder"
+            );
+        }
     }
 
     /// Checks that automatic flushes bring the server up to date, except when a path is blocked and needs
@@ -1955,14 +1996,22 @@ proptest! {
     #![proptest_config(config())]
 
     #[test]
-    fn a_flush_makes_the_copy_equal_and_keeps_the_files_of_others(phases in vec(phase(), 1..6)) {
+    fn a_flush_makes_the_copy_equal_and_keeps_the_files_of_others(
+        phases in vec(phase(), 1..6),
+        keeps_remote in any::<bool>(),
+    ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
             .build()
             .unwrap();
 
-        runtime.block_on(async { World::new(&phases[0].client).await.run(&phases).await });
+        runtime.block_on(async {
+            let mut world = World::new(&phases[0].client).await;
+            let started = world.syncs.start(&world.key.name, true, Some(keeps_remote));
+            started.await.unwrap();
+            world.run(&phases).await;
+        });
 
         drop(runtime);
         TestDirectory::delete_all();

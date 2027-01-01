@@ -156,6 +156,79 @@ fn copies_a_file_unless_something_that_goes_is_in_its_way() {
     assert_eq!(copies, [("a", false), ("b", true)]);
 }
 
+/// The user may be deleting the whole local directory.
+#[test]
+fn can_leave_everything_that_has_to_wait_for_a_deletion() {
+    let client = scan(index(&[
+        ("New/", ""),
+        ("New/a", "1"),
+        ("directory", "2"),
+        ("edited", "new"),
+        ("file/", ""),
+        ("file/inside", "3"),
+        ("renamed", "4"),
+    ]));
+    let server = index(&[
+        ("directory/", ""),
+        ("directory/inside", "5"),
+        ("edited", "old"),
+        ("file", "6"),
+        ("new/", ""),
+        ("new/a", "1"),
+        ("old-name", "4"),
+    ]);
+
+    let mut plan = Plan::new(&client, &server, &BTreeSet::new(), &Now::default());
+    plan.hold_removals();
+    assert_eq!(plan.removals, []);
+    assert_eq!(put(&plan), [("edited", true), ("renamed", false)]);
+    // The server must not delete the source of the copy.
+    let source = CopySource {
+        path: path("old-name"),
+        is_last_use: false,
+    };
+    assert_eq!(plan.puts[1].copied_from, Some(source));
+
+    // After the flush, the server has what it had and the two files.
+    let held: HashSet<_> = plan.held.iter().map(WirePath::as_str).collect();
+    let waiting = ["New", "New/a", "directory", "file", "file/inside"];
+    let to_delete = ["directory/inside", "new", "new/a", "old-name"];
+    assert_eq!(held, waiting.into_iter().chain(to_delete).collect());
+}
+
+/// The server refuses to forget a directory while its index has something inside.
+#[test]
+fn forgets_what_contains_nothing_to_delete_without_waiting() {
+    let mut client = scan(index(&[("New/", ""), ("New/stays", "")]));
+    client.patterns = Some(Arc::new(Patterns::parse(b"excluded\n").unwrap()));
+    let server = index(&[
+        ("New/", ""),
+        ("New/stays", ""),
+        ("directory/", ""),
+        ("directory/excluded", ""),
+        ("excluded/", ""),
+        ("excluded/inside", ""),
+        ("new/", ""),
+        ("new/gone", ""),
+        ("new/stays", ""),
+    ]);
+
+    let mut plan = Plan::new(&client, &server, &BTreeSet::new(), &Now::default());
+    plan.keep_shared_files(&server);
+    plan.hold_removals();
+    let forgotten = [
+        "new/stays",
+        "excluded/inside",
+        "excluded",
+        "directory/excluded",
+    ];
+    assert_eq!(
+        plan.removals,
+        forgotten.map(|name| Removal::Forget(path(name)))
+    );
+    assert_eq!(plan.held, ["new/gone", "new", "directory"].map(path));
+}
+
 /// That would take longer than sending them, and there can be many.
 #[test]
 fn copies_no_empty_files() {

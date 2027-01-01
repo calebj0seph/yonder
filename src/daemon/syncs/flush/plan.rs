@@ -32,6 +32,9 @@ pub struct Plan {
     /// unknown.
     pub kept: Vec<WirePath>,
 
+    /// Paths that [`hold_removals`](Self::hold_removals) leaves as they are on the server.
+    pub held: Vec<WirePath>,
+
     /// Unread paths found while planning and their reasons, in addition to those recorded by the scan.
     pub unread: Vec<(WirePath, Unread)>,
 
@@ -180,6 +183,7 @@ impl Plan {
             puts,
             removals: removals.into_values().rev().collect(),
             kept,
+            held: Vec::new(),
             unread,
             base: None,
             scan_started: scan.started,
@@ -222,6 +226,41 @@ impl Plan {
         for source in sources {
             source.is_last_use &= !is_shared(&source.path);
         }
+    }
+
+    /// Leaves all deletions for a later flush, and everything that has to wait for them.
+    ///
+    /// A put waits if something that is to be deleted is still at its path or in the place of a parent. The
+    /// server cannot forget a directory while something inside it still has to be deleted.
+    pub fn hold_removals(&mut self) {
+        let deleted: HashSet<_> = self
+            .removals
+            .iter()
+            .filter(|removal| matches!(removal, Removal::Remove(_)))
+            .flat_map(|removal| removal.path().with_parents().map(str::to_owned))
+            .collect();
+        let (removals, forgotten): (Vec<_>, Vec<_>) = std::mem::take(&mut self.removals)
+            .into_iter()
+            .partition(|removal| deleted.contains(removal.path().as_str()));
+        let paths: HashSet<_> = removals
+            .iter()
+            .map(|removal| fold(removal.path().as_str()))
+            .collect();
+
+        let (held, mut puts): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.puts).into_iter().partition(|put| {
+                let mut parts = put.path.with_parents();
+                parts.any(|part| paths.contains(&fold(part)))
+            });
+        for source in puts.iter_mut().filter_map(|put| put.copied_from.as_mut()) {
+            source.is_last_use = false;
+        }
+
+        self.puts = puts;
+        self.removals = forgotten;
+        self.held = held.into_iter().map(|put| put.path).collect();
+        self.held
+            .extend(removals.iter().map(|removal| removal.path().clone()));
     }
 
     pub fn is_empty(&self) -> bool {

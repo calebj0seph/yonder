@@ -194,11 +194,11 @@ impl Changes {
             .need(Need::Ended(WatchError::RootGone));
     }
 
-    /// Returns when the [`PAUSE`] after the last removal ends, or `None` if it has ended. Until then, the user
-    /// may be deleting the whole local directory, one file after the other.
-    pub fn removals_settle_at(&self) -> Option<Instant> {
-        let settled = self.state.lock().unwrap().last_removal? + PAUSE;
-        (settled > Instant::now()).then_some(settled)
+    /// Returns whether the last removal was at least a [`PAUSE`] ago. Until then, the user may be deleting the
+    /// whole local directory, one file after the other.
+    pub fn has_settled_removals(&self) -> bool {
+        let last_removal = self.state.lock().unwrap().last_removal;
+        last_removal.is_none_or(|last| last.elapsed() >= PAUSE)
     }
 
     /// Increments the change count for an unspecified change.

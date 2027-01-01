@@ -18,11 +18,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{
-    select,
-    sync::mpsc,
-    time::{sleep, sleep_until},
-};
+use tokio::{select, sync::mpsc, time::sleep};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -496,14 +492,12 @@ impl Source<'_> {
         if self.caller.is_automatic()
             && self.sync.keeps_remote
             && would_delete
-            && let Some(settled) = changes.removals_settle_at()
+            && !changes.has_settled_removals()
         {
             // The user may be deleting the whole directory, and the server has to keep its files then.
-            select! {
-                () = sleep_until(settled) => {}
-                () = self.gives_way() => {}
-            }
-            return Err(interruption());
+            plan.hold_removals();
+            // Causes another flush after the rest from this one, also if nothing else changes.
+            changes.add();
         }
 
         for put in &mut plan.puts {
@@ -536,6 +530,7 @@ impl Source<'_> {
         });
         plan.sends_files_alone = progress.has_reconnected || has_lacked_space;
         let kept = std::mem::take(&mut plan.kept);
+        let held = std::mem::take(&mut plan.held);
         let unread = std::mem::take(&mut plan.unread);
 
         if !self.caller.is_automatic() {
@@ -582,7 +577,7 @@ impl Source<'_> {
         let server = index;
         let (expected, digest, unread) = blocking(move || {
             let Expectation { index, unread } =
-                Expectation::new(&scan.scan, &server, &kept, unread, sent);
+                Expectation::new(&scan.scan, &server, &kept, &held, unread, sent);
             let (expected, digest) = match index {
                 Some(index) => {
                     let digest = Digest::of(&index);
@@ -940,24 +935,30 @@ struct Expectation {
     index: Option<Index>,
 
     /// Covers every path where the expected index might not match the client, via that path itself, an
-    /// ancestor directory, or a descendant path. When non-empty, the server is not up to date even if
-    /// its index matches `index`.
+    /// ancestor directory, or a descendant path, except for the plan's `held` paths. When non-empty, the
+    /// server is not up to date even if its index matches `index`.
     unread: Vec<FailedPath>,
 }
 
 impl Expectation {
-    /// `server` is the server's index before the round. `kept` and `unread` come from the plan.
+    /// `server` is the server's index before the round. `kept`, `held` and `unread` come from the plan.
     fn new(
         scan: &Scan,
         server: &Index,
         kept: &[WirePath],
+        held: &[WirePath],
         mut unread: Vec<(WirePath, Unread)>,
         sent: Sent,
     ) -> Self {
         let after_scan: Vec<_> = sent.unread.iter().map(|(path, _)| path.clone()).collect();
         unread.extend(sent.unread);
         let mut unread = failure::unread(&scan.left_out, unread);
-        if unread.is_empty() && kept.is_empty() && sent.newer.is_empty() && sent.gone.is_empty() {
+        if unread.is_empty()
+            && kept.is_empty()
+            && held.is_empty()
+            && sent.newer.is_empty()
+            && sent.gone.is_empty()
+        {
             return Self {
                 index: None,
                 unread,
@@ -1006,6 +1007,12 @@ impl Expectation {
         }
         for path in kept {
             take_from_server(path, server.get(path));
+        }
+        for path in held {
+            match server.get(path) {
+                Some(entry) => index.insert(path.clone(), *entry),
+                None => index.remove(path),
+            };
         }
 
         Self {

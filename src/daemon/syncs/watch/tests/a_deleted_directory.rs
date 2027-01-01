@@ -692,6 +692,24 @@ mod keeps_the_sync_with_keeps_remote {
         expect_kept(&world);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn with_all_files_and_an_edit_during_a_slow_deletion() {
+        let world = keeping_100_files().await;
+        let watchers = &world.network.watchers;
+        delete_slowly(&world, |name| {
+            watchers.report_change(name, ChangeKind::Removed);
+            if name == "50" {
+                world.edit("file", "new");
+            }
+        })
+        .await;
+
+        delete_and_report(&world);
+        sleep(HOUR).await;
+        expect_100_files(&world);
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
+    }
+
     /// Windows drops reports when there are too many at once.
     #[tokio::test(start_paused = true)]
     async fn with_all_files_after_a_slow_deletion_whose_reports_were_lost() {
@@ -823,6 +841,113 @@ mod keeps_the_sync_with_keeps_remote {
         delete_and_report(&world);
         sleep(HOUR).await;
         expect_kept(&world);
+    }
+
+    /// Creates and deletes a file again and again for `time`.
+    async fn run_program(world: &World, time: Duration) {
+        let started = Instant::now();
+        while started.elapsed() < time {
+            world.edit("temporary", "content");
+            sleep(Duration::from_millis(150)).await;
+            remove(world, "temporary");
+            sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    fn remove(world: &World, file: &str) {
+        fs::remove_file(world.network.path(SYNC).join(file)).unwrap();
+        let watchers = &world.network.watchers;
+        watchers.report_change(file, ChangeKind::Removed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn and_copies_each_edit_while_a_program_deletes_files() {
+        let world = keeping(&["devbox"]).await;
+        world.edit("old", "content");
+        sleep(SOON).await;
+        remove(&world, "old");
+
+        let before = world.automatic().await.unwrap().flush_count;
+        for number in 0..10 {
+            let content = number.to_string();
+            world.edit("file", &content);
+            run_program(&world, SOON).await;
+            assert_eq!(world.on("devbox", "file"), Some(content));
+            assert!(world.on("devbox", "old").is_some());
+        }
+        let flush_count = world.automatic().await.unwrap().flush_count - before;
+        let rests = 10 * SOON.as_secs() / schedule::SHORTEST_REPEATED_REST.as_secs();
+        assert!(flush_count <= rests + 1, "{flush_count} flushes");
+
+        sleep(SOON).await;
+        assert_eq!(world.on("devbox", "old"), None);
+        assert_eq!(world.on("devbox", "temporary"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn and_copies_what_needs_no_deletion_while_a_program_deletes_files() {
+        let world = keeping(&["devbox"]).await;
+        let root = world.network.path(SYNC);
+        fs::create_dir_all(root.join("directory")).unwrap();
+        for file in ["directory/inside", "moved", "other"] {
+            world.edit(file, file);
+        }
+        sleep(SOON).await;
+
+        // The old name, the old directory and the old file have to go first.
+        fs::rename(root.join("moved"), root.join("renamed")).unwrap();
+        fs::remove_dir_all(root.join("directory")).unwrap();
+        fs::write(root.join("directory"), "now a file").unwrap();
+        fs::remove_file(root.join("other")).unwrap();
+        fs::create_dir(root.join("other")).unwrap();
+        world.edit("other/inside", "new");
+        let watchers = &world.network.watchers;
+        watchers.report_change("moved", ChangeKind::Removed);
+        run_program(&world, SOON).await;
+        let on = |file: &str| world.on("devbox", file);
+        assert_eq!(on("renamed").as_deref(), Some("moved"));
+        assert_eq!(on("moved").as_deref(), Some("moved"));
+        assert_eq!(on("directory/inside").as_deref(), Some("directory/inside"));
+        assert_eq!(on("other").as_deref(), Some("other"));
+        // Each of them waits for a deletion, and that is no error.
+        assert_eq!(world.automatic().await.unwrap().error, None);
+
+        sleep(SOON).await;
+        assert_eq!(on("moved"), None);
+        assert_eq!(on("directory").as_deref(), Some("now a file"));
+        assert_eq!(on("other/inside").as_deref(), Some("new"));
+    }
+
+    /// The file on the server is not Yonder's any more, so an edit there belongs to someone else.
+    #[tokio::test(start_paused = true)]
+    async fn and_gives_up_an_excluded_file_while_a_program_deletes_files() {
+        let world = keeping(&["devbox"]).await;
+        world.edit("old", "content");
+        sleep(SOON).await;
+        remove(&world, "old");
+        world.edit(".yonderignore", "file\n");
+        run_program(&world, SOON).await;
+        assert!(world.on("devbox", "old").is_some());
+
+        fs::write(world.network.path("devbox/my-project/file"), "theirs").unwrap();
+        world.edit(".yonderignore", "");
+        let copy = world.flush().await;
+        assert_eq!(copy.error.unwrap().code, "path-blocked");
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("theirs"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn but_a_flush_command_deletes_a_file_at_once() {
+        let world = keeping(&["devbox"]).await;
+        world.edit("old", "content");
+        sleep(SOON).await;
+        remove(&world, "old");
+        sleep(schedule::SHORT_PAUSE).await;
+
+        let started = Instant::now();
+        assert!(world.flush().await.up_to_date);
+        assert!(started.elapsed() < schedule::SHORT_PAUSE);
+        assert_eq!(world.on("devbox", "old"), None);
     }
 
     async fn keeping_with_ignored_file() -> World {
