@@ -348,9 +348,9 @@ impl Syncs {
             }
         })?;
 
-        let mut registry = Arc::clone(&self.registry).lock_owned().await;
         let syncs = Arc::clone(self);
         blocking(move || {
+            let mut registry = syncs.registry.blocking_lock();
             if let Some(own) = directory.find_overlap(&syncs.own_directories) {
                 return Err(reserved(&directory, own));
             }

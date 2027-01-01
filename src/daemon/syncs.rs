@@ -428,8 +428,10 @@ impl Syncs {
         &self,
         change: impl FnOnce(&mut registry::Content) + Send + 'static,
     ) -> Result<(), CliError> {
-        let mut registry = Arc::clone(&self.registry).lock_owned().await;
-        blocking(move || registry.change(change))
+        // A scan waits for the registry on such a thread, and the system can refuse a second one. So this
+        // waits for the registry only when it has a thread.
+        let registry = Arc::clone(&self.registry);
+        blocking(move || registry.blocking_lock().change(change))
             .await
             .map_err(|error| registry_unavailable(&error))
     }

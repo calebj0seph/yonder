@@ -1,4 +1,6 @@
-use std::{collections::BTreeSet, fs, path::Path, time::Duration};
+use std::{collections::BTreeSet, fs, path::Path, pin::pin, thread, time::Duration};
+
+use futures_util::FutureExt;
 
 use super::*;
 use crate::{
@@ -1442,6 +1444,7 @@ async fn an_unknown_server_has_the_same_error_in_every_command() {
 
 mod server_change {
     use super::*;
+    use crate::daemon::registry::OwedDeletion;
 
     #[tokio::test]
     async fn returns_the_syncs_that_use_the_server() {
@@ -1458,6 +1461,93 @@ mod server_change {
         let server = server("devbox");
         let answer = syncs.answer(SyncRequest::ServerChanged { server }).await;
         assert_eq!(answer, r#"{"Ok":["my-project"]}"#);
+    }
+
+    /// A retry could otherwise still delete a copy that the server does not owe any more.
+    #[tokio::test]
+    async fn hides_a_pending_deletion_until_it_is_cancelled() {
+        let network = network(&["devbox"]);
+        let syncs = network.syncs();
+        create(&network, &syncs, "my-project", &["devbox"])
+            .await
+            .unwrap();
+        let key = syncs.find(&name("my-project")).await.unwrap();
+        let sync = syncs.sync(&key).await.unwrap();
+        let server = server("devbox");
+        let owed = OwedDeletion {
+            key: sync.copy(&key.name, &server),
+            directory: sync.directory,
+            route: syncs.config().await.unwrap().route(&server).unwrap(),
+            server,
+        };
+        let add = |content: &mut registry::Content| content.owed_deletions.push(owed);
+        syncs.change(add).await.unwrap();
+
+        network.configure(&[]);
+        let mut cancelling = pin!(syncs.config());
+        // Another thread writes the registry.
+        assert!(cancelling.as_mut().now_or_never().is_none());
+        let is_hidden = match syncs.registry.try_lock() {
+            Ok(registry) => registry.owed_deletions().is_empty(),
+            Err(_) => true,
+        };
+        assert!(is_hidden);
+        cancelling.await.unwrap();
+    }
+}
+
+/// The system can refuse further threads, so a scan can have the only one while it waits for the registry.
+mod with_one_thread_for_blocking_work {
+    use super::*;
+
+    /// Runs `command` while one scan after the other asks for the registry.
+    fn run<T>(syncs: &Arc<Syncs>, command: impl Future<Output = T>) -> T {
+        let scan = || {
+            let registry = Arc::clone(&syncs.registry);
+            move || {
+                thread::sleep(Duration::from_millis(20));
+                drop(registry.blocking_lock());
+            }
+        };
+        let scans = async {
+            loop {
+                blocking(scan()).await;
+            }
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let done = runtime.block_on(async {
+            tokio::select! {
+                done = command => Some(done),
+                () = scans => unreachable!("the scans go on"),
+                () = tokio::time::sleep(Duration::from_secs(10)) => None,
+            }
+        });
+        // The thread can wait for ever.
+        runtime.shutdown_background();
+        done.expect("the command and a scan wait for each other")
+    }
+
+    #[test]
+    fn a_sync_can_be_created() {
+        let network = network(&["devbox"]);
+        let syncs = network.syncs();
+        run(&syncs, create(&network, &syncs, "my-project", &["devbox"])).unwrap();
+    }
+
+    #[test]
+    fn a_sync_can_be_stopped() {
+        let network = network(&["devbox"]);
+        let syncs = network.syncs();
+        run(&syncs, async {
+            create(&network, &syncs, "my-project", &["devbox"]).await?;
+            syncs.stop(&name("my-project")).await
+        })
+        .unwrap();
     }
 }
 
