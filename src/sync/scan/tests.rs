@@ -366,6 +366,38 @@ mod repeated {
         }
     }
 
+    /// NTFS updates the size and time in the listing of a directory only when a program closes the file.
+    #[cfg(windows)]
+    #[test]
+    fn reads_a_file_again_that_a_program_keeps_open() {
+        use std::io::Write;
+
+        let place = Place::new(&[]);
+        write_old(&place, "old");
+        place.scan();
+
+        let file = place.root().join("file");
+        let mut open = File::options().append(true).open(file).unwrap();
+        open.write_all(b" and more").unwrap();
+        let index = place.scan().index;
+        assert_eq!(index[&super::path("file")], plain_file(b"old and more"));
+    }
+
+    /// NTFS updates only the listing with the name by which the program opened the file.
+    #[cfg(windows)]
+    #[test]
+    fn reads_a_file_again_that_changed_under_another_name() {
+        let place = Place::new(&[]);
+        write_old(&place, "old");
+        place.scan();
+
+        let other = place.root().join("../other");
+        fs::hard_link(place.root().join("file"), &other).unwrap();
+        fs::write(other, "new").unwrap();
+        let index = place.scan().index;
+        assert_eq!(index[&super::path("file")], plain_file(b"new"));
+    }
+
     #[test]
     fn finds_each_file_of_a_directory_in_the_cache() {
         let place = Place::new(&[]);

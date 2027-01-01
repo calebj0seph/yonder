@@ -12,9 +12,10 @@ use crate::{
     sync::{
         index::Executable,
         scan::Root,
-        source::{self, Kind, Stat},
+        source::{self, Kind, Link, Opener, Stat},
     },
     test_directory::{TestDirectory, open},
+    test_symlink::symlink,
 };
 
 type Listed = (String, Kind, (Stat, Executable));
@@ -87,13 +88,24 @@ fn has_the_entries_of_a_nested_directory() {
     assert_eq!(names, [("c", Kind::Directory), ("file", Kind::File)]);
 }
 
-#[cfg(unix)]
+/// Otherwise a scan would read each symlink again, because the metadata in the cache is that of the link.
 #[test]
-fn does_not_follow_a_symlink() {
+fn has_the_metadata_of_a_symlink_itself() {
     let directory = TestDirectory::new();
-    std::os::unix::fs::symlink("missing", directory.path().join("link")).unwrap();
+    let target = directory.path().join("target");
+    fs::write(&target, "content").unwrap();
+    let file = fs::File::options().write(true).open(&target).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    if !symlink("target", &directory.path().join("link")) {
+        return;
+    }
 
-    let [(_, kind, (stat, _))] = list_all(directory.path(), "").try_into().unwrap();
-    assert_eq!(kind, Kind::Symlink);
-    assert_eq!(stat.size, "missing".len() as u64);
+    let mut opener = Opener::new(&open(directory.path()));
+    let link = opener.read_link(&"link".to_owned().try_into().unwrap());
+    let Ok(Link::Target(_, expected)) = link else {
+        panic!("this is no symlink");
+    };
+    let listed = list_all(directory.path(), "");
+    let (_, kind, (stat, _)) = &listed[0];
+    assert_eq!((*kind, *stat), (Kind::Symlink, expected));
 }

@@ -1,4 +1,4 @@
-//! Listing with the standard library. On Windows, the listing already contains the metadata.
+//! Listing with the standard library.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -52,6 +52,30 @@ impl Entry {
     /// Returns the metadata of the entry itself, even if it is a link.
     pub fn metadata(&self) -> io::Result<(Stat, Executable)> {
         let metadata = self.entry.metadata()?;
-        Ok((Stat::of(&metadata)?, source::executable(&metadata)))
+        #[cfg(windows)]
+        let stat = stat(&self.entry.path())?;
+        #[cfg(not(windows))]
+        let stat = Stat::of(&metadata)?;
+        Ok((stat, source::executable(&metadata)))
     }
+}
+
+/// Returns the size and modification time of the entry at `path` itself, even if it is a link.
+///
+/// The listing has them too, but NTFS updates it only when a program closes the file, and only for the name
+/// by which the program opened the file.
+#[cfg(windows)]
+fn stat(path: &std::path::Path) -> io::Result<Stat> {
+    /// Start of 1970 in the time of Windows, which counts steps of 100 ns since 1601.
+    const UNIX_EPOCH: i128 = 116_444_736_000_000_000;
+
+    let path = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("the path is not valid Unicode"))?;
+    let attributes = winsafe::GetFileAttributesEx(path).map_err(crate::windows::os_error)?;
+    let modified = i128::from(u64::from(attributes.ftLastWriteTime));
+    Ok(Stat {
+        size: attributes.nFileSize(),
+        modified: (modified - UNIX_EPOCH) * 100,
+    })
 }
