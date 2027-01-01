@@ -418,6 +418,13 @@ struct World {
     is_watched: bool,
 }
 
+impl Drop for World {
+    /// Removes the hook, which would keep the client's files open until all tests are over.
+    fn drop(&mut self) {
+        test_moments::set(&self.known, None);
+    }
+}
+
 impl World {
     async fn new(is_watched: bool, patterns: Option<usize>) -> Self {
         let network = network(&["devbox"]);
