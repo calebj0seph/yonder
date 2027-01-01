@@ -5,83 +5,127 @@
 
 # Yonder
 
-Yonder copies a directory from your machine to remote servers over SSH, keeps the copies up to date while you edit, and runs commands in them. You edit on your own machine, and build, test or run on another one. It's made for developers and coding agents.
+Yonder syncs directories from your machine to others over SSH, and propagates changes in real time. It's made for developers and agents who work with remote dev boxes.
 
-- **Fast.** Yonder watches the directory, and a saved change usually reaches the server within a second. When a large file changes, only the changed parts are sent. Large transfers use several SSH connections if that makes them faster.
-- **Commands run on your latest files.** Before Yonder runs a command on a server, it waits until all your changes have arrived there.
-- **Works with your SSH setup.** Yonder uses your own `ssh`, with its configuration, keys and agent. It opens no ports of its own and needs no administrator rights.
-- **Several servers.** One directory can go to more than one server at once.
-- **No half-written files.** A file on the server is replaced only when the new version has arrived completely.
-- **Sandboxed.** The process that writes your files on the server runs in a sandbox that limits it to your copies.
-- **Supports Linux, macOS and Windows** on your machine, and Linux and macOS on the server.
+Edit your code locally, and run it remotely:
+
+```sh
+# Keeps a directory in sync with your dev box
+yonder sync create ./my-project --server devbox
+
+# Waits for your latest changes to propagate, then runs a command there
+yonder exec my-project --server devbox "make test"
+```
+
+- **Fast.** Changes usually propagate within a second, and for large files, only the parts that changed are uploaded. Large transfers use several SSH connections at once. In testing, this allowed 1.5 GB to transfer 3 times as fast as `scp` on a 1 Gbit/s connection with 200 ms latency.
+- **Run commands on up-to-date files.** `yonder exec` is a wrapper around `ssh` that makes sure the server has your latest changes before it runs your command. You can save a file and run a command straight away, without checking whether the sync has caught up.
+- **Works with your SSH setup.** Yonder connects with your own `ssh`, so your SSH config, keys and `ssh-agent` all work as usual. There are no ports to open, and it doesn't need root.
+- **Several servers.** Sync one directory to as many servers as you need.
+- **No half-written files.** A file on the server is only replaced once the new version has fully arrived.
+- **Sandboxed.** The process that writes your files on the server can't change anything outside Yonder's own directory.
+- **Cross-platform.** The client runs on Linux, macOS and Windows, and the server on Linux and macOS.
+
+## Performance
+
+This is how long Yonder and similar tools take to sync the Linux kernel source (v7.4-rc7, 97,000 files, 1.6 GB) over a 100 Mbit/s connection with 100 ms latency:
+
+| | Yonder | Mutagen | Unison | rsync |
+| --- | --- | --- | --- | --- |
+| First copy | 28 s | 33 s | 108 s | **27 s** |
+| Save a file, then run a command on the server | **1.3 s** | 2.2 s | 5.1 s | 4.0 s |
+| Check out another branch, then run a command on the server | **1.5 s** | 3.0 s | 6.2 s | 4.0 s |
+
+Each time is the median of 5 runs. Both machines were AWS `c6id.2xlarge` instances (8 vCPUs of an Intel Xeon Platinum 8375C) with Ubuntu 26.04 and a local SSD, and `tc` was used to simulate the 100 Mbit/s connection with 100 ms of latency. The other branch was v7.4, which changes 395 files. The command was `sha256sum` on one of the changed files.
+
+The tools were used with these versions and options:
+
+- **Yonder 0.1.0** with its default settings
+- **[Mutagen](https://mutagen.io) 0.18.1** with `--mode=one-way-replica --compression=zstandard`
+- **[Unison](https://github.com/bcpierce00/unison) 2.54.0** with `-batch -confirmbigdel=false -sshargs -C`
+- **[rsync](https://rsync.samba.org) 3.5.3** with `-az --delete --no-inc-recursive`
+
+In these tests, each tool opened a new SSH connection to run the command. If you keep a persistent SSH connection open instead, saving a file and then running a command takes 0.6 s with Yonder (set `exec_ready = 2` in the config, see [Make it faster](docs/guide.md#make-it-faster)). With `ssh -M`, it takes 1.2 s with Mutagen, 2.5 s with rsync and 3.2 s with Unison.
 
 ## Requirements
 
-| | Your machine | The server |
-| --- | --- | --- |
-| **System** | Linux, macOS or Windows | Linux on x86-64 or ARM64 with kernel 6.2 or later (`uname -r`) \*, or macOS |
-| **SSH** | `ssh` configured to connect without a password prompt | An SSH server |
-| **To build Yonder** | Rust 1.101 or later (for example from [rustup](https://rustup.rs)) and a C compiler (`sudo apt install build-essential` on Ubuntu and Debian) | The same, or nothing if you [copy a finished build](docs/guide.md#set-up-a-server) |
+- **Client:** Linux, macOS or Windows, and an `ssh` that can log in to your server without asking for a password
+- **Server:** Linux with kernel 6.2 or later, or macOS
 
-\* Kernels from 5.8 work too, but some of them need [an extra step](docs/guide.md#protect-the-server) and then run without the sandbox.
-
-Yonder is tested on macOS 26. It is built for macOS 11 and later, but older versions than 26 aren't tested.
+On macOS, you need version 11 or later. Linux servers with an older kernel (5.8 or later) can work too, but may need [an extra step](docs/guide.md#run-without-the-sandbox).
 
 ## Install
 
-There are no prebuilt binaries, so build Yonder from source. On your machine, run:
+On Linux and macOS, this installs `yonder` to `~/.local/bin`:
 
 ```sh
-git clone https://github.com/calebj0seph/yonder.git
-cd yonder
-cargo install --path . --locked
+curl -fsSL https://github.com/calebj0seph/yonder/releases/latest/download/install.sh | sh
 ```
 
-This puts `yonder` into `~/.cargo/bin`. The server needs `yonder` too, built from the same commit. Run the same commands there, or [copy a finished build](docs/guide.md#set-up-a-server).
+On Windows, run this in PowerShell. It installs `yonder` to `%LOCALAPPDATA%\Programs\yonder`:
 
-If you work with a coding agent, also install [the skill](skills/yonder/SKILL.md) that teaches it to use Yonder. Copy the directory `skills/yonder` to where your agent looks for skills.
+```powershell
+irm https://github.com/calebj0seph/yonder/releases/latest/download/install.ps1 | iex
+```
 
-## What happens to your files
+Installation is the same on the server. Here's a one-liner that does it over SSH:
 
-Yonder copies everything in the directory, including `.git` and hidden files. If you want to leave something out, list it in a file called `.yonderignore` in that directory, [as the guide shows](docs/guide.md#choose-what-is-copied). Keep secrets that must never leave your machine out of the directory altogether.
+```sh
+ssh user@devbox.example.com "curl -fsSL https://github.com/calebj0seph/yonder/releases/latest/download/install.sh | sh"
+```
 
-From then on, the copy on a server follows your directory. When you change or delete a file on your machine, the same happens on the server. When a copied file is changed on the server, your version replaces it the next time you run a command there. Files that exist only on the server, such as build output, stay.
+The client and your servers need the same version of Yonder, so when updating, make sure to [update both at the same time](docs/guide.md#update-yonder). You can also download Yonder from the [releases page](https://github.com/calebj0seph/yonder/releases).
 
-There is one exception. If you delete the whole directory while Yonder is watching it, its copies are deleted with everything in them. So don't use a copy as a backup.
+If you use a coding agent, also give it the [Yonder skill](skills/yonder/SKILL.md), which teaches it how to set up a sync and run commands on your servers. To install it, copy `skills/yonder` to wherever your agent looks for skills.
 
 ## Quick start
 
-Run these commands on your machine. First, add a server. You choose its name, here `devbox`, and tell Yonder how to reach it and where `yonder` is installed on it:
+Add your server, and give it a name:
 
 ```sh
-yonder server add devbox user@devbox.example.com --remote-command "~/.cargo/bin/yonder"
+yonder server add devbox user@devbox.example.com --remote-command "~/.local/bin/yonder"
 ```
 
-Then create a sync for a directory, here `my-project`. If you want to leave files out, write the `.yonderignore` file first. The sync gets the name of the directory, and the copy is in `~/yonder/my-project` on the server. If the server already has something else with that name, Yonder leaves it alone and tells you.
+Then create a sync for your project:
 
 ```sh
 yonder sync create ./my-project --server devbox
 ```
 
-You can now edit your files as usual, and Yonder copies the changes in the background. To run a command in the copy on the server, use `yonder exec`:
+Yonder now copies your project to `~/yonder/my-project` on the server in the background, and keeps it up to date as you edit. The first copy can take a while. To wait until it's finished, run:
+
+```sh
+yonder flush my-project
+```
+
+Use `yonder exec` to run a command in that directory on the server. Like `yonder flush`, it first waits until all your local changes have arrived. It then runs the command over SSH and shows you its output:
 
 ```sh
 yonder exec my-project --server devbox "make test"
 ```
 
-To see how your syncs are doing, run:
+To see all your syncs, run `yonder sync list`:
 
-```sh
-yonder sync list
+```text
+NAME        SERVER  STATE      WATCHED  LAST AUTOMATIC FLUSH  DIRECTORY
+my-project  devbox  connected  yes      5 s ago               /home/user/my-project
 ```
 
-`yonder sync stop my-project` stops the copying, and `yonder sync start my-project` starts it again. After you restart your machine, Yonder's background process isn't running until a command such as `yonder sync list` starts it. [The guide](docs/guide.md#resume-after-a-restart) shows how to do that automatically.
+`connected` means that the server is responding and has the sync, and `yes` under `WATCHED` means that your changes are copied automatically. If something is wrong, a warning below the table says what to do.
 
-## More
+Syncing stops when you restart your machine, until you run a command such as `yonder sync list`, which starts Yonder's background process (the daemon) again. [The guide](docs/guide.md#start-yonder-after-a-restart) shows how to configure your machine to start it automatically when you log in.
 
-- [The guide](docs/guide.md) covers daily use, setting up a server, scripts and limits.
-- `yonder --help` and `yonder <command> --help` explain the options, exit codes and error codes.
-- [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and change Yonder. Contributions are welcome.
+## Before you sync
+
+- **Syncing is one-way.** Changes only go from your machine to the server. If you edit a synced file on the server, the next `yonder exec` replaces it with your local version.
+- **Everything is copied by default,** including `.git` and hidden files. To leave something out, such as `node_modules` or a file with secrets, list it in a [`.yonderignore` file](docs/guide.md#choose-what-is-copied) before you create the sync. Yonder leaves those paths alone on the server too, along with anything that's created there, such as build output.
+- **Deleting the local directory also deletes its copy on the server,** including anything that was created there. This cleans up after short-lived directories, such as git worktrees. To prevent the copy on the server from being deleted when you delete the local directory, create the sync with `yonder sync create --keep-remote`.
+- **Yonder isn't a backup.** If you delete a file locally, it's deleted on the server as well.
+
+## Learn more
+
+- [The guide](docs/guide.md) covers everything else, from worktrees and scripts to troubleshooting.
+- `yonder --help` and `yonder <command> --help` explain every option and error code.
+- [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test Yonder. Contributions are welcome!
 - [SECURITY.md](SECURITY.md) explains how to report a security problem.
 
 ## Licence
