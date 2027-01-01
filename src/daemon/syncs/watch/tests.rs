@@ -226,13 +226,96 @@ mod changes {
         let world = World::watched(&["buildbox", "devbox"]).await;
 
         world.edit("file", "new");
-        sleep(schedule::PAUSE / 2).await;
+        sleep(schedule::SHORT_PAUSE / 2).await;
         assert_eq!(world.on("devbox", "file").as_deref(), Some("content"));
 
-        sleep(schedule::PAUSE).await;
+        sleep(schedule::SHORT_PAUSE).await;
         for server in ["buildbox", "devbox"] {
             assert_eq!(world.on(server, "file").as_deref(), Some("new"));
         }
+    }
+
+    /// A flush only promises the changes from before it started.
+    #[tokio::test(start_paused = true)]
+    async fn of_a_file_that_is_already_on_its_way_arrive_with_another_flush() {
+        for is_renamed in [false, true] {
+            let world = World::watched(&["devbox"]).await;
+            let root = world.network.path("my-project");
+            if is_renamed {
+                // The server copies the file.
+                fs::rename(root.join("file"), root.join("0")).unwrap();
+            } else {
+                // One message carries all of these files.
+                for name in 0..10 {
+                    fs::write(root.join(name.to_string()), format!("old {name}")).unwrap();
+                }
+            }
+
+            let is_change = |request: &Request| matches!(request, Request::Apply { .. });
+            let watchers = world.network.watchers.clone();
+            let file = root.join("0");
+            world.network.before("devbox", is_change, move || {
+                fs::write(file, "edited").unwrap();
+                watchers.report_change("0", ChangeKind::Modified);
+            });
+
+            let before = world.automatic().await.unwrap().flush_count;
+            let watchers = &world.network.watchers;
+            watchers.report_change("0", ChangeKind::Modified);
+            sleep(2 * SOON).await;
+            assert_eq!(world.on("devbox", "0").as_deref(), Some("edited"));
+            let flush_count = world.automatic().await.unwrap().flush_count - before;
+            assert_eq!(flush_count, 2, "is_renamed: {is_renamed}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arrive_soon_while_a_program_creates_and_deletes_a_file_all_the_time() {
+        let world = World::watched(&["devbox"]).await;
+        let temporary = world.network.path("my-project/temporary");
+        let (mut edit_count, mut edited) = (0, Instant::now());
+        for step in 0..300 {
+            if step % 6 == 0 {
+                world.edit("temporary", "content");
+            } else if step % 6 == 3 {
+                fs::remove_file(&temporary).unwrap();
+                let watchers = &world.network.watchers;
+                watchers.report_change("temporary", ChangeKind::Removed);
+            }
+
+            let has_arrived = world.on("devbox", "file") == Some(edit_count.to_string());
+            if edit_count == 0 || has_arrived {
+                edit_count += 1;
+                edited = Instant::now();
+                world.edit("file", &edit_count.to_string());
+            }
+            assert!(edited.elapsed() <= schedule::LONGEST_WAIT, "{step}");
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert!(edit_count > 10, "{edit_count}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arrive_soon_with_a_deletion_while_a_log_grows_all_the_time() {
+        let world = World::watched(&["devbox"]).await;
+        let log = |line_count: usize| world.edit("log", &"line\n".repeat(line_count));
+        world.edit("old", "content");
+        for line_count in 0..10 {
+            log(line_count);
+            sleep(Duration::from_millis(500)).await;
+        }
+        assert!(world.on("devbox", "old").is_some());
+
+        fs::remove_file(world.network.path("my-project/old")).unwrap();
+        let watchers = &world.network.watchers;
+        watchers.report_change("old", ChangeKind::Removed);
+        world.edit("file", "new");
+        for line_count in 10..16 {
+            log(line_count);
+            sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(world.on("devbox", "file").as_deref(), Some("new"));
+        assert_eq!(world.on("devbox", "old"), None);
     }
 
     /// Without a change, the daemon does nothing.
@@ -721,9 +804,10 @@ mod commands {
     async fn that_stop_a_sync_say_when_a_change_can_still_arrive_on_the_former_server() {
         for is_stopped in [true, false] {
             let mut world = World::new(&["devbox", "spare"]);
-            world.create(&["devbox"], true).await.unwrap();
-            sleep(SOON).await;
-            // The first flush of a daemon sends no change before the server has compared the files.
+            world.create(&["devbox"], false).await.unwrap();
+            world.flush().await;
+            // The first flush of a daemon sends no change before the server has compared the files. No
+            // automatic flush comes before it, because the sync is not watched.
             world.restart().await;
             world.syncs.list().await.unwrap();
 
@@ -950,6 +1034,8 @@ mod watch {
             let status = world.syncs.status(name("my-project")).await.unwrap();
             assert_eq!(status.syncs[0].servers[0].state, state);
             world.syncs.list().await.unwrap();
+            // The daemon flushes as soon as it is connected.
+            sleep(SOON).await;
         }
     }
 

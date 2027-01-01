@@ -10,13 +10,24 @@ mod tests;
 /// Quiet period after the last local change before an automatic flush runs, batching rapid edits together.
 pub const PAUSE: Duration = Duration::from_millis(500);
 
+/// Quiet period that is enough after fewer than [`MANY_CHANGES`], because the user has only saved a few
+/// files.
+pub const SHORT_PAUSE: Duration = Duration::from_millis(100);
+
+/// Number of uncopied changes that a build or a checkout soon exceeds. Saving a file counts as a few changes.
+const MANY_CHANGES: u64 = 20;
+
 /// Maximum time to wait for a quiet period after the first uncopied change.
 pub const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
 /// Minimum and maximum rest period after a flush. The rest is twice the flush duration, clamped to this
 /// range so quick flushes do not spin the CPU and large uploads do not delay the next edit for too long.
-pub const SHORTEST_REST: Duration = Duration::from_secs(2);
+pub const SHORTEST_REST: Duration = Duration::from_millis(500);
 pub const LONGEST_REST: Duration = Duration::from_secs(10);
+
+/// Minimum rest period after a flush that followed soon after the rest from another one. Otherwise a program
+/// that keeps changing files would cause a flush about twice a second.
+pub const SHORTEST_REPEATED_REST: Duration = Duration::from_secs(2);
 
 /// Initial and maximum retry delay after a failure. Each consecutive retry doubles the delay.
 pub const FIRST_RETRY: Duration = Duration::from_secs(15);
@@ -110,7 +121,12 @@ impl Schedule {
             waiting.last = now;
         }
 
-        let mut due = (waiting.last + PAUSE).min(waiting.first + LONGEST_WAIT);
+        let pause = if count - copied < MANY_CHANGES {
+            SHORT_PAUSE
+        } else {
+            PAUSE
+        };
+        let mut due = (waiting.last + pause).min(waiting.first + LONGEST_WAIT);
         if let Some(rest) = self.rest_until {
             due = due.max(rest);
         }
@@ -127,8 +143,14 @@ impl Schedule {
         let now = Instant::now();
 
         if ending != Ending::Lost {
+            let is_repeated = self.rest_until.is_some_and(|rest| started < rest + PAUSE);
+            let shortest = if is_repeated {
+                SHORTEST_REPEATED_REST
+            } else {
+                SHORTEST_REST
+            };
             let rest = (now - started) * 2;
-            self.rest_until = Some(now + rest.clamp(SHORTEST_REST, LONGEST_REST));
+            self.rest_until = Some(now + rest.clamp(shortest, LONGEST_REST));
         }
 
         self.waiting = None;

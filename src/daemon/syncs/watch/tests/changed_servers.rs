@@ -106,6 +106,9 @@ async fn expect_settled(world: &World) -> Vec<&'static str> {
 
 /// Asserts that `buildbox` is `Connected` and `devbox` is `Deleting`.
 async fn expect_deleting(world: &World) {
+    world.syncs.list().await.unwrap();
+    // The daemon flushes as soon as it is connected.
+    sleep(SOON).await;
     let reports = world.syncs.list().await.unwrap();
     let states: Vec<_> = states(&reports).iter().map(|(.., state)| *state).collect();
     assert_eq!(states, [State::Connected, State::Deleting]);

@@ -297,7 +297,7 @@ mod deletes_the_sync {
         assert!(error.hint.unwrap().contains("still have a remote copy"));
     }
 
-    /// Removing files every 200 ms leaves no pause, so `LONGEST_WAIT` triggers flushes during the removal.
+    /// Removing a file every 200 ms leaves short pauses, so only the rest limits the number of flushes.
     #[tokio::test(start_paused = true)]
     async fn without_many_flushes_or_an_error_before() {
         let world = World::watched(&["devbox"]).await;
@@ -319,7 +319,7 @@ mod deletes_the_sync {
         }
 
         let flush_count = world.automatic().await.unwrap().flush_count - before;
-        assert!(flush_count <= 6, "{flush_count} flushes in 20 seconds");
+        assert!(flush_count <= 11, "{flush_count} flushes in 20 seconds");
 
         delete_and_report(&world);
         sleep(SOON).await;
