@@ -10,7 +10,7 @@ use crate::{
     protocol::{change::Removal, message::SyncKey},
     sync::{
         compare::{Differences, compare},
-        index::{Entry, Index},
+        index::{ContentId, Entry, Index},
         path::{WirePath, fold},
         scan::Scan,
         source::Stat,
@@ -37,6 +37,9 @@ pub struct Plan {
 
     /// Base sync on the server to copy files from, avoiding sending file content.
     pub base: Option<SyncKey>,
+
+    /// When the scan started, in nanoseconds since 1970.
+    pub scan_started: i128,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,7 +57,7 @@ pub struct PlannedPut {
     /// File metadata recorded by the scan for a large file that is sent individually.
     pub seen: Option<Stat>,
 
-    /// Another path on the server that already holds this large file's content, avoiding sending it again.
+    /// Another path on the server that already holds this file's content, avoiding sending it again.
     pub copied_from: Option<CopySource>,
 }
 
@@ -163,6 +166,7 @@ impl Plan {
             kept,
             unread,
             base: None,
+            scan_started: scan.started,
         }
     }
 
@@ -207,7 +211,7 @@ impl Plan {
     }
 }
 
-/// Finds large files whose content the server already holds at another path, so the server can copy them
+/// Finds files whose content the server already holds at another path, so the server can copy them
 /// locally instead of receiving them again.
 ///
 /// The server copies these files before applying removals, so a file is sent normally if its path or an
@@ -219,8 +223,12 @@ fn find_copies(
     server: &Index,
     drifted: &BTreeSet<WirePath>,
 ) {
-    let is_wanted = |put: &&mut PlannedPut| put.seen.is_some() && !put.has_content;
-    let wanted: Vec<_> = puts.iter_mut().filter(is_wanted).collect();
+    let empty = ContentId::of(b"");
+    let wanted_content = |put: &PlannedPut| match put.entry {
+        Entry::File { content, .. } if !put.has_content && content != empty => Some(content),
+        _ => None,
+    };
+    let wanted: HashSet<_> = puts.iter().filter_map(wanted_content).collect();
     if wanted.is_empty() {
         return;
     }
@@ -228,18 +236,22 @@ fn find_copies(
     let mut sources = HashMap::new();
     for (path, entry) in server {
         if let Entry::File { content, .. } = entry
+            && wanted.contains(content)
             && !drifted.contains(path)
         {
             sources.insert(*content, path);
         }
+    }
+    if sources.is_empty() {
+        return;
     }
 
     let removed: HashSet<_> = removals.keys().map(|path| fold(path.as_str())).collect();
 
     let mut used = HashSet::new();
     // Iterate in reverse so the first time we see a source is its last use in forward order.
-    for put in wanted.into_iter().rev() {
-        if let Entry::File { content, .. } = put.entry
+    for put in puts.iter_mut().rev() {
+        if let Some(content) = wanted_content(put)
             && let Some(&path) = sources.get(&content)
             && !put
                 .path

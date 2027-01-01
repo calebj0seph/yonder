@@ -9,6 +9,7 @@ fn every_entry_that_an_expectation_takes_from_the_server_has_a_name() {
     let file = |content: &[u8]| Entry::file(ContentId::of(content));
 
     let scan = Scan {
+        started: 0,
         index: Arc::new([(path("a"), file(b"new")), (path("b"), file(b"new"))].into()),
         size: 0,
         large: Arc::default(),

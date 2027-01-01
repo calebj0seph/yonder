@@ -116,6 +116,7 @@ impl Place {
 
         let plan = Plan {
             puts: puts.collect(),
+            scan_started: i128::MAX,
             ..Plan::default()
         };
 
@@ -649,28 +650,119 @@ fn a_large_file_from_the_base_that_has_grown_is_sent_as_the_scan_saw_it() {
     assert_eq!(*source, ContentSource::Base(size as u64));
 }
 
-/// Otherwise moving a directory would temporarily need twice its disk space on the server.
+/// The server would otherwise copy the content that the scan saw.
 #[test]
-fn the_last_copy_of_a_file_that_goes_deletes_it_in_the_same_message() {
+fn a_large_file_from_the_base_that_has_changed_waits_for_another_scan() {
     let place = Place::new();
-    place.write("b", b"content");
-    place.write("c", b"content");
+    let size = MAX_SMALL_FILE as usize + 2;
+    place.write("file", &vec![0; size]);
 
-    let (sender, mut plan, queues) = place.sender(CHANGED, &["b", "c"], false, 1000);
-    for (put, is_last_use) in plan.puts.iter_mut().zip([false, true]) {
-        let path = path("a");
-        put.copied_from = Some(CopySource { path, is_last_use });
+    let (sender, mut plan, queues) = place.sender(CHANGED, &["file"], false, 1000);
+    plan.base = Some(sender.key.clone());
+    place.write("file", &vec![1; size - 1]);
+
+    let (sent, messages) = send_all(sender, plan, queues);
+    assert_eq!(sent.unwrap().unread, [(path("file"), Unread::Changing)]);
+    assert!(messages.is_empty());
+}
+
+mod copied_files {
+    use super::*;
+
+    /// Moves `old/1` and `old/2` with `size` bytes each to other paths, and returns the paths and removals of
+    /// each message.
+    fn send_copies(size: u64) -> Vec<(Vec<WirePath>, Vec<Removal>)> {
+        let place = Place::new();
+        let names = ["b", "c", "d"];
+        for name in names {
+            place.write(name, &vec![0; size as usize]);
+        }
+
+        let (sender, mut plan, queues) = place.sender(CHANGED, &names, false, 1000);
+        let sources = [("old/1", true), ("old/2", false), ("old/2", true)];
+        for (put, (source, is_last_use)) in plan.puts.iter_mut().zip(sources) {
+            let path = path(source);
+            put.copied_from = Some(CopySource { path, is_last_use });
+        }
+        plan.removals = ["old/2", "old/1", "old"].map(remove).to_vec();
+
+        let (_, messages) = send_all(sender, plan, queues);
+        let messages = changes(messages).into_iter().map(|one| {
+            let copies = one.puts.into_iter().map(|put| put.path);
+            (copies.collect(), one.removals)
+        });
+        messages.collect()
     }
 
-    let (_, messages) = send_all(sender, plan, queues);
-    let sent = changes(messages).into_iter().map(|one| {
-        let copies = one.puts.into_iter().map(|put| put.path);
-        (copies.collect::<Vec<_>>(), one.removals)
-    });
+    fn remove(source: &str) -> Removal {
+        Removal::Remove(path(source))
+    }
 
-    let expected = [
-        (vec![path("b")], vec![]),
-        (vec![path("c")], vec![Removal::Remove(path("a"))]),
-    ];
-    assert_eq!(sent.collect::<Vec<_>>(), expected);
+    /// Otherwise moving a directory would temporarily need twice its disk space on the server.
+    #[test]
+    fn delete_their_source_in_the_same_message() {
+        let expected = [
+            (vec![path("b")], vec![remove("old/1")]),
+            (vec![path("c")], vec![]),
+            (vec![path("d")], vec![remove("old/2")]),
+            (vec![], vec![remove("old")]),
+        ];
+        assert_eq!(send_copies(MAX_SMALL_FILE + 1), expected);
+    }
+
+    /// Otherwise a message could have more paths than fit into the server's reply or its index.
+    #[test]
+    fn with_long_paths_take_as_many_messages_as_they_need() {
+        let place = Place::new();
+        let names: Vec<_> = (0..200).map(|number| format!("{number:03}")).collect();
+        for name in &names {
+            place.write(name, name.as_bytes());
+        }
+
+        let paths: Vec<_> = names.iter().map(String::as_str).collect();
+        let (sender, mut plan, queues) = place.sender(CHANGED, &paths, false, 1000);
+        for put in &mut plan.puts {
+            put.copied_from = Some(CopySource {
+                path: path(&["directory"; 400].join("/")),
+                is_last_use: false,
+            });
+        }
+
+        let (_, messages) = send_all(sender, plan, queues);
+        for changes in changes(messages) {
+            let lengths = changes.puts.iter().map(|put| match &put.source {
+                ContentSource::Copy { from, .. } => put.path.as_str().len() + from.as_str().len(),
+                source => panic!("{source:?}"),
+            });
+            assert!(lengths.sum::<usize>() <= MAX_PATHS_LENGTH);
+        }
+    }
+
+    /// The server would otherwise copy the content that the scan saw.
+    #[test]
+    fn are_sent_when_they_changed_after_the_scan() {
+        let place = Place::new();
+        place.write("b", b"new");
+
+        let (sender, mut plan, queues) = place.sender(plain_file(b"old"), &["b"], false, 1000);
+        plan.scan_started = 0;
+        plan.puts[0].copied_from = Some(CopySource {
+            path: path("old"),
+            is_last_use: true,
+        });
+
+        let (_, messages) = send_all(sender, plan, queues);
+        let [changes] = changes(messages).try_into().unwrap();
+        assert_eq!(changes.removals, [remove("old")]);
+        assert_eq!(changes.puts[0].source, ContentSource::Sent(3));
+        assert_eq!(changes.puts[0].entry, plain_file(b"new"));
+    }
+
+    #[test]
+    fn share_a_message_if_they_are_small() {
+        let removals = ["old/2", "old/1"].map(remove).to_vec();
+        let copies = ["b", "c", "d"].map(path).to_vec();
+        let expected = [(copies, removals), (vec![], vec![remove("old")])];
+        assert_eq!(send_copies(10), expected);
+    }
 }

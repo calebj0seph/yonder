@@ -17,6 +17,7 @@ fn scan(names: &[&str], unread: &[&str]) -> Scan {
     });
 
     Scan {
+        started: 0,
         index: Arc::new(
             names
                 .iter()

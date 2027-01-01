@@ -35,6 +35,7 @@ impl Client for Now {
 
 fn scan(index: Index) -> Scan {
     Scan {
+        started: 0,
         index: Arc::new(index),
         size: 0,
         large: Arc::default(),
@@ -104,26 +105,28 @@ fn sends_a_drifted_file_again_if_the_client_has_it() {
 
 #[test]
 fn sends_no_content_for_a_new_executable_bit() {
-    let mut executable = index(&[("a", ""), ("b", ""), ("c", "new"), ("d", "")]);
+    let mut executable = index(&[("a", "1"), ("b", "1"), ("c", "2"), ("d", "1")]);
     for entry in executable.values_mut() {
         if let Entry::File { executable, .. } = entry {
             *executable = Executable::Yes;
         }
     }
 
-    let server = index(&[("a", ""), ("b", ""), ("c", "old")]);
+    let server = index(&[("a", "1"), ("b", "1"), ("c", "old")]);
     // The server's file `b` can have any content.
     let drifted = BTreeSet::from([path("b")]);
 
     let plan = Plan::new(&scan(executable), &server, &drifted, &Now::default());
-    let has_content: Vec<_> = plan.puts.iter().map(|put| put.has_content).collect();
-    assert_eq!(has_content, [true, false, false, false]);
+    let has_content = plan.puts.iter().map(|put| put.has_content);
+    assert!(has_content.eq([true, false, false, false]));
+    let is_copied = plan.puts.iter().map(|put| put.copied_from.is_some());
+    assert!(is_copied.eq([false, true, false, true]));
 }
 
 /// The server deletes the source file with the last copy, and on a case- or normalisation-insensitive disk
 /// both spellings of `caf\u{e9}` can refer to the directory being removed.
 #[test]
-fn copies_a_large_file_unless_something_that_goes_is_in_its_way() {
+fn copies_a_file_unless_something_that_goes_is_in_its_way() {
     let files = [
         ("a", "1"),
         ("b", "1"),
@@ -132,11 +135,7 @@ fn copies_a_large_file_unless_something_that_goes_is_in_its_way() {
         ("caf\u{e9}/a", "1"),
     ];
 
-    let mut client = scan(index(&files));
-    let seen = Stat::of(&std::fs::metadata("Cargo.toml").unwrap()).unwrap();
-    let large = client.index.keys().map(|path| (path.clone(), seen));
-    client.large = Arc::new(large.collect());
-
+    let client = scan(index(&files));
     let server = index(&[
         ("CAFE\u{301}/", ""),
         ("CAFE\u{301}/a", "1"),
@@ -155,6 +154,15 @@ fn copies_a_large_file_unless_something_that_goes_is_in_its_way() {
         })
         .collect();
     assert_eq!(copies, [("a", false), ("b", true)]);
+}
+
+/// That would take longer than sending them, and there can be many.
+#[test]
+fn copies_no_empty_files() {
+    let client = scan(index(&[("a", ""), ("b", "")]));
+    let server = index(&[("a", "")]);
+    let plan = Plan::new(&client, &server, &BTreeSet::new(), &Now::default());
+    assert_eq!(plan.puts[0].copied_from, None);
 }
 
 /// The scan can miss a path while another file is being moved into its place.

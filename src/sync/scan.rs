@@ -87,6 +87,8 @@ pub enum Threads {
 /// Snapshot of the files and directories in a synced directory at one moment.
 #[derive(Clone)]
 pub struct Scan {
+    /// When the scan started, in nanoseconds since 1970.
+    pub started: i128,
     /// Shared because a flush can reuse it as the cached server index when both sides match.
     pub index: Arc<Index>,
     /// Total size of all files in `index`, in bytes.
@@ -239,6 +241,7 @@ impl Scan {
             .map(|file| Patterns::parse(&file.content))
             .transpose()?;
 
+        let started = nanoseconds(SystemTime::now());
         let walk = Walk {
             root,
             place: &root.place(),
@@ -251,6 +254,7 @@ impl Scan {
         let files = walk.repeat_until_complete(cache)?;
 
         Ok(Self {
+            started,
             index: Arc::new(files.index),
             size: files.size,
             large: Arc::new(files.large),

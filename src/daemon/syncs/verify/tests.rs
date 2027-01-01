@@ -134,6 +134,7 @@ fn ignores_a_changed_bit_only_where_the_client_does_not_specify_it() {
 
     let judge = |ours, drifted: &_, other_modes: &_| {
         let scan = Scan {
+            started: 0,
             index: index(ours).into(),
             size: 0,
             large: Arc::default(),

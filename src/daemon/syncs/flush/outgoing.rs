@@ -142,6 +142,8 @@ pub struct Sender {
     key: SyncKey,
     /// Base sync from the current plan.
     base: Option<SyncKey>,
+    /// See [`Plan::scan_started`].
+    scan_started: i128,
     queue: mpsc::Sender<Outgoing>,
     /// Threads for compressing small files, if the plan has many.
     pool: Option<ThreadPool>,
@@ -178,6 +180,7 @@ impl Sender {
             seen,
             key,
             base: None,
+            scan_started: 0,
             queue,
             pool: None,
             batch: Batch::default(),
@@ -203,6 +206,7 @@ impl Sender {
 
     fn send_all(&mut self, plan: Plan) -> Result<(), Interrupted> {
         self.base = plan.base;
+        self.scan_started = plan.scan_started;
         if plan.puts.len() >= MIN_PARALLEL {
             self.pool = start_threads();
         }
@@ -215,6 +219,13 @@ impl Sender {
             .filter(|put| put.copied_from.is_some())
             .flat_map(|put| put.path.with_parents().map(str::to_owned))
             .collect();
+        let removed_with_copies: HashSet<_> = plan
+            .puts
+            .iter()
+            .filter_map(|put| put.copied_from.as_ref())
+            .filter(|source| source.is_last_use)
+            .map(|source| source.path.clone())
+            .collect();
         let (first_puts, other_puts) = plan
             .puts
             .into_iter()
@@ -222,7 +233,9 @@ impl Sender {
         self.send_puts(first_puts)?;
 
         for removal in plan.removals {
-            self.remove(removal)?;
+            if !removed_with_copies.contains(removal.path()) {
+                self.remove(removal)?;
+            }
         }
 
         // Flush removals in their own batch before sending new puts. The server stages all puts in a
@@ -272,11 +285,12 @@ impl Sender {
     }
 
     fn remove(&mut self, removal: Removal) -> Result<(), Interrupted> {
-        if !self.batch.has_room(removal.path(), 0) {
+        let path_length = removal.path().as_str().len();
+        if !self.batch.has_room(path_length, 0) {
             self.send_batch()?;
         }
 
-        self.batch.paths_length += removal.path().as_str().len();
+        self.batch.paths_length += path_length;
         self.batch.removals.push(removal);
         Ok(())
     }
@@ -299,14 +313,19 @@ impl Sender {
         entry: Entry,
         content: &[u8],
     ) -> Result<(), Interrupted> {
-        if !self.batch.has_room(&path, content.len()) {
+        let source_length = match &source {
+            ContentSource::Copy { from, .. } => from.as_str().len(),
+            _ => 0,
+        };
+        let paths_length = path.as_str().len() + source_length;
+        if !self.batch.has_room(paths_length, content.len()) {
             self.close_batch();
             if self.pool.is_none() || self.full_batches.len() == MAX_FULL_BATCHES {
                 self.send_full_batches()?;
             }
         }
 
-        self.batch.paths_length += path.as_str().len();
+        self.batch.paths_length += paths_length;
         self.batch.contents.extend_from_slice(content);
         self.batch.puts.push(Put {
             path,
@@ -357,9 +376,9 @@ impl Sender {
         Ok(true)
     }
 
-    /// Asks the server to copy a file from `source` and flushes the batch, returning `false` if nothing
-    /// remains at `put.path`. On the source's last use, removes the source file straight away so a moved
-    /// directory does not need twice its disk space.
+    /// Asks the server to copy a file from `source`, returning `false` if nothing remains at `put.path`. On
+    /// the source's last use, removes the source file straight away so a moved directory does not need twice
+    /// its disk space.
     fn ask_copy(&mut self, put: &PlannedPut, source: &CopySource) -> Result<bool, Interrupted> {
         let from = source.path.clone();
         let is_there = self.ask(put, |size| ContentSource::Copy { from, size })?;
@@ -368,13 +387,16 @@ impl Sender {
             self.remove(Removal::Remove(source.path.clone()))?;
         }
 
-        self.send_batch()?;
+        if put.seen.is_some() {
+            // Copying a large file can take long enough on its own.
+            self.send_batch()?;
+        }
         Ok(is_there)
     }
 
     /// Queues a server-side file copy (from another path or the base sync), returning `false` if nothing
-    /// remains at `put.path`. The server verifies the content against the scan's hash, so we do not read
-    /// the local file.
+    /// remains at `put.path`. The server verifies the content against the scan's hash, so we read the local
+    /// file only if it has changed since the scan.
     fn ask(
         &mut self,
         put: &PlannedPut,
@@ -385,6 +407,15 @@ impl Sender {
                 // Close the file before queueing: the connection can be slow, and Windows cannot
                 // rename a directory containing an open file.
                 drop(file);
+
+                // The server would copy the content that the scan saw.
+                let has_changed = match put.seen {
+                    Some(seen) => stat != seen && stat.size <= seen.size,
+                    None => stat.modified >= self.scan_started,
+                };
+                if has_changed {
+                    return self.send_file(put);
+                }
 
                 // Use the scanned size for large files, because the local file can have grown since the
                 // scan while `put.entry` still holds the scanned content's hash.
@@ -662,7 +693,9 @@ impl Sender {
 
     /// Ends the current batch, so that everything that is added later goes into another one.
     fn close_batch(&mut self) {
-        let batch = std::mem::take(&mut self.batch);
+        let mut batch = std::mem::take(&mut self.batch);
+        // The server refuses any other order, and the sources of copies come in the order of the copies.
+        batch.removals.sort_by(|a, b| b.path().cmp(a.path()));
         if !batch.removals.is_empty() || !batch.puts.is_empty() {
             self.full_batches.push(batch);
         }
@@ -784,9 +817,9 @@ struct Batch {
 }
 
 impl Batch {
-    fn has_room(&self, path: &WirePath, content_length: usize) -> bool {
+    fn has_room(&self, paths_length: usize, content_length: usize) -> bool {
         self.removals.len().max(self.puts.len()) < MAX_CHANGES
-            && self.paths_length + path.as_str().len() <= MAX_PATHS_LENGTH
+            && self.paths_length + paths_length <= MAX_PATHS_LENGTH
             && self.contents.len() + content_length <= MAX_CONTENT_LENGTH
     }
 }

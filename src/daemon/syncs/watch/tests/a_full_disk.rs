@@ -72,15 +72,15 @@ async fn takes_the_small_files_that_still_fit() {
         let file = world.network.path("my-project").join(name);
         fs::write(file, "too large".repeat(1000)).unwrap();
     }
-    fs::write(world.network.path("my-project/c"), "content").unwrap();
+    fs::write(world.network.path("my-project/c"), "fits").unwrap();
 
     let before = world.network.change_count("devbox");
-    world.edit("a", "content");
+    world.edit("a", "fits");
     sleep(SOON).await;
     expect_full(&world).await;
 
     for name in ["a", "c"] {
-        assert_eq!(world.on("devbox", name).as_deref(), Some("content"));
+        assert_eq!(world.on("devbox", name).as_deref(), Some("fits"));
     }
     assert_eq!(world.network.change_count("devbox") - before, 1);
 
