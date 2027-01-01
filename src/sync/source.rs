@@ -61,7 +61,13 @@ impl Stat {
 pub fn executable(metadata: &Metadata) -> Executable {
     use std::os::unix::fs::PermissionsExt;
 
-    if metadata.permissions().mode() & 0o100 != 0 {
+    executable_of_mode(metadata.permissions().mode())
+}
+
+/// Like [`executable`], for the Unix permissions `mode`.
+#[cfg(unix)]
+pub fn executable_of_mode(mode: u32) -> Executable {
+    if mode & 0o100 != 0 {
         Executable::Yes
     } else {
         Executable::No
@@ -72,6 +78,16 @@ pub fn executable(metadata: &Metadata) -> Executable {
 #[cfg(not(unix))]
 pub fn executable(_metadata: &Metadata) -> Executable {
     Executable::NotSpecified
+}
+
+/// What an entry of a directory is, without following links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Directory,
+    Symlink,
+    /// A socket, named pipe or device.
+    Special,
 }
 
 /// Outcome of attempting to open a regular file for reading.

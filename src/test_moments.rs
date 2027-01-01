@@ -6,10 +6,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Moment {
     /// A scan has found something named `.yonderignore`.
     IgnoreFileFound,
+    /// A scan has listed all directories and not read any file yet.
+    Listed,
     /// A file's content has just been read, before its size and modification time are checked again.
     FileRead,
     /// The server is applying changes to a sync's files, before its index records them.

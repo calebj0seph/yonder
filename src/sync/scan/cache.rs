@@ -1,10 +1,14 @@
 //! Persistent scan cache recording previously hashed files of a synced directory.
 //!
 //! The files on disk are the source of truth. If the cache is missing, damaged or unwritable, the next scan
-//! only takes longer, so we log the problem and continue. We delete an unwritable cache, because its entries
-//! can be out of date.
+//! only takes longer, so we log the problem and continue.
+//!
+//! Entries must never be out of date, because a file can get back the size and the modification time of an
+//! earlier version with another content, for example from `cp -p`. So a scan saves every change before anyone
+//! uses its result, and we delete an unwritable cache. If even that fails, the scan does too.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
@@ -14,10 +18,11 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::{ScanError, walk::join};
 use crate::sync::{
     index::{Entry, Executable},
     path::WirePath,
-    source::Stat,
+    source::{Stat, is_gone},
 };
 
 #[cfg(test)]
@@ -44,111 +49,183 @@ impl Known {
     }
 }
 
+/// File or symlink in a directory that a scan has listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedFile {
+    pub name: Box<str>,
+    pub known: Known,
+}
+
+/// Returns the file called `name` from `files`, which are sorted by name, unless it can have changed since a
+/// scan read it.
+pub fn find_unchanged<'a>(
+    files: &'a [CachedFile],
+    name: &str,
+    is_symlink: bool,
+    stat: Stat,
+    executable: Executable,
+) -> Option<Cow<'a, CachedFile>> {
+    let position = files.binary_search_by(|file| (*file.name).cmp(name)).ok()?;
+    let file = &files[position];
+    let was_symlink = matches!(file.known.entry, Entry::Symlink(_));
+    if file.known.stat != stat || was_symlink != is_symlink {
+        return None;
+    }
+
+    let known = file.known.with_executable(executable);
+    if known == file.known {
+        return Some(Cow::Borrowed(file));
+    }
+    Some(Cow::Owned(CachedFile {
+        known,
+        ..file.clone()
+    }))
+}
+
 pub struct Cache {
     path: PathBuf,
     /// `None` when the cache database could not be opened.
     database: Option<Database>,
-    files: HashMap<WirePath, Known>,
+    directories: Directories,
 }
+
+/// The files of each directory by its path, sorted by name. The path of the root is an empty string.
+type Directories = HashMap<String, Vec<CachedFile>>;
+
+/// What the cache has to record for a path, or `None` to remove the path.
+type Change<'a> = (String, Option<&'a Known>);
 
 impl Cache {
     /// Opens the scan cache, creating an empty one if missing or replacing it if damaged.
-    pub fn open(path: &Path) -> Self {
-        let opened = load(path).or_else(|error| {
-            warn!(
-                "replacing scan cache `{}` because loading it failed: {error}",
-                path.display()
-            );
-            fs::remove_file(path)?;
-            load(path)
-        });
+    pub fn open(path: &Path) -> Result<Self, ScanError> {
+        let opened = match load(path) {
+            Ok(opened) => Ok(opened),
+            Err(error) => {
+                delete(path, &error)?;
+                load(path)
+            }
+        };
 
-        let (database, files) = match opened {
-            Ok((database, files)) => (Some(database), files),
+        let (database, directories) = match opened {
+            Ok((database, directories)) => (Some(database), directories),
             Err(error) => {
                 warn!("could not use scan cache `{}`: {error}", path.display());
                 (None, HashMap::new())
             }
         };
 
-        Self {
+        Ok(Self {
             path: path.to_owned(),
             database,
-            files,
-        }
-    }
-
-    /// Returns the cached entry if its `stat` and kind (file vs symlink) still match.
-    pub fn get(&self, path: &WirePath, stat: Stat, is_symlink: bool) -> Option<Known> {
-        self.files.get(path).copied().filter(|known| {
-            known.stat == stat && matches!(known.entry, Entry::Symlink(_)) == is_symlink
+            directories,
         })
     }
 
-    /// Replaces the cache contents with `files`, writing only additions, updates and removals.
-    pub fn save<'a>(mut self, files: impl Iterator<Item = &'a (WirePath, Known)>) {
-        let changed: Vec<_> = files
-            .filter(|(path, known)| self.files.remove(path).as_ref() != Some(known))
-            .collect();
+    /// Returns the files of a directory sorted by name, or `None` if the cache does not have it.
+    pub fn files_in(&self, directory: &str) -> Option<&[CachedFile]> {
+        self.directories.get(directory).map(Vec::as_slice)
+    }
 
-        // Entries still remaining in `self.files` were absent from `files` and must be removed.
-        let Some(database) = self.database.take() else {
-            return;
+    /// Replaces the cache contents with the files of each directory, writing only additions, updates and
+    /// removals. The paths of the directories and the names in each have to be sorted.
+    pub fn save(&self, directories: &[(&str, Vec<&CachedFile>)]) -> Result<(), ScanError> {
+        let Some(database) = &self.database else {
+            return Ok(());
         };
 
-        if changed.is_empty() && self.files.is_empty() {
-            return;
+        let changes = self.find_changes(directories);
+        if changes.is_empty() {
+            return Ok(());
         }
+        write(database, &changes).or_else(|error| delete(&self.path, &error))
+    }
 
-        let written = write(&database, self.files.keys(), &changed);
-        drop(database);
-        if let Err(error) = written {
-            delete(&self.path, &error);
+    fn find_changes<'a>(&self, directories: &[(&str, Vec<&'a CachedFile>)]) -> Vec<Change<'a>> {
+        let mut changes = Vec::new();
+        for (path, files) in directories {
+            let old = self.files_in(path).unwrap_or_default();
+            add_changes(path, old, files, &mut changes);
+        }
+        for (path, old) in &self.directories {
+            let position = directories.binary_search_by(|(other, _)| (*other).cmp(path));
+            if position.is_err() {
+                add_changes(path, old, &[], &mut changes);
+            }
+        }
+        changes
+    }
+}
+
+/// Adds how the files `new` of `directory` differ from `old` to `changes`. Both have to be sorted by name.
+fn add_changes<'a>(
+    directory: &str,
+    old: &[CachedFile],
+    new: &[&'a CachedFile],
+    changes: &mut Vec<Change<'a>>,
+) {
+    let mut old = old.iter().peekable();
+    for file in new {
+        while let Some(gone) = old.next_if(|old| old.name < file.name) {
+            changes.push((join(directory, &gone.name), None));
+        }
+        if old.next_if(|old| old.name == file.name) != Some(file) {
+            changes.push((join(directory, &file.name), Some(&file.known)));
         }
     }
+    changes.extend(old.map(|gone| (join(directory, &gone.name), None)));
 }
 
 /// Removes `files` from the scan cache at `path` so the next scan hashes them again. Callers must ensure no
 /// other operation accesses the cache concurrently.
-pub fn forget_in_cache(path: &Path, files: &[WirePath]) {
-    let forgotten = open_database(path).and_then(|database| write(&database, files.iter(), &[]));
-    if let Err(error) = forgotten {
-        delete(path, &error);
-    }
+pub fn forget_in_cache(path: &Path, files: &[WirePath]) -> Result<(), ScanError> {
+    let changes: Vec<_> = files
+        .iter()
+        .map(|path| (path.as_str().to_owned(), None))
+        .collect();
+    open_database(path)
+        .and_then(|database| write(&database, &changes))
+        .or_else(|error| delete(path, &error))
 }
 
-/// Deletes a cache that could not be updated, because a later scan would trust the old hash of a file that
-/// was edited without changing its size or modification time.
-fn delete(path: &Path, error: &redb::Error) {
+/// Deletes a cache that could not be read or updated, because a later scan would trust the old hash of a
+/// file that was edited without changing its size or modification time.
+fn delete(path: &Path, error: &redb::Error) -> Result<(), ScanError> {
     warn!(
-        "deleting scan cache `{}` because writing it failed: {error}",
+        "deleting scan cache `{}` because using it failed: {error}",
         path.display()
     );
-    if let Err(error) = fs::remove_file(path) {
-        warn!("could not delete scan cache `{}`: {error}", path.display());
+    match fs::remove_file(path) {
+        Err(error) if !is_gone(&error) => Err(ScanError::CacheStays(path.to_owned(), error)),
+        _ => Ok(()),
     }
 }
 
-fn load(path: &Path) -> Result<(Database, HashMap<WirePath, Known>), redb::Error> {
+fn load(path: &Path) -> Result<(Database, Directories), redb::Error> {
     let database = open_database(path)?;
-    let files = match database.begin_read()?.open_table(FILES) {
-        Err(redb::TableError::TableDoesNotExist(_)) => HashMap::new(),
+    let mut directories = Directories::new();
+    match database.begin_read()?.open_table(FILES) {
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
         table => {
-            let mut files = HashMap::new();
             for file in table?.iter()? {
                 let (path, known) = file?;
-                let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
-                let path = WirePath::try_from(path.value().to_owned())
-                    .map_err(|error| invalid(error.to_string()))?;
-                let known = postcard::from_bytes(known.value())
-                    .map_err(|error| invalid(error.to_string()))?;
-                files.insert(path, known);
+                let path = path.value();
+                let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+                let file = CachedFile {
+                    name: name.into(),
+                    known: postcard::from_bytes(known.value()).map_err(io::Error::other)?,
+                };
+                // The table is sorted by path, so the files of each directory are sorted by name.
+                match directories.get_mut(directory) {
+                    Some(files) => files.push(file),
+                    None => {
+                        directories.insert(directory.to_owned(), vec![file]);
+                    }
+                }
             }
-            files
         }
-    };
+    }
 
-    Ok((database, files))
+    Ok((database, directories))
 }
 
 fn open_database(path: &Path) -> Result<Database, redb::Error> {
@@ -162,21 +239,17 @@ fn open_database(path: &Path) -> Result<Database, redb::Error> {
     Ok(database)
 }
 
-fn write<'a>(
-    database: &Database,
-    removed: impl Iterator<Item = &'a WirePath>,
-    changed: &[&(WirePath, Known)],
-) -> Result<(), redb::Error> {
+fn write(database: &Database, changes: &[Change<'_>]) -> Result<(), redb::Error> {
     let transaction = database.begin_write()?;
     {
         let mut table = transaction.open_table(FILES)?;
-        for path in removed {
-            table.remove(path.as_str())?;
-        }
-
-        for (path, known) in changed {
-            let known = postcard::to_stdvec(known).expect("the value has a fixed shape");
-            table.insert(path.as_str(), known.as_slice())?;
+        for (path, known) in changes {
+            if let Some(known) = known {
+                let known = postcard::to_stdvec(known).expect("the value has a fixed shape");
+                table.insert(path.as_str(), known.as_slice())?;
+            } else {
+                table.remove(path.as_str())?;
+            }
         }
     }
 

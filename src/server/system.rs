@@ -8,6 +8,7 @@ use std::io;
 use std::{fs, path::Path};
 
 use crate::sync::index::Executable;
+pub use crate::sync::source::Kind;
 
 #[cfg(all(has_server, target_os = "linux"))]
 mod linux;
@@ -79,15 +80,6 @@ impl Status {
         // Keep owner read permission so Yonder can read the file later to detect external changes.
         Some(with_executable(mode | 0o400, wanted))
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    File,
-    Directory,
-    Symlink,
-    /// A socket, named pipe or device.
-    Special,
 }
 
 fn fits(is_executable: bool, wanted: Executable) -> bool {

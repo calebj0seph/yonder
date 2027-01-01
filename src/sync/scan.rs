@@ -1,14 +1,25 @@
 //! Scanning a synced directory on the client to build its index.
 //!
-//! A scan walks the entire directory and compares each file's size and modification time against the
-//! [`cache`], reading only files that can have changed.
+//! A scan has three steps:
+//!
+//! 1. It lists every directory. A file keeps its content from the [`cache`] if it still has the same size and
+//!    modification time.
+//! 2. It reads all other files. The cache does not get a file so new that a later edit might not change its
+//!    modification time, so the next scan reads it again.
+//! 3. It lists each directory again that can have changed since step 1, because the first listing can have
+//!    [missed] an entry. If it has, the scan starts over.
+//!
+//! After [`MAX_ATTEMPTS`], the scan reports a directory that keeps changing as
+//! [`Changing`](Reason::Changing). A flush then sends what the scan has found, and deletes nothing there that
+//! still exists, but it fails because the directory might not be up to date.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Seek},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, SystemTime},
 };
@@ -23,14 +34,16 @@ use super::{
     ignore::{IgnoreFile, IgnoreFileError, Patterns},
     index::{ContentId, Entry, Index},
     path::WirePath,
-    source::{self, Link, Opened, Opener, Stat, nanoseconds},
+    source::{self, Kind, Link, Opened, Opener, Stat, nanoseconds},
 };
+use crate::threads::{map_all, start_threads};
 pub use cache::forget_in_cache;
-use cache::{Cache, Known};
-use walk::{ListedEntry, start_threads, visit_all};
+use cache::{Cache, CachedFile, Known};
+use walk::{UnreadFile, Visited, checked_path, join};
 
 mod cache;
-mod listing;
+mod directory;
+mod missed;
 mod walk;
 
 #[cfg(test)]
@@ -150,7 +163,7 @@ pub struct Root<'a> {
 
 impl Root<'_> {
     /// Returns a path that refers directly to the open directory handle regardless of what now sits at
-    /// `self.path`, because the walk lists directories by path.
+    /// `self.path`, for operations that take a path.
     #[cfg(target_os = "linux")]
     fn place(&self) -> PathBuf {
         use std::os::fd::AsRawFd;
@@ -182,26 +195,12 @@ pub enum ScanError {
     /// Failed to record that `.yonderignore` exists.
     #[error(transparent)]
     NotNoted(io::Error),
+    /// The scan cache at this path can be out of date, and could not be deleted.
+    #[error("could not delete `{}`: {_1}", _0.display())]
+    CacheStays(PathBuf, io::Error),
     /// The scan was cancelled because no caller is waiting for it any more.
     #[error("the scan was stopped")]
     Stopped,
-}
-
-/// Result sent by the walk for a single path.
-enum Found {
-    File {
-        path: WirePath,
-        known: Known,
-    },
-
-    /// Contents are reported separately. If listing the directory fails, a [`LeftOut`](Self::LeftOut)
-    /// follows.
-    Directory(WirePath),
-
-    LeftOut(LeftOut),
-
-    /// The root directory itself could not be read.
-    Failed(io::Error),
 }
 
 impl Scan {
@@ -241,8 +240,8 @@ impl Scan {
             .transpose()?;
 
         let walk = Walk {
-            root: &root.place(),
-            directory: root,
+            root,
+            place: &root.place(),
             patterns: patterns.as_ref(),
             reads,
             threads,
@@ -333,10 +332,56 @@ struct Files {
     incomplete: Vec<String>,
 }
 
+impl Files {
+    /// Moves the lists of what was left out from `directories`.
+    fn new(directories: &mut [Visited<'_>]) -> Self {
+        let mut size = 0;
+        let mut large = HashMap::new();
+        let mut link_targets = HashSet::new();
+        let mut left_out = Vec::new();
+
+        let mut entries = Vec::new();
+        for directory in directories {
+            left_out.append(&mut directory.left_out);
+            if !directory.path.is_empty() {
+                entries.push((checked_path(directory.path.clone()), Entry::Directory));
+            }
+
+            for file in &directory.files {
+                let path = checked_path(join(&directory.path, &file.name));
+                let Known {
+                    stat,
+                    entry,
+                    is_link_target,
+                } = file.known;
+
+                size += stat.size;
+                if stat.size > MAX_SMALL_FILE {
+                    large.insert(path.clone(), stat);
+                }
+                if is_link_target && let Entry::File { content, .. } = entry {
+                    link_targets.insert(content);
+                }
+                entries.push((path, entry));
+            }
+        }
+
+        left_out.sort();
+        Self {
+            index: entries.into_iter().collect(),
+            size,
+            large,
+            link_targets,
+            left_out,
+            incomplete: Vec::new(),
+        }
+    }
+}
+
 struct Walk<'a> {
-    directory: Root<'a>,
+    root: Root<'a>,
     /// Path returned by [`Root::place`].
-    root: &'a Path,
+    place: &'a Path,
     patterns: Option<&'a Patterns>,
     reads: Reads,
     threads: Threads,
@@ -374,114 +419,97 @@ impl Walk<'_> {
 
     fn find_all(&self, cache: &Path) -> Result<Files, ScanError> {
         let started = SystemTime::now();
-        let cache = Cache::open(cache);
-        let mut directories = vec![String::new()];
+        let cache = Cache::open(cache)?;
+        let pool = match self.threads {
+            Threads::One => None,
+            Threads::Many => start_threads(),
+        };
 
-        let mut known_files = Vec::new();
-        let mut left_out = Vec::new();
-        let mut index = Index::new();
-        for found in self.start(&cache) {
-            match found {
-                Found::File { path, known } => known_files.push((path, known)),
-                Found::Directory(path) => {
-                    directories.push(path.as_str().to_owned());
-                    index.insert(path, Entry::Directory);
-                }
-                Found::LeftOut(one) => left_out.push(one),
-                Found::Failed(error) => return Err(ScanError::Root(error)),
-            }
-        }
-
+        let mut directories = self
+            .visit_directories(pool.as_ref(), &cache)
+            .map_err(ScanError::Root)?;
+        #[cfg(test)]
+        test_moments::reach(self.root.path, Moment::Listed);
+        self.read_files(pool.as_ref(), &mut directories);
         if self.stop.is_cancelled() {
             return Err(ScanError::Stopped);
         }
 
-        left_out.sort();
-        known_files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-
-        let size = known_files.iter().map(|(_, known)| known.stat.size).sum();
-        let large = known_files
+        for directory in &mut directories {
+            directory.files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        }
+        // Making the index takes half as long if most entries are in order.
+        directories.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let is_settled = |file: &&CachedFile| {
+            // An edit within the same timestamp step would not change the modification time.
+            file.known.stat.modified < nanoseconds(started - TIME_RESOLUTION)
+        };
+        let to_save: Vec<_> = directories
             .iter()
-            .filter(|(_, known)| known.stat.size > MAX_SMALL_FILE)
-            .map(|(path, known)| (path.clone(), known.stat))
-            .collect();
-        let link_targets = known_files
-            .iter()
-            .filter_map(|(_, known)| match known.entry {
-                Entry::File { content, .. } if known.is_link_target => Some(content),
-                _ => None,
+            .map(|directory| {
+                let files = directory.files.iter().map(Cow::as_ref);
+                (&*directory.path, files.filter(is_settled).collect())
             })
             .collect();
+        cache.save(&to_save)?;
 
-        // A file modified within `TIME_RESOLUTION` of `started` could still be edited again within the same
-        // timestamp step, so omit it from the cache and re-read it on the next scan.
-        let settled = nanoseconds(started - TIME_RESOLUTION);
-        cache.save(
-            known_files
-                .iter()
-                .filter(|(_, known)| known.stat.modified < settled),
-        );
-
-        index.extend(
-            known_files
-                .into_iter()
-                .map(|(path, known)| (path, known.entry)),
-        );
-        let mut files = Files {
-            index,
-            size,
-            large,
-            link_targets,
-            left_out,
-            incomplete: Vec::new(),
-        };
-        files.incomplete = self.find_incomplete(directories, started, &files);
+        let mut files = Files::new(&mut directories);
+        let listed = directories
+            .iter()
+            .map(|directory| (&*directory.path, directory.status))
+            .collect();
+        files.incomplete = self.find_incomplete(pool.as_ref(), listed, started, &files);
         Ok(files)
     }
 
-    /// Returns directories where the walk missed a syncable entry.
+    /// Returns those of the `listed` directories where the walk missed a syncable entry.
     ///
-    /// Because the walk listed every directory after `started`, any directory unchanged since then is
-    /// already complete. We re-list the remaining directories until a listing is complete or reveals a missed
-    /// entry. If a directory never settles, for example because a build keeps creating ignored files in it,
-    /// several consecutive listings must all show nothing missing before we accept it.
+    /// A directory that has not changed since `started` is complete, because the walk listed it after that.
+    /// We list the others again until a listing is complete or reveals a missed entry. If a directory never
+    /// settles, for example because a build keeps creating ignored files in it, several consecutive listings
+    /// must all show nothing missing before we accept it.
     fn find_incomplete(
         &self,
-        mut directories: Vec<String>,
+        pool: Option<&ThreadPool>,
+        listed: Vec<(&str, Option<missed::Status>)>,
         started: SystemTime,
         files: &Files,
     ) -> Vec<String> {
         const MAX_LISTS: usize = 5;
 
         let mut incomplete = Vec::new();
-        let started = nanoseconds(started - listing::TIME_STEP);
-        let place = |directory: &String| self.root.join(directory);
+        let place = |directory: &str| self.place.join(directory);
 
-        directories.retain(|directory| {
+        let changed = map_all(pool, listed, |(directory, status), _| {
             // Ignore errors: a vanished directory is no longer synced, and an unreadable one was already
             // reported by the walk.
-            listing::changed(&place(directory)).is_ok_and(|changed| changed >= started)
+            let now = missed::Status::of(&place(directory)).ok()?;
+            let can_have_changed =
+                status.is_none_or(|status| status.can_have_changed(now, started));
+            can_have_changed.then_some(directory)
         });
+        let mut directories: Vec<_> = changed.into_iter().flatten().collect();
 
         for list in 0..MAX_LISTS {
             if directories.is_empty() {
                 break;
             }
             if list > 0 {
-                thread::sleep(listing::TIME_STEP);
+                thread::sleep(missed::TIME_STEP);
             }
 
             directories.retain(|directory| {
-                let Ok(listing) = listing::list(&place(directory)) else {
+                let listing = missed::list(self.root, directory, &place(directory));
+                let Ok(listing) = listing else {
                     return false;
                 };
 
-                let has_missed_entry = listing
-                    .names
-                    .iter()
-                    .any(|name| self.is_missed(&Path::new(directory).join(name), files));
+                let has_missed_entry = listing.entries.iter().any(|(name, kind)| {
+                    let path = Path::new(directory).join(name);
+                    self.is_missed(&path, *kind == Kind::Directory, files)
+                });
                 if has_missed_entry {
-                    incomplete.push(directory.clone());
+                    incomplete.push((*directory).to_owned());
                     return false;
                 }
 
@@ -492,172 +520,99 @@ impl Walk<'_> {
         incomplete
     }
 
-    /// Returns whether an entry exists at `path` that the walk should have recorded but missed.
-    fn is_missed(&self, path: &Path, files: &Files) -> bool {
+    /// Returns whether the walk should have recorded the entry that is now at `path`, but missed it.
+    fn is_missed(&self, path: &Path, is_directory: bool, files: &Files) -> bool {
         let text = wire_text(path);
         let is_left_out = files
             .left_out
             .binary_search_by(|one| one.path.cmp(&text))
             .is_ok();
-        if is_left_out || WirePath::try_from(text).is_ok_and(|path| files.index.contains_key(&path))
-        {
+        if is_left_out {
             return false;
         }
 
-        fs::symlink_metadata(self.root.join(path)).is_ok_and(|found| {
-            self.patterns
-                .is_none_or(|patterns| !patterns.leaves_out_entry(path, found.is_dir()))
-        })
+        let recorded = WirePath::try_from(text).ok();
+        if let Some(entry) = recorded.and_then(|path| files.index.get(&path)) {
+            // The walk has not looked into a directory that took the place of a file.
+            return is_directory != (*entry == Entry::Directory);
+        }
+
+        self.patterns
+            .is_none_or(|patterns| !patterns.leaves_out_entry(path, is_directory))
     }
 
-    /// Walks the directory using [`Threads`], also hashing files that can have changed.
-    fn start(&self, cache: &Cache) -> mpsc::Receiver<Found> {
-        let (sender, receiver) = mpsc::channel();
-
-        let pool = match self.threads {
-            Threads::One => None,
-            Threads::Many => start_threads(),
-        };
-        let thread_count = pool.as_ref().map_or(1, ThreadPool::current_num_threads);
+    /// Reads all unread files of `directories` and adds them to the other files.
+    ///
+    /// The walk can have listed a file long before we read it. So what it has seen only decides that we read
+    /// the file, and [`read`](Self::read) returns the metadata that belongs to the content.
+    fn read_files(&self, pool: Option<&ThreadPool>, directories: &mut [Visited<'_>]) {
+        let thread_count = pool.map_or(1, ThreadPool::current_num_threads);
         let openers: Vec<_> = (0..thread_count)
-            .map(|_| Arc::new(Mutex::new(Opener::new(self.directory.handle))))
+            .map(|_| Arc::new(Mutex::new(Opener::new(self.root.handle))))
             .collect();
         *self.openers.0.lock().unwrap() = openers.clone();
 
-        // Returns the entries of `entry` if it is a directory to sync.
-        let visit_and_list = |entry: ListedEntry, thread: usize| {
-            if self.stop.is_cancelled() {
-                return Vec::new();
-            }
+        let unread: Vec<_> = directories
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(number, directory)| {
+                let unread = std::mem::take(&mut directory.unread);
+                unread.into_iter().map(move |file| (number, file))
+            })
+            .collect();
 
-            let found = self.visit(&entry, cache, &mut openers[thread].lock().unwrap());
-            let is_entered = matches!(found, Some(Found::Directory(_)));
-            if let Some(found) = found {
-                sender.send(found).expect("the receiver outlives the walk");
-            }
-
-            if is_entered {
-                self.list(&entry.path, &sender)
-            } else {
-                Vec::new()
-            }
-        };
-
-        let entries = self.list(self.root, &sender);
-        visit_all(pool.as_ref(), entries, visit_and_list);
+        let read = map_all(pool, unread, |(number, file), thread| {
+            let mut opener = openers[thread].lock().unwrap();
+            Some((number, self.read_file(&mut opener, file)?))
+        });
 
         // On Windows, nobody could rename the directories that stay open.
         self.openers.0.lock().unwrap().clear();
 
-        receiver
+        for (number, read) in read.into_iter().flatten() {
+            match read {
+                Ok(file) => directories[number].files.push(Cow::Owned(file)),
+                Err(left_out) => directories[number].left_out.push(left_out),
+            }
+        }
     }
 
-    /// Lists `directory` without the entries that `.yonderignore` excludes, sending a [`Found`] for each error.
-    fn list(&self, directory: &Path, sender: &mpsc::Sender<Found>) -> Vec<ListedEntry> {
-        let send_error = |path: &Path, error: io::Error| {
-            if let Some(found) = describe_error(self.root, path, error) {
-                sender.send(found).expect("the receiver outlives the walk");
+    /// Reads a file or symlink, or returns why to leave it out. Returns `None` if it has disappeared or if
+    /// nobody waits for the scan any more.
+    fn read_file(
+        &self,
+        opener: &mut Opener,
+        UnreadFile { path, is_symlink }: UnreadFile,
+    ) -> Option<Result<CachedFile, LeftOut>> {
+        if self.stop.is_cancelled() {
+            return None;
+        }
+
+        let (reason, message) = match self.read(opener, &path, is_symlink) {
+            Ok(Ok(known)) => {
+                return Some(Ok(CachedFile {
+                    name: path.name().into(),
+                    known,
+                }));
             }
+            Ok(Err((reason, message))) => (reason, message.to_owned()),
+            Err(error) if source::is_gone(&error) => return None,
+            Err(error) => (Reason::Unreadable, error.to_string()),
         };
-
-        let mut listed = Vec::new();
-        let mut list = || -> io::Result<()> {
-            for entry in fs::read_dir(directory)? {
-                if self.stop.is_cancelled() {
-                    break;
-                }
-
-                let entry = entry?;
-                match ListedEntry::new(&entry) {
-                    // Handing an excluded entry to another thread would take longer than this check.
-                    Ok(entry) if self.is_excluded(&entry) => {}
-                    Ok(entry) => listed.push(entry),
-                    Err(error) => send_error(&entry.path(), error),
-                }
-            }
-            Ok(())
-        };
-
-        if let Err(error) = list() {
-            send_error(directory, error);
-        }
-        listed
-    }
-
-    fn is_excluded(&self, entry: &ListedEntry) -> bool {
-        let path = relative(self.root, &entry.path);
-        self.patterns
-            .is_some_and(|patterns| patterns.leaves_out_entry(path, entry.kind.is_dir()))
-    }
-
-    /// Inspects a directory entry, returning `None` if it disappeared in the meantime.
-    fn visit(&self, entry: &ListedEntry, cache: &Cache, opener: &mut Opener) -> Option<Found> {
-        #[cfg(test)]
-        test_moments::reach(self.directory.path, Moment::Between);
-
-        let relative = relative(self.root, &entry.path);
-        let text = wire_text(relative);
-        let kind = entry.kind;
-
-        let left_out = |reason, message: &str| {
-            Some(Found::LeftOut(LeftOut {
-                path: text.clone(),
-                reason,
-                message: message.to_owned(),
-            }))
-        };
-
-        if relative.to_str().is_none() {
-            return left_out(Reason::UnsupportedName, "the name is not valid Unicode");
-        }
-
-        let path = match WirePath::try_from(text.clone()) {
-            Ok(path) => path,
-            Err(error) => return left_out(Reason::UnsupportedName, &error.to_string()),
-        };
-
-        if kind.is_dir() {
-            return Some(Found::Directory(path));
-        }
-
-        if !kind.is_file() && !kind.is_symlink() {
-            let message = "a socket, named pipe or device";
-            return left_out(Reason::SpecialFile, message);
-        }
-
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(error) => return describe_error(self.root, &entry.path, error),
-        };
-
-        let known = Stat::of(&metadata).and_then(|stat| {
-            let cached = match self.reads {
-                Reads::Changed => cache
-                    .get(&path, stat, kind.is_symlink())
-                    .map(|known| known.with_executable(source::executable(&metadata))),
-                Reads::All => None,
-            };
-            match cached {
-                Some(known) => Ok(Ok(known)),
-                None => self.read(opener, &path, kind.is_symlink()),
-            }
-        });
-
-        match known {
-            Ok(Ok(known)) => Some(Found::File { path, known }),
-            Ok(Err((reason, message))) => left_out(reason, message),
-            Err(error) if source::is_gone(&error) => None,
-            Err(error) => left_out(Reason::Unreadable, &error.to_string()),
-        }
+        Some(Err(LeftOut {
+            path: path.into_string(),
+            reason,
+            message,
+        }))
     }
 
     /// Reads and hashes a file or symlink. Returns the reason to leave it out if a symlink's target means
     /// nothing on a server, a change is detected while reading, or another kind of entry is now there. A
     /// file that only grows is accepted at its initial size if that prefix is unchanged.
     ///
-    /// The returned size and modification time come from reading the entry rather than the directory
-    /// listing, because another entry can have replaced it by now. The next scan will then see the
-    /// difference and read the entry again.
+    /// The returned size and modification time are those of the opened file, because another file can have
+    /// replaced the listed one by now. Otherwise a later scan could take this hash for the content of the
+    /// listed file, if that one comes back.
     fn read(
         &self,
         opener: &mut Opener,
@@ -691,7 +646,7 @@ impl Walk<'_> {
         };
         let content = file.hash_start(stat.size)?;
         #[cfg(test)]
-        test_moments::reach(self.directory.path, Moment::FileRead);
+        test_moments::reach(self.root.path, Moment::FileRead);
 
         let metadata = file.file.metadata()?;
         let is_same_again = || {
@@ -721,11 +676,11 @@ pub struct Openers(Mutex<Vec<Arc<Mutex<Opener>>>>);
 impl Openers {
     /// Closes the directories that idle threads of the scan keep open.
     ///
-    /// A thread without work waits for the end of the walk, which can take minutes while another thread reads
-    /// large files. On Windows, any open directory handle prevents renaming its ancestor directories.
+    /// A thread without work waits for the others, which can take minutes while they read large files. On
+    /// Windows, nobody can rename a directory while anything inside it is open.
     pub fn close_idle(&self) {
         for opener in &*self.0.lock().unwrap() {
-            // A thread holds the lock of its opener while it visits an entry.
+            // A thread holds the lock of its opener while it reads a file.
             if let Ok(mut opener) = opener.try_lock() {
                 opener.close();
             }
@@ -769,28 +724,6 @@ impl Read for Stoppable<'_> {
 
         self.file.read(buffer)
     }
-}
-
-/// Converts an error at `path` into a [`Found`] item, returning `None` if a path below `root` disappeared in the
-/// meantime.
-fn describe_error(root: &Path, path: &Path, error: io::Error) -> Option<Found> {
-    if path == root {
-        return Some(Found::Failed(error));
-    }
-
-    if source::is_not_found(&error) {
-        return None;
-    }
-
-    Some(Found::LeftOut(LeftOut {
-        path: wire_text(relative(root, path)),
-        reason: Reason::Unreadable,
-        message: error.to_string(),
-    }))
-}
-
-fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {
-    path.strip_prefix(root).expect("the walk stays in the root")
 }
 
 /// Formats a relative path with `/` separators as sent to a server.

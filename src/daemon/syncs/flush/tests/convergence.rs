@@ -130,8 +130,19 @@ enum Edit {
     Socket(PathBuf),
 }
 
+/// A file of which several versions come from archives one after the other.
+#[derive(Clone, Debug)]
+struct Unpacked {
+    path: PathBuf,
+    /// For each version one of [`CONTENTS`], or `None` to delete the file, and whether a flush follows.
+    versions: Vec<(Option<usize>, bool)>,
+}
+
 #[derive(Clone, Debug)]
 struct Phase {
+    /// Changes before the others, with a scan and a flush of their own.
+    unpacked: Option<Unpacked>,
+
     /// The new content of `.yonderignore`, if it changes.
     patterns: Option<&'static str>,
 
@@ -199,6 +210,13 @@ enum Flush {
     },
 }
 
+/// A flush during which nothing else happens.
+const QUIET: Flush = Flush::Locked {
+    paths: Vec::new(),
+    locks_edited: false,
+    is_known: false,
+};
+
 /// Returns all files under `root` at or above [`LARGE`], which both sides compare chunk by chunk.
 fn large_files(root: &Path) -> Vec<PathBuf> {
     let mut large = Vec::new();
@@ -258,9 +276,19 @@ fn quiet_edit() -> impl Strategy<Value = Edit> {
     ]
 }
 
+fn unpacked() -> impl Strategy<Value = Unpacked> {
+    // These two contents have the same length.
+    let version = option::weighted(0.7, 1..3_usize);
+    (path(), vec((version, any::<bool>()), 2..6))
+        .prop_map(|(path, versions)| Unpacked { path, versions })
+}
+
 fn phase() -> impl Strategy<Value = Phase> {
     (
-        option::weighted(0.3, select(vec!["", "b\n", "/c/b\n", "c/\n", "c/\n"])),
+        (
+            option::weighted(0.5, unpacked()),
+            option::weighted(0.3, select(vec!["", "b\n", "/c/b\n", "c/\n", "c/\n"])),
+        ),
         (
             vec(quiet_edit(), 0..12),
             select(vec![0, 0, 0, 600]).prop_map(Duration::from_millis),
@@ -303,7 +331,7 @@ fn phase() -> impl Strategy<Value = Phase> {
     )
         .prop_map(
             |(
-                patterns,
+                (unpacked, patterns),
                 (client, pause, loses_reports),
                 server,
                 has_conflicts,
@@ -314,6 +342,7 @@ fn phase() -> impl Strategy<Value = Phase> {
                 restarts,
                 base,
             )| Phase {
+                unpacked,
                 patterns,
                 client,
                 pause,
@@ -1119,6 +1148,11 @@ impl World {
         );
 
         let mut in_the_way = others.clone();
+        // The flush keeps a forgotten file that another program modified.
+        in_the_way.extend(disturbed.iter().filter_map(|file| {
+            let found = *copy.get(&file.path)?;
+            is_forgotten(&file.path).then(|| (file.path.clone(), found))
+        }));
         // Because the server's index still holds the old capitalisation, it treats an externally modified
         // entry at that path as blocking the new capitalisation.
         in_the_way.extend(old_spellings.into_iter().filter_map(|(path, our_node)| {
@@ -1495,7 +1529,50 @@ impl World {
         assert_eq!(self.network.change_count("devbox"), change_count);
     }
 
+    /// Writes each version after a scan for a command such as `sync status` has seen the one before.
+    async fn unpack(&mut self, Unpacked { path, versions }: &Unpacked) {
+        let place = self.directory().join(path);
+        let set_modified = |time| {
+            // The file is gone after a deletion, and a directory can be in its place.
+            if place.symlink_metadata().is_ok_and(|found| found.is_file()) {
+                open(&place).unwrap().set_modified(time).unwrap();
+            }
+        };
+
+        for (version, is_flushed) in versions {
+            let sync = self.syncs.sync(&self.key).await.unwrap();
+            let scan = self.syncs.scan(&self.key.name, &sync, Reads::Changed);
+            scan.await.unwrap();
+
+            if let Some(content) = *version {
+                let before = fs::metadata(&place).and_then(|found| found.modified());
+                let times =
+                    [1, 2].map(|second| SystemTime::UNIX_EPOCH - Duration::from_secs(second));
+                // Nobody can notice another content with the same size and time.
+                let has_time = before.is_ok_and(|before| before == times[0]);
+
+                let edit = Edit::Write(path.clone(), content, true);
+                self.reports().apply(&edit);
+                set_modified(times[usize::from(has_time)]);
+            } else {
+                self.reports().apply(&Edit::Delete(path.clone()));
+            }
+
+            if *is_flushed {
+                self.flush().await;
+            }
+        }
+
+        self.flush_and_check(&QUIET, &[], &[]).await;
+        // A later phase can move the file to where another one with the same time was.
+        set_modified(next_old_time());
+    }
+
     async fn run_phase(&mut self, phase: &Phase) {
+        if let Some(unpacked) = &phase.unpacked {
+            self.unpack(unpacked).await;
+        }
+
         let reports = self.reports();
         for edit in &phase.client {
             if phase.loses_reports {
@@ -1575,13 +1652,7 @@ impl World {
         // Simulate the user moving away each blocking path the server reports until the flush succeeds.
         let mut moved = 0;
         loop {
-            let quiet = Flush::Locked {
-                paths: Vec::new(),
-                locks_edited: false,
-                is_known: false,
-            };
-
-            let result = self.flush_and_check(&quiet, &[], &[]).await.unwrap();
+            let result = self.flush_and_check(&QUIET, &[], &[]).await.unwrap();
             if result.up_to_date {
                 break;
             }
@@ -1770,6 +1841,7 @@ fn config() -> ProptestConfig {
 
 fn phase_with(client: Vec<Edit>, server: Vec<Edit>) -> Phase {
     Phase {
+        unpacked: None,
         patterns: None,
         client,
         server,

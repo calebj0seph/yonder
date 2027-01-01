@@ -546,7 +546,8 @@ impl Source<'_> {
         let newer_paths = sent.newer.iter().map(|(path, _)| path);
         let other_content: Vec<_> = unread_paths.chain(newer_paths).cloned().collect();
         if !other_content.is_empty() {
-            self.syncs.forget_scanned(self.sync, other_content).await;
+            let forgotten = self.syncs.forget_scanned(self.sync, other_content).await;
+            forgotten.map_err(|error| scan_failed(self.name, self.sync, &error))?;
         }
 
         let skipped = failures

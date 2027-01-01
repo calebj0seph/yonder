@@ -1,4 +1,8 @@
-use std::path::PathBuf;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use super::*;
 use crate::{
@@ -6,6 +10,8 @@ use crate::{
     test_directory::{TestDirectory, link_directory, open},
     test_symlink::symlink,
 };
+
+mod convergence;
 
 /// Scans a directory by its path.
 pub fn scan_directory(
@@ -33,13 +39,6 @@ pub fn scan_directory(
 
 fn read_ignore_file(root: &Arc<Dir>) -> Result<Option<IgnoreFile>, ScanError> {
     crate::sync::ignore::read(root, || Ok(()))
-}
-
-/// Returns the entry for `path` in the listing of its directory.
-fn listed(path: &Path) -> ListedEntry {
-    let mut entries = fs::read_dir(path.parent().unwrap()).unwrap();
-    let entry = entries.find(|entry| entry.as_ref().unwrap().path() == path);
-    ListedEntry::new(&entry.unwrap().unwrap()).unwrap()
 }
 
 /// A synced directory with a cache next to it.
@@ -81,6 +80,45 @@ impl Place {
     fn scan(&self) -> Scan {
         self.try_scan().unwrap()
     }
+}
+
+/// Lends `run` a walk of `place`, for tests that need a single pass.
+fn with_walk<T>(place: &Place, patterns: Option<&Patterns>, run: impl FnOnce(&Walk<'_>) -> T) -> T {
+    let handle = open(&place.root());
+    let walk = Walk {
+        root: Root {
+            handle: &handle,
+            path: &place.root(),
+        },
+        place: &place.root(),
+        patterns,
+        reads: Reads::Changed,
+        threads: Threads::Many,
+        stop: &CancellationToken::new(),
+        openers: &Openers::default(),
+    };
+    run(&walk)
+}
+
+/// Runs `scan`, calling `change` when it has listed all directories for the first time.
+fn change_after_listing<T>(
+    place: &Place,
+    change: impl FnOnce() + Send + 'static,
+    scan: impl FnOnce() -> T,
+) -> T {
+    let change = Mutex::new(Some(change));
+    let act = move |moment| {
+        if moment == Moment::Listed
+            && let Some(change) = change.lock().unwrap().take()
+        {
+            change();
+        }
+    };
+
+    test_moments::set(&place.root(), Some(Arc::new(act)));
+    let scan = scan();
+    test_moments::set(&place.root(), None);
+    scan
 }
 
 /// Returns the paths in the index, except those of directories.
@@ -284,6 +322,45 @@ mod repeated {
         assert_eq!(place.scan().index, first.index);
     }
 
+    /// For example, `cp -p` brings the time of a file that it copies.
+    #[test]
+    fn reads_a_file_again_that_has_the_time_of_an_earlier_version() {
+        for is_gone_meanwhile in [false, true] {
+            let place = Place::new(&[]);
+            write_old(&place, "old");
+            place.scan();
+
+            if is_gone_meanwhile {
+                fs::remove_file(place.root().join("file")).unwrap();
+            } else {
+                place.write("file", "edited");
+            }
+            place.scan();
+
+            write_old(&place, "new");
+            let index = place.scan().index;
+            assert_eq!(index[&super::path("file")], plain_file(b"new"));
+        }
+    }
+
+    #[test]
+    fn finds_each_file_of_a_directory_in_the_cache() {
+        let place = Place::new(&[]);
+        let write_all = |content: &str| {
+            for number in 0..50 {
+                let name = format!("{}", number * 7 % 50);
+                place.write(&name, content);
+                let file = File::options().write(true).open(place.root().join(name));
+                file.unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+            }
+        };
+
+        write_all("old");
+        let old = place.scan();
+        write_all("new");
+        assert_eq!(place.scan().index, old.index);
+    }
+
     #[test]
     fn reads_a_file_with_another_size() {
         let place = Place::new(&[]);
@@ -334,56 +411,33 @@ mod repeated {
     }
 
     #[test]
-    fn forgets_a_file_that_is_gone() {
-        let place = Place::new(&["kept"]);
-        write_old(&place, "old");
-        let first = place.scan();
+    fn has_no_file_or_directory_that_is_gone() {
+        let place = Place::new(&["file", "directory/file", "directory/nested/file", "kept"]);
+        place.scan();
 
         fs::remove_file(place.root().join("file")).unwrap();
-        assert_eq!(files(&place.scan()), ["kept"]);
-
-        write_old(&place, "new");
-        assert_ne!(place.scan().index, first.index);
+        fs::remove_dir_all(place.root().join("directory")).unwrap();
+        let scan = place.scan();
+        assert!(scan.index.keys().map(WirePath::as_str).eq(["kept"]));
     }
 
-    /// On Windows, directory listing metadata can describe an older file than the one the scan opens.
+    /// Reading the other files can take minutes. The other file's hash must not count for the old one.
     #[test]
     fn reads_a_file_that_came_back_after_another_was_read_in_its_place() {
         let place = Place::new(&[]);
         write_old(&place, "old");
 
-        let listed = listed(&place.root().join("file"));
-
-        place.write("file", "other");
-        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(place.root().join("file"))
-            .unwrap()
-            .set_modified(time)
-            .unwrap();
-
-        let cache = Cache::open(&place.cache());
-        let scan = Walk {
-            threads: Threads::Many,
-            directory: Root {
-                handle: &open(&place.root()),
-                path: &place.root(),
-            },
-            root: &place.root(),
-            patterns: None,
-            reads: Reads::Changed,
-            stop: &CancellationToken::new(),
-            openers: &Openers::default(),
+        let file = place.root().join("file");
+        let replace = move || {
+            fs::write(&file, "new").unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000);
+            let file = File::options().write(true).open(&file).unwrap();
+            file.set_modified(time).unwrap();
         };
-
-        let Some(Found::File { path, known }) =
-            scan.visit(&listed, &cache, &mut Opener::new(&open(&place.root())))
-        else {
-            panic!("the file was not found");
-        };
-
-        cache.save([(path, known)].iter());
+        let scan = change_after_listing(&place, replace, || place.scan());
+        assert_eq!(scan.index[&super::path("file")], plain_file(b"new"));
+        // The new file is settled too, so this scan does not read it.
+        assert_eq!(place.scan().index, scan.index);
 
         write_old(&place, "old");
         let index = place.scan().index;
@@ -585,6 +639,32 @@ mod left_out {
         assert_eq!(left_out(&scan), []);
     }
 
+    /// A program can move a directory away for a moment. The directories inside it look as if nothing had
+    /// happened to them.
+    #[test]
+    fn has_no_directory_that_comes_back_after_it_could_not_be_listed() {
+        let place = Place::new(&["outer/nested/file"]);
+        std::thread::sleep(Duration::from_millis(30));
+
+        let (outer, away) = (place.root().join("outer"), place.root().join("away"));
+        let visited_count = AtomicUsize::new(0);
+        let move_for_a_moment = move |moment| match moment {
+            // The scan has found the nested directory and looked at its status.
+            Moment::Between if visited_count.fetch_add(1, Ordering::Relaxed) == 2 => {
+                fs::rename(&outer, &away).unwrap();
+            }
+            Moment::Listed if away.exists() => fs::rename(&away, &outer).unwrap(),
+            _ => {}
+        };
+
+        test_moments::set(&place.root(), Some(Arc::new(move_for_a_moment)));
+        let scan = place.scan();
+        test_moments::set(&place.root(), None);
+
+        assert_eq!(files(&scan), ["outer/nested/file"]);
+        assert_eq!(left_out(&scan), []);
+    }
+
     /// `root` bypasses permission checks, so skip this test when running as root.
     #[cfg(unix)]
     #[test]
@@ -613,40 +693,27 @@ mod left_out {
 mod a_directory_that_a_link_replaces {
     use super::*;
 
-    /// Lists `directory/a`, replaces `directory` with a link to `target`, and visits the previously listed
-    /// entry, checking that the scan refuses to follow the link.
+    /// Replaces `directory` with a link to `target` after the walk has listed `directory/a`, and checks that
+    /// the scan refuses to follow the link.
     fn expect_changing(place: &Place, target: &Path) {
         let root = place.root();
-        let directory = root.join("directory");
-
-        let listed = listed(&directory.join("a"));
-        fs::rename(&directory, root.join("old")).unwrap();
-        link_directory(target, &directory);
-
-        let walk = Walk {
-            directory: Root {
-                handle: &open(&root),
-                path: &root,
-            },
-            root: &root,
-            patterns: None,
-            reads: Reads::Changed,
-            threads: Threads::One,
-            stop: &CancellationToken::new(),
-            openers: &Openers::default(),
+        let target = target.to_owned();
+        let replace = move || {
+            let directory = root.join("directory");
+            fs::rename(&directory, root.join("old")).unwrap();
+            link_directory(&target, &directory);
         };
 
-        let found = walk.visit(
-            &listed,
-            &Cache::open(&place.cache()),
-            &mut Opener::new(&open(&root)),
-        );
-        let Some(Found::LeftOut(left_out)) = found else {
-            panic!("the scan read `directory/a` through the link");
-        };
-
-        assert_eq!(left_out.path, "directory/a");
+        let files = change_after_listing(place, replace, || {
+            with_walk(place, None, |walk| walk.find_all(&place.cache()).unwrap())
+        });
+        let left_out = files
+            .left_out
+            .iter()
+            .find(|one| one.path == "directory/a")
+            .expect("the scan read `directory/a` through the link");
         assert_eq!(left_out.reason, Reason::Changing);
+        assert!(!files.index.contains_key(&path("directory/a")));
     }
 
     #[test]
@@ -792,27 +859,16 @@ mod incomplete_listing {
         let place = Place::new(&["nested/other"]);
         std::thread::sleep(Duration::from_millis(30));
 
-        let walk = Walk {
-            threads: Threads::Many,
-            directory: Root {
-                handle: &open(&place.root()),
-                path: &place.root(),
-            },
-            root: &place.root(),
-            patterns,
-            reads: Reads::Changed,
-            stop: &CancellationToken::new(),
-            openers: &Openers::default(),
-        };
+        with_walk(&place, patterns, |walk| {
+            let started = SystemTime::now();
+            let files = walk.find_all(&place.cache()).unwrap();
+            place.write(&format!("{directory}file"), "");
+            std::thread::sleep(Duration::from_millis(30));
 
-        let started = SystemTime::now();
-        let files = walk.find_all(&place.cache()).unwrap();
-        place.write(&format!("{directory}file"), "");
-        std::thread::sleep(Duration::from_millis(30));
-
-        let directories = vec![directory.to_owned()];
-        walk.find_incomplete(directories, started, &files)
-            .is_empty()
+            let status = missed::Status::of(&place.root().join(directory)).unwrap();
+            walk.find_incomplete(None, vec![(directory, Some(status))], started, &files)
+                .is_empty()
+        })
     }
 
     #[test]
@@ -825,6 +881,42 @@ mod incomplete_listing {
     fn may_lack_what_a_pattern_leaves_out() {
         let patterns = Patterns::parse(b"file\n").unwrap();
         assert!(is_complete("", Some(&patterns)));
+    }
+
+    /// Scans `files` a second time, moving `from` to `to` after the scan has listed all directories, and
+    /// returns the files that it finds. It does not have to read any, and nothing else has changed for longer
+    /// than the steps of `ctime`.
+    fn files_after_moving(files: &[&str], from: &'static str, to: &'static str) -> Vec<String> {
+        let place = Place::new(files);
+        for file in files {
+            let file = File::options().write(true).open(place.root().join(file));
+            let long_ago = SystemTime::UNIX_EPOCH;
+            file.unwrap().set_modified(long_ago).unwrap();
+        }
+        place.scan();
+        std::thread::sleep(Duration::from_millis(30));
+
+        let root = place.root();
+        let replace = move || {
+            let to = root.join(to);
+            let _ = fs::remove_file(&to).or_else(|_| fs::remove_dir_all(&to));
+            fs::rename(root.join(from), to).unwrap();
+        };
+        let scan = change_after_listing(&place, replace, || place.scan());
+        super::files(&scan).into_iter().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn has_no_directory_that_took_the_place_of_a_file() {
+        let found = files_after_moving(&["a", "directory/file"], "directory", "a");
+        assert_eq!(found, ["a/file"]);
+    }
+
+    /// The directories in the moved one look as if nothing had happened to them.
+    #[test]
+    fn has_no_directory_in_one_that_took_the_place_of_another() {
+        let found = files_after_moving(&["a/b/old", "directory/b/new"], "directory", "a");
+        assert_eq!(found, ["a/b/new"]);
     }
 
     /// Runs `check` while a background thread continuously creates and deletes files named by `names`.
@@ -914,18 +1006,38 @@ fn reads_a_file_that_shows_no_change_only_when_it_reads_all() {
     assert_eq!(place.scan().index, all.index);
 }
 
-#[test]
-fn ends_when_nobody_waits_for_it() {
-    let place = Place::new(&["file"]);
+/// Cancels a scan at its first `moment`, or before it starts, and returns the moments that it reaches later.
+fn moments_after_cancelling(at: Option<Moment>) -> Vec<Moment> {
+    let place = Place::new(&["file", "directory/file"]);
     let stop = CancellationToken::new();
-    stop.cancel();
+    if at.is_none() {
+        stop.cancel();
+    }
 
-    let fail = |_| panic!("the scan visited a file");
-    test_moments::set(&place.root(), Some(Arc::new(fail)));
+    let later = Arc::new(Mutex::new(Vec::new()));
+    let note = {
+        let (later, stop) = (Arc::clone(&later), stop.clone());
+        move |moment| {
+            if stop.is_cancelled() {
+                later.lock().unwrap().push(moment);
+            } else if Some(moment) == at {
+                stop.cancel();
+            }
+        }
+    };
+    test_moments::set(&place.root(), Some(Arc::new(note)));
     let scan = place.scan_with(Reads::Changed, &stop);
     test_moments::set(&place.root(), None);
 
     assert!(matches!(scan, Err(ScanError::Stopped)));
+    let later = later.lock().unwrap();
+    later.clone()
+}
+
+#[test]
+fn ends_when_nobody_waits_for_it() {
+    assert_eq!(moments_after_cancelling(None), [Moment::Listed]);
+    assert_eq!(moments_after_cancelling(Some(Moment::Listed)), []);
 }
 
 /// Windows refuses to rename a directory while any subdirectory inside it is open.

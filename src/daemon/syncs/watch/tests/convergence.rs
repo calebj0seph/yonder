@@ -8,10 +8,10 @@ use std::{
     fs,
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
-use proptest::{collection::vec, option, prelude::*, sample::select};
+use proptest::{array::uniform4, collection::vec, option, prelude::*, sample::select};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::{key, name, server};
@@ -29,7 +29,7 @@ use crate::{
         sync::{FlushedSyncs, NewSync, State as Reported, Watching},
     },
     protocol::message::Request,
-    sync::{id::Id, ignore::IGNORE_FILE},
+    sync::{id::Id, ignore::IGNORE_FILE, scan::Reads},
     test_directory::TestDirectory,
     transport::CONNECT_TIME_LIMIT,
 };
@@ -55,6 +55,11 @@ const NESTED: &str = "nested/file";
 enum Step {
     /// Writes a file, or deletes it.
     Edit(&'static str, &'static str, Option<u8>),
+
+    /// Writes four versions of a file, which have the same old time as if they came from archives, or deletes
+    /// the file. Before each, automatic flushes can have the given time, and a scan runs for a command such as
+    /// `sync status`.
+    Unpack(&'static str, &'static str, [(Option<u8>, Duration); 4]),
 
     /// Replaces the file [`IGNORED`] with a directory, if it currently exists as a file.
     Replace(&'static str),
@@ -159,6 +164,11 @@ fn step() -> impl Strategy<Value = Step> {
         option::weighted(0.8, any::<u8>()),
     );
 
+    let versions = uniform4((
+        option::weighted(0.7, any::<u8>()),
+        select(vec![Duration::ZERO, Duration::from_secs(3)]),
+    ));
+
     let is_watched = || prop::bool::weighted(0.8);
     let states = vec![State::Up, State::Down, State::Hangs];
     let delay = select(vec![0, 8, 70]).prop_map(Duration::from_secs);
@@ -166,6 +176,8 @@ fn step() -> impl Strategy<Value = Step> {
 
     prop_oneof![
         6 => edit.prop_map(|(sync, file, content)| Step::Edit(sync, file, content)),
+        4 => (sync(), select(&FILES[..2]), versions)
+            .prop_map(|(sync, file, versions)| Step::Unpack(sync, file, versions)),
         2 => sync().prop_map(Step::Replace),
         1 => (sync(), on()).prop_map(|(sync, on)| Step::LoseDirectory(sync, on)),
         2 => (sync(), is_watched(), any::<bool>(), any::<bool>())
@@ -857,6 +869,28 @@ impl World {
         watchers.report_change_in(sync, file, kind);
     }
 
+    async fn unpack(&self, sync: &str, file: &str, version: Option<u8>) {
+        let Some(ours) = self.sync(sync).await else {
+            return;
+        };
+        let scanned = self.syncs.scan(&name(sync), &ours, Reads::Changed).await;
+        if !matches!(scanned, Ok(Some(_))) {
+            return;
+        }
+
+        let Some(content) = version else {
+            return self.edit(sync, file, None);
+        };
+        let path = self.network.path(sync).join(file);
+        let times = [1, 2].map(|second| SystemTime::UNIX_EPOCH + Duration::from_secs(second));
+        // Nobody can notice another content with the same size and time.
+        let has_time = fs::metadata(&path).is_ok_and(|now| now.modified().unwrap() == times[0]);
+
+        self.edit(sync, file, Some(content));
+        let written = fs::File::options().write(true).open(path).unwrap();
+        written.set_modified(times[usize::from(has_time)]).unwrap();
+    }
+
     fn replace(&self, sync: &str) {
         let path = self.network.path(sync).join(IGNORED);
         if fs::remove_file(&path).is_ok() {
@@ -998,6 +1032,12 @@ impl World {
     async fn run(&mut self, step: &Step) {
         match *step {
             Step::Edit(sync, file, content) => self.edit(sync, file, content),
+            Step::Unpack(sync, file, versions) => {
+                for (version, pause) in versions {
+                    sleep(pause).await;
+                    self.unpack(sync, file, version).await;
+                }
+            }
             Step::Replace(sync) => self.replace(sync),
             Step::LoseDirectory(sync, on) => self.lose_directory(sync, on).await,
             Step::Create(sync, is_watched, has_base, keeps_remote) => {

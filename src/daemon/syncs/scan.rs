@@ -218,15 +218,20 @@ impl Syncs {
 
     /// Evicts `files` from the scan cache so the next scan hashes them again, because another program can
     /// replace a file's content without changing its size or modification time.
-    pub(super) async fn forget_scanned(&self, sync: &Sync, files: Vec<WirePath>) {
+    pub(super) async fn forget_scanned(
+        &self,
+        sync: &Sync,
+        files: Vec<WirePath>,
+    ) -> Result<(), ScanError> {
         // Lock out concurrent scans so a running scan cannot overwrite the cache with stale entries.
         let last_scan = Arc::clone(&self.turns.of(&sync.id).scan).lock_owned().await;
         let cache = self.cache(sync);
         blocking(move || {
-            forget_in_cache(&cache, &files);
+            let forgotten = forget_in_cache(&cache, &files);
             drop(last_scan);
+            forgotten
         })
-        .await;
+        .await
     }
 
     pub(super) fn cache(&self, sync: &Sync) -> PathBuf {
@@ -381,6 +386,17 @@ pub(super) fn scan_failed(name: &SyncName, sync: &Sync, error: &ScanError) -> Cl
         ),
 
         ScanError::NotNoted(error) => registry_unavailable(error),
+        ScanError::CacheStays(cache, error) => CliError::new(
+            "state-unavailable",
+            1,
+            format!(
+                "could not scan the directory `{directory}` for `{name}`, because Yonder can neither use nor \
+                 delete its file `{}`: {error}",
+                cache.display()
+            ),
+            "Close the program that uses this file, or delete it. Yonder creates it again."
+                .to_owned(),
+        ),
         ScanError::Stopped => unreachable!("only a caller that has gone stops a scan"),
     }
 }

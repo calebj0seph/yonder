@@ -22,6 +22,7 @@ mod test_git;
 mod test_moments;
 #[cfg(test)]
 mod test_symlink;
+mod threads;
 pub mod transport;
 #[cfg(unix)]
 mod unix;

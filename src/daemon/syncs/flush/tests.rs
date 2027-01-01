@@ -1483,6 +1483,30 @@ async fn files_that_another_one_with_the_same_size_and_time_replaced_arrive_once
     }
 }
 
+/// For example, all files from an archive can have the same time.
+#[tokio::test]
+async fn a_copied_file_arrives_that_has_the_size_and_time_of_an_earlier_version() {
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    let directory = network.path("my-project");
+    let copy_with_time = |name: &str, content: &str| {
+        fs::write(directory.join(name), content).unwrap();
+        let file = fs::File::options().write(true).open(directory.join(name));
+        let time = std::time::SystemTime::UNIX_EPOCH;
+        file.unwrap().set_modified(time).unwrap();
+    };
+    let arrived = || fs::read_to_string(network.path("devbox/my-project/config.json")).unwrap();
+
+    copy_with_time("config.json", "prod");
+    expect_success(&flush(&syncs).await);
+    fs::write(directory.join("config.json"), "edited").unwrap();
+    expect_success(&flush(&syncs).await);
+    assert_eq!(arrived(), "edited");
+
+    copy_with_time("config.json", "test");
+    expect_success(&flush(&syncs).await);
+    assert_eq!(arrived(), "test");
+}
+
 mod selection {
     use super::*;
 
@@ -1664,6 +1688,28 @@ mod failure {
         assert!(network.path("devbox/my-project/other").exists());
 
         drop(locked);
+        expect_success(&flush(&syncs).await);
+    }
+
+    /// A scan after that would trust a cache that does not have the changes from this one.
+    #[tokio::test(start_paused = true)]
+    async fn names_a_scan_cache_that_can_be_neither_used_nor_deleted() {
+        let (network, syncs) = with_sync(&["devbox"]).await;
+        expect_success(&flush(&syncs).await);
+        let sync = syncs.registry.lock().await.syncs()[&name("my-project")].clone();
+        let cache = syncs.cache(&sync);
+        fs::remove_file(&cache).unwrap();
+        // This fails like a file that a program on Windows does not share.
+        fs::create_dir(&cache).unwrap();
+
+        for caller in CALLERS {
+            fs::write(network.path("my-project/file"), "edited").unwrap();
+            let copy = flush_as(&syncs, caller).await;
+            let error = expect_failure(&copy, "state-unavailable", 1, "Close the program");
+            assert!(error.message.contains(&*cache.to_string_lossy()));
+        }
+
+        fs::remove_dir(&cache).unwrap();
         expect_success(&flush(&syncs).await);
     }
 
