@@ -338,6 +338,57 @@ mod joined_requests {
         assert_eq!(overwritten.collect::<Vec<Vec<_>>>(), [vec![], vec!["b"]]);
     }
 
+    /// The disk can also be full when the index has to lose a file that did not get into its place.
+    #[cfg(has_server)]
+    #[tokio::test]
+    async fn name_an_edit_that_they_undid_although_the_index_cannot_be_corrected() {
+        use std::path::Path;
+
+        use crate::test_moments;
+
+        const NAME: &str = "index-not-corrected";
+
+        let (root, directory) = root().await;
+        let key = named(NAME);
+        root.records
+            .create(&root.client, &key, None)
+            .unwrap()
+            .unwrap();
+        let mut worker = Worker::new(root);
+        worker.answer(send(&key, "edited", "old", "old"), &|_| true);
+        let synced = directory.path().join(NAME);
+        std::fs::write(synced.join("edited"), "edited on the server").unwrap();
+
+        let index = format!("indexes/{}.redb", key.id.as_str());
+        let fill_disk = {
+            let (index, other) = (index.clone(), synced.join("other"));
+            move |moment| {
+                // The index has the new files by now.
+                if moment == Moment::Between && !other.exists() {
+                    std::fs::write(&other, "someone's").unwrap();
+                    let disk_full = rustix::io::Errno::NOSPC.raw_os_error();
+                    test_moments::fail_access(&index, Some(disk_full));
+                }
+            }
+        };
+        test_moments::set(Path::new(NAME), Some(Arc::new(fill_disk)));
+        let requests = ["edited", "other"].map(|path| send(&key, path, "new", "new"));
+        let replies = worker.answer_all(requests.to_vec(), &|_| true);
+        test_moments::set(Path::new(NAME), None);
+        test_moments::fail_access(&index, None);
+
+        let restored = Reply::Changed {
+            failed: Vec::new(),
+            overwritten: vec!["edited".to_owned().try_into().unwrap()],
+        };
+        assert_eq!(replies[0], restored);
+        assert!(matches!(&replies[1], Reply::Changed { failed, .. } if failed.len() == 1));
+
+        let sync = worker.open(&key).unwrap();
+        let other = "other".to_owned().try_into().unwrap();
+        assert_eq!(sync.index.get(&other).unwrap(), None);
+    }
+
     /// Otherwise the client would count the later requests as progress and try again without end.
     #[tokio::test]
     async fn have_all_failed_in_a_directory_that_another_request_could_not_create() {

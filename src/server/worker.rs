@@ -669,13 +669,19 @@ impl Worker {
             confirmed,
         } = change(sync, &directory)?;
         sync.confirmed = confirmed;
-        sync.index.set_all(&corrections)?;
+        let is_corrected = sync.index.set_all(&corrections).is_ok();
 
         #[cfg(test)]
         super::apply::reach(&directory, Moment::Between);
 
-        for staged in &unused {
-            sync.staging.discard(staged);
+        if is_corrected {
+            for staged in &unused {
+                sync.staging.discard(staged);
+            }
+        } else {
+            // The client has to learn what we overwrote even if this fails (for example on a full disk). The
+            // staged files stay, so the next request corrects the index when it opens the sync again.
+            self.close();
         }
 
         Ok(Reply::Changed {
