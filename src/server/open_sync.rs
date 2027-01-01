@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     protocol::{
-        change::{Changes, ContentSource, FailedPath, FailureReason, Put, Removal},
+        change::{Changes, ContentSource, FailedPath, FailureReason, Put},
         content::Compressed,
         message::{SyncKey, Transfer},
         recipe::{Chunk, ChunkSet, MAX_CHUNKS},
@@ -58,32 +58,38 @@ pub enum LargeFile {
 }
 
 impl OpenSync {
-    /// Applies the changes from one `Apply` request, copying [`ContentSource::Base`] files from `base`.
+    /// Applies the changes from one or several consecutive `Apply` requests in one step, copying
+    /// [`ContentSource::Base`] files from `base`. Stages one request after the other, so that only the
+    /// content of one is in memory.
     pub fn apply(
         &mut self,
         directory: &SyncDirectory,
         base: Option<&SyncDirectory>,
-        changes: &Changes,
+        requests: &[Changes],
     ) -> Result<Applied, IndexError> {
         // Strict ordering prevents duplicate paths within each list and ensures parent directories are
         // created before their children and removed after them.
-        let removals = changes.removals.iter().map(Removal::path);
-        let puts = changes.puts.iter().map(|put| &put.path);
-        if !removals.is_sorted_by(|a, b| a > b) || !puts.is_sorted_by(|a, b| a < b) {
+        let removals: Vec<_> = requests
+            .iter()
+            .flat_map(|changes| changes.removals.iter().cloned())
+            .collect();
+        let puts = requests.iter().flat_map(|changes| &changes.puts);
+        if !removals.is_sorted_by(|a, b| a.path() > b.path())
+            || !puts.is_sorted_by(|a, b| a.path < b.path)
+        {
             return Err(io::Error::other("the changes are in the wrong order").into());
         }
 
-        let contents = changes.contents.decompress().map_err(io::Error::other)?;
-        let (new, mut refused) = self.stage(directory, base, changes, &contents)?;
+        let mut new = Vec::new();
+        let mut refused = Vec::new();
+        for changes in requests {
+            let contents = changes.contents.decompress().map_err(io::Error::other)?;
+            let (staged, failed) = self.stage(directory, base, changes, &contents)?;
+            new.extend(staged);
+            refused.extend(failed);
+        }
 
-        let mut applied = apply(
-            directory,
-            &self.index,
-            &self.staging,
-            &changes.removals,
-            new,
-        )?;
-
+        let mut applied = apply(directory, &self.index, &self.staging, &removals, new)?;
         applied.failed.append(&mut refused);
         Ok(applied)
     }

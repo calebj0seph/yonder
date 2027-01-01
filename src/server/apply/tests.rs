@@ -97,7 +97,7 @@ impl Place {
     fn apply(&mut self, removals: &[Removal], new: &[(&str, Wanted<'_>)]) -> Vec<FailedPath> {
         let applied = self
             .sync
-            .apply(&self.directory(), None, &changes(removals, new))
+            .apply(&self.directory(), None, &[changes(removals, new)])
             .unwrap();
         self.sync.index.set_all(&applied.corrections).unwrap();
         applied.failed
@@ -656,7 +656,7 @@ mod failures {
 
         let applied = place
             .sync
-            .apply(&place.directory(), None, &changes)
+            .apply(&place.directory(), None, &[changes])
             .unwrap();
 
         assert_eq!(applied.failed[0].path, path("a"));
@@ -682,7 +682,7 @@ mod failures {
             too_short,
             too_long,
         ] {
-            let applied = place.sync.apply(&place.directory(), None, &changes);
+            let applied = place.sync.apply(&place.directory(), None, &[changes]);
             assert!(applied.is_err());
             assert_eq!(place.read("b"), "old");
         }
@@ -702,7 +702,7 @@ fn only_what_is_replaced_counts_as_overwritten() {
     let changes = changes(&[], &[("kept", File("new")), ("replaced", File("new"))]);
     let applied = place
         .sync
-        .apply(&place.directory(), None, &changes)
+        .apply(&place.directory(), None, &[changes])
         .unwrap();
 
     assert_eq!(applied.failed[0].path, path("kept"));
@@ -1007,7 +1007,7 @@ mod executable_bits {
             }
 
             let directory = self.directory();
-            let applied = self.sync.apply(&directory, None, &changes).unwrap();
+            let applied = self.sync.apply(&directory, None, &[changes]).unwrap();
             self.sync.index.set_all(&applied.corrections).unwrap();
 
             (applied.failed, applied.overwritten)
@@ -1204,7 +1204,7 @@ mod executable_bits {
         changes.puts[0].source = ContentSource::InPlace;
         changes.contents = Compressed::new(&[]);
 
-        let applied = place.sync.apply(&place.directory(), None, &changes);
+        let applied = place.sync.apply(&place.directory(), None, &[changes]);
         set_mode(0o700).unwrap();
 
         let failed = applied.unwrap().failed;
@@ -1421,7 +1421,7 @@ mod executable_bits {
 
             let directory = place.directory();
             let removal = changes(&[remove("file")], &[]);
-            let applied = place.sync.apply(&directory, None, &removal).unwrap();
+            let applied = place.sync.apply(&directory, None, &[removal]).unwrap();
 
             assert_eq!(applied.overwritten, named);
         }

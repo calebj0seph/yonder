@@ -4,7 +4,7 @@
 //! Workers for different syncs run concurrently.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -30,6 +30,7 @@ use super::{
 };
 use crate::{
     protocol::{
+        change::{Changes, FailedPath, Removal},
         frame::Frame,
         message::{Failure, FileCheck, MAX_OPEN_SYNCS, Reply, Request, SyncKey},
         recipe::ChunkSet,
@@ -37,9 +38,12 @@ use crate::{
     sync::{id::Id, index::Digest, name::SyncName, path::WirePath},
 };
 
+use joined::Joined;
+
 #[cfg(test)]
 use crate::test_moments::Moment;
 
+mod joined;
 #[cfg(test)]
 mod tests;
 
@@ -195,8 +199,18 @@ impl Run {
 
         let mut next = Some(first);
         while let Some(request) = next {
-            worker = self.answer(worker, request).await?;
-            next = self.next(&worker).await;
+            next = None;
+            let mut joined = Joined::new(request);
+            while next.is_none()
+                && let Ok(waiting) = self.requests.try_recv()
+            {
+                next = joined.add(waiting);
+            }
+
+            worker = self.answer(worker, joined.requests).await?;
+            if next.is_none() {
+                next = self.next(&worker).await;
+            }
         }
 
         worker = blocking(move || {
@@ -224,15 +238,18 @@ impl Run {
         }
     }
 
+    /// Answers requests that were [joined](Joined).
     async fn answer(
         &self,
         mut worker: Worker,
-        Frame {
-            request_id,
-            message: request,
-        }: Frame<Request>,
+        requests: Vec<Frame<Request>>,
     ) -> Result<Worker, ServeError> {
-        let weight = request.weight();
+        let weight = requests.iter().map(|one| one.message.weight()).sum();
+        let (request_ids, requests): (Vec<_>, Vec<_>) = requests
+            .into_iter()
+            .map(|one| (one.request_id, one.message))
+            .unzip();
+        let request_id = request_ids[0];
 
         let parts = self.shared.replies.clone();
         // Back-pressure on a slow client so only a few reply parts stay buffered in memory.
@@ -246,23 +263,25 @@ impl Run {
 
         let has_got_further = self.follow(Arc::clone(&worker.steps));
         let answering = blocking(move || {
-            let message = worker.answer(request, &send);
-            (worker, message)
+            let replies = worker.answer_all(requests, &send);
+            (worker, replies)
         });
-        let (mut worker, message) = self.report(request_id, answering, has_got_further).await;
-        let is_replaced = message == Reply::RootReplaced;
+        let (mut worker, replies) = self.report(request_id, answering, has_got_further).await;
+        let is_replaced = replies.contains(&Reply::RootReplaced);
 
         // Release the weight budget before sending the reply, because the client can send more immediately.
         self.unanswered.fetch_sub(weight, Ordering::Relaxed);
         self.shared.unanswered.fetch_sub(weight, Ordering::Relaxed);
         self.shared.progress_count.fetch_add(1, Ordering::Relaxed);
 
-        let reply = Frame {
-            request_id,
-            message,
-        };
-        // Sending fails only after the connection closes, which `serve` handles.
-        let _ = self.shared.replies.send(reply).await;
+        for (request_id, message) in request_ids.into_iter().zip(replies) {
+            let reply = Frame {
+                request_id,
+                message,
+            };
+            // Sending fails only after the connection closes, which `serve` handles.
+            let _ = self.shared.replies.send(reply).await;
+        }
 
         if is_replaced {
             return Err(ServeError::RootReplaced);
@@ -373,12 +392,16 @@ impl Worker {
         }
     }
 
-    /// Handles one request and returns its final reply. Preceding multi-part replies are sent through
-    /// `send`, which returns false once the connection has closed.
-    fn answer(&mut self, request: Request, send: &dyn Fn(Reply) -> bool) -> Reply {
+    /// Handles [joined](Joined) requests and returns the final reply to each. Preceding multi-part replies
+    /// are sent through `send`, which returns false once the connection has closed.
+    fn answer_all(&mut self, requests: Vec<Request>, send: &dyn Fn(Reply) -> bool) -> Vec<Reply> {
+        let count = requests.len();
         if !self.root.records.is_in_place() {
-            return Reply::RootReplaced;
+            return vec![Reply::RootReplaced; count];
         }
+
+        let mut requests = requests.into_iter();
+        let request = requests.next().expect("there is at least one");
 
         let key = request.key().expect("the request is about a sync").clone();
 
@@ -388,6 +411,7 @@ impl Worker {
             open.give_up_file();
         }
 
+        let mut applied = Vec::new();
         let (action, answered) = match request {
             Request::OpenRoot { .. }
             | Request::CheckOwner { .. }
@@ -413,8 +437,13 @@ impl Worker {
                     records.existing_directory(&base, &self.steps).ok()
                 });
 
+                let following = requests.map(|request| match request {
+                    Request::Apply { changes, .. } => changes,
+                    _ => unreachable!("no other request joins"),
+                });
+                applied = [changes].into_iter().chain(following).collect();
                 let change = |sync: &mut OpenSync, directory: &_| {
-                    sync.apply(directory, base_directory.as_ref(), &changes)
+                    sync.apply(directory, base_directory.as_ref(), &applied)
                 };
                 ("update the files in", self.change(&key, change))
             }
@@ -462,14 +491,24 @@ impl Worker {
                 {
                     open.give_up_file();
                 }
-                return Reply::FileGivenUp;
+                return vec![Reply::FileGivenUp];
             }
         };
 
-        answered.unwrap_or_else(|error| {
-            self.close();
-            Self::failure_reply(action, &key.name, error)
-        })
+        match answered {
+            Ok(Reply::Changed {
+                failed,
+                overwritten,
+            }) if applied.len() > 1 => applied
+                .iter()
+                .map(|changes| changed_by(changes, &failed, &overwritten))
+                .collect(),
+            Ok(reply) => vec![reply],
+            Err(error) => {
+                self.close();
+                vec![Self::failure_reply(action, &key.name, error); count]
+            }
+        }
     }
 
     fn failure_reply(action: &str, name: &SyncName, error: IndexError) -> Reply {
@@ -651,5 +690,29 @@ impl Worker {
             // Any failure here is retried on the next `open_sync`.
             let _ = self.root.records.empty_staging(&id);
         }
+    }
+}
+
+/// Returns the reply to the request with `changes`, given all `failed` and `overwritten` paths of the
+/// requests that were applied in the same step. Every path inside a failed directory has failed too, also in
+/// other requests.
+fn changed_by(changes: &Changes, failed: &[FailedPath], overwritten: &[WirePath]) -> Reply {
+    let removals = changes.removals.iter().map(Removal::path);
+    let paths: HashSet<_> = removals
+        .chain(changes.puts.iter().map(|put| &put.path))
+        .collect();
+    let with_parents: HashSet<_> = paths.iter().flat_map(|path| path.with_parents()).collect();
+
+    Reply::Changed {
+        failed: failed
+            .iter()
+            .filter(|one| with_parents.contains(one.path.as_str()))
+            .cloned()
+            .collect(),
+        overwritten: overwritten
+            .iter()
+            .filter(|path| paths.contains(path))
+            .cloned()
+            .collect(),
     }
 }

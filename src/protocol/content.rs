@@ -61,6 +61,11 @@ impl Compressed {
         Ok(content)
     }
 
+    /// Returns the uncompressed length that the sender declared.
+    pub fn length(&self) -> usize {
+        self.length as usize
+    }
+
     pub fn compressed_length(&self) -> usize {
         self.data.len()
     }

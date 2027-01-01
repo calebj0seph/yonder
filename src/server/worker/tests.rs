@@ -3,7 +3,7 @@ use tokio::time::{Instant, timeout};
 use super::*;
 use crate::{
     protocol::{
-        change::{Changes, FailureReason},
+        change::{Changes, ContentSource, FailureReason, Put},
         content::Compressed,
         message::{MAX_ALL_UNANSWERED, MAX_UNANSWERED, Transfer},
         recipe::{Chunk, MAX_CHUNKS},
@@ -22,6 +22,12 @@ use crate::{
 
 mod base;
 mod copy;
+
+impl Worker {
+    fn answer(&mut self, request: Request, send: &dyn Fn(Reply) -> bool) -> Reply {
+        self.answer_all(vec![request], send).pop().unwrap()
+    }
+}
 
 /// Opens a temporary data root for worker tests.
 async fn root() -> (Arc<OpenRoot>, TestDirectory) {
@@ -139,6 +145,163 @@ async fn an_answered_request_makes_room_for_another() {
         let queue = &workers.shared.queues.lock().unwrap()[&key.name];
         assert_eq!(queue.unanswered.load(Ordering::Relaxed), 0);
         assert_eq!(workers.shared.unanswered.load(Ordering::Relaxed), 0);
+    }
+}
+
+mod joined_requests {
+    use super::*;
+
+    /// Returns a request that sends a file with `content`, whose hash the client announces as that of
+    /// `announced`.
+    fn send(key: &SyncKey, path: &str, content: &str, announced: &str) -> Request {
+        let put = Put {
+            path: path.to_owned().try_into().unwrap(),
+            entry: Entry::file(ContentId::of(announced.as_bytes())),
+            source: ContentSource::Sent(content.len() as u32),
+        };
+        apply(key, put, content)
+    }
+
+    fn send_directory(key: &SyncKey, path: &str) -> Request {
+        let put = Put {
+            path: path.to_owned().try_into().unwrap(),
+            entry: Entry::Directory,
+            source: ContentSource::Sent(0),
+        };
+        apply(key, put, "")
+    }
+
+    fn apply(key: &SyncKey, put: Put, content: &str) -> Request {
+        Request::Apply {
+            key: key.clone(),
+            base: None,
+            changes: Changes {
+                removals: Vec::new(),
+                puts: vec![put],
+                contents: Compressed::new(content.as_bytes()),
+            },
+        }
+    }
+
+    /// Returns the reply to each of `requests`, which all wait when the worker starts.
+    async fn replies(root: &Arc<OpenRoot>, key: &SyncKey, requests: Vec<Request>) -> Vec<Reply> {
+        let (replies, mut received) = mpsc::channel(8);
+        let mut workers = Workers::new(Arc::clone(root), replies);
+        let count = requests.len();
+        // The worker does not run until this task yields.
+        for (id, request) in requests.into_iter().enumerate() {
+            workers.send(&key.name, frame(id as u64, request)).unwrap();
+        }
+
+        let mut answers = Vec::new();
+        while answers.len() < count {
+            let reply = received.recv().await.unwrap();
+            assert_eq!(reply.request_id, answers.len() as u64);
+            if !matches!(reply.message, Reply::IndexPart(_)) {
+                answers.push(reply.message);
+            }
+        }
+        assert_eq!(workers.shared.unanswered.load(Ordering::Relaxed), 0);
+        answers
+    }
+
+    /// Returns the paths that failed, or `None` if the request did not change files.
+    fn failed(reply: &Reply) -> Option<Vec<&str>> {
+        match reply {
+            Reply::Changed { failed, .. } => {
+                Some(failed.iter().map(|one| one.path.as_str()).collect())
+            }
+            _ => None,
+        }
+    }
+
+    async fn with_sync() -> (Arc<OpenRoot>, TestDirectory, SyncKey) {
+        let (root, directory) = root().await;
+        let key = key();
+        root.records
+            .create(&root.client, &key, None)
+            .unwrap()
+            .unwrap();
+        (root, directory, key)
+    }
+
+    #[tokio::test]
+    async fn get_a_reply_each_about_their_own_files() {
+        let (root, directory, key) = with_sync().await;
+        let requests = vec![
+            send(&key, "a", "one", "one"),
+            send(&key, "b", "damaged", "two"),
+            send(&key, "c", "three", "three"),
+            compare(&key),
+            send(&key, "d", "four", "four"),
+        ];
+
+        let replies = replies(&root, &key, requests).await;
+        let failed: Vec<_> = replies.iter().map(failed).collect();
+        let expected = [
+            Some(vec![]),
+            Some(vec!["b"]),
+            Some(vec![]),
+            None,
+            Some(vec![]),
+        ];
+        assert_eq!(failed, expected);
+
+        for (name, content) in [("a", "one"), ("c", "three"), ("d", "four")] {
+            let file = directory.path().join("my-project").join(name);
+            assert_eq!(std::fs::read_to_string(file).unwrap(), content);
+        }
+    }
+
+    #[tokio::test]
+    async fn name_an_edit_on_the_server_that_they_undid() {
+        let (root, directory, key) = with_sync().await;
+        let mut worker = Worker::new(root);
+        let mut send_all = |content| {
+            let requests = ["a", "b"].map(|path| send(&key, path, content, content));
+            worker.answer_all(requests.to_vec(), &|_| true)
+        };
+
+        send_all("one");
+        std::fs::write(directory.path().join("my-project/b"), "someone's").unwrap();
+        let replies = send_all("two");
+        let overwritten = replies.iter().map(|reply| match reply {
+            Reply::Changed { overwritten, .. } => {
+                overwritten.iter().map(WirePath::as_str).collect()
+            }
+            reply => panic!("{reply:?}"),
+        });
+        assert_eq!(overwritten.collect::<Vec<Vec<_>>>(), [vec![], vec!["b"]]);
+    }
+
+    /// Otherwise the client would count the later requests as progress and try again without end.
+    #[tokio::test]
+    async fn have_all_failed_in_a_directory_that_another_request_could_not_create() {
+        let (root, directory, key) = with_sync().await;
+        std::fs::write(directory.path().join("my-project/a"), "someone's").unwrap();
+
+        let requests = vec![
+            send_directory(&key, "a"),
+            send(&key, "a/b", "one", "one"),
+            send(&key, "a/c", "two", "two"),
+            send(&key, "d", "three", "three"),
+        ];
+        let replies = replies(&root, &key, requests).await;
+        let failed: Vec<_> = replies.iter().map(|reply| failed(reply).unwrap()).collect();
+        assert_eq!(failed, [vec!["a"], vec!["a"], vec!["a"], vec![]]);
+    }
+
+    #[tokio::test]
+    async fn have_all_failed_if_the_step_fails() {
+        let (root, _directory, key) = with_sync().await;
+        root.records.delete(&key).unwrap();
+
+        let requests = ["a", "b", "c"]
+            .map(|path| send(&key, path, "", ""))
+            .to_vec();
+        let replies = replies(&root, &key, requests).await;
+        assert!(!matches!(replies[0], Reply::Changed { .. }));
+        assert!(replies.iter().all(|reply| *reply == replies[0]));
     }
 }
 
