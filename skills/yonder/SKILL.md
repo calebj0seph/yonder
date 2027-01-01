@@ -64,6 +64,8 @@ yonder sync create . --server devbox
 
 **If the remote copy has to outlive the local directory,** for example because a worktree will be removed before anybody has fetched the results, add `--keep-remote`. Without it, deleting the local directory also deletes the remote copy. Single files that you delete are still deleted on the server, so run `yonder sync stop my-project` first if you delete the local directory in several steps. For a sync that already exists, run the same `yonder sync create` again with `--keep-remote`.
 
+**Don't take a pattern out of `.yonderignore` without asking the user.** Yonder uploads the files that the pattern excluded as soon as it's gone, and they can contain secrets.
+
 If `.yonderignore` disappears later, Yonder stops copying until the file is back. `yonder flush my-project --without-ignore-file` tells Yonder to continue without it and uploads everything that it excluded to every server of the sync, so ask the user before you run that.
 
 ## Run a command
@@ -91,6 +93,12 @@ yonder exec my-project --server devbox < steps.sh
 ```
 
 In PowerShell, where `<` isn't supported, pipe the file in with `Get-Content -Raw steps.sh | yonder exec my-project --server devbox`. Yonder converts Windows line endings.
+
+**Text that you didn't write yourself,** such as a file name from a variable, can contain characters that the shell on the server would run as a command. Put the program and its arguments after `--`, and the shell doesn't interpret them:
+
+```sh
+yonder exec my-project --server devbox -- cat "$name"
+```
 
 **Long-running commands.** The command on the server ends when `yonder exec` does. If your tool limits how long a command may take, run `yonder exec` in the background and wait for it.
 
@@ -128,6 +136,7 @@ Before each `yonder exec` runs, Yonder copies your latest changes from the local
 | `server-root-of-other-client` | The data root belongs to another client. See [below](#the-data-root-belongs-to-another-client) |
 | `server-root-locked` | Another connection is using the data root, and it can be an earlier one of this client. Wait a minute, run `yonder server check devbox`, and then run your command again. If the error stays, another client has probably added the server with the same data root, so do the same as for `server-root-of-other-client` |
 | A program is not found, but works in a terminal on the server | The program is only on the PATH in a terminal session on the server, or it's a shell function. Run it by its full path, set `PATH` in your command if the program invokes other programs, or load the file that defines the function, as in `". ~/functions.sh && deploy"`. Let the user know what wasn't found |
+| `Permission denied` for a script, when the client runs Windows | Windows has no executable bit, so Yonder takes it from git's index. Run `git add script.sh` and then `git update-index --chmod=+x script.sh` on the client, or start the script with its interpreter, as in `"bash script.sh"` |
 | `warning:` on stderr, with the command's output or exit code | The command still ran. Read the warning, because some files may not have the right executable bit |
 | `the daemon may exit when the program running this command ends` | Your command started the daemon, Yonder's background process, and the daemon can end together with the program that you run in. Ask the user to run `yonder daemon restart` in their own terminal, which ends running flushes and `yonder exec` commands |
 
