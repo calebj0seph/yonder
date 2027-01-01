@@ -52,12 +52,17 @@ pub fn whole(path: WirePath, size: u64) -> Announced {
 
 impl Place {
     pub fn new() -> Self {
+        Self::named("my-project")
+    }
+
+    /// Creates a place for a sync with a name of its own, which the hooks of [`test_moments`] need.
+    fn named(name: &str) -> Self {
         let root = TestDirectory::new();
         fs::create_dir(root.path().join(".yonder")).unwrap();
 
         let records = Records::open(root.path()).unwrap();
         let key = SyncKey {
-            name: "my-project".to_owned().try_into().unwrap(),
+            name: name.to_owned().try_into().unwrap(),
             id: Id::random(),
         };
         records.create(&Id::random(), &key, None).unwrap().unwrap();
@@ -77,7 +82,10 @@ impl Place {
     }
 
     pub fn path(&self, path: &str) -> PathBuf {
-        self.root.path().join("my-project").join(path)
+        self.root
+            .path()
+            .join(self.sync.key.name.as_str())
+            .join(path)
     }
 
     pub fn directory(&self) -> SyncDirectory {
@@ -297,6 +305,29 @@ mod our_paths {
         };
         assert!(reason.0.contains("modified on the server"), "{reason:?}");
         assert_eq!(place.read("file"), "someone's");
+    }
+
+    /// The server writes its index to disk between looking at the file and replacing it.
+    #[test]
+    fn are_someones_when_they_change_at_the_last_moment_after_they_were_forgotten() {
+        let mut place = Place::named("edited-at-the-last-moment");
+        place.put(&[("file", File("content"))]);
+        assert_eq!(place.apply(&[Removal::Forget(path("file"))], &[]), []);
+
+        let file = place.path("file");
+        let edit = move |moment| {
+            if moment == Moment::Between {
+                fs::write(&file, "someone's").unwrap();
+            }
+        };
+        let name = place.directory().name.as_str().to_owned();
+        test_moments::set(Path::new(&name), Some(Arc::new(edit)));
+        place.expect_blocked(&[], &[("file", File("new"))], "file");
+        test_moments::set(Path::new(&name), None);
+
+        assert_eq!(place.read("file"), "someone's");
+        assert_eq!(place.indexed(), [""; 0]);
+        place.expect_blocked(&[], &[("file", File("new"))], "file");
     }
 
     /// A program can append to a log after we have read what the record describes. The log can also lack only

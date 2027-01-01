@@ -157,9 +157,13 @@ enum Placement {
     /// Nothing exists at the destination yet, and the path is not Yonder's until our entry is in place.
     Create,
 
-    /// The path already belongs to Yonder. When both the existing entry and its replacement are files, the
-    /// replacement starts from the existing file's mode.
-    Replace { mode: Option<u32> },
+    /// The path already belongs to Yonder, or we have a forgotten record of what is there. When both the
+    /// existing entry and its replacement are files, the replacement starts from the existing file's mode.
+    Replace {
+        mode: Option<u32>,
+        /// Metadata of a forgotten file or link when we compared its content with the record.
+        forgotten: Option<Seen>,
+    },
 }
 
 /// Applies `removals` (in descending path order) and `new` (in ascending path order) to the sync directory
@@ -481,7 +485,10 @@ fn plan(
     let is_ours = previous.is_some();
     let nothing_there = Decision {
         placement: if is_ours {
-            Placement::Replace { mode: None }
+            Placement::Replace {
+                mode: None,
+                forgotten: None,
+            }
         } else {
             Placement::Create
         },
@@ -555,6 +562,7 @@ fn plan(
         return Ok(Ok(Decision {
             placement: Placement::Replace {
                 mode: replacement_mode(&found, entry),
+                forgotten: None,
             },
             previous,
             is_undoing,
@@ -653,6 +661,7 @@ fn plan_unowned(
         return Ok(Ok(Decision {
             placement: Placement::Replace {
                 mode: replacement_mode(found, entry),
+                forgotten: Some(found.into()),
             },
             previous: None,
             is_undoing,
@@ -817,8 +826,18 @@ fn place(
         return Ok(());
     }
 
-    let Place { parent, .. } = position.find(path)?;
+    let Place { parent, found, .. } = position.find(path)?;
     let name = path.name();
+
+    // Another program can have edited the file while the index was written to disk.
+    if let Placement::Replace {
+        forgotten: Some(seen),
+        ..
+    } = placement
+        && found.is_some_and(|found| Seen::from(&found) != *seen)
+    {
+        return Err(blocked(path, CHANGED_IN_THE_WAY));
+    }
 
     if let Placement::Keep {
         mode: Some(mode), ..
@@ -843,7 +862,7 @@ fn place(
 
         Some(staged) => {
             let old_mode = match placement {
-                Placement::Replace { mode } => *mode,
+                Placement::Replace { mode, .. } => *mode,
                 Placement::Adopt | Placement::Create | Placement::Keep { .. } => None,
             };
 
