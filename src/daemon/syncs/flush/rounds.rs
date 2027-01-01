@@ -146,12 +146,14 @@ pub struct Progress {
     /// content even though nothing has changed them on the server.
     needs_new_file: HashSet<WirePath>,
 
+    /// Server index at the start of the last round.
+    pub round_start: Option<ServerIndex>,
+
     /// Whether the flush has connected again after a lost connection.
     pub has_reconnected: bool,
 
-    /// Number of requests that applied visible changes on the server. Individual parts of a large file do
-    /// not count, because a lost connection discards them.
-    pub change_count: usize,
+    /// Whether the server has applied a request completely.
+    pub has_changes: bool,
 
     /// The number of [`Changes`](crate::daemon::syncs::watch::changes::Changes) that the last scan found.
     pub scanned_changes: u64,
@@ -316,6 +318,7 @@ pub async fn run(
         }
 
         progress.first.get_or_insert_with(|| index.clone());
+        progress.round_start = Some(index.clone());
         progress.last = None;
         progress.failed.clear();
         progress.more_failed = 0;
@@ -799,16 +802,11 @@ impl Source<'_> {
                 progress.restored.extend(restored);
 
                 let has_failed = !failed.is_empty();
+                progress.has_changes |= step.changes_files() && !has_failed;
                 // Whether other large files take up space until they get into their places.
                 let has_others = failures.finished_count > usize::from(step == Step::PlaceFiles);
                 match (&failures.receiving, step) {
-                    (_, Step::Change) if !has_failed => progress.change_count += 1,
-                    (_, Step::PlaceFiles) => {
-                        let finished_count = std::mem::take(&mut failures.finished_count);
-                        if finished_count > failed.len() {
-                            progress.change_count += 1;
-                        }
-                    }
+                    (_, Step::PlaceFiles) => failures.finished_count = 0,
                     (_, Step::Change) | (None, _) => {}
                     (Some(number), _) if has_failed => {
                         failures.refused.store(*number, Ordering::Relaxed);

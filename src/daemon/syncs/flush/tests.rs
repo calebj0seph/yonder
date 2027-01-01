@@ -2348,6 +2348,36 @@ async fn a_large_file_without_room_is_sent_once_after_a_group_that_arrived() {
     assert_eq!(START_COUNT.get(), 1);
 }
 
+/// A server can leave out a file without a failure, for example if it does not have the content to copy.
+#[tokio::test]
+async fn a_flush_ends_when_lost_connections_bring_nothing_to_the_server() {
+    thread_local!(static IS_LOST: Cell<bool> = const { Cell::new(false) });
+
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    drop(syncs);
+
+    let answer = |request: &Request| match request {
+        // Force a reconnect after each message by reporting the root replaced.
+        Request::CompareIndex { .. } if IS_LOST.take() => vec![Reply::RootReplaced],
+        Request::CompareIndex { .. } => vec![Reply::IndexEnd],
+        _ => {
+            IS_LOST.set(true);
+            vec![Reply::Changed {
+                failed: Vec::new(),
+                overwritten: Vec::new(),
+            }]
+        }
+    };
+
+    network.set("devbox", Condition::Answers(answer));
+    let syncs = network.syncs();
+    let copy = timeout(TIME_LIMIT, flush(&syncs))
+        .await
+        .expect("the flush connects again for ever");
+    assert_eq!(copy.error.unwrap().code, ROOT_REPLACED);
+    assert_eq!(network.login_count("devbox"), 2 + MAX_RECONNECTIONS);
+}
+
 /// A flush reconnects as long as it makes progress.
 #[tokio::test]
 async fn a_large_file_in_its_place_counts_as_a_change() {
@@ -2367,7 +2397,12 @@ async fn a_large_file_in_its_place_counts_as_a_change() {
         }
         // Force a reconnect after each file by reporting the root replaced.
         Request::CompareIndex { .. } if IS_LOST.take() => vec![Reply::RootReplaced],
-        Request::CompareIndex { .. } => vec![Reply::IndexEnd],
+        // The client sends the file again each time, because the server lists only another one.
+        Request::CompareIndex { .. } => {
+            let placed = PLACED_COUNT.get().to_string().try_into().unwrap();
+            let index = Reply::IndexPart(vec![(placed, Entry::file(ContentId::of(b"")))]);
+            vec![index, Reply::IndexEnd]
+        }
         request => {
             if let Request::PlaceFiles { .. } = request {
                 PLACED_COUNT.set(PLACED_COUNT.get() + 1);
@@ -2385,6 +2420,42 @@ async fn a_large_file_in_its_place_counts_as_a_change() {
     let copy = flush(&syncs).await;
     assert_ne!(copy.error.unwrap().code, ROOT_REPLACED);
     assert_eq!(PLACED_COUNT.get(), LOST_COUNT + 1);
+}
+
+/// The server's index stays the same when a flush undoes an edit there.
+#[tokio::test]
+async fn an_undone_edit_counts_as_a_change() {
+    const LOST_COUNT: usize = 2 * MAX_RECONNECTIONS;
+    thread_local! {
+        static UNDONE_COUNT: Cell<usize> = const { Cell::new(0) };
+        static IS_LOST: Cell<bool> = const { Cell::new(false) };
+    }
+
+    let (network, syncs) = with_sync(&["devbox"]).await;
+    drop(syncs);
+    for number in 0..LOST_COUNT {
+        fs::write(network.path("my-project").join(number.to_string()), "").unwrap();
+    }
+
+    let answer = |request: &Request| match request {
+        // Force a reconnect after each edit by reporting the root replaced.
+        Request::CompareIndex { .. } if IS_LOST.take() => vec![Reply::RootReplaced],
+        Request::CompareIndex { .. } => vec![Reply::IndexEnd],
+        _ => {
+            IS_LOST.set(true);
+            let number = UNDONE_COUNT.replace(UNDONE_COUNT.get() + 1);
+            vec![Reply::Changed {
+                failed: Vec::new(),
+                overwritten: vec![number.to_string().try_into().unwrap()],
+            }]
+        }
+    };
+
+    network.set("devbox", Condition::Answers(answer));
+    let syncs = network.syncs();
+    let copy = flush(&syncs).await;
+    assert_eq!(copy.error.unwrap().code, ROOT_REPLACED);
+    assert_eq!(UNDONE_COUNT.get(), LOST_COUNT + MAX_RECONNECTIONS);
 }
 
 mod places {

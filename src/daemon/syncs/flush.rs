@@ -402,7 +402,8 @@ impl Syncs {
                 };
 
                 let index = known.take().and_then(|known| known.from(&primary));
-                let change_count_before = progress.change_count;
+                let round_start_before = progress.round_start.clone();
+                let restored_before = progress.restored.len();
                 let result = {
                     // Lock order: acquire a flush place only after holding the sync's turn, and never wait
                     // for a sync turn while holding a flush place.
@@ -444,7 +445,11 @@ impl Syncs {
                     Err(error) => error,
                 };
 
-                if progress.change_count > change_count_before {
+                // A reply does not show whether the server has changed anything, but its index does after we
+                // connect again.
+                if progress.round_start.as_deref() != round_start_before.as_deref()
+                    || progress.restored.len() > restored_before
+                {
                     reconnections = 0;
                 }
 
@@ -526,7 +531,7 @@ impl Syncs {
 
         match &error {
             // A build can trigger many no-op automatic flushes, which would otherwise fill the log.
-            None if caller.is_automatic() && progress.change_count == 0 => {
+            None if caller.is_automatic() && !progress.has_changes => {
                 debug!("{name} has no new changes for {server}");
             }
             None => info!("flushed {name} to {server} in {:?}", started.elapsed()),
