@@ -987,6 +987,31 @@ mod incomplete_listing {
         assert!(!is_complete("nested/", None));
     }
 
+    /// The name in the list of what the scan left out looks the same as that of the missing file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn is_noticed_beside_a_name_that_is_not_valid_unicode() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let place = Place::new(&[]);
+        let invalid = place.root().join(OsStr::from_bytes(b"file-\xff"));
+        fs::write(invalid, "").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let incomplete = || {
+            with_walk(&place, None, |walk| {
+                let started = SystemTime::now();
+                let files = walk.find_all(&place.cache()).unwrap();
+                walk.find_incomplete(None, vec![("", None)], started, &files)
+            })
+        };
+        assert_eq!(incomplete(), [""; 0]);
+
+        let file = place.root().join("file-\u{fffd}");
+        let appear = move || fs::write(file, "").unwrap();
+        let files = change_after_listing(&place, appear, || place.scan());
+        assert_eq!(super::files(&files), ["file-\u{fffd}"]);
+    }
+
     #[test]
     fn may_lack_what_a_pattern_leaves_out() {
         let patterns = Patterns::parse(b"file\n").unwrap();

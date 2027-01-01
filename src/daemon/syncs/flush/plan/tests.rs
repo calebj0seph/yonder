@@ -4,6 +4,7 @@ use super::*;
 use crate::sync::{
     ignore::Patterns,
     index::{ContentId, Executable},
+    scan::{LeftOut, Reason},
 };
 
 fn path(path: &str) -> WirePath {
@@ -266,6 +267,28 @@ fn removes_a_file_whose_place_an_ignored_directory_took() {
     let plan = Plan::new(&client, &index(&[("a", "")]), &BTreeSet::new(), &now);
     assert_eq!(removed(&plan), ["a"]);
     assert_eq!(plan.unread, []);
+}
+
+/// A name that is not valid Unicode can look like another one when it is shown.
+#[test]
+fn keeps_an_unreadable_file_beside_a_name_that_looks_the_same() {
+    for lookalike_count in 1..4 {
+        let left_out = |reason| LeftOut {
+            path: "report-\u{fffd}".to_owned(),
+            reason,
+            message: String::new(),
+        };
+        let mut client = scan(Index::new());
+        client.left_out = vec![left_out(Reason::Unreadable)];
+        client
+            .left_out
+            .resize(1 + lookalike_count, left_out(Reason::UnsupportedName));
+
+        let server = index(&[("report-\u{fffd}", "")]);
+        let plan = Plan::new(&client, &server, &BTreeSet::new(), &Now::default());
+        assert_eq!(plan.removals, []);
+        assert_eq!(plan.kept, [path("report-\u{fffd}")]);
+    }
 }
 
 /// When the scan misses `x` and a new `X` has the same content, the server records both names for one file.

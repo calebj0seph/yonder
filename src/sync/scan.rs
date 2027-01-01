@@ -299,11 +299,7 @@ impl Scan {
     /// Returns whether the scan left out `path` or `.yonderignore` excludes it, assuming its parent
     /// directories are included.
     pub fn leaves_out(&self, path: &WirePath, is_directory: bool) -> bool {
-        let is_left_out = self
-            .left_out
-            .binary_search_by(|one| one.path.as_str().cmp(path.as_str()))
-            .is_ok();
-        is_left_out
+        find_left_out(&self.left_out, path.as_str()).is_some()
             || self.patterns.as_ref().is_some_and(|patterns| {
                 patterns.leaves_out_entry(path.as_str().as_ref(), is_directory)
             })
@@ -313,13 +309,10 @@ impl Scan {
     pub fn absence(&self, path: &WirePath, entry: &Entry) -> Absence {
         let is_directory = *entry == Entry::Directory;
         for part in path.with_parents() {
-            let found = self
-                .left_out
-                .binary_search_by(|one| one.path.as_str().cmp(part));
             // Check unread paths before patterns: a path only enters `left_out` when no pattern excludes
             // what the client has there now, whereas a directory-only pattern can still match when the
             // server has a directory and the client has a file or symlink.
-            if found.is_ok_and(|index| self.left_out[index].reason.is_unread()) {
+            if find_left_out(&self.left_out, part).is_some_and(|one| one.reason.is_unread()) {
                 return Absence::Unread;
             }
 
@@ -334,6 +327,14 @@ impl Scan {
 
         Absence::Gone
     }
+}
+
+/// Returns what the sorted `left_out` says about `path`. Skips entries that no server can have because of
+/// their names, which can look like `path` in the list without being the same.
+fn find_left_out<'a>(left_out: &'a [LeftOut], path: &str) -> Option<&'a LeftOut> {
+    let start = left_out.partition_point(|one| one.path.as_str() < path);
+    let mut same = left_out[start..].iter().take_while(|one| one.path == path);
+    same.find(|one| one.reason != Reason::UnsupportedName)
 }
 
 /// Results of a single pass over the directory.
@@ -538,17 +539,15 @@ impl Walk<'_> {
 
     /// Returns whether the walk should have recorded the entry that is now at `path`, but missed it.
     fn is_missed(&self, path: &Path, is_directory: bool, files: &Files) -> bool {
-        let text = wire_text(path);
-        let is_left_out = files
-            .left_out
-            .binary_search_by(|one| one.path.cmp(&text))
-            .is_ok();
-        if is_left_out {
+        // No server can have an entry with another name.
+        let Some(wire_path) = wire_text(path).and_then(|text| WirePath::try_from(text).ok()) else {
+            return false;
+        };
+        if find_left_out(&files.left_out, wire_path.as_str()).is_some() {
             return false;
         }
 
-        let recorded = WirePath::try_from(text).ok();
-        if let Some(entry) = recorded.and_then(|path| files.index.get(&path)) {
+        if let Some(entry) = files.index.get(&wire_path) {
             // The walk has not looked into a directory that took the place of a file.
             return is_directory != (*entry == Entry::Directory);
         }
@@ -771,12 +770,13 @@ impl Read for Stoppable<'_> {
     }
 }
 
-/// Formats a relative path with `/` separators as sent to a server.
-fn wire_text(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if cfg!(windows) {
+/// Formats a relative path with `/` separators as sent to a server. Returns `None` if the path is not valid
+/// Unicode.
+fn wire_text(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    Some(if cfg!(windows) {
         text.replace('\\', "/")
     } else {
-        text.into_owned()
-    }
+        text.to_owned()
+    })
 }
