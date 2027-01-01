@@ -65,7 +65,7 @@ const MAX_ATTEMPTS: usize = 3;
 const MAX_TARGET_LENGTH: u64 = 4095;
 
 /// File size threshold in bytes above which a flush sends a file on its own.
-pub const MAX_SMALL_FILE: u64 = 64 * 1024;
+pub const MAX_SMALL_FILE: u64 = if cfg!(test) { 64 } else { 512 } * 1024;
 
 /// Which files a scan reads from disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

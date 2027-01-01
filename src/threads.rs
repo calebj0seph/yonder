@@ -11,12 +11,16 @@ use tokio::sync::{Mutex, MutexGuard};
 #[cfg(test)]
 mod tests;
 
-/// Maximum number of threads that list directories or read small files. On macOS, more threads hold each
-/// other up when they open files.
+/// Maximum number of threads that list directories, or read or compress small files. On macOS, more threads
+/// hold each other up when they open files.
 const MAX_FILE_THREADS: usize = 6;
 
 /// Maximum number of threads for the content of large files and for other work with a [`ThreadTurn`].
 const MAX_TURN_THREADS: usize = 12;
+
+/// Minimum number of small files or similar items for using several threads, because starting them takes as
+/// long as working on a few items.
+pub const MIN_PARALLEL: usize = if cfg!(test) { 4 } else { 64 };
 
 /// Held by the only [`ThreadTurn`] of the process.
 ///
@@ -27,7 +31,8 @@ static TURN: Mutex<()> = Mutex::const_new(());
 /// The turn to use several threads, for work that can run for several syncs at the same time. The others
 /// use one thread each until the turn is dropped, because together they keep the cores busy anyway.
 ///
-/// A command's scan starts threads without a turn. The user waits for it, so it should not take longer because another sync has the turn.
+/// A command's scan and the sender of a flush start threads without a turn. The user waits for both, so they
+/// should not take longer because another sync has the turn.
 pub struct ThreadTurn {
     pub pool: ThreadPool,
     _turn: MutexGuard<'static, ()>,

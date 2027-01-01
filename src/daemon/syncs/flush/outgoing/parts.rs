@@ -5,10 +5,9 @@ use std::{
     io::{Read, Seek, SeekFrom},
 };
 
-use super::{Failure, Interrupted, PlannedPut, Sender, Step};
+use super::{Failure, Interrupted, MAX_PART_LENGTH, PlannedPut, Sender, Step};
 use crate::{
     protocol::{
-        content::MAX_CONTENT_LENGTH,
         message::{Request, Transfer},
         recipe::{Chunk, ChunkSet, MAX_CHUNKS},
     },
@@ -149,7 +148,7 @@ impl Sender {
                 continue;
             }
 
-            if part.len() + chunk.length as usize > MAX_CONTENT_LENGTH {
+            if part.len() + chunk.length as usize > MAX_PART_LENGTH {
                 if !self.send_data(put, file, &part)? {
                     return Ok(false);
                 }

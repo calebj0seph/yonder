@@ -1,7 +1,8 @@
 //! Reading local files for a flush and packing them into outgoing requests.
 //!
-//! This runs on its own thread. Because the queue to the connection is short, only a few messages and at
-//! most one file's recipe stay in memory, however large the files are.
+//! This runs on its own thread, which gets others to compress many small files. Because the queue to the
+//! connection is short, only a limited number of messages and small files and at most one file's recipe stay
+//! in memory, however large the files are.
 
 use std::{
     collections::HashSet,
@@ -13,6 +14,7 @@ use std::{
     },
 };
 
+use rayon::ThreadPool;
 use tokio::sync::mpsc;
 
 use super::plan::{CopySource, Plan, PlannedPut};
@@ -33,6 +35,7 @@ use crate::{
         scan::MAX_SMALL_FILE,
         source::{self, Link, Opened, Opener, Stat, is_gone},
     },
+    threads::{MIN_PARALLEL, map_all, start_threads},
 };
 
 use parts::{Reading, Recipe};
@@ -47,6 +50,12 @@ pub mod tests;
 /// Minimum file size for asking the server which chunks of a changed file it already has. That check
 /// takes a round trip, in which a smaller file often finishes arriving anyway.
 const MIN_COMPARED_FILE: u64 = if cfg!(test) { 96 * 1024 } else { 1024 * 1024 };
+
+/// Maximum length of a part of a large file, in bytes. A flush that has to stop does so between two parts.
+const MAX_PART_LENGTH: usize = 256 * 1024;
+
+/// Number of batches that are compressed at the same time.
+const MAX_FULL_BATCHES: usize = 8;
 
 /// Maximum number of attempts to read a small file that changes while we read it.
 const MAX_ATTEMPTS: usize = 3;
@@ -134,7 +143,11 @@ pub struct Sender {
     /// Base sync from the current plan.
     base: Option<SyncKey>,
     queue: mpsc::Sender<Outgoing>,
+    /// Threads for compressing small files, if the plan has many.
+    pool: Option<ThreadPool>,
     batch: Batch,
+    /// Batches before `batch` that still have to be compressed and sent.
+    full_batches: Vec<Batch>,
     /// Sequence counter for large files on this connection, shared across concurrent flushes.
     last_file: Arc<AtomicU64>,
     /// Sequence number of the last large file refused by the server, so we stop sending its parts.
@@ -166,7 +179,9 @@ impl Sender {
             key,
             base: None,
             queue,
+            pool: None,
             batch: Batch::default(),
+            full_batches: Vec::new(),
             last_file,
             refused,
             missing,
@@ -188,6 +203,9 @@ impl Sender {
 
     fn send_all(&mut self, plan: Plan) -> Result<(), Interrupted> {
         self.base = plan.base;
+        if plan.puts.len() >= MIN_PARALLEL {
+            self.pool = start_threads();
+        }
 
         // Send server-side copies (and their parent directories) before removals, because the server can
         // only copy a source file while it still exists.
@@ -215,16 +233,16 @@ impl Sender {
     }
 
     fn send_puts(&mut self, puts: Vec<PlannedPut>) -> Result<(), Interrupted> {
-        for put in puts {
-            if self.send_put(&put)? {
+        for put in &puts {
+            if self.send_put(put)? {
                 continue;
             }
 
             if put.replaces_file {
                 // The file can be back in a moment, so the next round decides whether to delete it.
-                self.report_unread(&put, Unread::Changing);
+                self.report_unread(put, Unread::Changing);
             } else {
-                self.sent.gone.push(put.path);
+                self.sent.gone.push(put.path.clone());
             }
         }
 
@@ -273,7 +291,7 @@ impl Sender {
         )
     }
 
-    /// Queues a put. `content` must be empty unless `source` is [`ContentSource::Sent`].
+    /// Adds a put to the batch. `content` must be empty unless `source` is [`ContentSource::Sent`].
     fn put_from(
         &mut self,
         source: ContentSource,
@@ -282,7 +300,10 @@ impl Sender {
         content: &[u8],
     ) -> Result<(), Interrupted> {
         if !self.batch.has_room(&path, content.len()) {
-            self.send_batch()?;
+            self.close_batch();
+            if self.pool.is_none() || self.full_batches.len() == MAX_FULL_BATCHES {
+                self.send_full_batches()?;
+            }
         }
 
         self.batch.paths_length += path.as_str().len();
@@ -551,7 +572,7 @@ impl Sender {
         Ok(Some(entry))
     }
 
-    /// Reads the first `size` bytes of `file` in chunks up to `MAX_CONTENT_LENGTH`, passing each to
+    /// Reads the first `size` bytes of `file` in parts up to [`MAX_PART_LENGTH`], passing each to
     /// `use_part`. Returns `false` if the file ends early or `use_part` returns `false`.
     fn read_parts(
         &mut self,
@@ -565,7 +586,7 @@ impl Sender {
                 return Err(Interrupted::Closed.into());
             }
 
-            let limit = remaining.min(MAX_CONTENT_LENGTH as u64);
+            let limit = remaining.min(MAX_PART_LENGTH as u64);
             let mut part = Vec::with_capacity(limit as usize);
             file.by_ref().take(limit).read_to_end(&mut part)?;
             if (part.len() as u64) < limit || !use_part(self, &part)? {
@@ -633,22 +654,37 @@ impl Sender {
         self.queue(end, Step::EndFile)
     }
 
+    /// Sends everything that has been added, even if the last batch has room for more.
     fn send_batch(&mut self) -> Result<(), Interrupted> {
-        let batch = std::mem::take(&mut self.batch);
-        if batch.removals.is_empty() && batch.puts.is_empty() {
-            return Ok(());
-        }
+        self.close_batch();
+        self.send_full_batches()
+    }
 
-        let request = Request::Apply {
-            key: self.key.clone(),
-            base: self.base.clone(),
-            changes: Changes {
-                removals: batch.removals,
-                puts: batch.puts,
-                contents: Compressed::new(&batch.contents),
-            },
-        };
-        self.queue(request, Step::Change)
+    /// Ends the current batch, so that everything that is added later goes into another one.
+    fn close_batch(&mut self) {
+        let batch = std::mem::take(&mut self.batch);
+        if !batch.removals.is_empty() || !batch.puts.is_empty() {
+            self.full_batches.push(batch);
+        }
+    }
+
+    fn send_full_batches(&mut self) -> Result<(), Interrupted> {
+        let batches = std::mem::take(&mut self.full_batches);
+        let compressed = map_all(self.pool.as_ref(), batches, |batch, _| Changes {
+            removals: batch.removals,
+            puts: batch.puts,
+            contents: Compressed::new(&batch.contents),
+        });
+
+        for changes in compressed {
+            let request = Request::Apply {
+                key: self.key.clone(),
+                base: self.base.clone(),
+                changes,
+            };
+            self.queue(request, Step::Change)?;
+        }
+        Ok(())
     }
 
     /// Queues a request for the connection after checking that the plan is still valid.

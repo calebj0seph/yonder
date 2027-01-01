@@ -2760,6 +2760,9 @@ mod restored_paths_after_an_answer_without_room {
     use super::*;
     use crate::sync::chunks::tests::noise;
 
+    /// Name of the last file. The names of the others are the letters before it.
+    const LAST: char = 'i';
+
     thread_local! {
         static HAS_LARGE_FILE: Cell<bool> = const { Cell::new(false) };
         static CHANGE_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -2771,7 +2774,7 @@ mod restored_paths_after_an_answer_without_room {
         let (mut failed, mut overwritten) = (Vec::new(), Vec::new());
         match request {
             Request::CompareIndex { .. } if HAS_LARGE_FILE.get() => {
-                let path = "large".to_owned().try_into().unwrap();
+                let path = "very-large".to_owned().try_into().unwrap();
                 let old = plain_file(b"old");
                 return vec![Reply::IndexPart(vec![(path, old)]), Reply::IndexEnd];
             }
@@ -2803,12 +2806,12 @@ mod restored_paths_after_an_answer_without_room {
         drop(syncs);
 
         let root = network.path("my-project");
-        // One message has room for the first four.
-        for (number, file) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
-            fs::write(root.join(file), noise(number as u64, 60_000)).unwrap();
+        // One message has room for all except the last.
+        for (number, file) in ('a'..=LAST).enumerate() {
+            fs::write(root.join(file.to_string()), noise(number as u64, 60_000)).unwrap();
         }
         if HAS_LARGE_FILE.get() {
-            fs::write(root.join("large"), noise(9, 100_000)).unwrap();
+            fs::write(root.join("very-large"), noise(9, 100_000)).unwrap();
         }
 
         network.set("devbox", Condition::Answers(answer));
@@ -2827,7 +2830,7 @@ mod restored_paths_after_an_answer_without_room {
     async fn expect_kept(syncs: &Syncs) {
         let key = key(syncs, "my-project").await.unwrap();
         let unseen = syncs.sync(&key).await.unwrap().unseen;
-        assert_eq!(unseen[&server("devbox")].list().paths, ["e"]);
+        assert_eq!(unseen[&server("devbox")].list().paths, [LAST.to_string()]);
     }
 
     #[tokio::test]

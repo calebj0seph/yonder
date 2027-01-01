@@ -18,7 +18,7 @@ const SECRET: &str = "secret";
 
 /// Size of a large file that exceeds the outgoing queue, so the client is still reading the rest of the file
 /// when the server refuses it.
-const MANY_PARTS: usize = 4_000_000;
+const MANY_PARTS: usize = 8_000_000;
 
 /// Flushes `my-project` with `files` and a large file `a`, then overwrites `a` with new content.
 async fn with_large_change(files: &[&str]) -> (Network, Arc<Syncs>) {

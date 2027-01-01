@@ -221,6 +221,41 @@ fn a_small_file_that_only_grows_is_sent_as_it_was_at_the_start() {
     assert_eq!(changes.contents.decompress().unwrap(), b"start");
 }
 
+/// Several threads compress the files, in more than one message.
+#[test]
+fn many_files_are_sent_in_order_with_their_content() {
+    let place = Place::new();
+    let names: Vec<_> = (0..2 * MAX_CHANGES + 100)
+        .map(|number| format!("{number:04}"))
+        .collect();
+    let gone = [&names[5], &names[1500]];
+    for name in names.iter().filter(|name| !gone.contains(name)) {
+        place.write(name, name.as_bytes());
+    }
+
+    let paths: Vec<_> = names.iter().map(String::as_str).collect();
+    let (sender, plan, queues) = place.sender(CHANGED, &paths, false, 1000);
+    let (sent, messages) = send_all(sender, plan, queues);
+
+    let mut received = Vec::new();
+    for changes in changes(messages) {
+        let contents = changes.contents.decompress().unwrap();
+        let mut rest = &contents[..];
+        for put in changes.puts {
+            let content = rest.split_off(..put.path.as_str().len()).unwrap();
+            assert_eq!(put.entry, plain_file(content));
+            assert_eq!(content, put.path.as_str().as_bytes());
+            received.push(put.path);
+        }
+    }
+
+    let sent = sent.unwrap();
+    assert_eq!(sent.gone, gone.map(|name| path(name)));
+    assert_eq!(sent.newer.len(), received.len());
+    let expected = names.iter().filter(|name| !gone.contains(name));
+    assert!(received.iter().map(WirePath::as_str).eq(expected));
+}
+
 /// Windows filesystems have no executable bit, so the scanned executable flag is preserved.
 #[test]
 fn a_file_is_sent_with_its_executable_bit() {
@@ -530,7 +565,7 @@ mod a_directory_that_a_link_replaces {
 mod large_file {
     use super::*;
 
-    const SIZE: usize = 2 * MAX_CONTENT_LENGTH + 7;
+    const SIZE: usize = 2 * MAX_PART_LENGTH + 7;
 
     #[test]
     fn is_sent_in_parts_until_its_end() {

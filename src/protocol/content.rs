@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 mod tests;
 
 /// Maximum uncompressed content size in a single message, in bytes.
-pub const MAX_CONTENT_LENGTH: usize = 256 * 1024;
+pub const MAX_CONTENT_LENGTH: usize = 512 * 1024;
 
 const LEVEL: i32 = 3;
 
