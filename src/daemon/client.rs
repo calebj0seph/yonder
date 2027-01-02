@@ -1,6 +1,6 @@
 //! How a command finds, starts and stops the daemon.
 
-use std::{io, time::Duration};
+use std::{io, process::Command, time::Duration};
 
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
@@ -14,6 +14,7 @@ use crate::{
         exec::{Answer, ExecRequest, Frames},
         sync::SyncRequest,
     },
+    own_program,
     protocol::exec::ToProgram,
 };
 
@@ -85,54 +86,82 @@ pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), Daem
         return Ok((daemon, false));
     }
     let _lock = lock.map_err(|_| DaemonError::NotAnswering)??;
-    let mut launched = None;
-    let mut is_in_job = false;
 
     loop {
+        let (launcher, is_in_job) = launch::launch(directory.path())
+            .await
+            .map_err(DaemonError::Start)?;
+        let code = wait_for_launcher(launcher, deadline).await;
+
+        // The daemon can answer even if something killed the launcher, or if the system has no exit code for
+        // us because our caller ignores `SIGCHLD`.
         if let Some(daemon) = connect(directory).await? {
             return Ok((daemon, is_in_job));
         }
 
+        let code = code?;
+        if code != 0 {
+            return Err(start_error(directory, code));
+        }
         if Instant::now() >= deadline {
             return Err(DaemonError::NotAnswering);
         }
-
-        if needs_launch(&mut launched, directory)? {
-            let (process, stays_in_job) = launch::launch(directory.path())
-                .await
-                .map_err(DaemonError::Start)?;
-            launched = Some(process);
-            is_in_job = stays_in_job;
-        }
-
         sleep(RETRY_INTERVAL).await;
     }
 }
 
-/// Returns whether to launch a daemon process, because we have not launched one yet or the last one exited
-/// with status 0.
-fn needs_launch(
-    launched: &mut Option<launch::Process>,
-    directory: &StateDirectory,
-) -> Result<bool, DaemonError> {
-    let Some(process) = launched else {
-        return Ok(true);
-    };
-
-    match launch::exit_code(process).map_err(DaemonError::Start)? {
-        None => Ok(false),
-        Some(0) => Ok(true),
-        Some(code) => {
-            // The daemon has no way to tell us its error, so look for the one that the user has to act on.
-            let path = directory.registry();
-            if let Err(source) = Registry::open(path.clone()) {
-                return Err(DaemonError::Registry { path, source });
-            }
-
-            let message = format!("the process exited with code {code}");
-            Err(DaemonError::Start(io::Error::other(message)))
+/// Waits until the process that [`launch::launch`] started has ended, and returns its exit code.
+async fn wait_for_launcher(
+    mut launcher: launch::Process,
+    deadline: Instant,
+) -> Result<i32, DaemonError> {
+    loop {
+        if let Some(code) = launch::exit_code(&mut launcher).map_err(DaemonError::Start)? {
+            return Ok(code);
         }
+        if Instant::now() >= deadline {
+            return Err(DaemonError::NotAnswering);
+        }
+        sleep(RETRY_INTERVAL).await;
     }
+}
+
+/// Returns the error for a daemon that could not start. The daemon has no way to tell us its error, so we look
+/// for the one that the user has to act on.
+fn start_error(directory: &StateDirectory, code: i32) -> DaemonError {
+    let path = directory.registry();
+    if let Err(source) = Registry::open(path.clone()) {
+        return DaemonError::Registry { path, source };
+    }
+
+    let message = format!("the process exited with code {code}");
+    DaemonError::Start(io::Error::other(message))
+}
+
+/// Starts the daemon as a child process, and waits until a daemon answers or the child process has ended.
+/// Returns the exit code with which this process, started by [`launch::launch`], has to end.
+///
+/// Some programs end a command together with all its descendants. Once this process has ended, the daemon is
+/// no descendant of the command any more.
+pub async fn run_launcher(directory: &StateDirectory) -> Result<i32, DaemonError> {
+    // WMI can take too long to start us, or something can kill the command. Then nobody waits for us or would
+    // expect a daemon any more.
+    if !directory.is_starting()? {
+        return Ok(1);
+    }
+
+    let mut daemon = own_program()
+        .and_then(|program| Command::new(program).args(["daemon", "run"]).spawn())
+        .map_err(DaemonError::Start)?;
+
+    while connect(directory).await?.is_none() {
+        if let Some(status) = daemon.try_wait().map_err(DaemonError::Start)? {
+            return Ok(status.code().unwrap_or(-1));
+        }
+        sleep(RETRY_INTERVAL).await;
+    }
+
+    Ok(0)
 }
 
 /// Stops the daemon, whatever its build, and returns whether one was running.

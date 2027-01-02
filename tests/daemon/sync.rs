@@ -5,13 +5,7 @@ use super::*;
 /// Creates a user environment with an unreachable `devbox` server and a `my-project` directory.
 fn user() -> User {
     let user = User::new();
-    let config = "ssh = 'no-such-ssh'\n\
-                  [servers.devbox]\ndestination = \"devbox\"\nroot = \"/srv/yonder\"\n";
-
-    let directory = user.0.path().join("config/yonder");
-    fs::create_dir_all(&directory).unwrap();
-    fs::write(directory.join("config.toml"), config).unwrap();
-
+    user.configure_server("no-such-ssh");
     fs::create_dir(user.0.path().join("my-project")).unwrap();
     user
 }

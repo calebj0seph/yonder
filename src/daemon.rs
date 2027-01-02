@@ -20,7 +20,7 @@ use registry::Registry;
 use syncs::Syncs;
 
 mod client;
-pub use client::{AnyDaemon, Daemon, connect, start, stop};
+pub use client::{AnyDaemon, Daemon, connect, run_launcher, start, stop};
 pub mod directory;
 mod exec;
 #[cfg(test)]

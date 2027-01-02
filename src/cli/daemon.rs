@@ -1,5 +1,7 @@
 //! The `yonder daemon` commands.
 
+use std::process;
+
 use clap::{Args, Subcommand};
 use serde_json::json;
 
@@ -54,10 +56,9 @@ pub enum DaemonCommand {
 
 #[derive(Debug, Args)]
 pub struct RunArguments {
-    /// Detach from the calling command's session and terminal
-    #[cfg(unix)]
+    /// Start the daemon in the background, and exit once it answers or has failed
     #[arg(long, hide = true)]
-    new_session: bool,
+    background: bool,
 }
 
 pub async fn execute(command: DaemonCommand) -> Result<Output, CliError> {
@@ -138,12 +139,13 @@ async fn status(daemon: AnyDaemon, directory: &StateDirectory) -> Result<Output,
 }
 
 async fn run(arguments: &RunArguments, directory: &StateDirectory) -> Result<Output, CliError> {
-    #[cfg(unix)]
-    if arguments.new_session {
+    if arguments.background {
+        // Without a controlling terminal, closing the terminal does not kill the daemon, and `ssh` cannot
+        // prompt for a password there.
+        #[cfg(unix)]
         rustix::process::setsid().map_err(|error| daemon::DaemonError::Start(error.into()))?;
+        process::exit(daemon::run_launcher(directory).await?);
     }
-    #[cfg(windows)]
-    let RunArguments {} = arguments;
 
     let (text, was_running) = match daemon::run(directory).await? {
         Ending::AlreadyRunning => ("The daemon is already running", true),

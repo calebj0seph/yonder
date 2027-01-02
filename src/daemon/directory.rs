@@ -124,28 +124,33 @@ impl StateDirectory {
 
     /// Waits for the exclusive lock that a command holds while it starts the daemon.
     pub async fn lock_start(&self) -> Result<File, DaemonError> {
+        let file = self.start_lock_file()?;
         loop {
-            match self.try_lock_start()? {
-                Some(lock) => return Ok(lock),
-                None => sleep(Duration::from_millis(10)).await,
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) => sleep(Duration::from_millis(10)).await,
+                Err(TryLockError::Error(error)) => return Err(self.error(error)),
             }
         }
     }
 
-    /// Acquires the lock of [`lock_start`](Self::lock_start), or returns `None` if a command holds it.
-    fn try_lock_start(&self) -> Result<Option<File>, DaemonError> {
+    /// Returns whether a command is starting the daemon. Several processes can check concurrently because each
+    /// takes a shared lock.
+    pub fn is_starting(&self) -> Result<bool, DaemonError> {
+        match self.start_lock_file()?.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(self.error(error)),
+        }
+    }
+
+    fn start_lock_file(&self) -> Result<File, DaemonError> {
         // `File::create` would empty another file if the name is a link to it.
         let mut options = File::options();
         options.write(true).create(true).truncate(false);
-        let file = options
+        options
             .open(self.0.join("start.lock"))
-            .map_err(|error| self.error(error))?;
-
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(self.error(error)),
-        }
+            .map_err(|error| self.error(error))
     }
 
     /// Returns whether a daemon holds the lock. Several commands can check concurrently because each takes a

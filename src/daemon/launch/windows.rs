@@ -18,16 +18,17 @@ use crate::{
 
 pub type Process = CloseHandleGuard<HPROCESS>;
 
-/// Maximum wait for WMI to start the daemon. The command that needs the daemon waits 10 seconds in total, so
+/// Maximum wait for WMI to start the process. The command that needs the daemon waits 10 seconds in total, so
 /// this leaves time to start the daemon without WMI.
 const WMI_TIME_LIMIT: Duration = Duration::from_secs(5);
 
-/// Starts `yonder daemon run` with a hidden console shared by its child processes. Returns the daemon process
-/// and whether it had to remain in the caller's job object, which can end it.
+/// Starts `yonder daemon run --background` with a hidden console, which the daemon and its child processes
+/// share. Returns the process and whether it had to remain in the caller's job object, which can end the
+/// daemon.
 ///
 /// Some callers run each command in a job object, which can terminate every process in it when the command
-/// ends. So if we are in a job, we let Windows start the daemon outside it. We do not use
-/// `CREATE_BREAKAWAY_FROM_JOB`, because jobs can be nested. If only the inner ones allow the daemon to leave,
+/// ends. So if we are in a job, we let Windows start the process outside it. We do not use
+/// `CREATE_BREAKAWAY_FROM_JOB`, because jobs can be nested. If only the inner ones allow the process to leave,
 /// Windows keeps it in the outer ones without an error.
 pub async fn launch(working_directory: &Path) -> io::Result<(Process, bool)> {
     let program = own_program()?;
@@ -38,7 +39,7 @@ pub async fn launch(working_directory: &Path) -> io::Result<(Process, bool)> {
 
     let mut command = Command::new(&program);
     command
-        .args(["daemon", "run"])
+        .args(["daemon", "run", "--background"])
         .current_dir(working_directory)
         // Disable handle inheritance so a program reading our stdout or stderr until EOF does not block on
         // the daemon. The daemon does not inherit the null streams either, and Windows attaches its hidden
@@ -70,7 +71,7 @@ fn open(process_id: u32) -> io::Result<Process> {
     HPROCESS::OpenProcess(rights, false, process_id).map_err(os_error)
 }
 
-/// Starts the daemon through Windows Management Instrumentation (WMI), a system service whose processes are
+/// Starts the process through Windows Management Instrumentation (WMI), a system service whose processes are
 /// outside our job. Returns `None` if that fails, for example because WMI is turned off or a policy blocks
 /// it.
 async fn launch_with_wmi(program: &Path, working_directory: &Path) -> Option<Process> {
@@ -81,7 +82,7 @@ async fn launch_with_wmi(program: &Path, working_directory: &Path) -> Option<Pro
     });
     let arguments = CreateArguments {
         // A path on Windows cannot contain a quotation mark.
-        command_line: format!("\"{}\" daemon run", program.to_str()?),
+        command_line: format!("\"{}\" daemon run --background", program.to_str()?),
         current_directory: working_directory.to_str()?.to_owned(),
         process_startup_information: ProcessStartup {
             environment_variables: variables.collect::<Option<_>>()?,

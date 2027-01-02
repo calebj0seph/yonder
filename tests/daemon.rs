@@ -5,10 +5,10 @@ use std::{
     fs,
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -46,6 +46,18 @@ impl User {
         let mut command = self.command_of(env!("CARGO_BIN_EXE_yonder").as_ref());
         command.arg("daemon").args(arguments);
         command
+    }
+
+    /// Writes a configuration with a server called `devbox`, which Yonder reaches with the program `ssh`.
+    fn configure_server(&self, ssh: &str) {
+        let config = format!(
+            "ssh = '{ssh}'\n\
+             [servers.devbox]\ndestination = \"devbox\"\nroot = \"/srv/yonder\"\n"
+        );
+
+        let directory = self.0.path().join("config/yonder");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("config.toml"), config).unwrap();
     }
 
     fn log(&self) -> String {
@@ -124,6 +136,64 @@ fn kill(process_id: u64) {
     command.output().unwrap();
 }
 
+/// Starts a command that runs until `ssh` gives up, which is a script here that only waits. The daemon is
+/// running when this returns.
+fn start_command_that_keeps_running(user: &User) -> Child {
+    let (name, script) = if cfg!(windows) {
+        (
+            "ssh.cmd",
+            "@echo off\r\ntype nul > \"%~f0.started\"\r\nping -n 20 127.0.0.1 > nul\r\n",
+        )
+    } else {
+        ("ssh", "#!/bin/sh\n: > \"$0.started\"\nexec sleep 20\n")
+    };
+    let ssh = user.0.path().join(name);
+    fs::write(&ssh, script).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let ssh = ssh.to_str().unwrap();
+    user.configure_server(ssh);
+
+    let command = user
+        .command_of(env!("CARGO_BIN_EXE_yonder").as_ref())
+        .args(["sync", "list"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let started = PathBuf::from(format!("{ssh}.started"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the command has not started `ssh`"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    command
+}
+
+#[cfg(unix)]
+fn parent(process_id: u32) -> u32 {
+    let mut command = Command::new("sh");
+    let script = if cfg!(target_os = "macos") {
+        "ps -o ppid= -p $0"
+    } else {
+        "sed -n 's/^PPid:\\s*//p' /proc/$0/status"
+    };
+    let output = command
+        .args(["-c", script, &process_id.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
 /// Returns a link to the user's directory whose path is too long for a socket.
 #[cfg(unix)]
 fn long_link(user: &User) -> PathBuf {
@@ -173,6 +243,49 @@ mod start {
         let user = User::new();
         let id = user.start("start");
         assert_eq!(user.start("status"), id);
+    }
+
+    /// Some programs end a command together with all its descendants, for example after a time limit.
+    #[test]
+    fn leaves_a_daemon_running_that_is_no_descendant_of_the_command() {
+        let user = User::new();
+        let mut command = start_command_that_keeps_running(&user);
+        let daemon = user.start("status");
+
+        #[cfg(unix)]
+        {
+            let mut process = u32::try_from(daemon).unwrap();
+            while process > 1 {
+                assert_ne!(process, command.id());
+                process = parent(process);
+            }
+            command.kill().unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let id = command.id().to_string();
+            let arguments = ["/F", "/T", "/PID", &id];
+            let ended = Command::new("taskkill").args(arguments).output().unwrap();
+            assert!(ended.status.success(), "{ended:?}");
+        }
+
+        command.wait().unwrap();
+        assert_eq!(user.start("status"), daemon);
+    }
+
+    /// The system then keeps no exit code of a child process.
+    #[cfg(unix)]
+    #[test]
+    fn succeeds_for_a_caller_that_ignores_sigchld() {
+        let user = User::new();
+        let output = user
+            .command_of("perl".as_ref())
+            // Some shells ignore `SIGCHLD` only for themselves.
+            .args(["-e", r#"$SIG{CHLD} = "IGNORE"; exec @ARGV"#])
+            .args([env!("CARGO_BIN_EXE_yonder"), "daemon", "start", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(process_id(&result(&output)), user.start("status"));
     }
 
     #[test]
@@ -377,5 +490,14 @@ mod run {
 
         user.run("stop");
         assert!(daemon.wait().unwrap().success());
+    }
+
+    /// On Windows, this process can start after the command that wanted the daemon has given up.
+    #[test]
+    fn starts_nothing_in_the_background_if_no_command_waits_for_it() {
+        let user = User::new();
+        let ended = user.command(&["run", "--background"]).status().unwrap();
+        assert_eq!(ended.code(), Some(1));
+        assert_eq!(user.run("status").1["running"], false);
     }
 }
