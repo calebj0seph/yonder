@@ -3,7 +3,7 @@ name = "yonder"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.101"
-description = "Copies a directory to remote servers over SSH, keeps the copies up to date, and runs commands in them"
+description = "Live-syncs code to dev boxes over SSH, and runs commands there on the latest changes"
 repository = "https://github.com/calebj0seph/yonder"
 license = "AGPL-3.0-or-later"
 
