@@ -1,6 +1,6 @@
 [package]
 name = "yonder"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.101"
 description = "Live-syncs code to dev boxes over SSH, and runs commands there on the latest changes"
