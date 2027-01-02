@@ -280,8 +280,8 @@ pub fn run() -> ExitCode {
 
     // Must run before anything opens a file or starts a program.
     #[cfg(windows)]
-    if let Err(error) = crate::windows::disable_backup_privileges() {
-        let message = format!("could not disable the backup privileges of this process: {error}");
+    if let Err(error) = crate::windows::disable_privileges() {
+        let message = format!("could not disable the privileges of this process: {error}");
         let error = CliError::unexpected("privileges-failed", message);
         return report(&error, cli.json);
     }

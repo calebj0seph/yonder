@@ -7,19 +7,19 @@ use winsafe::{
     TOKEN_PRIVILEGES, TokenInfo, co,
 };
 
+pub mod job;
 pub mod security;
 
-/// Disables the backup and restore privileges in this process and in every program that it starts.
+/// Disables all privileges in this process and in every program that it starts, except the one that lets
+/// every user pass through directories that they cannot list.
 ///
-/// With them, Windows ignores access rules and another program's read lock when a file is opened with
-/// `BACKUP_SEMANTICS`, which is the only way to open a directory. Administrators have these privileges, but
-/// disabled, until a program enables them for itself and everything it starts, as Git Bash does.
-pub fn disable_backup_privileges() -> io::Result<()> {
+/// With the backup and restore privileges, Windows ignores access rules and another program's read lock when a
+/// file is opened with `BACKUP_SEMANTICS`, which is the only way to open a directory. Most privileges are
+/// disabled until a program enables them for itself and everything it starts. Git Bash enables these two for
+/// administrators, and WMI, with which we start the daemon, enables all that the user has.
+pub fn disable_privileges() -> io::Result<()> {
     let disable = || -> SysResult<()> {
-        let ids = [
-            LookupPrivilegeValue(None, co::SE_PRIV::BACKUP_NAME)?,
-            LookupPrivilegeValue(None, co::SE_PRIV::RESTORE_NAME)?,
-        ];
+        let pass_through = LookupPrivilegeValue(None, co::SE_PRIV::CHANGE_NOTIFY_NAME)?;
         let token = HACCESSTOKEN::GetCurrentProcessToken();
         let class = co::TOKEN_INFORMATION_CLASS::Privileges;
         let TokenInfo::Privileges(all) = token.GetTokenInformation(class)? else {
@@ -29,7 +29,7 @@ pub fn disable_backup_privileges() -> io::Result<()> {
         let disabled: Vec<_> = all
             .Privileges()
             .iter()
-            .filter(|one| ids.contains(&one.Luid) && one.Attributes.has(co::SE_PRIV_ATTR::ENABLED))
+            .filter(|one| one.Luid != pass_through && one.Attributes.has(co::SE_PRIV_ATTR::ENABLED))
             .map(|one| LUID_AND_ATTRIBUTES::new(one.Luid, co::SE_PRIV_ATTR::NoValue))
             .collect();
         // A process with a restricted token may not be allowed to change it, and has nothing to disable.

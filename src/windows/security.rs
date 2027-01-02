@@ -1,7 +1,5 @@
 //! Safe wrappers for the Windows APIs that control access to files and named pipes, which our crates do
 //! not provide.
-//!
-//! This is the only Windows module with `unsafe` code.
 
 #![warn(
     clippy::multiple_unsafe_ops_per_block,

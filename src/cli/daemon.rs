@@ -27,11 +27,6 @@ pub enum DaemonCommand {
     /// Start the daemon in the background if it is not running
     ///
     /// Commands that need the daemon start it automatically.
-    ///
-    /// On Windows, some parent programs terminate the daemon when the command that
-    /// started it exits. If that happens, run `yonder daemon start` in an independent
-    /// terminal first.
-    #[command(verbatim_doc_comment)]
     Start,
 
     /// Stop the daemon until another command needs it

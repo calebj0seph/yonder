@@ -43,9 +43,10 @@ zstd = { version = "0.14.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_JobObjects"] }
 winsafe = { version = "0.0.29", features = ["advapi", "kernel"] }
 winx = "0.36.5"
+wmi = { version = "0.18.4", default-features = false }
 
 # `build.rs` has the same condition for Linux.
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]

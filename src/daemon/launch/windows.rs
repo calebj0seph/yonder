@@ -1,18 +1,42 @@
 use std::{
-    io,
+    env, io,
     os::windows::process::CommandExt,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
+    time::Duration,
 };
 
-use winsafe::co::CREATE;
+use serde::{Deserialize, Serialize};
+use tokio::{task::spawn_blocking, time::timeout};
+use winsafe::{HPROCESS, co, guard::CloseHandleGuard};
+use wmi::{WMIConnection, WMIResult};
 
-use crate::own_program;
+use crate::{
+    own_program,
+    windows::{job::is_in_job, os_error},
+};
 
-/// Starts `yonder daemon run` with a hidden console shared by its child processes. Returns the child
-/// process and whether it had to remain in the caller's job object, which can end it.
-pub fn launch(working_directory: &Path) -> io::Result<(Child, bool)> {
-    let mut command = Command::new(own_program()?);
+pub type Process = CloseHandleGuard<HPROCESS>;
+
+/// Maximum wait for WMI to start the daemon. The command that needs the daemon waits 10 seconds in total, so
+/// this leaves time to start the daemon without WMI.
+const WMI_TIME_LIMIT: Duration = Duration::from_secs(5);
+
+/// Starts `yonder daemon run` with a hidden console shared by its child processes. Returns the daemon process
+/// and whether it had to remain in the caller's job object, which can end it.
+///
+/// Some callers run each command in a job object, which can terminate every process in it when the command
+/// ends. So if we are in a job, we let Windows start the daemon outside it. We do not use
+/// `CREATE_BREAKAWAY_FROM_JOB`, because jobs can be nested. If only the inner ones allow the daemon to leave,
+/// Windows keeps it in the outer ones without an error.
+pub async fn launch(working_directory: &Path) -> io::Result<(Process, bool)> {
+    let program = own_program()?;
+    let is_in_job = is_in_job()?;
+    if is_in_job && let Some(process) = launch_with_wmi(&program, working_directory).await {
+        return Ok((process, false));
+    }
+
+    let mut command = Command::new(&program);
     command
         .args(["daemon", "run"])
         .current_dir(working_directory)
@@ -24,14 +48,85 @@ pub fn launch(working_directory: &Path) -> io::Result<(Child, bool)> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    // Some callers run each command in a job object, which can terminate every process in it when the
-    // command ends. Break out of the job if allowed, otherwise stay in it.
-    let flags = CREATE::NO_WINDOW | CREATE::BREAKAWAY_FROM_JOB;
-    match command.creation_flags(flags.raw()).spawn() {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            let process = command.creation_flags(CREATE::NO_WINDOW.raw()).spawn()?;
-            Ok((process, true))
-        }
-        result => Ok((result?, false)),
+    let process = command
+        .creation_flags(co::CREATE::NO_WINDOW.raw())
+        .spawn()?;
+    Ok((open(process.id())?, is_in_job))
+}
+
+/// Returns the exit code of a process if it has ended, or `None` while it is still running.
+pub fn exit_code(process: &mut Process) -> io::Result<Option<i32>> {
+    let state = process.WaitForSingleObject(Some(0)).map_err(os_error)?;
+    if state == co::WAIT::TIMEOUT {
+        return Ok(None);
     }
+
+    let code = process.GetExitCodeProcess().map_err(os_error)?;
+    Ok(Some(code.cast_signed()))
+}
+
+fn open(process_id: u32) -> io::Result<Process> {
+    let rights = co::PROCESS::QUERY_LIMITED_INFORMATION | co::PROCESS::SYNCHRONIZE;
+    HPROCESS::OpenProcess(rights, false, process_id).map_err(os_error)
+}
+
+/// Starts the daemon through Windows Management Instrumentation (WMI), a system service whose processes are
+/// outside our job. Returns `None` if that fails, for example because WMI is turned off or a policy blocks
+/// it.
+async fn launch_with_wmi(program: &Path, working_directory: &Path) -> Option<Process> {
+    // WMI accepts any UTF-16, but the `wmi` crate only valid Unicode.
+    let variables = env::vars_os().map(|(name, value)| {
+        let (name, value) = (name.into_string().ok()?, value.into_string().ok()?);
+        Some(format!("{name}={value}"))
+    });
+    let arguments = CreateArguments {
+        // A path on Windows cannot contain a quotation mark.
+        command_line: format!("\"{}\" daemon run", program.to_str()?),
+        current_directory: working_directory.to_str()?.to_owned(),
+        process_startup_information: ProcessStartup {
+            environment_variables: variables.collect::<Option<_>>()?,
+            show_window: co::SW::HIDE.raw(),
+        },
+    };
+
+    // A call to WMI has no time limit of its own. One that takes too long goes on in the background, and does
+    // not keep this process from ending.
+    let call = spawn_blocking(move || create_process(&arguments));
+    let created = timeout(WMI_TIME_LIMIT, call).await.ok()?.ok()?.ok()?;
+
+    // WMI returns a code such as "access denied" instead of an error, and then no process ID.
+    open(created.process_id?).ok()
+}
+
+/// Calls the `Create` method of the WMI class `Win32_Process`.
+fn create_process(arguments: &CreateArguments) -> WMIResult<Created> {
+    WMIConnection::new()?.exec_class_method::<ProcessClass, _>("Create", arguments)
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "Win32_Process")]
+struct ProcessClass {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct CreateArguments {
+    command_line: String,
+    current_directory: String,
+    process_startup_information: ProcessStartup,
+}
+
+#[derive(Serialize)]
+#[serde(rename = "Win32_ProcessStartup", rename_all = "PascalCase")]
+struct ProcessStartup {
+    /// Replaces the user's default environment, which the process would get otherwise.
+    environment_variables: Vec<String>,
+
+    /// Applies to the console window, which the daemon's child processes share.
+    show_window: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Created {
+    process_id: Option<u32>,
 }

@@ -30,7 +30,7 @@ impl TestDirectory {
     pub fn new() -> Self {
         // The tests do not run `cli::run`, which does this for Yonder.
         #[cfg(windows)]
-        crate::windows::disable_backup_privileges().unwrap();
+        crate::windows::disable_privileges().unwrap();
 
         let path = tempfile::tempdir().unwrap().keep();
         CREATED.with_borrow_mut(|created| created.0.push(path.clone()));

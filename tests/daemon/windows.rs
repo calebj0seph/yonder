@@ -8,8 +8,8 @@ use std::{
 
 use win32job::{ExtendedLimitInfo, Job};
 use winsafe::{
-    DisabPriv, HACCESSTOKEN, HPROCESS, LUID_AND_ATTRIBUTES, LookupPrivilegeValue, TOKEN_PRIVILEGES,
-    TokenInfo, co,
+    DisabPriv, HACCESSTOKEN, HPROCESS, LUID, LUID_AND_ATTRIBUTES, LookupPrivilegeValue,
+    TOKEN_PRIVILEGES, TokenInfo, co,
 };
 
 use super::*;
@@ -86,21 +86,19 @@ fn takes_access_from_another_account_that_had_it() {
     }
 }
 
-/// Git Bash enables these privileges for administrators, and Windows then ignores access rules and read locks.
+/// Git Bash and WMI enable privileges of the user for the programs that they start. Windows lets every user
+/// pass through directories that they cannot list, and only this privilege stays enabled.
 #[test]
-fn disables_the_backup_privileges() {
-    let ids = [co::SE_PRIV::BACKUP_NAME, co::SE_PRIV::RESTORE_NAME]
-        .map(|name| LookupPrivilegeValue(None, name).unwrap());
-    // Returns whether each of these privileges that the process has is enabled.
-    let are_enabled = |token: &HACCESSTOKEN| -> Vec<bool> {
-        let class = co::TOKEN_INFORMATION_CLASS::Privileges;
+fn disables_the_privileges_of_the_user() {
+    let class = co::TOKEN_INFORMATION_CLASS::Privileges;
+    let enabled = |token: &HACCESSTOKEN| -> Vec<LUID> {
         let TokenInfo::Privileges(all) = token.GetTokenInformation(class).unwrap() else {
             unreachable!("the information has the requested class");
         };
         all.Privileges()
             .iter()
-            .filter(|privilege| ids.contains(&privilege.Luid))
-            .map(|privilege| privilege.Attributes.has(co::SE_PRIV_ATTR::ENABLED))
+            .filter(|privilege| privilege.Attributes.has(co::SE_PRIV_ATTR::ENABLED))
+            .map(|privilege| privilege.Luid)
             .collect()
     };
 
@@ -108,17 +106,18 @@ fn disables_the_backup_privileges() {
     let ours = HPROCESS::GetCurrentProcess()
         .OpenProcessToken(rights)
         .unwrap();
-    let count = are_enabled(&ours).len();
-    if count == 0 {
-        eprintln!("not tested, because only an administrator has these privileges");
-        return;
-    }
-
-    let enabled = ids.map(|id| LUID_AND_ATTRIBUTES::new(id, co::SE_PRIV_ATTR::ENABLED));
-    let enabled = TOKEN_PRIVILEGES::new(&enabled).unwrap();
-    ours.AdjustTokenPrivileges(DisabPriv::Privs(&enabled))
+    let TokenInfo::Privileges(all) = ours.GetTokenInformation(class).unwrap() else {
+        unreachable!("the information has the requested class");
+    };
+    let all: Vec<_> = all
+        .Privileges()
+        .iter()
+        .map(|privilege| LUID_AND_ATTRIBUTES::new(privilege.Luid, co::SE_PRIV_ATTR::ENABLED))
+        .collect();
+    let all_enabled = TOKEN_PRIVILEGES::new(&all).unwrap();
+    ours.AdjustTokenPrivileges(DisabPriv::Privs(&all_enabled))
         .unwrap();
-    assert_eq!(are_enabled(&ours), vec![true; count]);
+    assert_eq!(enabled(&ours).len(), all.len());
 
     let user = User::new();
     let mut command = user.command(&["run"]);
@@ -130,7 +129,8 @@ fn disables_the_backup_privileges() {
     let process =
         HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, daemon.id()).unwrap();
     let theirs = process.OpenProcessToken(co::TOKEN::QUERY).unwrap();
-    assert_eq!(are_enabled(&theirs), vec![false; count]);
+    let pass_through = LookupPrivilegeValue(None, co::SE_PRIV::CHANGE_NOTIFY_NAME).unwrap();
+    assert_eq!(enabled(&theirs), [pass_through]);
 
     user.run("stop");
     daemon.wait().unwrap();
@@ -158,14 +158,20 @@ fn starts_from_a_path_that_is_not_valid_unicode() {
 mod job {
     use super::*;
 
-    /// Runs `yonder daemon start --json` inside a kill-on-close job object, closes the job, and returns the
-    /// command's standard error output.
-    fn start_in_job(user: &User, limits: &mut ExtendedLimitInfo) -> String {
-        let job = Job::create_with_limit_info(limits.limit_kill_on_job_close()).unwrap();
+    fn shell(user: &User) -> Command {
+        user.command_of("cmd".as_ref())
+    }
 
-        // `cmd` waits for a line, so that it is in the job before it starts `yonder`.
-        let mut shell = user
-            .command_of("cmd".as_ref())
+    /// Runs `yonder daemon start --json` in `shell` inside kill-on-close job objects, each inside the one
+    /// before, closes the jobs, and returns the command's standard error output.
+    fn start_in_jobs(mut shell: Command, limits: &mut [ExtendedLimitInfo]) -> String {
+        let jobs: Vec<_> = limits
+            .iter_mut()
+            .map(|limits| Job::create_with_limit_info(limits.limit_kill_on_job_close()).unwrap())
+            .collect();
+
+        // `cmd` waits for a line, so that it is in the jobs before it starts `yonder`.
+        let mut shell = shell
             .args(["/d", "/c"])
             .raw_arg(r#"set /p line= & "%YONDER%" daemon start --json"#)
             .env("YONDER", env!("CARGO_BIN_EXE_yonder"))
@@ -175,7 +181,9 @@ mod job {
             .spawn()
             .unwrap();
 
-        job.assign_process(shell.as_raw_handle() as isize).unwrap();
+        for job in &jobs {
+            job.assign_process(shell.as_raw_handle() as isize).unwrap();
+        }
         shell.stdin.take().unwrap().write_all(b"\r\n").unwrap();
         let output = shell.wait_with_output().unwrap();
 
@@ -183,18 +191,33 @@ mod job {
         String::from_utf8(output.stderr).unwrap()
     }
 
+    /// The daemon uses the user's state directory only if it gets the environment of the command.
     #[test]
-    fn leaves_a_job_that_allows_it() {
+    fn starts_the_daemon_outside_a_job() {
         let user = User::new();
-        let errors = start_in_job(&user, ExtendedLimitInfo::new().limit_breakaway_ok());
+        let errors = start_in_jobs(shell(&user), &mut [ExtendedLimitInfo::new()]);
         assert_eq!(errors, "");
         assert_eq!(user.run("status").1["running"], true);
     }
 
+    /// A process can leave the inner job, but Windows keeps it in the outer one without an error.
     #[test]
-    fn warns_in_a_job_that_the_daemon_cannot_leave() {
+    fn starts_the_daemon_outside_nested_jobs() {
         let user = User::new();
-        let errors = start_in_job(&user, &mut ExtendedLimitInfo::new());
+        let mut limits = [ExtendedLimitInfo::new(), ExtendedLimitInfo::new()];
+        limits[1].limit_breakaway_ok();
+        assert_eq!(start_in_jobs(shell(&user), &mut limits), "");
+        assert_eq!(user.run("status").1["running"], true);
+    }
+
+    #[test]
+    fn warns_when_the_daemon_has_to_stay_in_the_job() {
+        let user = User::new();
+        let mut shell = shell(&user);
+        // Half of a surrogate pair, which Yonder cannot pass to WMI.
+        shell.env("UNPAIRED", OsString::from_wide(&[0xD800]));
+
+        let errors = start_in_jobs(shell, &mut [ExtendedLimitInfo::new()]);
         let warning: Value = serde_json::from_str(&errors).unwrap();
         assert_eq!(warning["warning"]["code"], "daemon-can-end");
 

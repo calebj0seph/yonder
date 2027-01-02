@@ -1,6 +1,6 @@
 //! How a command finds, starts and stops the daemon.
 
-use std::{io, process::Child, time::Duration};
+use std::{io, time::Duration};
 
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
@@ -98,8 +98,9 @@ pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), Daem
         }
 
         if needs_launch(&mut launched, directory)? {
-            let (process, stays_in_job) =
-                launch::launch(directory.path()).map_err(DaemonError::Start)?;
+            let (process, stays_in_job) = launch::launch(directory.path())
+                .await
+                .map_err(DaemonError::Start)?;
             launched = Some(process);
             is_in_job = stays_in_job;
         }
@@ -111,7 +112,7 @@ pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), Daem
 /// Returns whether to launch a daemon process, because we have not launched one yet or the last one exited
 /// with status 0.
 fn needs_launch(
-    launched: &mut Option<Child>,
+    launched: &mut Option<launch::Process>,
     directory: &StateDirectory,
 ) -> Result<bool, DaemonError> {
     let Some(process) = launched else {
