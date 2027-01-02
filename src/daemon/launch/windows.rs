@@ -7,10 +7,12 @@ use std::{
 
 use winsafe::co::CREATE;
 
+use crate::own_program;
+
 /// Starts `yonder daemon run` with a hidden console shared by its child processes. Returns the child
 /// process and whether it had to remain in the caller's job object, which can end it.
 pub fn launch(working_directory: &Path) -> io::Result<(Child, bool)> {
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(own_program()?);
     command
         .args(["daemon", "run"])
         .current_dir(working_directory)

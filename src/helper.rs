@@ -102,7 +102,7 @@ type ToClient = mpsc::Sender<Frame<FromHelper>>;
 /// cannot pass another inherited file descriptor to a child process, and the client reads nothing there.
 pub fn guard(arguments: &[&str], root: &DataRoot) -> io::Result<()> {
     let (socket, helpers_socket) = UnixStream::pair()?;
-    let mut helper = std::process::Command::new(std::env::current_exe()?)
+    let mut helper = std::process::Command::new(crate::own_program()?)
         .args(arguments)
         .stderr(OwnedFd::from(helpers_socket))
         .spawn()?;

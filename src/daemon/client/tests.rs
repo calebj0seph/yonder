@@ -21,6 +21,18 @@ fn directory() -> (TestDirectory, StateDirectory) {
     (parent, directory)
 }
 
+/// Runs a daemon without syncs until a command stops it.
+async fn run_daemon(directory: &StateDirectory) {
+    let lock = directory.lock().await.unwrap().unwrap();
+    let endpoint = Endpoint::new(directory.path()).unwrap();
+    let mut listener = endpoint.listen().unwrap();
+    endpoint.write(&directory.endpoint()).unwrap();
+    let syncs = Network::new(&[]).syncs();
+
+    let stopping = serve(&mut listener, endpoint, Arc::clone(&syncs)).await;
+    end(directory, &syncs, lock, listener, stopping).await;
+}
+
 /// Checks, when the daemon closes its connections, that another daemon can already start.
 struct ExpectNoDaemon<'a>(&'a StateDirectory);
 
@@ -32,6 +44,44 @@ impl Drop for ExpectNoDaemon<'_> {
         assert!(!self.0.has_daemon().unwrap());
         assert!(!self.0.endpoint().exists());
     }
+}
+
+#[tokio::test]
+async fn start_waits_for_another_command_that_is_starting_the_daemon() {
+    let (_parent, directory) = directory();
+    let other_command = directory.lock_start().await.unwrap();
+
+    let mut start = Box::pin(start(&directory));
+    // `start` would panic here if it launched a process.
+    let early = time::timeout(Duration::ZERO, &mut start).await;
+    assert!(early.is_err(), "the command did not wait");
+
+    let command = async {
+        drop(other_command);
+        let (daemon, _) = start.await.unwrap();
+        daemon.stop().await.unwrap();
+    };
+    tokio::join!(run_daemon(&directory), command);
+}
+
+#[tokio::test]
+async fn start_finds_a_daemon_that_answers_when_the_wait_for_another_command_is_over() {
+    let (_parent, directory) = directory();
+    let _other_command = directory.lock_start().await.unwrap();
+
+    let mut start = Box::pin(start(&directory));
+    let early = time::timeout(Duration::ZERO, &mut start).await;
+    assert!(early.is_err(), "the command did not wait");
+
+    let command = async {
+        time::pause();
+        time::advance(TIME_LIMIT).await;
+        time::resume();
+
+        let (daemon, _) = start.await.unwrap();
+        daemon.stop().await.unwrap();
+    };
+    tokio::join!(run_daemon(&directory), command);
 }
 
 #[tokio::test]

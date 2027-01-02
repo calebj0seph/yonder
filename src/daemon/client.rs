@@ -65,14 +65,26 @@ async fn try_connect(
 
 /// Connects to the daemon, starting one if none is running.
 ///
-/// Several commands can call this concurrently. Each launches a daemon process, and the state directory lock
-/// lets only one become the daemon while the others exit with status 0. If the process we launched exits with
-/// status 0 and no daemon is running, the lock was held by a daemon that was stopping, so we launch another.
+/// Several commands can call this concurrently, and one of them starts the daemon while the others wait. If
+/// the process that we launched exits with status 0 and no daemon is running, a daemon that was stopping still
+/// held the state directory lock, so we launch another.
 ///
 /// The returned boolean is `true` if this call launched the daemon inside a Windows job object, which can
 /// terminate the daemon at any time.
 pub async fn start(directory: &StateDirectory) -> Result<(AnyDaemon, bool), DaemonError> {
     let deadline = Instant::now() + TIME_LIMIT;
+    if let Some(daemon) = connect(directory).await? {
+        return Ok((daemon, false));
+    }
+
+    // If each command launched a process, a slow one could become the daemon after another command had already
+    // stopped the first daemon.
+    let lock = timeout_at(deadline, directory.lock_start()).await;
+    // While we waited, the command with the lock may have started the daemon, even if our time is over.
+    if let Some(daemon) = connect(directory).await? {
+        return Ok((daemon, false));
+    }
+    let _lock = lock.map_err(|_| DaemonError::NotAnswering)??;
     let mut launched = None;
     let mut is_in_job = false;
 

@@ -4,7 +4,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use crate::{ipc, unix::keep_open_files};
+use crate::{ipc, own_program, unix::keep_open_files};
 
 /// Starts `yonder daemon run` in a new session without a controlling terminal, so closing the terminal does
 /// not kill the daemon and `ssh` cannot prompt for a password there. Always returns `false` as the second
@@ -13,7 +13,7 @@ pub fn launch(working_directory: &Path) -> io::Result<(Child, bool)> {
     // Validate the socket path before spawning, because the detached daemon cannot report path errors back.
     ipc::address(working_directory)?;
 
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(own_program()?);
     command
         .args(["daemon", "run", "--new-session"])
         .current_dir(working_directory)

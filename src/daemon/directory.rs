@@ -122,6 +122,32 @@ impl StateDirectory {
         }
     }
 
+    /// Waits for the exclusive lock that a command holds while it starts the daemon.
+    pub async fn lock_start(&self) -> Result<File, DaemonError> {
+        loop {
+            match self.try_lock_start()? {
+                Some(lock) => return Ok(lock),
+                None => sleep(Duration::from_millis(10)).await,
+            }
+        }
+    }
+
+    /// Acquires the lock of [`lock_start`](Self::lock_start), or returns `None` if a command holds it.
+    fn try_lock_start(&self) -> Result<Option<File>, DaemonError> {
+        // `File::create` would empty another file if the name is a link to it.
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        let file = options
+            .open(self.0.join("start.lock"))
+            .map_err(|error| self.error(error))?;
+
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(self.error(error)),
+        }
+    }
+
     /// Returns whether a daemon holds the lock. Several commands can check concurrently because each takes a
     /// shared lock.
     pub fn has_daemon(&self) -> Result<bool, DaemonError> {

@@ -21,6 +21,18 @@ async fn takes_the_lock_after_a_command_has_looked_for_a_daemon() {
     assert!(lock.await.unwrap().is_some());
 }
 
+#[tokio::test]
+async fn keeps_the_content_of_a_file_that_the_start_lock_is_a_hard_link_to() {
+    let parent = TestDirectory::new();
+    let directory = StateDirectory::at(parent.path().join("yonder")).unwrap();
+    let file = parent.path().join("file");
+    fs::write(&file, "content").unwrap();
+    fs::hard_link(&file, directory.path().join("start.lock")).unwrap();
+
+    directory.lock_start().await.unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"content");
+}
+
 #[cfg(unix)]
 mod access {
     use std::os::unix::fs::PermissionsExt;
